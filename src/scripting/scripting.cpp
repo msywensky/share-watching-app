@@ -213,6 +213,53 @@ QString Toolchain::describe() const {
     return QString("%1 (%2), CMake %3, Ninja %4").arg(QFileInfo(cxx).fileName(), kind, cmake, ninja);
 }
 
+#ifdef _WIN32
+namespace {
+// cl.exe only works with the environment vcvars64.bat sets (INCLUDE, LIB, the SDK tools on PATH).
+// When the app was started without it, run the vcvars64.bat of the same Visual Studio install and
+// toolset version as cl.exe (…/VC/Tools/MSVC/<ver>/bin/Hostx64/x64/cl.exe) and keep what it sets.
+QHash<QString, QString> msvc_environment(const QString& cl) {
+    QHash<QString, QString> out;
+    if (qEnvironmentVariableIsSet("INCLUDE") && qEnvironmentVariableIsSet("LIB")) return out;  // Developer prompt
+    QDir d = QFileInfo(cl).absoluteDir();  // x64
+    for (int i = 0; i < 3; ++i) d.cdUp();  // bin/Hostx64/x64 -> <ver>
+    const QString ver = d.dirName();
+    for (int i = 0; i < 3; ++i) d.cdUp();  // <ver> -> MSVC -> Tools -> VC
+    const QString vcvars = d.filePath("Auxiliary/Build/vcvars64.bat");
+    if (!QFileInfo::exists(vcvars)) {
+        qWarning().noquote() << "MSVC: vcvars64.bat not found next to" << cl;
+        return out;
+    }
+    QElapsedTimer timer;
+    timer.start();
+    QProcess p;
+    p.setProcessChannelMode(QProcess::SeparateChannels);
+    // `call` keeps cmd running after the batch file; `set` then prints the resulting environment.
+    p.setNativeArguments(QString("/d /s /c \"call \"%1\" -vcvars_ver=%2 >nul 2>&1 && set\"")
+                             .arg(QDir::toNativeSeparators(vcvars), ver));
+    p.start("cmd.exe", {});
+    if (!p.waitForFinished(60000) || p.exitCode() != 0) {
+        qWarning().noquote() << "MSVC: running vcvars64.bat failed for toolset" << ver;
+        return out;
+    }
+    const QProcessEnvironment base = QProcessEnvironment::systemEnvironment();
+    for (const QString& line : QString::fromLocal8Bit(p.readAllStandardOutput()).split("\r\n", Qt::SkipEmptyParts)) {
+        const int eq = line.indexOf('=');
+        if (eq <= 0) continue;
+        const QString key = line.left(eq), value = line.mid(eq + 1);
+        if (base.value(key) != value) out.insert(key, value);
+    }
+    if (!out.contains("INCLUDE")) {
+        qWarning().noquote() << "MSVC: vcvars64.bat set no INCLUDE for toolset" << ver;
+        out.clear();
+        return out;
+    }
+    qInfo().noquote() << "MSVC: loaded the environment of toolset" << ver << "in" << timer.elapsed() << "ms";
+    return out;
+}
+}  // namespace
+#endif
+
 Toolchain ToolchainLocator::detect(const QString& cmake_o, const QString& ninja_o, const QString& cxx_o) {
     Toolchain t;
     auto pick = [](const QString& override_path, const QString& recorded, const QStringList& names) -> QString {
@@ -232,6 +279,9 @@ Toolchain ToolchainLocator::detect(const QString& cmake_o, const QString& ninja_
     const QString n = QFileInfo(t.cxx).fileName().toLower();
     t.kind = n.contains("clang") ? "clang" : n.startsWith("cl") && n.endsWith(".exe") && n.size() <= 6 ? "msvc" : "gcc";
     t.bin_dir = QFileInfo(t.cxx).absolutePath();
+#ifdef _WIN32
+    if (t.kind == "msvc") t.env = msvc_environment(t.cxx);
+#endif
     return t;
 }
 
@@ -399,6 +449,7 @@ void BuildService::run(const ScriptInfo& s, bool force) {
     auto* timer = new QElapsedTimer();
     timer->start();
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    for (auto it = tc_.env.cbegin(); it != tc_.env.cend(); ++it) env.insert(it.key(), it.value());
     env.insert("PATH", QDir::toNativeSeparators(tc_.bin_dir) + QDir::listSeparator() + env.value("PATH"));
     QStringList configure = {"-S", s.dir, "-B", dir, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
                              "-DCMAKE_PREFIX_PATH=" + sdk_, "-DCMAKE_CXX_COMPILER=" + tc_.cxx, "-DCMAKE_MAKE_PROGRAM=" + tc_.ninja,
@@ -423,6 +474,18 @@ void BuildService::run(const ScriptInfo& s, bool force) {
             res->module_path = dll;
         }
         if (!res->ok && res->problems.isEmpty()) res->problems.push_back({s.source(), 0, 0, "error", "build failed: see the build log"});
+        // A built-in indicator that fails to build here (e.g. a broken or incomplete toolchain) loads the
+        // module shipped with the app, as on a PC without a toolchain; the log keeps the failure.
+        if (!res->ok) {
+            if (auto shipped = prebuilt_module(s)) {
+                qWarning().noquote() << "indicator build failed; using the shipped module:" << s.id;
+                res->log += "\nThe build failed on this PC: using the module shipped with the app.\n";
+                res->ok = true;
+                res->cached = true;
+                res->module_path = *shipped;
+                res->problems.clear();
+            }
+        }
         active_.remove(s.id);
         --running_;
         Q_EMIT finished(*res);

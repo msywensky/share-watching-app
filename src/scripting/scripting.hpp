@@ -62,6 +62,9 @@ struct Toolchain {
     QString cmake, ninja, cxx, c;
     QString kind;  // gcc | clang | msvc
     QString bin_dir;
+    // Extra environment for build processes. MSVC: what vcvars64.bat sets (INCLUDE, LIB, PATH, ...)
+    // when the app was not started from a Developer prompt; empty otherwise.
+    QHash<QString, QString> env;
     bool valid() const { return !cmake.isEmpty() && !ninja.isEmpty() && !cxx.isEmpty(); }
     QString describe() const;
 };

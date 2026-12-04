@@ -108,6 +108,30 @@ compiler. The test executables in `bin` are not needed to run the app.
 
 The framework alone (no Qt) builds with `-DSWA_BUILD_APP=OFF`.
 
+## Building (Windows, MSVC)
+
+Prerequisites: Visual Studio Build Tools (2022 or 2026) with *Desktop development with C++* (it
+includes CMake and Ninja), and Qt 6.8 for MSVC 64-bit with Qt WebSockets:
+
+```powershell
+python -m pip install aqtinstall
+python -m aqt install-qt windows desktop 6.8.3 win64_msvc2022_64 -m qtwebsockets --outputdir C:\Qt
+```
+
+Set two environment variables, `VCVARS` (the full path to `vcvars64.bat`, e.g.
+`C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat`) and
+`VSCMAKE` (`…\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake`). `SWA_QT_DIR` overrides the
+Qt folder (default `C:\Qt\6.8.3\msvc2022_64`). Then:
+
+```powershell
+scripts\build-msvc.bat          # configure on first run, then build into build-msvc\bin
+scripts\build-msvc.bat test     # build and run both test suites
+scripts\build-msvc.bat clean    # rebuild from scratch
+```
+
+The app builds indicator scripts with the same MSVC: when it was not started from a Developer
+prompt, it loads the environment of the matching `vcvars64.bat` itself.
+
 Linux and macOS use the same CMake project (GCC ≥ 12, Clang ≥ 16 or AppleClang). Only Windows has
 been built and run so far.
 
