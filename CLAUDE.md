@@ -128,5 +128,9 @@ parsing and SQL go to the thread pool (`Qt6::Concurrent`). Never block the GUI t
   `ui-dev` (`swa_ui`/`swa_chart`, spec in `docs/mockups/new-ui.html`), `code-reviewer` and
   `trading-safety-reviewer` (read-only), `qa` (edits only `tests/`). Dev agents hand off with the
   `implementer-handoff` skill; reviewers report and never fix.
+- **Pull requests go to the fork**: this repo is a fork (`origin` = `msywensky/share-watching-app`,
+  `upstream` = `ChillinItsRainy/share-watching-app`). Open PRs against `msywensky/share-watching-app`
+  `main`, never upstream: `gh pr create --repo msywensky/share-watching-app --base main ...`
+  (`gh repo set-default` is set to the fork locally, but pass `--repo` anyway).
 - Commits use Conventional Commit prefixes (`feat:`, `fix:`, `docs:`, `test:`, …); release-please derives
   versions from them. Never edit `version.txt`, `CHANGELOG.md` or `.release-please-manifest.json` by hand.
