@@ -352,7 +352,7 @@ TEST_CASE("without a toolchain, built-in indicators use the modules shipped with
     const QString shipped = tmp.path() + "/plugins";
     QDir().mkpath(shipped);
     QDir().mkpath(tmp.path() + "/src/swa_sma");
-    QFile f(shipped + "/swa_sma.ntfplugin.dll");
+    QFile f(shipped + "/swa_sma.ntfplugin" SWA_TEST_MODULE_SUFFIX);
     REQUIRE(f.open(QIODevice::WriteOnly));
     f.write("stand-in");
     f.close();
@@ -367,7 +367,7 @@ TEST_CASE("without a toolchain, built-in indicators use the modules shipped with
     builds.build(user_script);
     REQUIRE(results.size() == 2);
     CHECK(results[0].ok);
-    CHECK(results[0].module_path == shipped + "/swa_sma.ntfplugin.dll");
+    CHECK(results[0].module_path == shipped + "/swa_sma.ntfplugin" SWA_TEST_MODULE_SUFFIX);
     CHECK(!results[1].ok);  // user scripts still need a compiler
     CHECK(results[1].log.contains("No C++ toolchain"));
 }
@@ -1408,7 +1408,7 @@ TEST_CASE("coverage with no bars at all (left by a failed request) is fetched ag
 
 TEST_CASE("one built indicator module serves instances with different inputs, without rebuilding", "[ui][integration][indicators]") {
     // The MA module the build put in bin (built once through the indicator pipeline).
-    const QString path = QCoreApplication::applicationDirPath() + "/share/swa/plugins/swa_ma.ntfplugin.dll";
+    const QString path = QCoreApplication::applicationDirPath() + "/share/swa/plugins/swa_ma.ntfplugin" SWA_TEST_MODULE_SUFFIX;
     if (!QFileInfo::exists(path)) SKIP("the bundled EMA module is built with the app (target swa_bundle)");
     auto mod = trading::plugin::PluginModule::load(path.toStdString(), trading::plugin::TrustDecision{true, "test"});
     REQUIRE(mod);

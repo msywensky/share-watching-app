@@ -186,7 +186,7 @@ TEST_CASE("Session open levels draw a line and label per session", "[builtin][se
 }
 
 TEST_CASE("plugin ABI round trip matches the in-process study", "[plugin]") {
-    const std::string path = std::string(NTF_TEST_PLUGIN_DIR) + "/test_swa_ma.ntfplugin.dll";
+    const std::string path = std::string(NTF_TEST_PLUGIN_DIR) + "/test_swa_ma.ntfplugin" NTF_TEST_MODULE_SUFFIX;
     REQUIRE(std::filesystem::exists(path));
     auto mod = plugin::PluginModule::load(path, plugin::TrustDecision{true, "test"});
     REQUIRE(mod);
@@ -222,7 +222,7 @@ TEST_CASE("plugin ABI round trip matches the in-process study", "[plugin]") {
 }
 
 TEST_CASE("a missing bar crosses the plugin interface and gives the same values in-process", "[plugin][missing]") {
-    const std::string path = std::string(NTF_TEST_PLUGIN_DIR) + "/test_swa_ma.ntfplugin.dll";
+    const std::string path = std::string(NTF_TEST_PLUGIN_DIR) + "/test_swa_ma.ntfplugin" NTF_TEST_MODULE_SUFFIX;
     auto mod = plugin::PluginModule::load(path, plugin::TrustDecision{true, "test"});
     REQUIRE(mod);
     auto bars = ntf_test::closes({1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
@@ -259,7 +259,7 @@ TEST_CASE("a missing bar crosses the plugin interface and gives the same values 
 }
 
 TEST_CASE("plugin realtime updates replace the provisional bar", "[plugin]") {
-    const std::string path = std::string(NTF_TEST_PLUGIN_DIR) + "/test_swa_ma.ntfplugin.dll";
+    const std::string path = std::string(NTF_TEST_PLUGIN_DIR) + "/test_swa_ma.ntfplugin" NTF_TEST_MODULE_SUFFIX;
     auto mod = plugin::PluginModule::load(path, plugin::TrustDecision{true, "test"});
     REQUIRE(mod);
     auto st = plugin::make_plugin_study(mod.value());
@@ -351,7 +351,7 @@ TEST_CASE("LSF fits a straight line over the last N bars of its source", "[built
 }
 
 TEST_CASE("LSF through the plugin interface draws the same line", "[plugin][lsf]") {
-    const std::string path = std::string(NTF_TEST_PLUGIN_DIR) + "/test_swa_lsf.ntfplugin.dll";
+    const std::string path = std::string(NTF_TEST_PLUGIN_DIR) + "/test_swa_lsf.ntfplugin" NTF_TEST_MODULE_SUFFIX;
     REQUIRE(std::filesystem::exists(path));
     auto mod = plugin::PluginModule::load(path, plugin::TrustDecision{true, "test"});
     REQUIRE(mod);
@@ -527,7 +527,7 @@ TEST_CASE("MACD on a higher timeframe develops with the chart bars and ends each
 }
 
 TEST_CASE("MACD through the plugin interface matches the in-process study", "[plugin][macd]") {
-    const std::string path = std::string(NTF_TEST_PLUGIN_DIR) + "/test_swa_macd.ntfplugin.dll";
+    const std::string path = std::string(NTF_TEST_PLUGIN_DIR) + "/test_swa_macd.ntfplugin" NTF_TEST_MODULE_SUFFIX;
     REQUIRE(std::filesystem::exists(path));
     auto mod = plugin::PluginModule::load(path, plugin::TrustDecision{true, "test"});
     REQUIRE(mod);

@@ -103,7 +103,7 @@ QVector<BarRec> aggregate_intraday(const QVector<BarRec>& src, int minutes, cons
             if (!inst || b.t < inst->start || b.t >= inst->end) inst = cal.instance_at(b.t);
             if (!inst) continue;
             start = inst->start + ((b.t - inst->start) / len) * len;
-            end = std::min(start + len, inst->end);
+            end = std::min<Millis>(start + len, inst->end);
         }
         if (!out.isEmpty() && out.back().t == start) {
             out.back() = merge(out.back(), b);
@@ -263,7 +263,7 @@ QVector<Range> expected_slots(const trading::time::SessionCalendar& grid, const 
             s0 = trading::time::floor_div(local, len) * len - (local - inst->start);
         }
         for (Millis s = s0; s < inst->end && s < to; s += len) {
-            const Millis e = clock_aligned ? s + len : std::min(s + len, inst->end);
+            const Millis e = clock_aligned ? s + len : std::min<Millis>(s + len, inst->end);
             if (e <= from || s < last_end) continue;
             if (trading_time_between(open, s, e) <= 0) continue;
             out.push_back({s, e});
@@ -673,7 +673,7 @@ BarSeriesPtr HistoryService::build(const SeriesKey& key, Millis from, const Inst
             bars = aggregate_intraday(fold_auctions(bars), minutes, grid, false, zone.get());
         } else {
             for (auto& b : bars)
-                if (auto inst = grid.instance_at(b.t)) b.t_end = std::min(b.t_end, inst->end);
+                if (auto inst = grid.instance_at(b.t)) b.t_end = std::min<Millis>(b.t_end, inst->end);
         }
         // Bars built from fewer source bars than the market was open for (5-minute and hourly
         // sources only: EODHD sends an empty row for a slot without trades, so a slot with no row is
@@ -1141,7 +1141,7 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
                 const auto inst = cal.instance_at(m.t);
                 if (!inst) continue;  // outside the selected session
                 start = inst->start + ((m.t - inst->start) / len) * len;
-                end = std::min(start + len, inst->end);
+                end = std::min<Millis>(start + len, inst->end);
             }
         } else {
             const QDate td = cal_.trading_date(in.exchange, m.t);

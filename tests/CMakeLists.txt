@@ -18,7 +18,8 @@ target_link_libraries(ntf_tests PRIVATE trading_core swa_catch2)
 target_include_directories(ntf_tests PRIVATE ${PROJECT_SOURCE_DIR}/indicators ${CMAKE_CURRENT_SOURCE_DIR}/framework)
 target_compile_definitions(ntf_tests PRIVATE
   NTF_TEST_TZDATA="${PROJECT_SOURCE_DIR}/resources/tzdata"
-  NTF_TEST_PLUGIN_DIR="${NTF_TEST_PLUGIN_DIR}")
+  NTF_TEST_PLUGIN_DIR="${NTF_TEST_PLUGIN_DIR}"
+  NTF_TEST_MODULE_SUFFIX="${CMAKE_SHARED_MODULE_SUFFIX}")
 if(MINGW)
   target_link_options(ntf_tests PRIVATE -static -static-libgcc -static-libstdc++)
 endif()
