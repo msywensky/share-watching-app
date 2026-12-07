@@ -4,12 +4,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project state
 
-Share Watching App (SWA) is a Qt 6 / C++20 desktop charting app, currently built around **EODHD** data.
-A planned rewrite replaces EODHD with **Alpaca** and **Interactive Brokers**, adds option chains, a
-broker-only portfolio and single-leg trading: `docs/ib-alpaca-trading-plan.md` (phased plan, the source
-of truth for that work), `docs/plan-review-ib-alpaca-trading.md` and `docs/decisions/0009-…` (untracked,
-"proposed"). When a task belongs to that plan, follow its phase order and decisions rather than the
-EODHD-era design in the README.
+Share Watching App (SWA) is a Qt 6 / C++20 desktop charting app being rebuilt around **Alpaca** and
+**Interactive Brokers** (option chains, a broker-only portfolio, single-leg trading):
+`docs/ib-alpaca-trading-plan.md` is the phased plan and the source of truth for that work, recorded in
+`docs/decisions/0009-…` (accepted). **Phase 1 is done**: EODHD, the free-source gap filler and FX are
+removed, the stores have fresh v1 schemas, and the app runs in demo mode only until Phase 2 adds the
+Alpaca providers. Follow the plan's phase order and decisions.
 
 Design decisions and deviations from the original design live in `docs/decisions/` (0002 lists the
 implementation choices: GUI-thread networking, one SQLite connection per database, `QT_NO_KEYWORDS`, …).
@@ -53,11 +53,12 @@ build\bin\swa_tests.exe --list-tests
 ```
 
 - App tests are split by area: `tests/app/test_<area>.cpp` (`base`, `market`, `history`, `live`,
-  `portfolio`, `scripting`, `ui`, plus the EODHD-era `eodhd`, `sources`, `fx`, deleted in Phase 1), with
-  `test_main.cpp` (entry point, offscreen `QApplication`). Sentence-style names and `[tag]`s. Shared fixtures
-  are in `tests/app/test_support.hpp` (namespace `swa_test`, inline): `TempStores` (temp SQLite stores),
-  `spin(ms)` (pump the Qt event loop), fake providers, a local `QWebSocketServer` fake. New files go in
-  `tests/app/CMakeLists.txt`. UI tests run widgets under the offscreen platform.
+  `portfolio`, `scripting`, `ui`), with `test_main.cpp` (entry point, offscreen `QApplication`).
+  Sentence-style names and `[tag]`s. Shared fixtures are in `tests/app/test_support.hpp` (namespace
+  `swa_test`, inline): `TempStores` (temp SQLite stores), `spin(ms)` (pump the Qt event loop), scripted
+  history providers (`ScriptedHistory`, `NoMinuteHistory`, ...) and `FakeLive` (an `ILiveProvider` that
+  records diffs and snapshot calls). New files go in `tests/app/CMakeLists.txt`. UI tests run widgets
+  under the offscreen platform.
 - `ntf_tests` loads plugins built from `indicators/swa_*/plugin.cpp` into `build/test-plugins`.
 - **Fixtures must be synthetic.** The repo never contains market data, API keys or recorded vendor
   responses (THIRD_PARTY_NOTICES "Market data"). `.gitignore` blocks `*.db`, logs and key files.
@@ -91,20 +92,25 @@ Two halves:
    | L0 | `swa_base` (types, `Instrument`, `BarRec`, paths, logging/redaction, `SecretStore`) |
    | L1 | `swa_hub` (`hub::DataHub`: typed pub/sub topics and live-demand priorities) |
    | L2 | `swa_store` (SQLite: market cache db and user db, `PRAGMA user_version` migrations) |
-   | L3 / L3.5 | `swa_market` (provider interfaces, calendars/sessions, instrument master), `swa_demo` (synthetic provider), vendor modules (`swa_eodhd`, `swa_sources`) |
-   | L4 | `swa_history` (`HistoryService`, transforms), `swa_fx` |
+   | L3 / L3.5 | `swa_market` (provider interfaces, US calendars, instrument master, symbology, `RequestScheduler`, `ResourceAllocator`, `SnapshotRotator`, `FeedThread`), `swa_demo` (synthetic provider); provider modules (`swa_alpaca`, `swa_ib`) from Phase 2 |
+   | L4 | `swa_history` (`HistoryService`, `LiveBarBuilder`, `QuoteService`, transforms) |
    | L5–L6 | `swa_indicators`, `swa_scripting`, `swa_portfolio`, `swa_chart` |
    | L7 | `swa_ui` (main window, ADS docks, panels, dialogs, chart windows, script editor) |
    | L8 | `swa_app_lib` (`app/live.*`) + `app/main.cpp`: the composition root |
 
-**Data flow.** Vendor code implements the `swa_market` interfaces (`IHistoryProvider`, `ISymbolProvider`,
-`ILiveProvider`); one global instance of each is chosen and wired in `main.cpp`. `HistoryService` is a
-read-through cache: it checks stored **coverage**, fetches only missing ranges, stores bars, and derives
-coarser intervals locally (session-anchored), so reopening a chart costs zero requests. Live data goes
-`DataHub` demand priorities → `LiveCoordinator` (`app/live.cpp`) → `ILiveProvider::set_demands` →
-`TradeTopic`/`QuoteTopic` → `LiveBarBuilder` (provisional 1-minute bars) and `QuoteService`
-(`SnapshotTopic`). UI code reaches services only through `AppContext` (`ui/app_context.hpp`), never by
-linking vendor modules.
+**Data flow.** Provider code implements the `swa_market` interfaces (`IHistoryProvider`, `ISymbolProvider`,
+`ILiveProvider`, later `IOptionChainProvider`, `IBrokerAccount`, `IOrderRouter`); one instance of each is
+chosen and wired in `main.cpp`. `HistoryService` is a read-through cache: it checks stored, typed
+**coverage** per series (instrument, interval, feed, price basis, session scope), fetches only missing
+ranges, stores bars through `StoreWriter`, and derives coarser intervals locally (session-anchored), so
+reopening a chart costs zero requests. Live data goes `DataHub` demand (priority + channel flags, only
+from visible widgets) → `LiveCoordinator` (`app/live.cpp`: 150 ms batches, `ResourceAllocator` within the
+provider's pools, `SnapshotRotator` for the overflow) → `ILiveProvider::apply(DemandDiff)` → the
+provider's `FeedThread` publishes `TradeTopic`/`QuoteTopic`/`SessionTopic`/`LiveBarTopic` → `LiveBarBuilder`
+(provisional 1-minute bars), `HistoryService` (chart merging, final bars) and `QuoteService`
+(`SnapshotTopic` for panels). Payloads carry provider and generation; older generations are dropped.
+UI code reaches services only through `AppContext` (`ui/app_context.hpp`), never by linking provider
+modules.
 
 **Indicators.** Every indicator, built-ins included, is a C++ script compiled into a plugin module and
 loaded through the NTF C ABI (decision 0001). Built-ins live in `indicators/swa_*/` and go through the
@@ -113,8 +119,10 @@ runs the detected toolchain + CMake + Ninja, caching modules by source hash. The
 pre-builds the built-ins into `bin/share/swa/plugins` (`packaging/bundle_plugins.cmake`) for PCs without
 a compiler. A script compiles once; each instance has its own inputs (decision 0005).
 
-**Threading.** Networking (`QNetworkAccessManager`, `QWebSocket`) runs asynchronously on the GUI thread;
-parsing and SQL go to the thread pool (`Qt6::Concurrent`). Never block the GUI thread.
+**Threading.** REST (`QNetworkAccessManager`) runs asynchronously on the GUI thread; streaming connections
+run on a `market::FeedThread` each; parsing goes to the thread pool (`Qt6::Concurrent`) and database writes
+to each store's `StoreWriter`. Bars, trades and orders use ordered queued hub delivery; latest-value
+throttling is for display only. Never block the GUI thread.
 
 ## Conventions
 

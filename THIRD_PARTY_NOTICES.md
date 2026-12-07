@@ -20,9 +20,9 @@ scripts. The design calls for bundling them in release packages; their licences 
 
 ## Market data
 
-Market data comes from EODHD under the user's own subscription and API key and is cached only
-for the key holder's personal use. Neither the repository nor any package contains market data,
-API keys or recorded vendor responses. Demo mode uses synthetic data generated at run time and
+Market data comes from Interactive Brokers and Alpaca under the user's own accounts and
+subscriptions and is cached only for the account holder's personal use. Neither the repository nor
+any package contains market data, API keys, account numbers or recorded vendor responses. Demo mode uses synthetic data generated at run time and
 labelled as synthetic.
 
 ## Clean-room statement
