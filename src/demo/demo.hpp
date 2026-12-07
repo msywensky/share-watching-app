@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// swa_demo: offline demo mode (design §18). Synthetic, deterministic instruments and a synthetic
-// live feed. Demo data lives in its own market database and is always labelled synthetic (P5).
+// swa_demo: offline demo mode (design §18). Synthetic, deterministic US instruments and a synthetic
+// live feed (trades and bid/ask). Demo data lives in its own market database and is always labelled synthetic (P5).
 #pragma once
 
 #include <QHash>
@@ -9,16 +9,20 @@
 #include <QVector>
 
 #include <map>
+#include <optional>
 #include <mutex>
 
 #include "base/types.hpp"
 #include "hub/hub.hpp"
+#include "market/live_alloc.hpp"
 #include "market/market.hpp"
 
 namespace swa::demo {
 
 struct DemoSpec {
-    QString code, exchange, name, type, currency;
+    QString code, exchange, name;
+    InstrumentKind kind;
+    QString currency;
     double start_price;
     double annual_vol;
     double drift;
@@ -32,6 +36,7 @@ class DemoMarket final : public QObject,
     Q_OBJECT
 public:
     DemoMarket(hub::DataHub& hub, market::MarketCalendar& calendar, QObject* parent = nullptr);
+    ~DemoMarket() override;
     static QVector<DemoSpec> specs();
     QVector<Instrument> instruments() const;
 
@@ -40,14 +45,25 @@ public:
     bool available() const override { return true; }
     bool supports(SourceInterval) const override { return true; }
     int max_range_days(SourceInterval iv) const override;
+    QString feed(const Instrument&) const override { return "demo"; }
     void fetch(const Instrument& in, SourceInterval iv, Millis from, Millis to, int priority,
                std::function<void(market::FetchResult)> done) override;
-    void fetch_splits(const Instrument& in, std::function<void(QVector<QPair<QString, double>>)> done) override;
     // ISymbolProvider
     void search(const QString& q, int limit, std::function<void(QVector<Instrument>)> done) override;
-    void exchange_symbols(const QString& exchange, std::function<void(QVector<Instrument>)> done) override;
-    // ILiveProvider
-    void set_demands(const QVector<QPair<Instrument, int>>& instruments, const QVector<QPair<QString, int>>& fx) override;
+    void refresh_master(std::function<void(QVector<Instrument>)> done) override;
+    // ILiveProvider: one pool, "lines" (capacity set_capacity, default 100). The feed runs on a
+    // FeedThread: trades and bid/ask twice a second, the session summary every 5 s, and each
+    // finished minute as a final bar.
+    QVector<market::ResourcePool> pools() const override;
+    QVector<market::ResourceCost> stream_cost(const market::LiveDemand& d) const override;
+    int snapshot_batch_max() const override { return 50; }
+    void apply(const market::DemandDiff& diff) override;
+    void snapshot(const QVector<Instrument>& batch, std::uint8_t missing_channels, Millis deadline,
+                  std::function<void(QVector<market::SnapshotResult>)> done) override;
+    QHash<InstrumentId, market::SubState> states() const override;
+    void set_capacity(int lines) { capacity_ = lines; }
+    void stop_feed();
+    int streaming() const;
 
     // Deterministic generation (exposed for tests).
     QVector<BarRec> minute_bars(const QString& symbol, Millis from, Millis to, Millis now);
@@ -71,18 +87,27 @@ private:
     };
     Model& model(const QString& symbol);
     void day_minutes(const Model& m, const Day& d, QVector<BarRec>& out) const;
-    void tick();
+    std::optional<BarRec> current_bar(const QString& sym, Millis now, int offset = 0);
+    hub::SessionStats session_stats(InstrumentId id, const QString& sym, Millis now, double last);
+    void publish_values(InstrumentId id, const QString& sym, Millis now, std::uint8_t channels, hub::FieldOrigin origin, quint64 gen);
+    void tick();  // on the feed thread
 
+    struct Live {
+        QString symbol;
+        std::uint8_t channels{0};
+    };
     hub::DataHub& hub_;
     market::MarketCalendar& cal_;
-    std::recursive_mutex mu_;
+    mutable std::recursive_mutex mu_;
     std::map<QString, Model> models_;
-    QTimer timer_;
-    QVector<Instrument> live_;
-    QVector<QString> live_fx_;
-    QHash<InstrumentId, QString> id_to_symbol_;
-    QHash<QString, QVector<BarRec>> today_cache_;
-    QHash<QString, std::int64_t> today_day_;
+    market::FeedThread feed_{"demo-feed"};
+    QHash<InstrumentId, Live> live_;  // guarded by mu_
+    quint64 generation_{0};           // guarded by mu_
+    int capacity_{100};
+    int ticks_{0};                    // feed thread only
+    Millis last_minute_{0};           // feed thread only
+    QHash<QString, QVector<BarRec>> today_cache_;  // guarded by mu_
+    QHash<QString, std::int64_t> today_day_;       // guarded by mu_
 };
 
 }  // namespace swa::demo

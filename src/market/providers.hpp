@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // swa_market: provider-neutral types for the IB / Alpaca providers (docs/ib-alpaca-trading-plan.md,
-// "New interfaces"). Headers only in Phase 1a: later phases implement them rather than reshape them.
-// The new ILiveProvider replaces the EODHD-era one in market.hpp when LiveCoordinator moves to
-// demand diffs (Phase 1a, live pipeline slice).
+// "New interfaces"). Later phases implement them rather than reshape them.
 #pragma once
 
 #include <QDate>
@@ -74,6 +72,27 @@ struct SnapshotResult {
     bool ok{false};
     FetchError error{FetchError::None};
     Millis completed_at{0};
+};
+
+// Live data from a provider (docs/ib-alpaca-trading-plan.md, "New interfaces"). Streams run on the
+// provider's FeedThread. Channels: Trades -> TradeTopic; Quotes -> QuoteTopic / OptionTickTopic;
+// SessionBar -> session OHLCV and previous close on SnapshotTopic; FinalBars -> finished minute bars
+// (and corrections) on LiveBarTopic with final = true. Every payload carries the provider id and the
+// DemandDiff generation it was produced under. snapshot() is called only by SnapshotRotator;
+// providers never run their own polling loops.
+class ILiveProvider {
+public:
+    virtual ~ILiveProvider() = default;
+    virtual QString id() const = 0;
+    virtual QVector<ResourcePool> pools() const = 0;
+    virtual QVector<ResourceCost> stream_cost(const LiveDemand& d) const = 0;  // per channel; may span pools
+    virtual QVector<ResourceCost> snapshot_cost(const Instrument&) const { return {}; }
+    virtual int snapshot_batch_max() const = 0;  // 1 for per-contract brokers
+    virtual void apply(const DemandDiff& granted) = 0;  // only what changed, already allocated within the pools
+    // Per-symbol completion or failure, by `deadline` at the latest. `done` runs on the GUI thread.
+    virtual void snapshot(const QVector<Instrument>& batch, std::uint8_t missing_channels, Millis deadline,
+                          std::function<void(QVector<SnapshotResult>)> done) = 0;
+    virtual QHash<InstrumentId, SubState> states() const = 0;
 };
 
 // ---------------------------------------------------------------- option chains

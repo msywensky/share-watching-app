@@ -1,288 +1,622 @@
 // SPDX-License-Identifier: Apache-2.0
-// SWA tests: live and delayed data. Synthetic fixtures only (P21).
+// Live data: hub delivery, the shared live components (ResourceAllocator, SnapshotRotator,
+// FeedThread), LiveCoordinator, QuoteService, LiveTableModel and the demo provider
+// (docs/ib-alpaca-trading-plan.md, Phase 1 items 3, 6, 10 and 11).
+#include <QSemaphore>
+#include <QThread>
+
 #include "test_support.hpp"
 
+using market::LiveDemand;
+using market::ResourceAllocator;
+using market::SnapshotRotator;
 
-TEST_CASE("switching a symbol to Delayed in Live symbols gives it no stream slot, only the delayed feed", "[live]") {
-    TempStores s;
-    hub::DataHub hub;
-    market::InstrumentMaster master(*s.market, "");
-    history::LiveBarBuilder builder(hub, *s.market);
-    struct FakeLive final : market::ILiveProvider {
-        QVector<QPair<Instrument, int>> last;
-        void set_demands(const QVector<QPair<Instrument, int>>& i, const QVector<QPair<QString, int>>&) override { last = i; }
-    } provider;
-    app::LiveCoordinator coordinator(hub, master, builder, &provider);
-    Instrument btc;
-    btc.code = "BTC-USD";
-    btc.exchange = "CC";
-    btc.currency = "USD";
-    btc.id = master.ensure(btc);
-    QObject chart, watchlist;
-    chart.setProperty("swaLiveUser", "Chart: BTC-USD.CC - 5m");
-    watchlist.setProperty("swaLiveUser", "Watchlist");
-    auto d1 = hub.subscribe(hub::TradeTopic{btc.id}, &chart, [](const hub::TradeEvent&) {}, hub::Throttle::none(), hub::ChartDemand);
-    auto d2 = hub.subscribe(hub::TradeTopic{btc.id}, &watchlist, [](const hub::TradeEvent&) {}, hub::Throttle::none(), hub::WatchlistDemand);
-    QVector<hub::LiveSymbol> rows;
-    auto rows_sub = hub.subscribe(hub::LiveSymbolsTopic{}, &chart, [&](const QVector<hub::LiveSymbol>& r) { rows = r; });
-    hub::FeedStatus feed;
-    auto feed_sub = hub.subscribe(hub::FeedStatusTopic{btc.id}, &chart, [&](const hub::FeedStatus& f) { feed = f; });
-    spin(400);
-    REQUIRE(provider.last.size() == 1);
-    CHECK(provider.last[0].first.id == btc.id);
-    CHECK(provider.last[0].second == hub::ChartDemand);
-    REQUIRE(rows.size() == 1);
-    CHECK(rows[0].name == "BTC-USD.CC");
-    CHECK(rows[0].users == QStringList{"Chart: BTC-USD.CC - 5m", "Watchlist"});
-    CHECK_FALSE(rows[0].muted);
-    // Switched to Delayed: still fed, but only as a delayed (polled) symbol, never a stream slot.
-    hub.publish(hub::LiveMutedTopic{}, QStringList{"BTC-USD.CC"});
-    spin(400);
-    REQUIRE(provider.last.size() == 1);
-    CHECK(provider.last[0].second == hub::DelayedDemand);
-    REQUIRE(rows.size() == 1);
-    CHECK(rows[0].muted);
-    CHECK(rows[0].users.size() == 2);
-    // Nothing wants it any more: still listed, so it can be switched back on.
-    d1.reset();
-    d2.reset();
-    spin(400);
-    REQUIRE(rows.size() == 1);
-    CHECK(rows[0].muted);
-    CHECK(rows[0].users.isEmpty());
-    CHECK(rows[0].instrument == btc.id);
-    hub.publish(hub::LiveMutedTopic{}, QStringList{});
-    spin(400);
-    CHECK(rows.isEmpty());
+namespace {
+QVector<InstrumentId> ids_of(const QVector<LiveDemand>& v) {
+    QVector<InstrumentId> out;
+    for (const auto& d : v) out << d.instrument.id;
+    std::sort(out.begin(), out.end());
+    return out;
 }
+ResourceAllocator allocator(int capacity) {
+    ResourceAllocator a;
+    a.set_pools({{"lines", capacity}});
+    a.set_cost([](const LiveDemand&) { return QVector<market::ResourceCost>{{"lines", 1}}; });
+    a.set_chain_priority(hub::ChainDemand);
+    return a;
+}
+}  // namespace
 
-
-TEST_CASE("a chart window's Live toggle switches it to the delayed feed and is saved", "[ui][live]") {
-    TempStores s;
+// ================================================================ hub
+TEST_CASE("ordered delivery keeps every payload in order, across threads", "[live][hub]") {
     hub::DataHub hub;
-    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
-    market::InstrumentMaster master(*s.market, "");
-    history::HistoryService hist(*s.market, cal, master, hub);
-    fx::FxService fx(hub, hist, master, *s.market);
-    indicators::IndicatorHost host(hist, master, cal, SWA_TEST_TZDATA);
-    ui::AppContext ctx;
-    ctx.hub = &hub;
-    ctx.market = s.market.get();
-    ctx.user = s.user.get();
-    ctx.calendar = &cal;
-    ctx.master = &master;
-    ctx.history = &hist;
-    ctx.fx = &fx;
-    ctx.indicators = &host;
-    Instrument in;
-    in.code = "SYNTH";
-    in.exchange = "US";
-    in.currency = "USD";
-    in.id = master.ensure(in);
-    const QString key = QString::number(in.id);
-    ui::ChartWindow w(ctx, "chart-live");
-    w.set_instrument(in);
-    w.set_interval(Interval::M5);
-    CHECK(hub.demand_priority("trade", key) == hub::ChartDemand);
-    CHECK(hub.demand_users("trade", key) == QStringList{"Chart: SYNTH.US - 5m"});
-    w.set_live(false);
-    CHECK(hub.demand_priority("trade", key) == hub::DelayedDemand);  // delayed quotes, the stream slot is free
-    CHECK(w.state()["live"].toBool() == false);
-    {
-        ui::ChartWindow w2(ctx, "chart-live-2");
-        w2.restore(w.state());
-        CHECK_FALSE(w2.live());
-        CHECK(hub.demand_priority("trade", key) == hub::DelayedDemand);
+    QObject ctx;
+    QVector<double> got, latest;
+    auto ordered = hub.subscribe(hub::TradeTopic{7}, &ctx, [&](const hub::TradeEvent& e) { got << e.price; }, hub::Throttle::ordered());
+    auto coalesced = hub.subscribe(hub::TradeTopic{7}, &ctx, [&](const hub::TradeEvent& e) { latest << e.price; }, hub::Throttle::latest(100));
+    for (int i = 0; i < 100; ++i) {
+        hub::TradeEvent e;
+        e.instrument = 7;
+        e.price = i;
+        hub.publish(hub::TradeTopic{7}, e);
     }
-    w.set_live(true);
-    CHECK(hub.demand_priority("trade", key) == hub::ChartDemand);
-    // Switched to Delayed in the Live symbols panel: the window keeps its own toggle on but asks for delayed quotes.
-    hub.publish(hub::LiveMutedTopic{}, QStringList{"SYNTH.US"});
-    spin(50);
-    CHECK(w.live());
-    CHECK_FALSE(w.live_effective());
-    CHECK(hub.demand_priority("trade", key) == hub::DelayedDemand);
-    hub.publish(hub::LiveMutedTopic{}, QStringList{});
-    spin(50);
-    CHECK(w.live_effective());
-    CHECK(hub.demand_priority("trade", key) == hub::ChartDemand);
+    // And another 100 from a worker thread (as a FeedThread publishes).
+    QThread* t = QThread::create([&hub] {
+        for (int i = 100; i < 200; ++i) {
+            hub::TradeEvent e;
+            e.instrument = 7;
+            e.price = i;
+            hub.publish(hub::TradeTopic{7}, e);
+        }
+    });
+    t->start();
+    t->wait();
+    delete t;
+    for (int i = 0; i < 50 && got.size() < 200; ++i) spin(20);
+    spin(150);
+    REQUIRE(got.size() == 200);
+    for (int i = 0; i < 200; ++i) CHECK(got[i] == i);
+    CHECK(latest.size() < 200);  // latest() may drop; ordered() never does
+    CHECK(latest.last() == 199);
 }
 
+// ================================================================ ResourceAllocator
+TEST_CASE("the allocator shares one pool between kinds and keeps separate pools apart", "[live][alloc]") {
+    // IB-like: stock and option lines are one pool.
+    ResourceAllocator shared = allocator(3);
+    auto opt = demand(10, hub::WatchlistDemand);
+    opt.instrument.kind = InstrumentKind::Option;
+    auto r = shared.allocate({demand(1, hub::WatchlistDemand), demand(2, hub::WatchlistDemand), opt, demand(3, hub::WatchlistDemand)});
+    CHECK(r.granted.size() == 3);
+    CHECK(r.overflow.size() == 1);
+    CHECK(shared.used("lines") == 3);
 
-TEST_CASE("delayed snapshots become 1-minute bars", "[live][delayed]") {
-    TempStores s;
-    hub::DataHub hub;
-    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
-    history::DelayedBarBuilder builder(hub, *s.market, cal);
-    QVector<hub::LiveBar> published;
-    auto sub = hub.subscribe_direct(hub::LiveBarTopic{7}, [&](const hub::LiveBar& lb) { published << lb; });
-    using S = history::DelayedBarBuilder::Snapshot;
-    // Monday 16 Nov 2026: New York opens 14:30 UTC. A first snapshot a minute after the open is
-    // the whole session so far.
-    auto b1 = builder.add(7, "US", S{utc_ms(2026, 11, 16, 14, 31), 100, 100.5, 99.5, 100.2, 5000});
-    REQUIRE(b1);
-    CHECK(b1->t == utc_ms(2026, 11, 16, 14, 30));
-    CHECK(b1->o == 100);
-    CHECK(b1->h == 100.5);
-    CHECK(b1->l == 99.5);
-    CHECK(b1->v == 5000);
-    CHECK((b1->status & kBarDelayed));
-    CHECK((b1->status & kBarProvisional));
-    // The next snapshot: the price moved from 100.2 to 101 and a new session high of 101.4 was made.
-    auto b2 = builder.add(7, "US", S{utc_ms(2026, 11, 16, 14, 32), 100, 101.4, 99.5, 101, 7500});
-    REQUIRE(b2);
-    CHECK(b2->t == utc_ms(2026, 11, 16, 14, 31));  // covers 14:31-14:32
-    CHECK(b2->o == 100.2);
-    CHECK(b2->c == 101);
-    CHECK(b2->h == 101.4);
-    CHECK(b2->l == 100.2);
-    CHECK(b2->v == 2500);  // the change in session volume
-    // An unchanged quote makes nothing.
-    CHECK_FALSE(builder.add(7, "US", S{utc_ms(2026, 11, 16, 14, 32), 100, 101.4, 99.5, 101, 7500}));
-    // Each snapshot is also published as the session so far, and the bars are stored.
-    REQUIRE(published.size() >= 4);
-    CHECK(published[0].session);
-    CHECK(published[0].bar.o == 100);
-    CHECK_FALSE(published[1].session);
-    const auto stored = s.market->read_bars(7, SourceInterval::M1, 0, std::numeric_limits<Millis>::max());
-    REQUIRE(stored.size() == 2);
-    CHECK((stored[1].status & kBarDelayed));
-    // Crypto: a first snapshot mid-session is one price; its volume (a rolling 24 hours) is never used.
-    auto c1 = builder.add(8, "CC", S{utc_ms(2026, 11, 16, 12, 0), 59000, 60000, 58000, 59500, 1e9});
-    REQUIRE(c1);
-    CHECK(c1->o == 59500);
-    CHECK(c1->h == 59500);
-    CHECK(std::isnan(c1->v));
-    auto c2 = builder.add(8, "CC", S{utc_ms(2026, 11, 16, 12, 1), 59000, 60000, 58000, 59600, 0.9e9});
-    REQUIRE(c2);
-    CHECK(c2->o == 59500);
-    CHECK(c2->c == 59600);
-    CHECK(std::isnan(c2->v));
+    // Alpaca-like: options cost from their own small pool and never take stock lines.
+    ResourceAllocator split;
+    split.set_pools({{"stocks", 2}, {"options", 1}});
+    split.set_cost([](const LiveDemand& d) {
+        return QVector<market::ResourceCost>{{d.instrument.is_option() ? "options" : "stocks", 1}};
+    });
+    auto opt2 = demand(11, hub::WatchlistDemand);
+    opt2.instrument.kind = InstrumentKind::Option;
+    r = split.allocate({opt, opt2, demand(1, hub::WatchlistDemand), demand(2, hub::WatchlistDemand)});
+    CHECK(ids_of(r.granted) == QVector<InstrumentId>{1, 2, 10});
+    CHECK(ids_of(r.overflow) == QVector<InstrumentId>{11});
+    CHECK(split.used("stocks") == 2);
+    CHECK(split.used("options") == 1);
+
+    // Unlimited pools and undeclared pools.
+    ResourceAllocator unlimited = allocator(-1);
+    CHECK(unlimited.allocate({demand(1, 3), demand(2, 3), demand(3, 3)}).granted.size() == 3);
+    ResourceAllocator none = allocator(0);
+    CHECK(none.allocate({demand(1, 0)}).overflow.size() == 1);
 }
 
+TEST_CASE("the allocator orders by priority and keeps holders within a band (hysteresis)", "[live][alloc]") {
+    ResourceAllocator a = allocator(2);
+    auto r = a.allocate({demand(1, hub::WatchlistDemand), demand(2, hub::WatchlistDemand)});
+    REQUIRE(ids_of(r.granted) == QVector<InstrumentId>{1, 2});
+    // A new demand of the same priority, even given first, doesn't take a holder's line.
+    r = a.allocate({demand(3, hub::WatchlistDemand), demand(1, hub::WatchlistDemand), demand(2, hub::WatchlistDemand)});
+    CHECK(ids_of(r.granted) == QVector<InstrumentId>{1, 2});
+    CHECK(ids_of(r.overflow) == QVector<InstrumentId>{3});
+    // A strictly higher priority does.
+    r = a.allocate({demand(3, hub::ChartDemand), demand(1, hub::WatchlistDemand), demand(2, hub::WatchlistDemand)});
+    CHECK(ids_of(r.granted) == QVector<InstrumentId>{1, 3});
+    CHECK(ids_of(r.overflow) == QVector<InstrumentId>{2});
+    CHECK(a.state(2) == market::SubState::Suspended);
+    CHECK(a.state(3) == market::SubState::Desired);
+}
 
-TEST_CASE("a delayed session snapshot sets today's daily bar", "[live][delayed]") {
-    TempStores s;
+TEST_CASE("pinned option chain rows take at most half a pool", "[live][alloc]") {
+    ResourceAllocator a = allocator(4);
+    // Four unpinned chain rows hold the pool...
+    auto r = a.allocate({demand(1, hub::ChainDemand), demand(2, hub::ChainDemand), demand(3, hub::ChainDemand), demand(4, hub::ChainDemand)});
+    REQUIRE(r.granted.size() == 4);
+    // ... then four pinned rows arrive: two are pinned ahead of the holders, the rest compete unpinned.
+    r = a.allocate({demand(1, hub::ChainDemand), demand(2, hub::ChainDemand), demand(3, hub::ChainDemand), demand(4, hub::ChainDemand),
+                    demand(5, hub::ChainDemand, true), demand(6, hub::ChainDemand, true), demand(7, hub::ChainDemand, true),
+                    demand(8, hub::ChainDemand, true)});
+    CHECK(ids_of(r.granted) == QVector<InstrumentId>{1, 2, 5, 6});
+    CHECK(ids_of(r.overflow) == QVector<InstrumentId>{3, 4, 7, 8});
+    // Pinning never lifts a row above a higher priority band.
+    r = a.allocate({demand(9, hub::ChartDemand), demand(10, hub::ChartDemand), demand(11, hub::ChartDemand), demand(12, hub::ChartDemand),
+                    demand(5, hub::ChainDemand, true)});
+    CHECK(ids_of(r.granted) == QVector<InstrumentId>{9, 10, 11, 12});
+}
+
+TEST_CASE("after a reconnect only the granted subscriptions are requested again", "[live][alloc]") {
+    ResourceAllocator a = allocator(2);
+    a.allocate({demand(1, hub::ChartDemand), demand(2, hub::WatchlistDemand), demand(3, hub::WatchlistDemand)});
+    a.acknowledge(1);
+    a.acknowledge(2);
+    a.acknowledge(3);  // not granted: ignored
+    CHECK(a.state(1) == market::SubState::Acknowledged);
+    CHECK(!a.state(3));
+    const auto again = a.on_reconnect();
+    CHECK(ids_of(again) == QVector<InstrumentId>{1, 2});
+    CHECK(again.first().instrument.id == 1);  // by priority
+    CHECK(a.state(1) == market::SubState::Desired);
+    CHECK(a.state(2) == market::SubState::Desired);
+}
+
+// ================================================================ SnapshotRotator
+TEST_CASE("the rotator primes new subscriptions once with only the missing channels, in batches", "[live][rotator]") {
+    FakeLive live;
+    live.batch_max = 3;
+    Millis now = 1'000'000;
+    SnapshotRotator rot(nullptr, [&] { return now; });
+    rot.set_provider(&live);
+    rot.set_missing([](const LiveDemand& d) -> std::uint8_t { return d.instrument.id == 4 ? 0 : hub::TradesChannel; });
+    rot.prime({demand(1, 3), demand(2, 3), demand(3, 3), demand(4, 3), demand(5, 3)});
+    REQUIRE(live.snaps.size() == 2);  // 4 has everything already; 1, 2, 3 then 5
+    CHECK(live.snaps[0].batch.size() == 3);
+    CHECK(live.snaps[1].batch.size() == 1);
+    CHECK(live.snaps[0].channels == hub::TradesChannel);
+    CHECK(rot.refreshed_at(1) == now);
+    // Priming doesn't put streamed symbols in the rotation.
+    rot.tick();
+    CHECK(live.snaps.size() == 2);
+}
+
+TEST_CASE("the rotator refreshes the overflow oldest first with a target age per priority", "[live][rotator]") {
+    FakeLive live;
+    live.batch_max = 10;
+    Millis now = 1'000'000;
+    SnapshotRotator rot(nullptr, [&] { return now; });
+    rot.set_provider(&live);
+    rot.set_target_age(hub::WatchlistDemand, 15000);
+    rot.set_target_age(hub::PortfolioDemand, 60000);
+    rot.set_overflow({demand(1, hub::WatchlistDemand), demand(2, hub::PortfolioDemand), demand(3, hub::ChainDemand)});
+    rot.tick();
+    REQUIRE(live.snaps.size() == 1);  // one batch for both (same channels); chain demand is never rotated
+    CHECK(live.snaps[0].batch.size() == 2);
+    now += 16000;
+    rot.tick();
+    REQUIRE(live.snaps.size() == 2);
+    CHECK(live.snaps[1].batch.size() == 1);
+    CHECK(live.snaps[1].batch[0].id == 1);
+    now += 5000;
+    rot.tick();
+    CHECK(live.snaps.size() == 2);  // nothing due
+    now += 40000;
+    rot.tick();
+    REQUIRE(live.snaps.size() == 3);
+    CHECK(live.snaps[2].batch.size() == 2);
+}
+
+TEST_CASE("the rotator keeps to its batch budget per tick and backs off failures", "[live][rotator]") {
+    FakeLive live;
+    live.batch_max = 1;  // per-contract broker
+    Millis now = 1'000'000;
+    SnapshotRotator rot(nullptr, [&] { return now; });
+    rot.set_provider(&live);
+    rot.set_max_batches_per_tick(2);
+    rot.set_overflow({demand(1, 3), demand(2, 3), demand(3, 3), demand(4, 3), demand(5, 3)});
+    rot.tick();
+    CHECK(live.snaps.size() == 2);
+    rot.tick();
+    CHECK(live.snaps.size() == 4);
+    rot.tick();
+    CHECK(live.snaps.size() == 5);
+
+    FakeLive bad;
+    bad.answer_ok = false;
+    SnapshotRotator rot2(nullptr, [&] { return now; });
+    rot2.set_provider(&bad);
+    rot2.set_overflow({demand(1, 3)});
+    rot2.tick();
+    CHECK(bad.snaps.size() == 1);
+    now += 10000;
+    rot2.tick();
+    CHECK(bad.snaps.size() == 1);  // backing off 15 s
+    now += 6000;
+    rot2.tick();
+    CHECK(bad.snaps.size() == 2);
+    now += 16000;
+    rot2.tick();
+    CHECK(bad.snaps.size() == 2);  // second failure: 30 s
+    now += 15000;
+    rot2.tick();
+    CHECK(bad.snaps.size() == 3);
+}
+
+TEST_CASE("snapshot answers for a previous provider are dropped", "[live][rotator]") {
+    FakeLive a, b;
+    a.answer_now = false;
+    Millis now = 1'000'000;
+    SnapshotRotator rot(nullptr, [&] { return now; });
+    rot.set_provider(&a);
+    rot.set_overflow({demand(1, 3)});
+    rot.tick();
+    REQUIRE(a.snaps.size() == 1);
+    rot.set_provider(&b);
+    a.snaps[0].done({{1, true, market::FetchError::None, now}});
+    CHECK(rot.refreshed_at(1) == 0);
+    CHECK(rot.in_flight() == 0);
+}
+
+// ================================================================ LiveCoordinator
+namespace {
+struct LiveRig {
+    TempStores ts;
     hub::DataHub hub;
-    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
-    market::InstrumentMaster master(*s.market, "");
-    Instrument in;
-    in.code = "SYNTH";
-    in.exchange = "US";
-    in.currency = "USD";
-    in.id = master.ensure(in);
-    history::HistoryService hist(*s.market, cal, master, hub);
-    const SeriesKey key{in.id, Interval::D1, SessionMode::Regular, AdjustMode::Raw, {}};
-    hist.open(key);
+    market::InstrumentMaster master{*ts.market};
+    history::LiveBarBuilder builder{hub, *ts.market};
+    FakeLive live;
+    std::unique_ptr<app::LiveCoordinator> coord;
+    QVector<InstrumentId> ids;
+    QObject ctx;
+    explicit LiveRig(int capacity) {
+        live.pool_list = {{"lines", capacity}};
+        for (const char* s : {"AAA", "BBB", "CCC", "DDD"}) ids << master.ensure(stock(0, s));
+        coord = std::make_unique<app::LiveCoordinator>(hub, master, builder, &live);
+    }
+    hub::Subscription want(int k, int priority) {
+        return hub.subscribe(hub::TradeTopic{ids[k]}, &ctx, [](const hub::TradeEvent&) {}, hub::Throttle::latest(1000), priority);
+    }
+};
+}  // namespace
+
+TEST_CASE("demand changes within 150 ms reach the provider as one diff of what changed", "[live][coordinator]") {
+    LiveRig rig(2);
+    auto a = rig.want(0, hub::WatchlistDemand);
+    auto b = rig.want(1, hub::WatchlistDemand);
+    auto c = rig.want(2, hub::ChartDemand);
+    spin(50);
+    CHECK(rig.live.diffs.isEmpty());  // still batching
+    spin(250);
+    REQUIRE(rig.live.diffs.size() == 1);
+    const auto& d = rig.live.diffs[0];
+    CHECK(d.added.size() == 2);  // two lines: the chart and the first watchlist row
+    CHECK(d.removed.isEmpty());
+    QVector<InstrumentId> added = ids_of(d.added);
+    CHECK(added.contains(rig.ids[2]));
+    // The third is refreshed by snapshots; new streams are primed once.
+    CHECK(rig.live.snaps.size() == 1);
+    rig.coord->rotator().tick();
+    REQUIRE(rig.live.snaps.size() == 2);
+    CHECK(rig.live.snaps[1].batch.size() == 1);
+    // Releasing one demand frees a line: one diff removes it and adds the overflow symbol.
+    c.reset();
+    spin(300);
+    REQUIRE(rig.live.diffs.size() == 2);
+    CHECK(rig.live.diffs[1].removed == QVector<InstrumentId>{rig.ids[2]});
+    CHECK(rig.live.diffs[1].added.size() == 1);
+    // Nothing changed: nothing sent.
+    rig.coord->apply();
+    CHECK(rig.live.diffs.size() == 2);
+    CHECK(rig.coord->diffs_sent() == 2);
+}
+
+TEST_CASE("with no stream capacity every demand is served by snapshots", "[live][coordinator]") {
+    LiveRig rig(0);
+    auto a = rig.want(0, hub::WatchlistDemand);
+    auto b = rig.want(1, hub::ChartDemand);
+    auto c = rig.want(2, hub::WatchlistDemand);
+    spin(300);
+    CHECK(rig.live.diffs.isEmpty());
+    rig.coord->rotator().tick();
+    int sent = 0;
+    for (const auto& s : rig.live.snaps) sent += s.batch.size();
+    CHECK(sent == 3);
+    const auto rows = rig.hub.last(hub::LiveSymbolsTopic{});
+    REQUIRE(rows);
+    REQUIRE(rows->size() == 3);
+    for (const auto& r : *rows) CHECK(r.state == "snapshot");
+}
+
+TEST_CASE("a symbol switched off in Live symbols gets no live data and shows as off", "[live][coordinator]") {
+    LiveRig rig(4);
+    auto a = rig.want(0, hub::WatchlistDemand);
+    auto b = rig.want(1, hub::WatchlistDemand);
+    spin(300);
+    REQUIRE(rig.live.diffs.size() == 1);
+    CHECK(rig.live.diffs[0].added.size() == 2);
+    rig.hub.publish(hub::LiveMutedTopic{}, QStringList{"BBB"});
+    spin(300);
+    REQUIRE(rig.live.diffs.size() == 2);
+    CHECK(rig.live.diffs[1].removed == QVector<InstrumentId>{rig.ids[1]});
+    const auto rows = rig.hub.last(hub::LiveSymbolsTopic{});
+    REQUIRE(rows);
+    REQUIRE(rows->size() == 2);
+    CHECK(rows->at(0).name == "AAA");
+    CHECK(rows->at(0).state == "streaming");
+    CHECK(rows->at(0).priority == hub::WatchlistDemand);
+    CHECK(rows->at(1).name == "BBB");
+    CHECK(rows->at(1).muted);
+    CHECK(rows->at(1).state == "off");
+}
+
+TEST_CASE("a provider switch and a reconnect start a new generation", "[live][coordinator]") {
+    LiveRig rig(4);
+    auto a = rig.want(0, hub::ChartDemand);
+    spin(300);
+    REQUIRE(rig.live.diffs.size() == 1);
+    const auto g0 = rig.live.diffs[0].generation;
+    rig.coord->on_reconnect();
+    REQUIRE(rig.live.diffs.size() == 2);
+    CHECK(rig.live.diffs[1].generation > g0);
+    CHECK(ids_of(rig.live.diffs[1].added) == QVector<InstrumentId>{rig.ids[0]});
+    FakeLive other;
+    rig.coord->set_provider(&other);
+    REQUIRE(rig.live.diffs.size() == 3);
+    CHECK(rig.live.diffs[2].removed == QVector<InstrumentId>{rig.ids[0]});  // the old provider lets go
+    rig.coord->apply();
+    REQUIRE(other.diffs.size() == 1);
+    CHECK(other.diffs[0].generation > rig.live.diffs[1].generation);
+    rig.coord->set_provider(nullptr);
+}
+
+// ================================================================ FeedThread
+TEST_CASE("a feed thread owns its objects, runs posted work there and bounds its queue", "[live][feedthread]") {
+    market::FeedThread feed("test-feed", 1);
+    std::atomic<QThread*> setup_thread{nullptr}, work_thread{nullptr}, teardown_thread{nullptr};
+    QPointer<QTimer> timer;
+    std::atomic<bool> timer_destroyed{false};
+    feed.start(
+        [&](QObject* context) {
+            setup_thread = QThread::currentThread();
+            auto* t = new QTimer(context);
+            QObject::connect(t, &QObject::destroyed, [&] { timer_destroyed = true; });
+            timer = t;
+        },
+        [&] { teardown_thread = QThread::currentThread(); });
+    const auto g1 = feed.generation();
+    for (int i = 0; i < 100 && !setup_thread; ++i) spin(10);
+    REQUIRE(setup_thread.load() == feed.thread_handle());
+    CHECK(setup_thread.load() != QThread::currentThread());
+
+    REQUIRE(feed.post([&] { work_thread = QThread::currentThread(); }));
+    for (int i = 0; i < 100 && !work_thread; ++i) spin(10);
+    CHECK(work_thread.load() == feed.thread_handle());
+
+    // Bounded: one item may wait while another runs.
+    QSemaphore started, release;
+    REQUIRE(feed.post([&] {
+        started.release();
+        release.acquire();
+    }));
+    started.acquire();
+    CHECK(feed.post([] {}));
+    CHECK_FALSE(feed.post([] {}));
+    CHECK(feed.dropped() == 1);
+    release.release();
+
+    feed.stop();
+    CHECK(!feed.running());
+    CHECK(teardown_thread.load() == feed.thread_handle());
+    CHECK(timer_destroyed);
+    CHECK(feed.generation() > g1);
+    CHECK_FALSE(feed.post([] {}));
+}
+
+// ================================================================ QuoteService
+TEST_CASE("a snapshot value never overwrites a newer stream value", "[live][quotes]") {
+    TempStores ts;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    history::QuoteService quotes(hub, cal);
+    const Instrument in = stock(5, "QQQ");
+    quotes.watch(in);
+    auto trade = [&](double price, Millis t, hub::FieldOrigin o) {
+        hub::TradeEvent e;
+        e.instrument = 5;
+        e.price = price;
+        e.time = t;
+        e.origin = o;
+        hub.publish(hub::TradeTopic{5}, e);
+        spin(150);
+    };
+    CHECK(quotes.missing_channels(5, hub::TradesChannel | hub::QuotesChannel | hub::FinalBarsChannel) ==
+          (hub::TradesChannel | hub::QuotesChannel));
+    trade(10, 2000, hub::FieldOrigin::Stream);
+    REQUIRE(quotes.snapshot(5));
+    CHECK(quotes.snapshot(5)->last == 10);
+    CHECK(quotes.snapshot(5)->live);
+    CHECK(quotes.snapshot(5)->source == "stream");
+    CHECK(quotes.missing_channels(5, hub::TradesChannel | hub::QuotesChannel) == hub::QuotesChannel);
+    trade(9, 1000, hub::FieldOrigin::Snapshot);  // older: ignored
+    CHECK(quotes.snapshot(5)->last == 10);
+    CHECK(quotes.snapshot(5)->last_origin == hub::FieldOrigin::Stream);
+    trade(11, 3000, hub::FieldOrigin::Snapshot);  // newer: taken
+    CHECK(quotes.snapshot(5)->last == 11);
+    CHECK(quotes.snapshot(5)->source == "snapshot");
+    CHECK_FALSE(quotes.snapshot(5)->live);
+
+    hub::QuoteEvent q;
+    q.instrument = 5;
+    q.bid = 10.9;
+    q.ask = 11.1;
+    q.time = 3000;
+    hub.publish(hub::QuoteTopic{5}, q);
+    spin(150);
+    q.bid = 1;
+    q.time = 2500;
+    q.origin = hub::FieldOrigin::Snapshot;
+    hub.publish(hub::QuoteTopic{5}, q);
+    spin(150);
+    CHECK(quotes.snapshot(5)->bid == Approx(10.9));
+    CHECK(quotes.snapshot(5)->quote_origin == hub::FieldOrigin::Stream);
+
+    hub::SessionStats st;
+    st.instrument = 5;
+    st.open = 10;
+    st.high = 12;
+    st.low = 9;
+    st.previous_close = 9.5;
+    st.origin = hub::FieldOrigin::Snapshot;
+    hub.publish(hub::SessionTopic{5}, st);
+    spin(50);
+    CHECK(quotes.snapshot(5)->previous_close == Approx(9.5));
+    CHECK(quotes.missing_channels(5, hub::default_channels(hub::WatchlistDemand)) == 0);
+    quotes.unwatch(5);
+    CHECK(!quotes.snapshot(5));
+}
+
+// ================================================================ LiveTableModel
+namespace {
+struct Grid final : ui::LiveTableModel {
+    Grid() : LiveTableModel(nullptr, 10) {}
+    int rowCount(const QModelIndex& = {}) const override { return 10; }
+    int columnCount(const QModelIndex& = {}) const override { return 4; }
+    QVariant data(const QModelIndex&, int) const override { return {}; }
+};
+}  // namespace
+
+TEST_CASE("live table models coalesce changes into one dataChanged at most 10 times a second", "[live][ui][model]") {
+    Grid g;
+    QVector<QPair<QModelIndex, QModelIndex>> spy;
+    QObject::connect(&g, &QAbstractItemModel::dataChanged, [&](const QModelIndex& a, const QModelIndex& b) { spy.push_back({a, b}); });
+    g.mark_changed(3, 1, 1);
+    g.mark_changed(1, 2, 2);
+    g.mark_changed(5, 0, 0);
+    g.flush();
+    REQUIRE(spy.size() == 1);
+    CHECK(spy[0].first.row() == 1);
+    CHECK(spy[0].first.column() == 0);
+    CHECK(spy[0].second.row() == 5);
+    CHECK(spy[0].second.column() == 2);
+    g.mark_changed(7);  // a whole row
+    g.flush();
+    REQUIRE(spy.size() == 2);
+    CHECK(spy[1].second.column() == 3);
+    g.flush();
+    CHECK(spy.size() == 2);  // nothing pending
+
+    // Changes every 5 ms for half a second: no more than ~10 Hz of repaints.
+    const int before = g.flushes();
+    QElapsedTimer clock;
+    clock.start();
+    while (clock.elapsed() < 500) {
+        g.mark_changed(clock.elapsed() % 10);
+        spin(5);
+    }
+    spin(150);
+    const int n = g.flushes() - before;
+    CHECK(n >= 3);
+    CHECK(n <= 7);
+}
+
+// ================================================================ demo provider
+TEST_CASE("the demo provider streams granted symbols from its feed thread and stops when removed", "[live][demo]") {
+    TempStores ts;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*ts.market);
+    demo::DemoMarket demo(hub, cal);
+    QVector<Instrument> list;
+    for (auto in : demo.instruments()) {
+        in.id = master.ensure(in);
+        list << in;
+    }
+    REQUIRE(list.size() == 3);
+    CHECK(demo.id() == "demo");
+    CHECK(demo.pools().size() == 1);
+    QObject ctx;
+    QVector<hub::TradeEvent> trades;
+    auto sub = hub.subscribe(hub::TradeTopic{list[0].id}, &ctx, [&](const hub::TradeEvent& e) { trades << e; }, hub::Throttle::ordered());
+    market::DemandDiff d;
+    d.generation = 3;
+    LiveDemand ld;
+    ld.instrument = list[0];
+    ld.priority = hub::ChartDemand;
+    ld.channels = hub::default_channels(hub::ChartDemand);
+    d.added = {ld};
+    demo.apply(d);
+    for (int i = 0; i < 60 && trades.size() < 2; ++i) spin(50);
+    REQUIRE(trades.size() >= 2);
+    CHECK(trades.last().provider == "demo");
+    CHECK(trades.last().generation == 3);
+    CHECK(trades.last().synthetic);
+    CHECK(demo.states().contains(list[0].id));
+
+    // Snapshots answer with Snapshot-origin values and complete on the GUI thread.
+    std::optional<QVector<market::SnapshotResult>> answer;
+    demo.snapshot({list[1]}, hub::TradesChannel, QDateTime::currentMSecsSinceEpoch() + 5000,
+                  [&](QVector<market::SnapshotResult> r) { answer = r; });
+    for (int i = 0; i < 40 && !answer; ++i) spin(25);
+    REQUIRE(answer);
+    REQUIRE(answer->size() == 1);
+    CHECK(answer->at(0).ok);
+
+    market::DemandDiff off;
+    off.generation = 3;
+    off.removed = {list[0].id};
+    demo.apply(off);
     spin(100);
-    const Millis now = QDateTime::currentMSecsSinceEpoch();
-    hub::LiveBar lb;
-    lb.instrument = in.id;
-    lb.session = true;
-    lb.bar.t = now;
-    lb.bar.t_end = now + 60000;
-    lb.bar.o = 100;
-    lb.bar.h = 104;
-    lb.bar.l = 98;
-    lb.bar.c = 103;
-    lb.bar.v = 123456;
-    lb.bar.status = kBarProvisional | kBarDelayed;
-    hub.publish(hub::LiveBarTopic{in.id}, lb);
-    spin(50);
-    const auto snap = hist.snapshot(key);
-    REQUIRE(snap);
-    REQUIRE(snap->tail.size() == 1);
-    const BarRec& day = snap->tail.front();
-    CHECK(day.t == cal.daily_bar_time("US", cal.trading_date("US", now)));
-    CHECK(day.o == 100);
-    CHECK(day.h == 104);
-    CHECK(day.l == 98);
-    CHECK(day.c == 103);
-    CHECK(day.v == 123456);
-    CHECK((day.status & kBarDelayed));
-    CHECK(hist.session_so_far(in.id).valid);
-    CHECK(hist.session_so_far(in.id).last == 103);
+    const int n = trades.size();
+    spin(1200);
+    CHECK(trades.size() == n);
+    CHECK(demo.states().isEmpty());
 }
 
-
-TEST_CASE("a chart's unpublished gap asks for delayed snapshots even when the symbol streams", "[live][delayed]") {
-    TempStores s;
+// ================================================================ generations and channels
+TEST_CASE("live values from a previous generation are dropped", "[live][generation]") {
+    TempStores ts;
     hub::DataHub hub;
-    market::InstrumentMaster master(*s.market, "");
-    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
-    history::LiveBarBuilder builder(hub, *s.market);
-    struct FakeLive final : market::ILiveProvider {
-        QVector<QPair<Instrument, int>> last;
-        QVector<QPair<Instrument, int>> gap;
-        void set_demands(const QVector<QPair<Instrument, int>>& i, const QVector<QPair<QString, int>>&) override { last = i; }
-        void set_gap_fill(const QVector<QPair<Instrument, int>>& g) override { gap = g; }
-    } provider;
-    app::LiveCoordinator coordinator(hub, master, builder, &provider);
-    Instrument btc;
-    btc.code = "BTC-USD";
-    btc.exchange = "CC";
-    btc.currency = "USD";
-    btc.id = master.ensure(btc);
-    QObject chart;
-    chart.setProperty("swaLiveUser", "Chart: BTC-USD.CC - 5m");
-    QVector<hub::LiveSymbol> rows;
-    auto rows_sub = hub.subscribe(hub::LiveSymbolsTopic{}, &chart, [&](const QVector<hub::LiveSymbol>& r) { rows = r; });
-    auto live = hub.subscribe(hub::TradeTopic{btc.id}, &chart, [](const hub::TradeEvent&) {}, hub::Throttle::none(), hub::ChartDemand);
-    auto gap = hub.subscribe(hub::GapTopic{btc.id, 15}, &chart, [](const hub::QuoteSnapshot&) {}, hub::Throttle::none(), hub::GapFillDemand);
-    QObject chart2;
-    auto gap5 = hub.subscribe(hub::GapTopic{btc.id, 5}, &chart2, [](const hub::QuoteSnapshot&) {}, hub::Throttle::none(), hub::GapFillDemand);
-    spin(400);
-    REQUIRE(provider.last.size() == 1);
-    CHECK(provider.last[0].second == hub::ChartDemand);  // still streamed: the gap does not change that
-    REQUIRE(provider.gap.size() == 1);
-    CHECK(provider.gap[0].first.id == btc.id);
-    CHECK(provider.gap[0].second == 5);  // two charts with gaps: the smaller interval
-    REQUIRE(rows.size() == 1);
-    CHECK(rows[0].users == QStringList{"Chart: BTC-USD.CC - 5m"});  // the gap request is not a live user
-    gap.reset();
-    gap5.reset();
-    spin(400);
-    CHECK(provider.gap.isEmpty());
-    // A gap snapshot for a streamed symbol publishes the session so far but makes no bars.
-    history::DelayedBarBuilder delayed(hub, *s.market, cal);
-    QVector<hub::LiveBar> published;
-    auto lb = hub.subscribe_direct(hub::LiveBarTopic{btc.id}, [&](const hub::LiveBar& b) { published << b; });
-    CHECK_FALSE(delayed.add(btc.id, "CC", {utc_ms(2026, 11, 16, 12, 0), 59000, 60000, 58000, 59500, 1e9}, false));
-    REQUIRE(published.size() == 1);
-    CHECK(published[0].session);
-    CHECK(s.market->read_bars(btc.id, SourceInterval::M1, 0, std::numeric_limits<Millis>::max()).isEmpty());
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    history::QuoteService quotes(hub, cal);
+    quotes.watch(stock(5, "QQQ"));
+    hub.publish(hub::LiveGenerationTopic{}, quint64(4));
+    spin(20);
+    auto trade = [&](double price, Millis t, quint64 g) {
+        hub::TradeEvent e;
+        e.instrument = 5;
+        e.price = price;
+        e.time = t;
+        e.generation = g;
+        hub.publish(hub::TradeTopic{5}, e);
+        spin(150);
+    };
+    trade(10, 1000, 4);
+    REQUIRE(quotes.snapshot(5));
+    CHECK(quotes.snapshot(5)->last == 10);
+    trade(99, 2000, 3);  // late: from before the switch
+    CHECK(quotes.snapshot(5)->last == 10);
+    trade(11, 3000, 0);  // untagged values are kept
+    CHECK(quotes.snapshot(5)->last == 11);
+    trade(12, 4000, 5);  // newer than the topic (it may arrive first)
+    CHECK(quotes.snapshot(5)->last == 12);
+    CHECK(hub::stale_generation(3, 4));
+    CHECK_FALSE(hub::stale_generation(0, 4));
+    CHECK_FALSE(hub::stale_generation(4, 4));
 }
 
-
-TEST_CASE("snapshots are polled 1 s after each bar should be there; the US bulk quote only when cheaper", "[live][delayed]") {
-    TempStores s;
-    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
-    using P = app::EodhdLiveProvider;
-    // Delayed symbols: each minute at :01.
-    CHECK(P::next_poll_time(&cal, "SIP.BR", 60000, false, utc_ms(2026, 11, 16, 12, 2) + 30000) == utc_ms(2026, 11, 16, 12, 3) + 1000);
-    // A 5-minute chart's gap: 1 s after each 5-minute bar.
-    CHECK(P::next_poll_time(&cal, "BTC-USD.CC", 300000, true, utc_ms(2026, 11, 16, 12, 2) + 30000) == utc_ms(2026, 11, 16, 12, 5) + 1000);
-    CHECK(P::next_poll_time(&cal, "BTC-USD.CC", 300000, true, utc_ms(2026, 11, 16, 12, 5) + 1000) == utc_ms(2026, 11, 16, 12, 10) + 1000);
-    // US hourly bars run from the 09:30 New York open (14:30 UTC): they end at :30.
-    CHECK(P::next_poll_time(&cal, "AAPL.US", 3600000, true, utc_ms(2026, 11, 16, 14, 37)) == utc_ms(2026, 11, 16, 15, 30) + 1000);
-    // ...and the session's last bar ends at the close.
-    CHECK(P::next_poll_time(&cal, "AAPL.US", 3600000, true, utc_ms(2026, 11, 16, 20, 40)) == utc_ms(2026, 11, 16, 21, 0) + 1000);
-    // EODHD charges 1 call per symbol however they are grouped; ex=US costs 100 for every US share.
-    CHECK_FALSE(P::use_us_bulk(50));
-    CHECK_FALSE(P::use_us_bulk(100));
-    CHECK(P::use_us_bulk(101));
+TEST_CASE("the coordinator publishes its generation and sends channel changes as changed", "[live][coordinator]") {
+    LiveRig rig(4);
+    spin(20);
+    auto g = rig.hub.last(hub::LiveGenerationTopic{});
+    REQUIRE(g);
+    CHECK(*g == rig.coord->generation());
+    auto a = rig.want(0, hub::WatchlistDemand);
+    spin(300);
+    REQUIRE(rig.live.diffs.size() == 1);
+    CHECK(rig.live.diffs[0].added[0].channels == hub::default_channels(hub::WatchlistDemand));
+    // A second user of the same symbol wants quotes too (e.g. a Bid column): one changed demand.
+    auto b = rig.hub.subscribe(hub::TradeTopic{rig.ids[0]}, &rig.ctx, [](const hub::TradeEvent&) {}, hub::Throttle::latest(1000),
+                               hub::WatchlistDemand, hub::QuotesChannel);
+    spin(300);
+    REQUIRE(rig.live.diffs.size() == 2);
+    CHECK(rig.live.diffs[1].added.isEmpty());
+    REQUIRE(rig.live.diffs[1].changed.size() == 1);
+    CHECK((rig.live.diffs[1].changed[0].channels & hub::QuotesChannel));
+    rig.coord->on_reconnect();
+    g = rig.hub.last(hub::LiveGenerationTopic{});
+    REQUIRE(g);
+    CHECK(*g == rig.coord->generation());
 }
 
-
-TEST_CASE("delayed quotes are polled only while the market trades and just after it closes", "[live][delayed]") {
-    TempStores s;
-    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
-    using P = app::EodhdLiveProvider;
-    CHECK(P::should_poll(&cal, "AAPL.US", utc_ms(2026, 11, 16, 15)));            // Monday 10:00 New York
-    CHECK(P::should_poll(&cal, "AAPL.US", utc_ms(2026, 11, 16, 21, 10)));        // 10 minutes after the close
-    CHECK_FALSE(P::should_poll(&cal, "AAPL.US", utc_ms(2026, 11, 16, 21, 30)));  // 30 minutes after: no calls
-    CHECK_FALSE(P::should_poll(&cal, "AAPL.US", utc_ms(2026, 11, 21, 15)));      // Saturday
-    CHECK(P::should_poll(&cal, "BTC-USD.CC", utc_ms(2026, 11, 21, 15)));         // crypto trades on Saturdays
-    CHECK_FALSE(P::should_poll(&cal, "EURUSD.FOREX", utc_ms(2026, 11, 21, 15)));
-    CHECK(P::should_poll(&cal, "GSPC.INDX", utc_ms(2026, 11, 21, 15)));          // hours not known: polled
+TEST_CASE("a thousand updates within 100 ms produce one dataChanged", "[live][ui][model]") {
+    Grid g;
+    int signals = 0;
+    QObject::connect(&g, &QAbstractItemModel::dataChanged, [&] { ++signals; });
+    spin(150);  // the 10 Hz window has passed: the next change starts a new one
+    QElapsedTimer clock;
+    clock.start();
+    for (int k = 0; k < 1000; ++k) g.mark_changed(k % 10, k % 4, k % 4);
+    CHECK(clock.elapsed() < 100);
+    CHECK(signals == 0);  // never emitted synchronously
+    spin(150);
+    CHECK(signals == 1);
 }

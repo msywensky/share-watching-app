@@ -26,6 +26,9 @@
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QTableWidget>
+#include <QTableView>
+#include <QScrollBar>
+#include <QShowEvent>
 #include <QTextStream>
 #include <QToolButton>
 #include <QTimer>
@@ -34,7 +37,6 @@
 
 #include <cmath>
 
-#include "fx/fx.hpp"
 #include "history/history.hpp"
 #include "market/market.hpp"
 #include "portfolio/portfolio.hpp"
@@ -68,11 +70,11 @@ SymbolState symbol_state(AppContext& ctx, const Instrument& in) {
     if (ctx.hub) {
         if (const auto f = ctx.hub->last(hub::FeedStatusTopic{in.id})) {
             if (f->state == "live" || f->state == "demo") return SymbolState::Live;
-            if (f->state == "delayed") return SymbolState::Delayed;
+            if (f->state == "snapshot") return SymbolState::Snapshot;
         }
         if (const auto q = ctx.hub->last(hub::SnapshotTopic{in.id})) {
-            if (q->source == "ws" || q->source == "demo") return SymbolState::Live;
-            if (q->source == "delayed") return SymbolState::Delayed;
+            if (q->live || q->source == "demo") return SymbolState::Live;
+            if (q->source == "snapshot") return SymbolState::Snapshot;
         }
     }
     return SymbolState::Unknown;
@@ -95,7 +97,7 @@ QIcon symbol_state_icon(SymbolState st) {
         p.setPen(QPen(QColor(230, 150, 0), 0.8));
         p.setBrush(QColor(255, 196, 0));
         p.drawPolygon(bolt);
-    } else if (st == SymbolState::Delayed) {
+    } else if (st == SymbolState::Snapshot) {
         // Snail: body, head with eye stalks, and a spiral shell.
         p.setPen(QPen(QColor(85, 139, 47), 0.8));
         p.setBrush(QColor(156, 204, 101));
@@ -138,28 +140,10 @@ QIcon symbol_state_icon(SymbolState st) {
 QString symbol_state_tip(SymbolState st) {
     switch (st) {
         case SymbolState::Live: return "Live: real-time stream";
-        case SymbolState::Delayed: return "Delayed: EODHD Live (Delayed) quotes, polled (15-20 min behind for shares)";
+        case SymbolState::Snapshot: return "Snapshot: no stream line is free; refreshed by snapshots (about every 15 s)";
         case SymbolState::Closed: return "Closed: the market is not trading now";
         default: return {};
     }
-}
-
-// What "Live" means on this plan: streaming, delayed polling, or nothing (then locked out).
-void apply_plan_to_live_button(QToolButton* live, const hub::PlanFeatures& f) {
-    if (f.lacks(&hub::PlanFeatures::delayed_quotes)) {
-        live->setEnabled(false);
-        live->setToolTip("Live Update is not available: your EODHD plan includes no real-time or delayed quotes. "
-                         "Prices come from stored daily bars.");
-        return;
-    }
-    live->setEnabled(true);
-    if (f.has(&hub::PlanFeatures::realtime))
-        live->setToolTip("Live Update: on = real-time stream where a slot is allocated, else delayed quotes; off = one snapshot");
-    else
-        live->setToolTip(QString("Live Update: delayed quotes refreshed every %1 s; off = one snapshot. "
-                                 "Your EODHD plan has no real-time stream%2.")
-                             .arg(f.poll_seconds)
-                             .arg(f.realtime == hub::Availability::Unknown ? " (still being checked)" : QString()));
 }
 
 // ================================================================ watchlist
@@ -190,38 +174,188 @@ void remember_columns(QHeaderView* h, store::UserStore* user, const QString& key
     });
 }
 
+// ---------------------------------------------------------------- WatchlistModel
+WatchlistModel::WatchlistModel(AppContext& ctx, QObject* parent) : LiveTableModel(parent), ctx_(ctx) {}
+
+int WatchlistModel::rowCount(const QModelIndex& parent) const { return parent.isValid() ? 0 : int(rows_.size()); }
+int WatchlistModel::columnCount(const QModelIndex& parent) const { return parent.isValid() ? 0 : int(cols_.size()); }
+
+QVariant WatchlistModel::headerData(int section, Qt::Orientation o, int role) const {
+    if (o == Qt::Horizontal && role == Qt::DisplayRole && section >= 0 && section < cols_.size()) return cols_[section];
+    return {};
+}
+
+void WatchlistModel::set_columns(const QStringList& cols) {
+    beginResetModel();
+    cols_ = cols;
+    endResetModel();
+}
+
+void WatchlistModel::reset_rows(std::vector<std::unique_ptr<Row>> rows) {
+    flush();
+    beginResetModel();
+    rows_ = std::move(rows);
+    endResetModel();
+}
+
+void WatchlistModel::append(std::unique_ptr<Row> row) {
+    flush();
+    beginInsertRows({}, int(rows_.size()), int(rows_.size()));
+    rows_.push_back(std::move(row));
+    endInsertRows();
+}
+
+void WatchlistModel::remove(int r) {
+    if (r < 0 || r >= int(rows_.size())) return;
+    flush();
+    beginRemoveRows({}, r, r);
+    rows_.erase(rows_.begin() + r);
+    endRemoveRows();
+}
+
+void WatchlistModel::swap(int a, int b) {
+    if (a < 0 || b < 0 || a >= int(rows_.size()) || b >= int(rows_.size())) return;
+    std::swap(rows_[a], rows_[b]);
+    mark_changed(a);
+    mark_changed(b);
+}
+
+void WatchlistModel::apply_snapshot(InstrumentId id, const hub::QuoteSnapshot& s) {
+    const Millis now = QDateTime::currentMSecsSinceEpoch();
+    for (int r = 0; r < int(rows_.size()); ++r) {
+        auto& row = *rows_[r];
+        if (row.in.id != id) continue;
+        if (flash_ && std::isfinite(row.last_shown) && std::isfinite(s.last) && s.last != row.last_shown) {
+            row.flash_until = now + 450;
+            row.flash_up = s.last > row.last_shown;
+            const int c = int(cols_.indexOf("Last"));
+            if (c >= 0) QTimer::singleShot(460, this, [this, r, c] { mark_changed(r, c); });
+        }
+        row.last_shown = s.last;
+        row.snap = s;
+        row.has_snap = true;
+        mark_changed(r);
+    }
+}
+
+void WatchlistModel::refresh_all() {
+    for (int r = 0; r < int(rows_.size()); ++r) mark_changed(r);
+}
+
+QString WatchlistModel::status_text(const Row& row) const {
+    const auto& s = row.snap;
+    const bool closed = !row.in.synthetic && ctx_.calendar &&
+                        !ctx_.calendar->is_open(row.in.exchange, QDateTime::currentMSecsSinceEpoch()).value_or(true);
+    if (muted_.contains(row.in.symbol())) return "Live off";
+    if (!row.has_snap) return "…";
+    if (s.source == "demo") return "Demo";
+    if (closed) return "Closed";
+    if (s.live) return "Live";
+    if (s.source == "snapshot") return "Snapshot";
+    return s.stale ? "Stale" : "Closed";
+}
+
+QString WatchlistModel::cell_text(int r, const QString& col) const {
+    if (r < 0 || r >= int(rows_.size())) return {};
+    const Row& row = *rows_[r];
+    const auto& s = row.snap;
+    const double last = s.last;
+    const double ref = std::isfinite(s.previous_close) ? s.previous_close : s.open;
+    const double chg = last - ref;
+    const double pct = ref != 0 ? 100.0 * chg / ref : kNaN;
+    const int dec = row.item.decimals >= 0 ? row.item.decimals : decimals_;
+    if (col == "Symbol") return row.item.display_name.isEmpty() ? row.in.display_name() : row.item.display_name;
+    if (col == "Description") return row.in.name;
+    if (col == "Last") return format_price(last, dec);
+    if (col == "Chg") return std::isfinite(chg) ? (chg >= 0 ? "+" : "") + format_price(chg, dec) : QStringLiteral("—");
+    if (col == "Chg %") return std::isfinite(pct) ? QString("%1%2%").arg(pct >= 0 ? "+" : "").arg(pct, 0, 'f', 2) : QStringLiteral("—");
+    if (col == "Bid") return format_price(s.bid, dec);
+    if (col == "Ask") return format_price(s.ask, dec);
+    if (col == "Currency") return row.in.currency;
+    if (col == "Status") return status_text(row);
+    if (col == "Updated") return s.time ? QDateTime::fromMSecsSinceEpoch(s.time).toString("HH:mm:ss") : QString();
+    if (col == "Open") return format_price(s.open, dec);
+    if (col == "High") return format_price(s.high, dec);
+    if (col == "Low") return format_price(s.low, dec);
+    if (col == "Volume") return std::isfinite(s.volume) ? QLocale::system().toString(s.volume, 'f', 0) : QStringLiteral("—");
+    if (col == "Prev close") return format_price(s.previous_close, dec);
+    return {};
+}
+
+QVariant WatchlistModel::data(const QModelIndex& idx, int role) const {
+    if (!idx.isValid() || idx.row() >= int(rows_.size()) || idx.column() >= cols_.size()) return {};
+    const Row& row = *rows_[idx.row()];
+    const QString& col = cols_[idx.column()];
+    switch (role) {
+        case Qt::DisplayRole: return cell_text(idx.row(), col);
+        case Qt::TextAlignmentRole: {
+            static const QStringList left = {"Symbol", "Description", "Currency", "Status"};
+            return int(left.contains(col) ? Qt::AlignLeft | Qt::AlignVCenter : Qt::AlignRight | Qt::AlignVCenter);
+        }
+        case Qt::ForegroundRole: {
+            if (col == "Chg" || col == "Chg %") {
+                const double ref = std::isfinite(row.snap.previous_close) ? row.snap.previous_close : row.snap.open;
+                const double chg = row.snap.last - ref;
+                if (std::isfinite(chg)) return chg >= 0 ? up_ : down_;
+            }
+            if (col == "Status") {
+                const QString st = status_text(row);
+                if (st == "Snapshot" || st == "Stale" || st == "Live off") return QColor(255, 152, 0);
+            }
+            return {};
+        }
+        case Qt::BackgroundRole:
+            if (col == "Last" && row.flash_until > QDateTime::currentMSecsSinceEpoch()) {
+                QColor bg = row.flash_up ? up_ : down_;
+                bg.setAlpha(90);
+                return bg;
+            }
+            return {};
+        case Qt::DecorationRole:
+        case Qt::ToolTipRole:
+            if (col == "Symbol") {
+                const QString st = status_text(row);
+                const SymbolState s = st == "Live" || st == "Demo" ? SymbolState::Live
+                                      : st == "Snapshot"           ? SymbolState::Snapshot
+                                      : st == "Closed"             ? SymbolState::Closed
+                                                                   : SymbolState::Unknown;
+                if (role == Qt::DecorationRole) return symbol_state_icon(s);
+                return symbol_state_tip(s);
+            }
+            return {};
+        default: return {};
+    }
+}
+
+// ---------------------------------------------------------------- WatchlistPanel
 WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(parent), ctx_(ctx) {
+    model_ = new WatchlistModel(ctx_, this);
     // Status icons follow markets opening and closing.
     auto* clock = new QTimer(this);
     clock->setInterval(30000);
-    connect(clock, &QTimer::timeout, this, [this] {
-        for (int r = 0; r < int(rows_.size()); ++r) update_row(r);
-    });
+    connect(clock, &QTimer::timeout, model_, &WatchlistModel::refresh_all);
     clock->start();
     auto* v = new QVBoxLayout(this);
     v->setContentsMargins(2, 2, 2, 2);
     auto* bar = new QHBoxLayout();
-    live_ = tool("Live", "Live Update: on = live feed where a slot is allocated, else delayed polling; off = one snapshot", this, true);
+    live_ = tool("Live", "Live Update: on = stream where a line is free, else snapshots; off = no live updates", this, true);
     live_->setChecked(ctx_.user->setting("watchlist_live", true).toBool());
     display_ = tool("Hide", "Display/Hide the watchlist", this, true);
-    mode_ = new QComboBox(this);
-    mode_->addItem("Original currency vs open");
-    mode_->addItem("Base currency vs open");
-    mode_->setCurrentIndex(ctx_.user->setting("watchlist_base_mode", false).toBool() ? 1 : 0);
     auto* add = tool("+ Add", "Add a symbol to the watchlist", this);
     auto* settings = tool("⚙", "Watchlist settings", this);
     bar->addWidget(live_);
     bar->addWidget(display_);
-    bar->addWidget(mode_, 1);
+    bar->addStretch(1);
     bar->addWidget(add);
     bar->addWidget(settings);
     v->addLayout(bar);
-    table_ = new QTableWidget(this);
+    table_ = new QTableView(this);
+    table_->setModel(model_);
     table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table_->setSelectionMode(QAbstractItemView::SingleSelection);
     table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table_->verticalHeader()->hide();
     table_->verticalHeader()->setDefaultSectionSize(22);
-    table_->setDragDropMode(QAbstractItemView::InternalMove);
     table_->setContextMenuPolicy(Qt::CustomContextMenu);
     table_->horizontalHeader()->setStretchLastSection(true);
     table_->horizontalHeader()->setSectionsMovable(true);
@@ -230,12 +364,16 @@ WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
     connect(table_->horizontalHeader(), &QHeaderView::sectionMoved, this, [this] {
         auto* h = table_->horizontalHeader();
         QStringList order;
-        for (int vis = 0; vis < h->count(); ++vis)
-            if (auto* item = table_->horizontalHeaderItem(h->logicalIndex(vis))) order << item->text();
-        if (order.size() != cols_.size() || order == cols_) return;
-        cols_ = order;
-        ctx_.user->set_setting("watchlist_columns", cols_);
-        QTimer::singleShot(0, this, [this] { rebuild_table(); });
+        for (int vis = 0; vis < h->count(); ++vis) order << model_->columns().value(h->logicalIndex(vis));
+        if (order.size() != model_->columns().size() || order == model_->columns()) return;
+        ctx_.user->set_setting("watchlist_columns", order);
+        QTimer::singleShot(0, this, [this, order] {
+            auto* hh = table_->horizontalHeader();
+            const QSignalBlocker quiet(hh);
+            for (int logical = 0; logical < hh->count(); ++logical)
+                if (hh->visualIndex(logical) != logical) hh->moveSection(hh->visualIndex(logical), logical);
+            model_->set_columns(order);
+        });
     });
     table_->horizontalHeader()->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(table_->horizontalHeader(), &QHeaderView::customContextMenuRequested, this, [this](const QPoint& p) {
@@ -245,55 +383,93 @@ WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
     });
     v->addWidget(table_, 1);
     live_on_ = live_->isChecked();
-    base_mode_ = mode_->currentIndex() == 1;
-    cols_ = ctx_.user->setting("watchlist_columns", QStringList{"Symbol", "Last", "Chg", "Chg %", "Currency", "Status"}).toStringList();
-    decimals_ = ctx_.user->setting("watchlist_decimals", -1).toInt();
-    flash_ = ctx_.user->setting("watchlist_flash", true).toBool();
+    model_->set_columns(ctx_.user->setting("watchlist_columns", QStringList{"Symbol", "Last", "Chg", "Chg %", "Currency", "Status"}).toStringList());
+    model_->set_decimals(ctx_.user->setting("watchlist_decimals", -1).toInt());
+    model_->set_flash(ctx_.user->setting("watchlist_flash", true).toBool());
+    // Visibility drives demand: only rows on screen, while the panel is shown and Live is on.
+    demand_timer_.setSingleShot(true);
+    demand_timer_.setInterval(100);
+    connect(&demand_timer_, &QTimer::timeout, this, &WatchlistPanel::update_demand);
+    connect(table_->verticalScrollBar(), &QScrollBar::valueChanged, &demand_timer_, [this] { demand_timer_.start(); });
+    table_->viewport()->installEventFilter(this);
     connect(live_, &QToolButton::toggled, this, [this](bool on) {
         live_on_ = on;
         ctx_.user->set_setting("watchlist_live", on);
-        for (auto& r : rows_) subscribe_row(*r);
+        update_demand();
     });
-    if (ctx_.hub)
-        plan_sub_ = ctx_.hub->subscribe(hub::PlanTopic{}, this, [this](const hub::PlanFeatures& f) { apply_plan_to_live_button(live_, f); });
     setProperty("swaLiveUser", "Watchlist");  // named in the Live symbols panel
     if (ctx_.hub)
         muted_sub_ = ctx_.hub->subscribe(hub::LiveMutedTopic{}, this, [this](const QStringList& names) {
-            muted_ = names;
-            for (int r = 0; r < int(rows_.size()); ++r) update_row(r);
+            model_->set_muted(names);
+            model_->refresh_all();
         });
     connect(display_, &QToolButton::toggled, this, [this](bool hidden) {
         table_->setVisible(!hidden);
         display_->setText(hidden ? "Show" : "Hide");
-    });
-    connect(mode_, &QComboBox::currentIndexChanged, this, [this](int i) {
-        base_mode_ = i == 1;
-        ctx_.user->set_setting("watchlist_base_mode", base_mode_);
-        for (int r = 0; r < int(rows_.size()); ++r) update_row(r);
+        update_demand();
     });
     connect(add, &QToolButton::clicked, this, &WatchlistPanel::add_dialog);
     connect(settings, &QToolButton::clicked, this, &WatchlistPanel::settings_dialog);
-    connect(table_, &QTableWidget::cellDoubleClicked, this, [this](int r, int) {
-        if (r >= 0 && r < int(rows_.size())) Q_EMIT open_symbol(rows_[r]->in, false);
+    connect(table_, &QTableView::doubleClicked, this, [this](const QModelIndex& i) {
+        auto& rows = model_->rows();
+        if (i.row() >= 0 && i.row() < int(rows.size())) Q_EMIT open_symbol(rows[i.row()]->in, false);
     });
-    connect(table_, &QTableWidget::customContextMenuRequested, this, &WatchlistPanel::context_menu);
-    connect(table_->model(), &QAbstractItemModel::rowsMoved, this, [this] { persist_order(); });
-    connect(ctx_.fx, &fx::FxService::rates_changed, this, [this] {
-        if (base_mode_)
-            for (int r = 0; r < int(rows_.size()); ++r) update_row(r);
-    });
+    connect(table_, &QTableView::customContextMenuRequested, this, &WatchlistPanel::context_menu);
     reload();
 }
 
-QStringList WatchlistPanel::columns() const { return cols_; }
+void WatchlistPanel::showEvent(QShowEvent* e) {
+    QWidget::showEvent(e);
+    demand_timer_.start();
+}
+
+void WatchlistPanel::hideEvent(QHideEvent* e) {
+    QWidget::hideEvent(e);
+    update_demand();  // hidden: release demand at once
+}
+
+bool WatchlistPanel::eventFilter(QObject* o, QEvent* e) {
+    if (o == table_->viewport() && e->type() == QEvent::Resize) demand_timer_.start();
+    return QWidget::eventFilter(o, e);
+}
+
+QSet<InstrumentId> WatchlistPanel::demanded() const {
+    QSet<InstrumentId> out;
+    for (const auto& r : model_->rows())
+        if (r->demand.active()) out.insert(r->in.id);
+    return out;
+}
+
+void WatchlistPanel::update_demand() {
+    auto& rows = model_->rows();
+    const bool shown = isVisible() && table_->isVisible() && live_on_;
+    int first = 0, last = -1;
+    if (shown && !rows.empty()) {
+        const int h = table_->viewport()->height();
+        first = std::max(0, table_->rowAt(0));
+        last = table_->rowAt(std::max(0, h - 1));
+        if (last < 0) last = int(rows.size()) - 1;  // the table ends above the bottom edge
+    }
+    // Bid and Ask columns need the Quotes channel too.
+    const bool quotes = model_->columns().contains("Bid") || model_->columns().contains("Ask");
+    const int channels = hub::default_channels(hub::WatchlistDemand) | (quotes ? hub::QuotesChannel : 0);
+    for (int r = 0; r < int(rows.size()); ++r) {
+        auto& row = *rows[r];
+        const bool want = shown && r >= first && r <= last;
+        if (want && !row.demand.active())
+            row.demand = ctx_.hub->subscribe(hub::TradeTopic{row.in.id}, this, [](const hub::TradeEvent&) {}, hub::Throttle::latest(1000),
+                                             hub::WatchlistDemand, channels);
+        else if (!want && row.demand.active())
+            row.demand.reset();
+    }
+}
 
 void WatchlistPanel::reload() {
     auto lists = ctx_.user->watchlists();
     if (lists.isEmpty()) {
         list_id_ = ctx_.user->add_watchlist("Watchlist");
-        // First run: seed the list with a few instruments known to the store.
-        QStringList seed = ctx_.demo ? QStringList{"DEMO1.US", "DEMO2.US", "DEMOWLD.LSE", "DEMODE.XETRA", "DEMOBTC-USD.CC", "GBPUSD.FOREX"}
-                                     : QStringList{"AAPL.US", "MSFT.US", "VWRL.LSE", "EURUSD.FOREX", "BTC-USD.CC"};
+        // First run: seed the list.
+        const QStringList seed = ctx_.demo ? QStringList{"DEMO1", "DEMO2", "DEMOETF"} : QStringList{"AAPL", "MSFT", "SPY", "QQQ"};
         for (const auto& s : seed) {
             store::WatchItem it;
             it.list_id = list_id_;
@@ -301,10 +477,7 @@ void WatchlistPanel::reload() {
             if (auto in = ctx_.master->resolve(s)) it.instrument = in->id;
             else if (!ctx_.demo) {
                 Instrument in;
-                const int dot = s.lastIndexOf('.');
-                in.code = s.left(dot);
-                in.exchange = s.mid(dot + 1);
-                in.currency = in.exchange == "LSE" ? "GBX" : "USD";
+                in.code = s;
                 it.instrument = ctx_.master->ensure(in);
             } else continue;
             ctx_.user->add_watch_item(it);
@@ -312,150 +485,32 @@ void WatchlistPanel::reload() {
     } else {
         list_id_ = lists.front().id;
     }
-    for (const auto& old : rows_) {
-        ctx_.quotes->unwatch(old->in.id);
-        ctx_.fx->release(old->in.currency);
-    }
-    rows_.clear();
+    for (const auto& old : model_->rows()) ctx_.quotes->unwatch(old->in.id);
+    std::vector<std::unique_ptr<WatchlistModel::Row>> rows;
     for (const auto& it : ctx_.user->watch_items(list_id_)) {
-        auto row = std::make_unique<Row>();
+        auto row = std::make_unique<WatchlistModel::Row>();
         row->item = it;
         if (auto in = ctx_.master->resolve(it.symbol)) row->in = *in;
         else continue;
         ctx_.quotes->watch(row->in);
-        ctx_.fx->need(row->in.currency);
-        rows_.push_back(std::move(row));
+        rows.push_back(std::move(row));
     }
-    rebuild_table();
-    for (auto& r : rows_) subscribe_row(*r);
-}
-
-void WatchlistPanel::subscribe_row(Row& row) {
-    const InstrumentId id = row.in.id;
-    row.snap_sub = ctx_.hub->subscribe(hub::SnapshotTopic{id}, this, [this, id](const hub::QuoteSnapshot& s) {
-        for (int r = 0; r < int(rows_.size()); ++r)
-            if (rows_[r]->in.id == id) {
-                const bool first = !rows_[r]->has_snap;
-                rows_[r]->snap = s;
-                rows_[r]->has_snap = true;
-                update_row(r);
-                if (first) table_->resizeColumnsToContents();
-            }
-    }, hub::Throttle::latest(100));
-    // Live demand (priority 3) only while Live Update is on.
-    if (live_on_) row.demand = ctx_.hub->subscribe(hub::TradeTopic{id}, this, [](const hub::TradeEvent&) {}, hub::Throttle::latest(1000), hub::WatchlistDemand);
-    else row.demand.reset();
-}
-
-void WatchlistPanel::rebuild_table() {
-    // The header shows cols_ in order: put any dragged sections back in place first.
-    auto* h = table_->horizontalHeader();
-    {
-        const QSignalBlocker quiet(h);  // not a user's move: the order is already in cols_
-        for (int logical = 0; logical < h->count(); ++logical)
-            if (h->visualIndex(logical) != logical) h->moveSection(h->visualIndex(logical), logical);
-    }
-    table_->clear();
-    table_->setColumnCount(cols_.size());
-    table_->setHorizontalHeaderLabels(cols_);
-    table_->setRowCount(int(rows_.size()));
-    for (int r = 0; r < int(rows_.size()); ++r) update_row(r);
+    model_->reset_rows(std::move(rows));
+    for (auto& r : model_->rows()) subscribe_row(*r);
     table_->resizeColumnsToContents();
+    QTimer::singleShot(1500, table_, [t = table_] { t->resizeColumnsToContents(); });  // once the first prices are in
+    demand_timer_.start();
 }
 
-void WatchlistPanel::update_row(int r) {
-    if (r < 0 || r >= int(rows_.size())) return;
-    Row& row = *rows_[r];
-    const auto& s = row.snap;
-    const QString base = ctx_.fx->base_currency();
-    double last = s.last, open = s.open;
-    QString ccy = row.in.currency;
-    if (base_mode_) {
-        const auto now = ctx_.fx->live(row.in.currency, base);
-        if (row.fx_open_time != s.session_open_time || !std::isfinite(row.fx_at_open)) {
-            const auto at_open = ctx_.fx->historical(row.in.currency, base, s.session_open_time);
-            row.fx_at_open = at_open.valid() ? at_open.value : (now.valid() ? now.value : kNaN);
-            row.fx_open_time = s.session_open_time;
-        }
-        last = now.valid() ? s.last * now.value : kNaN;
-        open = std::isfinite(row.fx_at_open) ? s.open * row.fx_at_open : kNaN;
-        ccy = base;
-    }
-    const double chg = last - open;
-    const double pct = open != 0 ? 100.0 * chg / open : kNaN;
-    const int dec = row.item.decimals >= 0 ? row.item.decimals : decimals_;
-    QString status;
-    // The market state comes first: a stream can send quotes while nothing trades (forex at weekends).
-    const bool closed = !row.in.synthetic && ctx_.calendar &&
-                        !ctx_.calendar->is_open(row.in.exchange, QDateTime::currentMSecsSinceEpoch()).value_or(true);
-    if (!row.has_snap) status = "…";
-    else if (s.source == "demo") status = "Demo";
-    else if (closed) status = "Closed";
-    else if (s.live) status = "Live";
-    else if (s.source == "delayed") status = QString("Delayed %1 min").arg(s.delay_minutes);
-    else status = s.stale ? "Stale" : "Closed";
-    const QString date_tag = s.session_open_time && QDateTime::fromMSecsSinceEpoch(s.session_open_time).date() != QDate::currentDate()
-                                 ? " (" + QDateTime::fromMSecsSinceEpoch(s.session_open_time).date().toString("dd MMM") + ")"
-                                 : QString();
-    for (int c = 0; c < cols_.size(); ++c) {
-        const QString& col = cols_[c];
-        QString text;
-        bool right = true;
-        if (col == "Symbol") {
-            text = row.item.display_name.isEmpty() ? row.in.symbol() : row.item.display_name;
-            right = false;
-        } else if (col == "Description") {
-            text = row.in.name;
-            right = false;
-        } else if (col == "Last") text = format_price(last, dec);
-        else if (col == "Chg") text = std::isfinite(chg) ? (chg >= 0 ? "+" : "") + format_price(chg, dec) + date_tag : QStringLiteral("—");
-        else if (col == "Chg %") text = std::isfinite(pct) ? QString("%1%2%").arg(pct >= 0 ? "+" : "").arg(pct, 0, 'f', 2) : QStringLiteral("—");
-        else if (col == "Currency") {
-            text = ccy + (base_mode_ ? " (conv.)" : "");
-            right = false;
-        } else if (col == "Status") {
-            text = status;
-            right = false;
-        } else if (col == "Updated") text = s.time ? QDateTime::fromMSecsSinceEpoch(s.time).toString("HH:mm:ss") : QString();
-        else if (col == "High") text = format_price(base_mode_ ? kNaN : s.high, dec);
-        else if (col == "Low") text = format_price(base_mode_ ? kNaN : s.low, dec);
-        else if (col == "Volume") text = std::isfinite(s.volume) ? QLocale::system().toString(s.volume, 'f', 0) : QStringLiteral("—");
-        else if (col == "Prev close") text = format_price(base_mode_ ? kNaN : s.previous_close, dec);
-        auto* it = table_->item(r, c);
-        if (!it) {
-            it = cell(text, right);
-            table_->setItem(r, c, it);
-        } else {
-            it->setText(text);
-        }
-        if (col == "Symbol") {
-            const SymbolState st = status == "Live" ? SymbolState::Live
-                                   : status.startsWith("Delayed") ? SymbolState::Delayed
-                                   : status == "Closed" ? SymbolState::Closed
-                                   : status == "Demo" ? SymbolState::Live
-                                                      : SymbolState::Unknown;
-            it->setIcon(symbol_state_icon(st));
-            it->setToolTip(symbol_state_tip(st));
-        }
-        if (col == "Chg" || col == "Chg %") it->setForeground(std::isfinite(chg) ? (chg >= 0 ? up_ : down_) : palette().text().color());
-        if (col == "Status" && (status.startsWith("Delayed") || status == "Stale")) it->setForeground(QColor(255, 152, 0));
-        if (col == "Last") {
-            it->setToolTip(base_mode_ ? QString("Converted at the live rate; rate source shown in the FX panel") : QString());
-            if (flash_ && std::isfinite(row.last_shown) && std::isfinite(last) && last != row.last_shown) {
-                QColor bg = last > row.last_shown ? up_ : down_;
-                bg.setAlpha(90);
-                it->setBackground(bg);
-                QTimer::singleShot(450, table_, [this, r, c] {
-                    if (auto* x = table_->item(r, c)) x->setBackground(Qt::NoBrush);
-                });
-            }
-            row.last_shown = last;
-        }
-    }
+void WatchlistPanel::subscribe_row(WatchlistModel::Row& row) {
+    const InstrumentId id = row.in.id;
+    // Display only: latest value, at most 10 a second (the model coalesces repaints too).
+    row.snap_sub = ctx_.hub->subscribe(hub::SnapshotTopic{id}, this, [this, id](const hub::QuoteSnapshot& s) { model_->apply_snapshot(id, s); },
+                                       hub::Throttle::latest(100));
 }
 
 void WatchlistPanel::add_symbol(const Instrument& in) {
-    for (const auto& r : rows_)
+    for (const auto& r : model_->rows())
         if (r->in.id == in.id) return;
     store::WatchItem it;
     it.list_id = list_id_;
@@ -466,15 +521,13 @@ void WatchlistPanel::add_symbol(const Instrument& in) {
         QMessageBox::warning(this, "Watchlist", "Could not add " + in.symbol() + " to the watchlist (see the log for the database error).");
         return;
     }
-    auto row = std::make_unique<Row>();
+    auto row = std::make_unique<WatchlistModel::Row>();
     row->item = it;
     row->in = in;
     ctx_.quotes->watch(in);
-    ctx_.fx->need(in.currency);
     subscribe_row(*row);
-    rows_.push_back(std::move(row));
-    table_->setRowCount(int(rows_.size()));
-    update_row(int(rows_.size()) - 1);
+    model_->append(std::move(row));
+    demand_timer_.start();
 }
 
 void WatchlistPanel::add_dialog() {
@@ -487,13 +540,14 @@ void WatchlistPanel::add_dialog() {
 
 void WatchlistPanel::persist_order() {
     QVector<qint64> ids;
-    for (const auto& r : rows_) ids << r->item.id;
+    for (const auto& r : model_->rows()) ids << r->item.id;
     ctx_.user->reorder_watch_items(list_id_, ids);
 }
 
 void WatchlistPanel::context_menu(const QPoint& p) {
     const int r = table_->rowAt(p.y());
-    if (r < 0 || r >= int(rows_.size())) return;
+    auto& rows = model_->rows();
+    if (r < 0 || r >= int(rows.size())) return;
     QMenu m(this);
     auto* open = m.addAction("Open in active window");
     auto* open_new = m.addAction("Open in new window");
@@ -505,7 +559,7 @@ void WatchlistPanel::context_menu(const QPoint& p) {
     auto* remove = m.addAction("Remove");
     auto* chosen = m.exec(table_->viewport()->mapToGlobal(p));
     if (!chosen) return;
-    Row& row = *rows_[r];
+    auto& row = *rows[r];
     if (chosen == open) Q_EMIT open_symbol(row.in, false);
     else if (chosen == open_new) Q_EMIT open_symbol(row.in, true);
     else if (chosen == rename) {
@@ -514,7 +568,7 @@ void WatchlistPanel::context_menu(const QPoint& p) {
         if (ok) {
             row.item.display_name = n;
             ctx_.user->update_watch_item(row.item);
-            update_row(r);
+            model_->mark_changed(r);
         }
     } else if (chosen == dec) {
         bool ok = false;
@@ -522,21 +576,19 @@ void WatchlistPanel::context_menu(const QPoint& p) {
         if (ok) {
             row.item.decimals = d;
             ctx_.user->update_watch_item(row.item);
-            update_row(r);
+            model_->mark_changed(r);
         }
     } else if (chosen == up || chosen == down) {
         const int to = chosen == up ? r - 1 : r + 1;
-        if (to < 0 || to >= int(rows_.size())) return;
-        std::swap(rows_[r], rows_[to]);
+        if (to < 0 || to >= int(rows.size())) return;
+        model_->swap(r, to);
         persist_order();
-        update_row(r);
-        update_row(to);
+        demand_timer_.start();
     } else if (chosen == remove) {
         ctx_.user->remove_watch_item(row.item.id);
         ctx_.quotes->unwatch(row.in.id);
-        ctx_.fx->release(row.in.currency);  // the row's FX rate is no longer needed
-        rows_.erase(rows_.begin() + r);
-        table_->removeRow(r);
+        model_->remove(r);
+        demand_timer_.start();
     }
 }
 
@@ -545,13 +597,14 @@ void WatchlistPanel::settings_dialog() {
     d.setWindowTitle("Watchlist settings");
     auto* f = new QFormLayout(&d);
     auto* cols = new QListWidget(&d);
-    const QStringList all = {"Symbol", "Description", "Last", "Chg", "Chg %", "Currency", "Status", "Updated", "High", "Low", "Volume", "Prev close"};
-    for (const auto& c : cols_) {
+    const QStringList all = {"Symbol", "Description", "Last", "Chg", "Chg %", "Bid", "Ask", "Currency", "Status", "Updated",
+                             "Open", "High", "Low", "Volume", "Prev close"};
+    for (const auto& c : model_->columns()) {
         auto* it = new QListWidgetItem(c, cols);
         it->setCheckState(Qt::Checked);
     }
     for (const auto& c : all)
-        if (!cols_.contains(c)) {
+        if (!model_->columns().contains(c)) {
             auto* it = new QListWidgetItem(c, cols);
             it->setCheckState(Qt::Unchecked);
         }
@@ -559,376 +612,51 @@ void WatchlistPanel::settings_dialog() {
     f->addRow("Columns (drag to reorder)", cols);
     auto* dec = new QSpinBox(&d);
     dec->setRange(-1, 10);
-    dec->setValue(decimals_);
+    dec->setValue(ctx_.user->setting("watchlist_decimals", -1).toInt());
     dec->setSpecialValueText("auto");
     f->addRow("Decimals", dec);
     auto* flash = new QCheckBox("Flash on change", &d);
-    flash->setChecked(flash_);
+    flash->setChecked(ctx_.user->setting("watchlist_flash", true).toBool());
     f->addRow(flash);
-    auto* poll = new QSpinBox(&d);
-    poll->setRange(15, 3600);
-    poll->setSuffix(" s");
-    poll->setValue(ctx_.user->setting("poll_seconds", 60).toInt());
-    f->addRow("Delayed polling interval", poll);
     auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &d);
     f->addRow(bb);
     connect(bb, &QDialogButtonBox::accepted, &d, &QDialog::accept);
     connect(bb, &QDialogButtonBox::rejected, &d, &QDialog::reject);
     if (d.exec() != QDialog::Accepted) return;
-    cols_.clear();
+    QStringList chosen;
     for (int i = 0; i < cols->count(); ++i)
-        if (cols->item(i)->checkState() == Qt::Checked) cols_ << cols->item(i)->text();
-    if (cols_.isEmpty()) cols_ = {"Symbol", "Last"};
-    decimals_ = dec->value();
-    flash_ = flash->isChecked();
-    ctx_.user->set_setting("watchlist_columns", cols_);
-    ctx_.user->set_setting("watchlist_decimals", decimals_);
-    ctx_.user->set_setting("watchlist_flash", flash_);
-    ctx_.user->set_setting("poll_seconds", poll->value());
-    rebuild_table();
+        if (cols->item(i)->checkState() == Qt::Checked) chosen << cols->item(i)->text();
+    if (chosen.isEmpty()) chosen = {"Symbol", "Last"};
+    ctx_.user->set_setting("watchlist_columns", chosen);
+    ctx_.user->set_setting("watchlist_decimals", dec->value());
+    ctx_.user->set_setting("watchlist_flash", flash->isChecked());
+    model_->set_decimals(dec->value());
+    model_->set_flash(flash->isChecked());
+    model_->set_columns(chosen);
+    table_->resizeColumnsToContents();
+    for (auto& r : model_->rows()) r->demand.reset();  // channels may have changed (Bid/Ask)
+    update_demand();
 }
 
-QJsonObject WatchlistPanel::state() const {
-    return QJsonObject{{"live", live_on_}, {"base_mode", base_mode_}, {"hidden", display_->isChecked()}};
-}
+QJsonObject WatchlistPanel::state() const { return QJsonObject{{"live", live_on_}, {"hidden", display_->isChecked()}}; }
 
 void WatchlistPanel::restore(const QJsonObject& o) {
     if (o.isEmpty()) return;
     live_->setChecked(o["live"].toBool(true));
-    mode_->setCurrentIndex(o["base_mode"].toBool() ? 1 : 0);
     display_->setChecked(o["hidden"].toBool(false));
 }
 
 // ================================================================ portfolio
 PortfolioPanel::PortfolioPanel(AppContext& ctx, QWidget* parent) : QWidget(parent), ctx_(ctx) {
     auto* v = new QVBoxLayout(this);
-    v->setContentsMargins(2, 2, 2, 2);
-    auto* bar = new QHBoxLayout();
-    live_ = tool("Live", "Live Update: value positions from the live feed (else the last stored close)", this, true);
-    live_->setChecked(ctx_.portfolio->live());
-    if (ctx_.hub)
-        plan_sub_ = ctx_.hub->subscribe(hub::PlanTopic{}, this, [this](const hub::PlanFeatures& f) {
-            apply_plan_to_live_button(live_, f);
-            if (!f.lacks(&hub::PlanFeatures::delayed_quotes))
-                live_->setToolTip(f.has(&hub::PlanFeatures::realtime)
-                                      ? "Live Update: value positions from the real-time stream (else the last stored close)"
-                                      : QString("Live Update: value positions from delayed quotes, refreshed every %1 s "
-                                                "(your EODHD plan has no real-time stream)").arg(f.poll_seconds));
-        });
-    display_ = tool("Hide", "Display/Hide the portfolio", this, true);
-    auto* add = tool("+ Transaction", "Add a transaction", this);
-    auto* settings = tool("⚙", "Portfolio settings (name, base currency, cost basis)", this);
-    auto* io = tool("CSV", "Import or export transactions", this);
-    auto* menu = new QMenu(io);
-    menu->addAction("Export transactions…", this, &PortfolioPanel::export_csv);
-    menu->addAction("Import transactions…", this, &PortfolioPanel::import_csv);
-    io->setMenu(menu);
-    io->setPopupMode(QToolButton::InstantPopup);
-    bar->addWidget(live_);
-    bar->addWidget(display_);
-    bar->addStretch();
-    bar->addWidget(add);
-    bar->addWidget(io);
-    bar->addWidget(settings);
-    v->addLayout(bar);
-    auto* content = new QWidget(this);
-    auto* cv = new QVBoxLayout(content);
-    cv->setContentsMargins(0, 0, 0, 0);
-    auto* grid = new QGridLayout();
-    const QStringList keys = {"Total value", "Cash", "Invested", "Total G/L", "Unrealised", "Realised", "Income", "Fees", "Day change"};
-    for (int i = 0; i < keys.size(); ++i) {
-        auto* k = new QLabel(keys[i], content);
-        k->setStyleSheet("color: gray; font-size: 10px;");
-        auto* val = new QLabel("—", content);
-        val->setStyleSheet("font-weight: bold;");
-        grid->addWidget(k, (i / 3) * 2, i % 3);
-        grid->addWidget(val, (i / 3) * 2 + 1, i % 3);
-        status_[keys[i]] = val;
-    }
-    cv->addLayout(grid);
-    tabs_ = new QTabWidget(content);
-    positions_ = new QTableWidget(content);
-    positions_->setColumnCount(12);
-    positions_->setHorizontalHeaderLabels({"Symbol", "Description", "Units", "Avg cost", "Last", "Value (ccy)", "Value (base)",
-                                           "Unrealised", "Unrealised %", "Realised", "Day chg", "Weight %"});
-    positions_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    positions_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    positions_->verticalHeader()->hide();
-    positions_->verticalHeader()->setDefaultSectionSize(22);
-    tabs_->addTab(positions_, "Positions");
-    auto* tx = new QWidget(content);
-    auto* tv = new QVBoxLayout(tx);
-    tv->setContentsMargins(0, 0, 0, 0);
-    auto* trow = new QHBoxLayout();
-    filter_ = new QLineEdit(tx);
-    filter_->setPlaceholderText("Filter transactions (symbol, type, notes)");
-    auto* edit = new QToolButton(tx);
-    edit->setText("Edit");
-    auto* del = new QToolButton(tx);
-    del->setText("Delete");
-    trow->addWidget(filter_, 1);
-    trow->addWidget(edit);
-    trow->addWidget(del);
-    tv->addLayout(trow);
-    txns_ = new QTableWidget(tx);
-    txns_->setColumnCount(10);
-    txns_->setHorizontalHeaderLabels({"Date", "Type", "Symbol", "Units", "Price", "Total", "Fee", "Amount", "Currency", "Notes"});
-    txns_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    txns_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    txns_->verticalHeader()->hide();
-    txns_->verticalHeader()->setDefaultSectionSize(22);
-    remember_columns(positions_->horizontalHeader(), ctx_.user, "portfolio_position_columns");
-    remember_columns(txns_->horizontalHeader(), ctx_.user, "portfolio_transaction_columns");
-    tv->addWidget(txns_, 1);
-    tabs_->addTab(tx, "Transactions");
-    cv->addWidget(tabs_, 1);
-    v->addWidget(content, 1);
-    connect(live_, &QToolButton::toggled, this, [this](bool on) { ctx_.portfolio->set_live(on); });
-    connect(display_, &QToolButton::toggled, this, [content, this](bool hidden) {
-        content->setVisible(!hidden);
-        display_->setText(hidden ? "Show" : "Hide");
-    });
-    connect(add, &QToolButton::clicked, this, [this] {
-        store::TxnRow t;
-        t.type = "buy";
-        add_transaction(t);
-    });
-    connect(settings, &QToolButton::clicked, this, &PortfolioPanel::settings_dialog);
-    connect(edit, &QToolButton::clicked, this, &PortfolioPanel::edit_selected);
-    connect(del, &QToolButton::clicked, this, &PortfolioPanel::delete_selected);
-    connect(txns_, &QTableWidget::cellDoubleClicked, this, [this] { edit_selected(); });
-    connect(filter_, &QLineEdit::textChanged, this, &PortfolioPanel::refresh);
-    connect(positions_, &QTableWidget::cellDoubleClicked, this, [this](int r, int) {
-        const auto& pos = ctx_.portfolio->valuation().positions;
-        const QString sym = positions_->item(r, 0) ? positions_->item(r, 0)->text() : QString();
-        for (const auto& p : pos)
-            if (p.symbol == sym)
-                if (auto in = ctx_.master->resolve(sym)) Q_EMIT open_symbol(*in, false);
-    });
-    connect(ctx_.portfolio, &portfolio::PortfolioService::changed, this, &PortfolioPanel::refresh);
-    auto* clock = new QTimer(this);  // status icons follow markets opening and closing
-    clock->setInterval(30000);
-    connect(clock, &QTimer::timeout, this, &PortfolioPanel::refresh);
-    clock->start();
-    refresh();
-    QTimer::singleShot(3000, this, &PortfolioPanel::check_splits);
-}
-
-void PortfolioPanel::refresh() {
-    const auto& val = ctx_.portfolio->valuation();
-    const auto& s = val.summary;
-    const QString b = " " + s.base;
-    status_["Total value"]->setText(money(s.total_value) + b + (s.fx_missing ? " ⚠" : ""));
-    status_["Cash"]->setText(money(s.cash) + b);
-    status_["Invested"]->setText(money(s.invested) + b);
-    status_["Total G/L"]->setText(money(s.total_gl) + (std::isfinite(s.total_gl_pct) ? QString(" (%1%)").arg(s.total_gl_pct, 0, 'f', 2) : QString()));
-    status_["Unrealised"]->setText(money(s.unrealised));
-    status_["Realised"]->setText(money(s.realised));
-    status_["Income"]->setText(money(s.income));
-    status_["Fees"]->setText(money(s.fees));
-    status_["Day change"]->setText(money(s.day_change));
-    for (const char* k : {"Total G/L", "Unrealised", "Realised", "Day change"}) {
-        const double v = QString(k) == "Total G/L" ? s.total_gl : QString(k) == "Unrealised" ? s.unrealised : QString(k) == "Realised" ? s.realised : s.day_change;
-        status_[k]->setStyleSheet(QString("font-weight: bold; color: %1;").arg(v >= 0 ? "#26a69a" : "#ef5350"));
-    }
-    if (s.fx_missing) status_["Total value"]->setToolTip("Some FX rates are missing; affected values are excluded, never assumed 1.0");
-    const bool show_closed = ctx_.portfolio->portfolio().show_closed;
-    positions_->setRowCount(0);
-    for (const auto& p : val.positions) {
-        if (p.closed() && !show_closed) continue;
-        const int r = positions_->rowCount();
-        positions_->insertRow(r);
-        positions_->setItem(r, 0, cell(p.symbol));
-        positions_->setItem(r, 1, cell(p.description));
-        positions_->setItem(r, 2, cell(QString::number(p.units, 'g', 10), true));
-        positions_->setItem(r, 3, cell(format_price(p.avg_cost, -1) + " " + p.currency, true));
-        positions_->setItem(r, 4, cell(format_price(p.last, -1), true));
-        positions_->setItem(r, 5, cell(money(p.market_value_major) + " " + fx::major_of(p.currency), true));
-        positions_->setItem(r, 6, cell(money(p.market_value_base), true));
-        // Gains green, losses red; no value (e.g. no price yet) in the normal text colour.
-        auto gain = [](QTableWidgetItem* it, double v) {
-            if (std::isfinite(v) && v != 0) it->setForeground(v < 0 ? QColor("#ef5350") : QColor("#26a69a"));
-            return it;
-        };
-        positions_->setItem(r, 7, gain(cell(money(p.unrealised_base), true), p.unrealised_base));
-        positions_->setItem(r, 8, gain(cell(std::isfinite(p.unrealised_pct) ? QString::number(p.unrealised_pct, 'f', 2) : QStringLiteral("—"), true),
-                                       p.unrealised_pct));
-        positions_->setItem(r, 9, cell(money(p.realised_base), true));
-        positions_->setItem(r, 10, cell(money(p.day_change_base), true));
-        positions_->setItem(r, 11, cell(std::isfinite(p.weight) ? QString::number(p.weight, 'f', 1) : QStringLiteral("—"), true));
-        {
-            // The state icon: closed markets first, then the position's price source.
-            const auto in = ctx_.master->by_id(p.instrument);
-            SymbolState st = in ? symbol_state(ctx_, *in) : SymbolState::Unknown;
-            if (st != SymbolState::Closed) {
-                if (p.status == "live" || p.status == "demo live") st = SymbolState::Live;
-                else if (p.status.startsWith("delayed")) st = SymbolState::Delayed;
-            }
-            positions_->item(r, 0)->setIcon(symbol_state_icon(st));
-            positions_->item(r, 0)->setToolTip(p.status + (st == SymbolState::Unknown ? QString() : " - " + symbol_state_tip(st)));
-        }
-    }
-    positions_->resizeColumnsToContents();
-    const QString f = filter_->text().trimmed();
-    txns_->setRowCount(0);
-    for (const auto& t : ctx_.portfolio->transactions()) {
-        if (!f.isEmpty() && !t.symbol.contains(f, Qt::CaseInsensitive) && !t.type.contains(f, Qt::CaseInsensitive) &&
-            !t.notes.contains(f, Qt::CaseInsensitive) && !t.description.contains(f, Qt::CaseInsensitive))
-            continue;
-        const int r = txns_->rowCount();
-        txns_->insertRow(r);
-        auto* d = cell(QDateTime::fromMSecsSinceEpoch(t.date).toString("yyyy-MM-dd HH:mm"));
-        d->setData(Qt::UserRole, t.id);
-        txns_->setItem(r, 0, d);
-        txns_->setItem(r, 1, cell(t.type + (t.subtype.isEmpty() ? "" : "/" + t.subtype)));
-        txns_->setItem(r, 2, cell(t.symbol));
-        txns_->setItem(r, 3, cell(t.units ? QString::number(t.units, 'g', 10) : QString(), true));
-        txns_->setItem(r, 4, cell(t.price ? format_price(t.price, -1) : QString(), true));
-        txns_->setItem(r, 5, cell(t.total ? money(t.total) : QString(), true));
-        txns_->setItem(r, 6, cell(t.fee ? money(t.fee) : QString(), true));
-        txns_->setItem(r, 7, cell(t.amount ? money(t.amount) : QString(), true));
-        txns_->setItem(r, 8, cell(t.currency));
-        txns_->setItem(r, 9, cell(t.notes));
-    }
-    txns_->resizeColumnsToContents();
-    for (const auto& w : val.warnings) qWarning() << "portfolio:" << w;
-}
-
-void PortfolioPanel::add_transaction(const store::TxnRow& initial) {
-    TransactionDialog d(ctx_, initial, this);
-    d.base_currency_fn = [this] { return ctx_.portfolio->portfolio().base_currency; };
-    while (d.exec() == QDialog::Accepted) {
-        const auto t = d.transaction();
-        const QString err = t.id ? ctx_.portfolio->update(t) : ctx_.portfolio->add(t);
-        if (err.isEmpty()) return;
-        QMessageBox::warning(this, "Transaction", err);
-    }
-}
-
-void PortfolioPanel::edit_selected() {
-    const int r = txns_->currentRow();
-    if (r < 0) return;
-    const qint64 id = txns_->item(r, 0)->data(Qt::UserRole).toLongLong();
-    for (const auto& t : ctx_.portfolio->transactions())
-        if (t.id == id) {
-            add_transaction(t);
-            return;
-        }
-}
-
-void PortfolioPanel::delete_selected() {
-    const int r = txns_->currentRow();
-    if (r < 0) return;
-    const qint64 id = txns_->item(r, 0)->data(Qt::UserRole).toLongLong();
-    if (QMessageBox::question(this, "Delete transaction", "Delete the selected transaction? Positions are recomputed.") != QMessageBox::Yes) return;
-    ctx_.portfolio->remove(id);
-}
-
-void PortfolioPanel::settings_dialog() {
-    PortfolioSettingsDialog d(ctx_.portfolio->portfolio(), this);
-    if (d.exec() == QDialog::Accepted) ctx_.portfolio->save_settings(d.portfolio());
-}
-
-void PortfolioPanel::check_splits() {
-    const auto sug = ctx_.portfolio->split_suggestions();
-    for (const auto& s : sug) {
-        const auto ans = QMessageBox::question(this, "Split detected",
-                                               QString("%1 has a split (ratio %2) on %3 after your purchase. Create the system Split transaction?")
-                                                   .arg(s.symbol).arg(s.split_ratio).arg(QDateTime::fromMSecsSinceEpoch(s.date).date().toString(Qt::ISODate)));
-        if (ans == QMessageBox::Yes) ctx_.portfolio->add(s);
-    }
-}
-
-void PortfolioPanel::export_csv() {
-    const QString path = QFileDialog::getSaveFileName(this, "Export transactions", "transactions.csv", "CSV (*.csv)");
-    if (path.isEmpty()) return;
-    QFile f(path);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return;
-    QTextStream ts(&f);
-    ts << "date,type,subtype,symbol,description,ticker,isin,security_id,security_id_type,currency,exchange,units,price,total,fee,fee_currency,fx_rate,amount,split_ratio,notes,transaction_currency\n";
-    auto q = [](const QString& s) { return "\"" + QString(s).replace("\"", "\"\"") + "\""; };
-    for (const auto& t : ctx_.portfolio->transactions()) {
-        ts << QDateTime::fromMSecsSinceEpoch(t.date, QTimeZone::UTC).toString(Qt::ISODate) << "," << t.type << "," << t.subtype << ","
-           << q(t.symbol) << "," << q(t.description) << "," << q(t.ticker) << "," << t.isin << "," << q(t.security_id) << ","
-           << t.security_id_type << "," << t.currency << "," << t.exchange << "," << t.units << "," << t.price << "," << t.total << ","
-           << t.fee << "," << t.fee_currency << "," << (std::isfinite(t.fx_rate) ? QString::number(t.fx_rate, 'g', 12) : QString()) << ","
-           << t.amount << "," << (std::isfinite(t.split_ratio) ? QString::number(t.split_ratio) : QString()) << "," << q(t.notes) << "," << t.txn_currency << "\n";
-    }
-}
-
-void PortfolioPanel::import_csv() {
-    const QString path = QFileDialog::getOpenFileName(this, "Import transactions", {}, "CSV (*.csv)");
-    if (path.isEmpty()) return;
-    QFile f(path);
-    if (!f.open(QIODevice::ReadOnly)) return;
-    QTextStream ts(&f);
-    const QStringList header = ts.readLine().split(',');
-    auto parse = [](const QString& line) {
-        QStringList out;
-        QString cur;
-        bool quoted = false;
-        for (int i = 0; i < line.size(); ++i) {
-            const QChar c = line[i];
-            if (quoted) {
-                if (c == '"' && i + 1 < line.size() && line[i + 1] == '"') {
-                    cur += '"';
-                    ++i;
-                } else if (c == '"') quoted = false;
-                else cur += c;
-            } else if (c == '"') quoted = true;
-            else if (c == ',') {
-                out << cur;
-                cur.clear();
-            } else cur += c;
-        }
-        out << cur;
-        return out;
-    };
-    int ok = 0, bad = 0;
-    QStringList errors;
-    while (!ts.atEnd()) {
-        const QStringList v = parse(ts.readLine());
-        auto get = [&](const QString& k) {
-            const int i = header.indexOf(k);
-            return i >= 0 && i < v.size() ? v[i] : QString();
-        };
-        store::TxnRow t;
-        t.date = QDateTime::fromString(get("date"), Qt::ISODate).toMSecsSinceEpoch();
-        t.type = get("type");
-        t.subtype = get("subtype");
-        t.symbol = get("symbol");
-        t.description = get("description");
-        t.ticker = get("ticker");
-        t.isin = get("isin");
-        t.security_id = get("security_id");
-        t.security_id_type = get("security_id_type");
-        t.currency = get("currency");
-        t.exchange = get("exchange");
-        t.units = get("units").toDouble();
-        t.price = get("price").toDouble();
-        t.total = get("total").toDouble();
-        t.fee = get("fee").toDouble();
-        t.fee_currency = get("fee_currency");
-        bool fxok = false;
-        const double fx = get("fx_rate").toDouble(&fxok);
-        t.fx_rate = fxok ? fx : kNaN;
-        t.amount = get("amount").toDouble();
-        bool srok = false;
-        const double sr = get("split_ratio").toDouble(&srok);
-        t.split_ratio = srok ? sr : kNaN;
-        t.notes = get("notes");
-        t.txn_currency = get("transaction_currency");
-        if (!t.symbol.isEmpty())
-            if (auto in = ctx_.master->resolve(t.symbol)) t.instrument = in->id;
-        const QString err = ctx_.portfolio->add(t);
-        if (err.isEmpty()) ++ok;
-        else {
-            ++bad;
-            errors << err;
-        }
-    }
-    QMessageBox::information(this, "Import", QString("Imported %1 transaction(s); %2 rejected.%3").arg(ok).arg(bad)
-                                                 .arg(errors.isEmpty() ? QString() : "\n" + errors.mid(0, 5).join("\n")));
+    v->setContentsMargins(12, 12, 12, 12);
+    auto* label = new QLabel(portfolio::no_broker_text(), this);
+    label->setObjectName("portfolioPlaceholder");
+    label->setWordWrap(true);
+    label->setAlignment(Qt::AlignCenter);
+    v->addStretch(1);
+    v->addWidget(label);
+    v->addStretch(1);
 }
 
 // ================================================================ trigger events
@@ -948,8 +676,8 @@ LiveSymbolsPanel::LiveSymbolsPanel(AppContext& ctx, QWidget* parent) : QWidget(p
     tree_->setHeaderLabels({"Symbol", "Live", "Feed", "Used by"});
     tree_->setRootIsDecorated(false);
     remember_columns(tree_->header(), ctx_.user, "live_symbols_columns");
-    tree_->setToolTip("Every symbol something wants live. Switch one to Delayed to free its stream slot: it is then "
-                      "updated everywhere from EODHD's Live (Delayed) quotes, polled once a minute.");
+    tree_->setToolTip("Every symbol something wants live. Symbols beyond the provider's stream lines are refreshed by "
+                      "snapshots. Switch one off to free its line: it then gets no live data anywhere.");
     v->addWidget(tree_);
     if (!ctx_.hub) return;
     muted_sub_ = ctx_.hub->subscribe(hub::LiveMutedTopic{}, this, [this](const QStringList& names) {
@@ -970,16 +698,16 @@ void LiveSymbolsPanel::set_muted(const QString& name, bool muted) {
 }
 
 QString LiveSymbolsPanel::feed_text(const hub::LiveSymbol& s) const {
-    if (s.instrument == 0) return (s.muted || muted_.contains(s.name)) ? "Delayed (chosen)" : "Currency rate";
-    const auto it = feeds_.find(s.instrument);
-    if (it == feeds_.end()) return "Starting…";
-    const QString& st = it->state;
-    if (st == "live") return "Real-time stream";
-    if (st == "delayed") return it->delay_minutes > 0 ? QString("Delayed quotes (%1 min), polled").arg(it->delay_minutes) : QString("Delayed quotes, polled");
-    if (st == "demo") return "Demo feed";
-    if (st == "connecting") return "Connecting…";
-    if (st == "delayed" && (s.muted || muted_.contains(s.name))) return "Delayed (chosen), polled every minute";
-    return st.isEmpty() ? QString("…") : st;
+    if (s.muted || muted_.contains(s.name)) return "Off (chosen)";
+    if (s.state == "streaming") {
+        const auto it = feeds_.find(s.instrument);
+        if (it != feeds_.end() && it->state == "demo") return "Demo feed";
+        if (it != feeds_.end() && it->state == "connecting") return "Connecting…";
+        return "Stream";
+    }
+    if (s.state == "snapshot") return "Snapshots (no stream line free)";
+    if (s.state == "not streaming") return "Not streaming (option chain row beyond the stream limit)";
+    return s.state.isEmpty() ? QString("…") : s.state;
 }
 
 void LiveSymbolsPanel::rebuild(const QVector<hub::LiveSymbol>& rows) {
@@ -1004,15 +732,15 @@ void LiveSymbolsPanel::rebuild(const QVector<hub::LiveSymbol>& rows) {
     tree_->clear();
     for (const auto& r : rows_) {
         const bool off = r.muted || muted_.contains(r.name);
-        auto* it = new QTreeWidgetItem({r.name.startsWith("fx:") ? r.name.mid(3) + " (FX)" : r.name, QString(), feed_text(r),
+        auto* it = new QTreeWidgetItem({r.name, QString(), feed_text(r),
                                         r.users.isEmpty() ? QString("(nothing now)") : r.users.join(", ")});
         it->setData(0, Qt::UserRole, r.name);
         it->setToolTip(3, r.users.join("\n"));
         tree_->addTopLevelItem(it);
-        auto* b = tool(off ? "Delayed" : "Live", QString(), tree_, true);
+        auto* b = tool(off ? "Off" : "Live", QString(), tree_, true);
         b->setChecked(!off);
-        b->setToolTip(off ? r.name + " uses EODHD's Live (Delayed) quotes everywhere. Click for the real-time stream again."
-                          : "Switch " + r.name + " to Delayed everywhere: frees its stream slot and polls delayed quotes instead");
+        b->setToolTip(off ? r.name + " gets no live data anywhere. Click to switch it back on."
+                          : "Switch " + r.name + " off everywhere: frees its stream line; windows keep their last prices");
         const QString name = r.name;
         connect(b, &QToolButton::toggled, this, [this, name](bool on) { set_muted(name, !on); });
         tree_->setItemWidget(it, 1, b);
@@ -1034,21 +762,20 @@ void LiveSymbolsPanel::refresh_feeds() {
                 if (r.instrument)
                     if (const auto in = ctx_.master ? ctx_.master->by_id(r.instrument) : std::nullopt) st = symbol_state(ctx_, *in);
                 if (st != SymbolState::Closed) {
-                    if (f == "Real-time stream") st = SymbolState::Live;
-                    else if (f.startsWith("Delayed")) st = SymbolState::Delayed;
+                    if (r.state == "streaming") st = SymbolState::Live;
+                    else if (r.state == "snapshot") st = SymbolState::Snapshot;
                 }
                 it->setIcon(0, symbol_state_icon(st));
                 it->setToolTip(0, symbol_state_tip(st));
-                if (f == "Real-time stream") ++streamed;
-                else if (f.startsWith("Delayed (chosen)")) ++chosen;
-                else if (f.startsWith("Delayed")) ++polled;
+                if (r.muted || muted_.contains(r.name)) ++chosen;
+                else if (r.state == "streaming") ++streamed;
+                else ++polled;
                 break;
             }
     }
-    const int slots = ctx_.user ? ctx_.user->setting("ws_slots", 50).toInt() : 50;
-    summary_->setText(rows_.isEmpty() ? QString("Nothing is live. Charts, the watchlist and the portfolio ask for live prices; they are listed here.")
-                                      : QString("Streaming %1 of %2 slots · %3 delayed (no slot free) · %4 delayed by choice")
-                                            .arg(streamed).arg(slots).arg(polled).arg(chosen));
+    summary_->setText(rows_.isEmpty() ? QString("Nothing is live. Charts and the watchlist ask for live prices; they are listed here.")
+                                      : QString("Streaming %1 · %2 by snapshot or not streaming · %3 switched off")
+                                            .arg(streamed).arg(polled).arg(chosen));
 }
 
 TriggerEventsPanel::TriggerEventsPanel(AppContext* ctx, QWidget* parent) : QWidget(parent), ctx_(ctx) {

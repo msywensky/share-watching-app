@@ -65,11 +65,8 @@ trading::data::DataContext to_ntf_context(const StudyContext& c) {
     d.symbol = c.instrument.symbol().toStdString();
     d.timeframe = tf_of(c.interval);
     d.session = c.session == SessionMode::Extended ? trading::data::SessionSelection::Extended : trading::data::SessionSelection::Regular;
-    d.adjustment = c.adjust == AdjustMode::Split           ? trading::data::Adjustment::Split
-                   : c.adjust == AdjustMode::SplitDividend ? trading::data::Adjustment::SplitDividend
-                                                           : trading::data::Adjustment::Raw;
+    d.adjustment = trading::data::Adjustment::Split;  // bars are split-adjusted (both providers)
     d.transform = transform_name(c.transform);
-    if (!c.fx.isEmpty()) d.transform_params["fx"] = c.fx.toStdString();
     if (c.transform_param > 0) d.transform_params["param"] = std::to_string(c.transform_param);
     return d;
 }
@@ -83,15 +80,10 @@ std::optional<StudyContext> from_ntf_context(const trading::data::DataContext& d
     if (!iv) return std::nullopt;
     c.interval = *iv;
     c.session = d.session == trading::data::SessionSelection::Extended ? SessionMode::Extended : SessionMode::Regular;
-    c.adjust = d.adjustment == trading::data::Adjustment::Split           ? AdjustMode::Split
-               : d.adjustment == trading::data::Adjustment::SplitDividend ? AdjustMode::SplitDividend
-                                                                          : AdjustMode::Raw;
     c.transform = d.transform == "HeikinAshi" ? Transform::HeikinAshi
                   : d.transform == "Renko"    ? Transform::Renko
                   : d.transform == "Kagi"     ? Transform::Kagi
                                               : Transform::Standard;
-    auto fx = d.transform_params.find("fx");
-    if (fx != d.transform_params.end()) c.fx = QString::fromStdString(fx->second);
     auto p = d.transform_params.find("param");
     if (p != d.transform_params.end()) c.transform_param = std::stod(p->second);
     return c;
@@ -138,7 +130,10 @@ trading::Result<std::vector<trading::data::Bar>> StoreMarketDataProvider::load_b
                                                                                     const trading::data::DataRange&) {
     auto ctx = from_ntf_context(c, master_);
     if (!ctx) return trading::Error(trading::ErrorCode::InvalidSymbol, "unknown symbol " + c.symbol, "swa.store");
-    const auto bars = series_for(*ctx);
+    auto bars = series_for(*ctx);
+    // History is committed bar by bar; the forming bar (provisional, last) is left to the live feed,
+    // which opens it as a forming bar: a committed bar could not be updated.
+    if (!bars.isEmpty() && is_provisional(bars.back()) && !is_placeholder(bars.back())) bars.removeLast();
     std::vector<trading::data::Bar> out;
     out.reserve(bars.size());
     Millis last = std::numeric_limits<Millis>::min();

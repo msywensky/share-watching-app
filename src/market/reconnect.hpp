@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // swa_market: reconnect schedule for streaming connections (docs/ib-alpaca-trading-plan.md,
-// "Shared components"). Extracted from the EODHD WebSocket manager: exponential back-off with
+// "Shared components"). For WebSocket and TCP feeds: exponential back-off with
 // jitter and a ceiling, reset on a successful connection, and a "refused" state (the server turned
 // the credentials or the connection down) that either stops reconnecting until cleared or retries
 // slowly. Pure logic: the owner runs the timer.

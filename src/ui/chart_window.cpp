@@ -30,13 +30,10 @@
 
 #include <cmath>
 
-#include "eodhd/eodhd.hpp"
-#include "fx/fx.hpp"
 #include "history/history.hpp"
 #include "indicators/indicators.hpp"
 #include "market/market.hpp"
 #include "scripting/scripting.hpp"
-#include "sources/sources.hpp"
 #include "store/stores.hpp"
 #include "ui/dialogs.hpp"
 
@@ -549,8 +546,6 @@ ChartWindow::ChartWindow(AppContext& ctx, const QString& id, QWidget* parent) : 
     factory_setup();
     apply_layers(false);
     if (ctx_.hub)
-        plan_sub_ = ctx_.hub->subscribe(hub::PlanTopic{}, this, [this](const hub::PlanFeatures& f) { apply_plan(f); });
-    if (ctx_.hub)
         muted_sub_ = ctx_.hub->subscribe(hub::LiveMutedTopic{}, this, [this](const QStringList& names) {
             muted_names_ = names;
             const bool m = in_.valid() && names.contains(in_.symbol());
@@ -582,19 +577,11 @@ ChartWindow::ChartWindow(AppContext& ctx, const QString& id, QWidget* parent) : 
         last_fetch_error_ = msg;
         update_empty_hint();
     });
-    if (ctx_.hub)
-        budget_sub_ = ctx_.hub->subscribe(hub::BudgetTopic{}, this, [this](const hub::ApiBudget& b) {
-            budget_exhausted_ = b.exhausted;
-            update_empty_hint();
-        });
     connect(ctx_.indicators, &indicators::IndicatorHost::outputs_changed, this, [this](const QString& uid) {
         if (uid.startsWith(id_ + ":") && !repaint_.isActive()) repaint_.start();
     });
     connect(ctx_.indicators, &indicators::IndicatorHost::status_changed, this, [this](const QString& uid) {
         if (uid.startsWith(id_ + ":")) view_->invalidate();
-    });
-    connect(ctx_.fx, &fx::FxService::history_changed, this, [this] {
-        if (currency_ == CurrencyMode::Base && series_open_) ctx_.history->reload(open_key_);
     });
     connect(view_, &chart::ChartView::needs_backfill, this, [this] {
         if (series_open_) ctx_.history->extend_back(open_key_);
@@ -670,18 +657,6 @@ ChartWindow::ChartWindow(AppContext& ctx, const QString& id, QWidget* parent) : 
 ChartWindow::~ChartWindow() {
     detach_studies();
     close_series();
-    hold_fx({});  // give back the FX rates this window held
-}
-
-void ChartWindow::hold_fx(const QStringList& currencies) {
-    // Rates are reference-counted by the FX service: need the new ones first, then release the old,
-    // so a currency kept across the change never drops its feed.
-    if (!ctx_.fx) return;
-    for (const auto& c : currencies)
-        if (!c.isEmpty()) ctx_.fx->need(c);
-    for (const auto& c : fx_held_)
-        if (!c.isEmpty()) ctx_.fx->release(c);
-    fx_held_ = currencies;
 }
 
 bool ChartWindow::eventFilter(QObject* o, QEvent* e) {
@@ -716,15 +691,12 @@ void ChartWindow::build_toolbar(QWidget* bar) {
     type_btn_->setMenu(tm);
     type_btn_->setPopupMode(QToolButton::InstantPopup);
     h->addWidget(type_btn_);
-    auto* cfg = tbtn("⚙", "Chart settings (type options, colours, session, adjustment)", bar);
+    auto* cfg = tbtn("⚙", "Chart settings (type options, colours, session)", bar);
     h->addWidget(cfg);
-    currency_btn_ = tbtn("Actual", "Price axis: Actual (quoted currency) or Base currency", bar, true);
-    h->addWidget(currency_btn_);
     session_btn_ = tbtn("RTH", "Session: Regular or Extended (intraday)", bar, true);
     h->addWidget(session_btn_);
-    live_btn_ = tbtn("Live", "Live: real-time stream where a slot is free. Click for Delayed: EODHD's Live (Delayed) "
-                             "quotes, polled once a minute (15-20 minutes behind for shares), which frees the symbol's "
-                             "stream slot (at most 50 symbols stream at once). See View > Live symbols.", bar, true);
+    live_btn_ = tbtn("Live", "Live: stream where a line is free, else snapshots. Click to switch live updates off for this "
+                             "window (frees its demand). See View > Live symbols.", bar, true);
     live_btn_->setChecked(true);
     connect(live_btn_, &QToolButton::toggled, this, [this](bool on) { set_live(on); });
     h->addWidget(live_btn_);
@@ -773,15 +745,6 @@ void ChartWindow::build_toolbar(QWidget* bar) {
         Q_EMIT interval_chosen(link_, iv);
     });
     connect(cfg, &QToolButton::clicked, this, &ChartWindow::chart_settings);
-    connect(currency_btn_, &QToolButton::toggled, this, [this](bool base) {
-        currency_ = base ? CurrencyMode::Base : CurrencyMode::Actual;
-        currency_btn_->setText(base ? "Base " + ctx_.fx->base_currency() : "Actual");
-        hold_fx(base ? QStringList{in_.currency, ctx_.fx->base_currency()} : QStringList{in_.currency});
-        close_series();
-        open_series();
-        attach_studies();
-        Q_EMIT state_changed();
-    });
     connect(session_btn_, &QToolButton::toggled, this, [this](bool ext) {
         session_ = ext ? SessionMode::Extended : SessionMode::Regular;
         session_btn_->setText(ext ? "ETH" : "RTH");
@@ -806,7 +769,6 @@ QString ChartWindow::title() const {
     return in_.symbol() + " - " + interval_name(iv_);  // e.g. "ISPE.L - 1m"; also the dock tab's text
 }
 
-void ChartWindow::set_base_mode(bool on) { currency_btn_->setChecked(on); }
 
 void ChartWindow::set_chart_type(chart::ChartType t) {
     auto c = view_->config();
@@ -829,9 +791,7 @@ void ChartWindow::set_link_group(int g) {
 }
 
 SeriesKey ChartWindow::key() const {
-    SeriesKey k{in_.id, iv_, interval_intraday(iv_) ? session_ : SessionMode::Regular, adjust_, {}};
-    if (currency_ == CurrencyMode::Base) k.fx = ctx_.fx->base_currency();
-    return k;
+    return SeriesKey{in_.id, iv_, interval_intraday(iv_) ? session_ : SessionMode::Regular};
 }
 
 void ChartWindow::close_series() {
@@ -843,20 +803,22 @@ void ChartWindow::update_empty_hint() {
     // Why an empty chart is empty, in the order the causes are checked.
     QString hint;
     if (in_.valid() && ctx_.demo && !in_.synthetic)
-        hint = "Demo mode has data for the demo symbols only. To load real prices, add your EODHD API key "
-               "(Tools ▸ EODHD API key…) and restart the app.";
-    else if (in_.valid() && !ctx_.demo && ctx_.planner && !ctx_.planner->has_key())
-        hint = "No EODHD API key on this PC. Add it with Tools ▸ EODHD API key… "
-               "(the key is kept in this PC's Windows Credential Manager, so each PC needs it once).";
-    else if (budget_exhausted_)
-        hint = "The EODHD daily API limit is reached; prices load again after it resets (midnight GMT).";
+        hint = "Demo mode has data for the demo symbols only (DEMO1, DEMO2, DEMOETF). Real prices come from "
+               "Interactive Brokers or Alpaca, which later versions connect.";
+    else if (in_.valid() && !ctx_.demo && !(ctx_.history && ctx_.history->provider()))
+        hint = "No data provider is connected, so only prices already in the cache are shown.";
     else if (!last_fetch_error_.isEmpty())
-        hint = "Prices could not be loaded from EODHD: " + last_fetch_error_;
+        hint = "Prices could not be loaded: " + last_fetch_error_;
     view_->set_empty_hint(hint);
 }
 
 void ChartWindow::open_series() {
     if (!in_.valid()) return;
+    if (defer_load_) {
+        load_pending_ = true;
+        Q_EMIT title_changed(title());
+        return;
+    }
     last_fetch_error_.clear();
     update_empty_hint();
     open_key_ = key();
@@ -864,27 +826,14 @@ void ChartWindow::open_series() {
     muted_ = muted_names_.contains(in_.symbol());
     auto snap = ctx_.history->open(open_key_);
     view_->set_series(shown(snap), false);
-    gap_demand_.reset();  // a new series: asked for again once it shows a gap
-    update_gap_demand(snap);
-    const int dec = in_.exchange == "FOREX" ? 5 : -1;
-    QString ccy = currency_ == CurrencyMode::Base ? ctx_.fx->base_currency() + " (converted)" : in_.currency;
-    view_->set_header(in_.code + "." + in_.exchange + "  " + in_.name, ccy, iv_, dec >= 0 ? dec : (snap && last_real(snap->bars) ? auto_decimals(last_real(snap->bars)->c) : 2));
-    const bool base = currency_ == CurrencyMode::Base;
-    view_->set_drawings_read_only(base, "Drawings are displayed converted and are read-only in base-currency mode; switch to Actual to edit them");
-    if (base) {
-        const QString from = in_.currency, to = ctx_.fx->base_currency();
-        auto* fxs = ctx_.fx;
-        view_->set_price_converter([fxs, from, to](Millis t, double price) {
-            const auto r = t > 0 ? fxs->historical(from, to, t) : fxs->live(from, to);
-            return r.valid() ? price * r.value : NAN;
-        });
-    } else {
-        view_->set_price_converter(nullptr);
-    }
+    view_->set_header(in_.display_name() + "  " + in_.name, in_.currency, iv_,
+                      snap && last_real(snap->bars) ? auto_decimals(last_real(snap->bars)->c) : 2);
+    view_->set_drawings_read_only(false, {});
+    view_->set_price_converter(nullptr);
     setProperty("swaLiveUser", "Chart: " + title());  // named in the Live symbols panel
     update_live_demand();
     feed_sub_ = ctx_.hub->subscribe(hub::FeedStatusTopic{in_.id}, this, [this](const hub::FeedStatus& f) {
-        feed_state_ = f.state == "delayed" ? QString("Delayed %1 min").arg(f.delay_minutes) : f.state == "live" ? QString("Live")
+        feed_state_ = f.state == "live" ? QString("Live") : f.state == "snapshot" ? QString("Snapshots")
                       : f.state == "demo" ? QString("Demo feed") : f.state == "off" ? QString() : f.state;
         update_badges();
     });
@@ -893,68 +842,37 @@ void ChartWindow::open_series() {
 }
 
 void ChartWindow::update_live_demand() {
-    if (!ctx_.hub || !in_.valid()) {
-        live_demand_.reset();
+    if (!ctx_.hub || !in_.valid() || !live_effective() || !isVisible()) {
+        live_demand_.reset();  // off, switched off in Live symbols, or hidden: no demand
         return;
     }
-    // Live demand: chart windows at an intraday interval have the highest priority (design §5.3).
-    // Delayed: EODHD's Live (Delayed) quotes only, never a stream slot.
-    const int priority = !live_effective() ? int(hub::DelayedDemand) : interval_intraday(iv_) ? int(hub::ChartDemand) : int(hub::WatchlistDemand);
-    live_demand_ = ctx_.hub->subscribe(hub::TradeTopic{in_.id}, this, [](const hub::TradeEvent&) {}, hub::Throttle::latest(1000), priority);
+    // Chart windows have priority Chart (design §5.3); intraday charts also want finished minute bars.
+    const int channels = hub::TradesChannel | hub::SessionBarChannel | (interval_intraday(iv_) ? hub::FinalBarsChannel : 0);
+    live_demand_ = ctx_.hub->subscribe(hub::TradeTopic{in_.id}, this, [](const hub::TradeEvent&) {}, hub::Throttle::latest(1000),
+                                       hub::ChartDemand, channels);
 }
 
-void ChartWindow::update_gap_demand(const BarSeriesPtr& snap) {
-    // An intraday chart with a gap EODHD has not published yet asks for the delayed feed's session
-    // snapshot (shown on the gap, and today's daily bar), even while the symbol streams.
-    const bool want = ctx_.hub && in_.valid() && !in_.synthetic && interval_intraday(iv_) && snap && snap->pending_slots > 0;
-    if (want && !gap_demand_.active())  // a snapshot once per bar of this chart's interval
-        gap_demand_ = ctx_.hub->subscribe(hub::GapTopic{in_.id, interval_minutes(iv_)}, this, [](const hub::QuoteSnapshot&) {},
-                                          hub::Throttle::latest(1000), hub::GapFillDemand);
-    else if (!want)
-        gap_demand_.reset();
-    maybe_ask_for_key(snap);
+void ChartWindow::showEvent(QShowEvent* e) {
+    QWidget::showEvent(e);
+    defer_load_ = false;
+    if (load_pending_) {
+        load_pending_ = false;
+        open_series();
+        attach_studies();
+    }
+    update_live_demand();
 }
 
-void ChartWindow::maybe_ask_for_key(const BarSeriesPtr& snap) {
-    // Only when EODHD has answered (nothing is being fetched) and still left a gap, no free source is
-    // set up for the symbol, and one that needs a key could fill it: ask once per source after start-up.
-    if (!ctx_.sources || !in_.valid() || in_.synthetic || !interval_intraday(iv_) || !snap || !snap->pending.isEmpty()) return;
-    if (snap->pending_slots == 0 && snap->missing_slots == 0) return;
-    const auto* s = ctx_.sources->suggestion(in_);
-    if (!s || s->info().fields.isEmpty() || ctx_.sources->prompted(s->info().id)) return;
-    Millis from = 0, to = 0;
-    for (const auto& b : snap->bars)
-        if (is_placeholder(b)) {
-            if (!from) from = b.t;
-            to = b.t_end;
-        }
-    if (!from) return;
-    ctx_.sources->set_prompted(s->info().id);
-    QTimer::singleShot(0, this, [this, id = s->info().id, from, to] { ask_for_source_key(id, from, to); });
-}
-
-void ChartWindow::ask_for_source_key(const QString& source_id, Millis from, Millis to) {
-    const auto* s = ctx_.sources ? ctx_.sources->find(source_id) : nullptr;
-    if (!s) return;
-    auto when = [](Millis t) { return QDateTime::fromMSecsSinceEpoch(t).toString("d MMM HH:mm"); };
-    const QString why = QString("%1 has no data from %2 to %3: EODHD has not published it yet or has none. %4 can fill it with "
-                                "1-minute bars once its key is entered below (free: %5).")
-                            .arg(in_.symbol(), when(from), when(to), s->info().name, s->info().access);
-    auto* d = new DataSourcesDialog(ctx_, source_id, this, why);
-    d->setAttribute(Qt::WA_DeleteOnClose);
-    connect(d, &QDialog::finished, this, [this, source_id, from, to] {
-        if (ctx_.sources && ctx_.sources->state(source_id) == sources::State::Ready) retry_gap(from, to);
-    });
-    d->open();
+void ChartWindow::hideEvent(QHideEvent* e) {
+    QWidget::hideEvent(e);
+    update_live_demand();
 }
 
 void ChartWindow::retry_gap(Millis from, Millis to) {
-    if (!ctx_.sources || !in_.valid()) return;
-    qInfo().noquote() << "Chart" << in_.symbol() << "- trying again to fill the gap from"
+    if (!in_.valid()) return;
+    qInfo().noquote() << "Chart" << in_.symbol() << "- fetching the gap again from"
                       << QDateTime::fromMSecsSinceEpoch(from, QTimeZone::UTC).toString("dd MMM HH:mm") << "UTC";
-    ctx_.sources->retry(in_);
-    ctx_.sources->request_fill(in_, from, std::min(to, QDateTime::currentMSecsSinceEpoch()));
-    if (series_open_) ctx_.history->reload(open_key_);  // and EODHD, for what the free sources do not reach
+    ctx_.history->reconcile(in_.id, from, std::min(to, QDateTime::currentMSecsSinceEpoch()));
 }
 
 void ChartWindow::set_live(bool on) {
@@ -962,7 +880,7 @@ void ChartWindow::set_live(bool on) {
     live_on_ = on;
     live_btn_->blockSignals(true);
     live_btn_->setChecked(on);
-    live_btn_->setText(on ? "Live" : "Delayed");
+    live_btn_->setText(on ? "Live" : "Live off");
     live_btn_->blockSignals(false);
     update_live_demand();
     if (series_open_) view_->set_series(shown(ctx_.history->snapshot(open_key_)), true);
@@ -977,13 +895,12 @@ void ChartWindow::update_badges() {
     const bool closed = in_.valid() && !in_.synthetic && ctx_.calendar &&
                         !ctx_.calendar->is_open(in_.exchange, QDateTime::currentMSecsSinceEpoch(), session_).value_or(true);
     if (closed) b << "Market closed";
-    else if (!live_on_) b << "Delayed";
-    else if (muted_) b << "Delayed (Live symbols)";
+    else if (!live_on_) b << "Live off";
+    else if (muted_) b << "Live off (Live symbols)";
     else if (!feed_state_.isEmpty()) b << feed_state_;
     const auto t = view_->config().type;
     if (t == chart::ChartType::HeikinAshi || t == chart::ChartType::Renko || t == chart::ChartType::Kagi)
         b << chart::chart_type_name(t) + ": synthetic" + (t == chart::ChartType::Renko ? QString(" (box %1)").arg(format_price(view_->renko_box(), -1)) : QString());
-    if (currency_ == CurrencyMode::Base) b << "Base " + ctx_.fx->base_currency();
     view_->set_badges(b);
     status_->setText(in_.valid() ? in_.name : QString());
 }
@@ -1015,8 +932,6 @@ bool ChartWindow::set_instrument(const Instrument& in, bool load_setup) {
     if (load_setup) detach_studies();
     in_ = in;
     symbol_->setText(in.symbol());
-    hold_fx(currency_ == CurrencyMode::Base ? QStringList{in.currency, ctx_.fx->base_currency()} : QStringList{in.currency});
-    if (!in.synthetic) ctx_.master->ensure_exchange_master(in.exchange);
     trigger_seen_.clear();
     if (load_setup) load_setup_for(in);
     else apply_layers(false);
@@ -1027,45 +942,17 @@ bool ChartWindow::set_instrument(const Instrument& in, bool load_setup) {
 }
 
 void ChartWindow::set_interval(Interval iv) {
-    if (intraday_locked() && interval_intraday(iv)) iv = Interval::D1;  // the plan has no intraday prices
     if (iv == iv_ && series_open_) return;
     iv_ = iv;
     interval_->blockSignals(true);
     interval_->setCurrentIndex(interval_->findData(int(iv)));
     interval_->blockSignals(false);
-    session_btn_->setEnabled(interval_intraday(iv) && !intraday_locked());
+    session_btn_->setEnabled(interval_intraday(iv));
     close_series();
     open_series();
     attach_studies();
     view_->drawings_changed();
     Q_EMIT state_changed();
-}
-
-void ChartWindow::apply_plan(const hub::PlanFeatures& f) {
-    plan_ = f;
-    const bool locked = intraday_locked();
-    const QString why = "Intraday prices are not in your EODHD plan" + (f.intraday_note.isEmpty() ? QString() : " (" + f.intraday_note + ")");
-    if (auto* m = qobject_cast<QStandardItemModel*>(interval_->model()))
-        for (int i = 0; i < interval_->count(); ++i)
-            if (interval_intraday(Interval(interval_->itemData(i).toInt())))
-                if (auto* item = m->item(i)) {
-                    item->setEnabled(!locked);
-                    item->setToolTip(locked ? why : QString());
-                }
-    session_btn_->setToolTip(locked ? "Extended hours need intraday prices, which are not in your EODHD plan"
-                                    : "Session: Regular or Extended (intraday)");
-    if (locked && session_ == SessionMode::Extended) session_btn_->setChecked(false);  // back to the regular session
-    session_btn_->setEnabled(interval_intraday(iv_) && !locked);
-    if (locked && interval_intraday(iv_)) {
-        set_interval(Interval::D1);
-        status_->setText("Intraday prices are not in your EODHD plan: showing daily bars");
-    }
-    if (f.lacks(&hub::PlanFeatures::delayed_quotes)) {
-        live_btn_->setEnabled(false);
-        live_btn_->setToolTip("Live is not available: your EODHD plan includes no real-time or delayed quotes");
-    } else {
-        live_btn_->setEnabled(true);
-    }
 }
 
 void ChartWindow::go_to_time(Millis t) { view_->go_to_time(t); }
@@ -1076,11 +963,9 @@ void ChartWindow::on_series(const SeriesKey& k, bool revised) {
     if (!series_open_ || !(k == open_key_)) return;
     auto snap = ctx_.history->snapshot(k);
     view_->set_series(shown(snap), true);
-    update_gap_demand(snap);
     if (snap && !snap->bars.isEmpty())
-        view_->set_header(in_.code + "." + in_.exchange + "  " + in_.name,
-                          currency_ == CurrencyMode::Base ? ctx_.fx->base_currency() + " (converted)" : in_.currency, iv_,
-                          in_.exchange == "FOREX" ? 5 : auto_decimals(last_real(snap->bars) ? last_real(snap->bars)->c : 1.0));
+        view_->set_header(in_.display_name() + "  " + in_.name, in_.currency, iv_,
+                          auto_decimals(last_real(snap->bars) ? last_real(snap->bars)->c : 1.0));
     if (revised) status_->setText("revised data received — indicators replayed");
     if (view_->config().type == chart::ChartType::Renko) attach_studies();  // keep the study bricks equal to the chart's
     check_triggers();
@@ -1405,8 +1290,6 @@ void ChartWindow::attach_study(const chart::LayerItem& it) {
     c.instrument = in_;
     c.interval = iv_;
     c.session = interval_intraday(iv_) ? session_ : SessionMode::Regular;
-    c.adjust = adjust_;
-    if (currency_ == CurrencyMode::Base) c.fx = ctx_.fx->base_currency();
     const auto t = view_->config().type;
     if (t == chart::ChartType::Renko) {
         c.transform = indicators::Transform::Renko;
@@ -1421,6 +1304,7 @@ void ChartWindow::attach_study(const chart::LayerItem& it) {
 }
 
 void ChartWindow::attach_studies() {
+    if (load_pending_) return;  // attached when the window is first shown
     for (const auto& l : model_)
         if (l.kind == chart::LayerKind::Indicator)
             for (const auto& it : l.items) attach_study(it);
@@ -1939,14 +1823,13 @@ void ChartWindow::choose_symbol() {
 }
 
 void ChartWindow::chart_settings() {
-    ChartConfigDialog d(view_->config(), session_, adjust_, interval_intraday(iv_), this);
+    ChartConfigDialog d(view_->config(), session_, interval_intraday(iv_), this);
     if (d.exec() != QDialog::Accepted) return;
     const auto old = view_->config();
     view_->set_config(d.config());
     type_btn_->setText(chart::chart_type_name(d.config().type));
-    const bool data_changed = d.session() != session_ || d.adjust() != adjust_;
+    const bool data_changed = d.session() != session_;
     session_ = d.session();
-    adjust_ = d.adjust();
     session_btn_->blockSignals(true);
     session_btn_->setChecked(session_ == SessionMode::Extended);
     session_btn_->setText(session_ == SessionMode::Extended ? "ETH" : "RTH");
@@ -1965,23 +1848,12 @@ void ChartWindow::chart_settings() {
 
 void ChartWindow::context_menu(QPoint pos, const QString& what) {
     QMenu m(this);
-    // A "data unavailable" block: enter a free source's key, or try again to fill it.
-    if (const auto gap = view_->gap_at(view_->mapFromGlobal(pos)); gap && ctx_.sources && in_.valid() && !in_.synthetic) {
+    // A "no data" block: fetch it again from the provider.
+    if (const auto gap = view_->gap_at(view_->mapFromGlobal(pos)); gap && in_.valid() && !in_.synthetic) {
         auto when = [](Millis t) { return QDateTime::fromMSecsSinceEpoch(t).toString("d MMM HH:mm"); };
-        m.addSection(QString("No data %1 - %2 (%3)").arg(when(gap->from), when(gap->to), gap->pending ? "not yet published by EODHD" : "none from EODHD"));
+        m.addSection(QString("No data %1 - %2").arg(when(gap->from), when(gap->to)));
         const Millis from = gap->from, to = gap->to;
-        if (const auto* a = ctx_.sources->active_for(in_))
-            m.addAction("Try again to fill this gap (" + a->info().name + ", then EODHD)", [this, from, to] { retry_gap(from, to); });
-        else
-            m.addAction("Try again to fill this gap (EODHD)", [this, from, to] { retry_gap(from, to); });
-        for (const auto* s : ctx_.sources->candidates(in_))
-            if (ctx_.sources->state(s->info().id) != sources::State::Ready)
-                m.addAction((s->info().fields.isEmpty() ? "Switch on " : "Enter the ") + s->info().name +
-                                (s->info().fields.isEmpty() ? " to fill this gap…" : " key to fill this gap…"),
-                            [this, id = s->info().id, from, to] { ask_for_source_key(id, from, to); });
-        m.addAction("Data sources…", [this] {
-            if (ctx_.open_data_sources) ctx_.open_data_sources({});
-        });
+        m.addAction("Fetch this range again", [this, from, to] { retry_gap(from, to); });
         m.addSeparator();
     }
     // Latest bar, zoom 1, bars in the centre 75% of the price axis (End does the same).
@@ -2031,8 +1903,6 @@ QJsonObject ChartWindow::state() const {
                        {"symbol", in_.valid() ? in_.symbol() : QString()},
                        {"interval", interval_name(iv_)},
                        {"session", session_ == SessionMode::Extended ? "extended" : "regular"},
-                       {"adjust", int(adjust_)},
-                       {"currency", currency_ == CurrencyMode::Base ? "base" : "actual"},
                        {"chart", view_->config().to_json()},
                        {"layers", layers_json(true)},  // the window's layers, drawings included
                        {"active", active},
@@ -2047,7 +1917,6 @@ void ChartWindow::restore(const QJsonObject& o) {
     view_->set_config(chart::ChartConfig::from_json(o["chart"].toObject()));
     type_btn_->setText(chart::chart_type_name(view_->config().type));
     iv_ = interval_from(o["interval"].toString()).value_or(Interval::D1);
-    if (intraday_locked() && interval_intraday(iv_)) iv_ = Interval::D1;  // saved on a plan with intraday
     interval_->blockSignals(true);
     interval_->setCurrentIndex(interval_->findData(int(iv_)));
     interval_->blockSignals(false);
@@ -2055,19 +1924,13 @@ void ChartWindow::restore(const QJsonObject& o) {
     session_btn_->blockSignals(true);
     session_btn_->setChecked(session_ == SessionMode::Extended);
     session_btn_->setText(session_ == SessionMode::Extended ? "ETH" : "RTH");
-    session_btn_->setEnabled(interval_intraday(iv_) && !intraday_locked());
+    session_btn_->setEnabled(interval_intraday(iv_));
     session_btn_->blockSignals(false);
-    adjust_ = AdjustMode(std::clamp(o["adjust"].toInt(), 0, 2));
-    currency_ = o["currency"].toString() == "base" ? CurrencyMode::Base : CurrencyMode::Actual;
-    currency_btn_->blockSignals(true);
-    currency_btn_->setChecked(currency_ == CurrencyMode::Base);
-    currency_btn_->setText(currency_ == CurrencyMode::Base ? "Base " + ctx_.fx->base_currency() : "Actual");
-    currency_btn_->blockSignals(false);
     set_link_group(o["link"].toInt());
     live_on_ = o["live"].toBool(true);
     live_btn_->blockSignals(true);
     live_btn_->setChecked(live_on_);
-    live_btn_->setText(live_on_ ? "Live" : "Delayed");
+    live_btn_->setText(live_on_ ? "Live" : "Live off");
     live_btn_->blockSignals(false);
     detach_studies();
     if (o.contains("layers")) {
@@ -2084,6 +1947,7 @@ void ChartWindow::restore(const QJsonObject& o) {
     redo_.clear();
     if (auto in = ctx_.master->resolve(o["symbol"].toString())) {
         in_ = Instrument{};
+        defer_load_ = !isVisible();  // a background tab loads when first shown
         set_instrument(*in, false);  // a restored window keeps its own layers
     }
     set_dirty(o["dirty"].toBool(false));

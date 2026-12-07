@@ -3,122 +3,197 @@
 #include "test_support.hpp"
 
 
-TEST_CASE("ISIN, SEDOL and CUSIP check digits", "[market]") {
-    CHECK(market::valid_isin("US0378331005"));
-    CHECK(market::valid_isin("IE00B3RBWM25"));
-    CHECK_FALSE(market::valid_isin("US0378331006"));
-    CHECK(market::valid_sedol("0263494"));
-    CHECK(market::valid_cusip("037833100"));
-}
-
-
-TEST_CASE("suffix aliases and wildcard search", "[market]") {
+TEST_CASE("the instrument master resolves tickers and creates options from OCC symbols", "[market][master]") {
     TempStores s;
-    QTemporaryDir d;
-    QFile f(d.path() + "/aliases.json");
-    REQUIRE(f.open(QIODevice::WriteOnly));
-    f.write(R"({"aliases":{".L":"LSE",".DE":"XETRA"}})");
-    f.close();
-    market::InstrumentMaster master(*s.market, d.path() + "/aliases.json");
+    market::InstrumentMaster master(*s.market);
     Instrument a;
-    a.code = "VWRL";
-    a.exchange = "LSE";
-    a.name = "Vanguard FTSE All-World UCITS ETF Distributing (synthetic test)";
-    a.currency = "GBX";
-    master.ensure(a);
-    Instrument b;
-    b.code = "VWRP";
-    b.exchange = "LSE";
-    b.name = "Vanguard FTSE All-World UCITS ETF Accumulating (synthetic test)";
-    master.ensure(b);
-    CHECK(master.normalise("vwrl.l") == "VWRL.LSE");
-    auto r = master.resolve("VWRL.L");
+    a.code = "BRK.B";
+    a.name = "Synthetic Holdings Class B (synthetic test)";
+    a.primary_exchange = "NYSE";
+    const auto brk = master.ensure(a);
+    REQUIRE(brk > 0);
+    Instrument etf;
+    etf.code = "VTI";
+    etf.kind = InstrumentKind::Etf;
+    etf.name = "Synthetic Total Market ETF (synthetic test)";
+    master.ensure(etf);
+    // The dot is part of the ticker: never split into code and exchange.
+    auto r = master.resolve("brk.b");
     REQUIRE(r);
-    CHECK(r->exchange == "LSE");
-    CHECK(s.market->search("VWR?", 10).size() == 2);
-    CHECK(s.market->search("Vanguard FTSE All-World*", 10).size() == 2);
-    CHECK(s.market->search("*Distributing*", 10).size() == 1);
-    CHECK(s.market->search("vanguard accum", 10).size() == 1);  // FTS5 prefix words
+    CHECK(r->id == brk);
+    CHECK(r->code == "BRK.B");
+    CHECK(r->exchange == "US");
+    CHECK(!master.resolve("NOPE"));
+
+    // An option not stored yet is created from its OCC symbol (compact or padded), underlying first.
+    auto o = master.resolve("XYZ   261218C00250000");
+    REQUIRE(o);
+    CHECK(o->is_option());
+    CHECK(o->code == "XYZ261218C00250000");
+    CHECK(o->exchange == "USOPT");
+    CHECK(o->expiry == QDate(2026, 12, 18));
+    CHECK(o->strike == Approx(250));
+    CHECK(o->right == QChar('C'));
+    CHECK(o->multiplier == Approx(100));
+    REQUIRE(o->underlying > 0);
+    auto u = master.by_id(o->underlying);
+    REQUIRE(u);
+    CHECK(u->code == "XYZ");
+    CHECK(master.resolve("XYZ261218C00250000")->id == o->id);  // the same row
+    CHECK(s.market->options_of(o->underlying).size() == 1);
+
+    // Search: wildcards on symbol and name, FTS5 word prefixes, and a kind filter.
+    CHECK(s.market->search("BRK?B", 10).size() == 1);
+    CHECK(s.market->search("Synthetic*", 10).size() == 2);
+    CHECK(s.market->search("synth total", 10).size() == 1);
+    CHECK(s.market->search("*", 10, {"etf"}).size() == 1);
+    CHECK(s.market->search("XYZ*", 10, {"option"}).size() == 1);
 }
 
 
-TEST_CASE("exchange calendars from EODHD: lunch breaks, extended hours, holidays and early closes", "[market][calendar]") {
-    // v2 (this year's holidays and early closes, extended hours) merged with v1 (holiday history).
-    const QJsonObject v2 = QJsonDocument::fromJson(R"({"Name":"Synthetic","Code":"US","Timezone":"America/New_York",
-        "TradingHours":{"Open":"09:30:00","Close":"16:00:00","WorkingDays":"Mon, Tue, Wed, Thu, Fri",
-                        "PreMarketOpen":"04:00:00","PreMarketClose":"09:30:00","AfterHoursOpen":"16:00:00","AfterHoursClose":"20:00:00"},
-        "ExchangeHolidays":{"2026-11-26":{"Holiday":"Thanksgiving","Type":"Official"},
-                            "2026-11-27":{"Holiday":"Day after Thanksgiving","Type":"EarlyClose","EarlyClose":"13:00:00"}}})")
-                               .object();
-    const QJsonObject v1 = QJsonDocument::fromJson(R"({"Timezone":"America/New_York",
-        "TradingHours":{"Open":"09:30:00","Close":"16:00:00","WorkingDays":"Mon,Tue,Wed,Thu,Fri"},
-        "ExchangeHolidays":{"0":{"Holiday":"Old holiday","Date":"2016-01-01","Type":"official"},
-                            "1":{"Holiday":"Thanksgiving","Date":"2026-11-26","Type":"official"}},
-        "ExchangeEarlyCloseDays":{"0":{"Holiday":"Christmas Eve","Date":"2026-12-24","Type":"official","EarlyClose":"13:00"}}})")
-                               .object();
-    const QJsonObject merged = eodhd::EodhdClient::merge_exchange_calendar(v2, v1);
-    CHECK(merged["source"].toString() == "v2");
-    CHECK(merged["PreMarketOpen"].toString() == "04:00:00");
-    CHECK(merged["Holidays"].toArray().size() == 2);  // 2016-01-01 and 2026-11-26, once each
-    CHECK(merged["EarlyCloses"].toObject().size() == 2);
+TEST_CASE("the US calendar knows NYSE holidays, observed days and early closes", "[market][calendar]") {
+    using market::UsCalendar;
+    CHECK(UsCalendar::easter(2026) == QDate(2026, 4, 5));
+    CHECK(UsCalendar::easter(2027) == QDate(2027, 3, 28));
+    const QVector<QDate> h2026 = {QDate(2026, 1, 1),  QDate(2026, 1, 19), QDate(2026, 2, 16), QDate(2026, 4, 3),
+                                  QDate(2026, 5, 25), QDate(2026, 6, 19), QDate(2026, 7, 3),  QDate(2026, 9, 7),
+                                  QDate(2026, 11, 26), QDate(2026, 12, 25)};
+    CHECK(UsCalendar::holidays(2026) == h2026);  // Independence Day on a Saturday: observed Friday 3 July
+    CHECK(UsCalendar::holiday(QDate(2026, 4, 3)) == QString("Good Friday"));
+    CHECK(!UsCalendar::holiday(QDate(2026, 4, 6)));
+    // Christmas 2027 on a Saturday: observed on Friday 24 December; New Year 2028 on a Saturday is not
+    // observed on Friday 31 December.
+    CHECK(UsCalendar::holiday(QDate(2027, 12, 24)));
+    CHECK(!UsCalendar::holiday(QDate(2027, 12, 31)));
+    // Juneteenth only from 2022; special closures are listed.
+    CHECK(!UsCalendar::holiday(QDate(2021, 6, 18)));
+    CHECK(UsCalendar::holiday(QDate(2022, 6, 20)));
+    CHECK(UsCalendar::holiday(QDate(2012, 10, 29)));
+    CHECK(UsCalendar::holiday(QDate(2025, 1, 9)));
+    // Early closes at 13:00: the day after Thanksgiving and Christmas Eve.
+    CHECK(UsCalendar::early_close(QDate(2026, 11, 27)) == UsCalendar::kEarlyClose);
+    CHECK(UsCalendar::early_close(QDate(2026, 12, 24)) == UsCalendar::kEarlyClose);
+    CHECK(!UsCalendar::early_close(QDate(2026, 12, 23)));
+
     TempStores s;
-    store::ExchangeRow row;
-    row.code = "US";
-    row.details = merged;
-    row.details_fetched_at = QDateTime::currentMSecsSinceEpoch();
-    s.market->upsert_exchange(row);
     market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
-    QStringList asked;
-    cal.set_details_wanted([&](const QString& e) { asked << e; });
-    CHECK(cal.is_open("US", utc_ms(2026, 11, 26, 15)) == false);  // Thanksgiving, 10:00 New York
+    CHECK(cal.is_open("US", utc_ms(2026, 11, 26, 15)) == false);    // Thanksgiving, 10:00 New York
     CHECK(cal.is_open("US", utc_ms(2026, 11, 27, 17, 30)) == true);  // 12:30, before the early close
-    CHECK(cal.is_open("US", utc_ms(2026, 11, 27, 18, 30)) == false);  // 13:30, after it
-    CHECK(cal.is_open("US", utc_ms(2026, 11, 27, 21, 30), SessionMode::Extended) == true);   // after-hours runs to 17:00
+    CHECK(cal.is_open("US", utc_ms(2026, 11, 27, 18, 30)) == false); // 13:30, after it
+    CHECK(cal.is_open("US", utc_ms(2026, 11, 27, 21, 30), SessionMode::Extended) == true);  // after-hours to 17:00
     CHECK(cal.is_open("US", utc_ms(2026, 11, 27, 22, 30), SessionMode::Extended) == false);
     CHECK(cal.is_open("US", utc_ms(2026, 11, 30, 10), SessionMode::Extended) == true);  // 05:00 pre-market
     CHECK(cal.is_open("US", utc_ms(2026, 11, 30, 10)) == false);
-    CHECK(cal.is_open("US", utc_ms(2026, 12, 24, 19)) == false);  // v1's early close: 14:00 on Christmas Eve
-    CHECK(asked.isEmpty());  // fresh details: nothing to fetch
-    // A lunch break splits the regular session.
-    QJsonObject hk;
-    hk["Timezone"] = "Asia/Hong_Kong";
-    hk["Open"] = "09:30:00";
-    hk["Close"] = "16:00:00";
-    hk["WorkingDays"] = "Mon, Tue, Wed, Thu, Fri";
-    hk["LunchBreakStart"] = "12:00:00";
-    hk["LunchBreakEnd"] = "13:00:00";
-    const auto sessions = market::MarketCalendar::from_details("HK", hk);
-    REQUIRE(sessions.regular.segments.size() == 2);
-    CHECK(sessions.regular.segments[0].end_minute == 12 * 60);
-    CHECK(sessions.regular.segments[1].start_minute == 13 * 60);
-    // An exchange with no details is asked for, once.
-    cal.sessions("LSE");
-    cal.sessions("LSE");
-    CHECK(asked == QStringList{"LSE"});
+    CHECK(cal.is_open("US", utc_ms(2026, 11, 28, 15)) == false);  // Saturday
+    // Options: regular hours only.
+    CHECK(cal.is_open("USOPT", utc_ms(2026, 11, 30, 15)) == true);
+    CHECK(cal.is_open("USOPT", utc_ms(2026, 11, 30, 10), SessionMode::Extended) == false);
+    // An unknown calendar key: never claimed open or closed.
+    CHECK_FALSE(cal.is_open("XYZ", utc_ms(2026, 11, 30, 15)).has_value());
+    CHECK(history::trading_time_between(cal.open_calendar("US"), utc_ms(2026, 11, 27, 14, 30), utc_ms(2026, 11, 30, 14, 30)) ==
+          Millis(3.5 * 3600000));  // Friday's short session only
 }
 
 
-TEST_CASE("whether a market is open: forex weekends, crypto always, unknown hours never claimed", "[market]") {
+TEST_CASE("NYSE holidays and early closes 2016-2027 match the published calendars", "[market][calendar]") {
+    using market::UsCalendar;
+    // Hand-written from the exchange's published holiday calendars (special closures included).
+    const QMap<int, QVector<QDate>> holidays = {
+        {2016, {{2016, 1, 1}, {2016, 1, 18}, {2016, 2, 15}, {2016, 3, 25}, {2016, 5, 30}, {2016, 7, 4}, {2016, 9, 5}, {2016, 11, 24}, {2016, 12, 26}}},
+        {2017, {{2017, 1, 2}, {2017, 1, 16}, {2017, 2, 20}, {2017, 4, 14}, {2017, 5, 29}, {2017, 7, 4}, {2017, 9, 4}, {2017, 11, 23}, {2017, 12, 25}}},
+        {2018, {{2018, 1, 1}, {2018, 1, 15}, {2018, 2, 19}, {2018, 3, 30}, {2018, 5, 28}, {2018, 7, 4}, {2018, 9, 3}, {2018, 11, 22}, {2018, 12, 5}, {2018, 12, 25}}},
+        {2019, {{2019, 1, 1}, {2019, 1, 21}, {2019, 2, 18}, {2019, 4, 19}, {2019, 5, 27}, {2019, 7, 4}, {2019, 9, 2}, {2019, 11, 28}, {2019, 12, 25}}},
+        {2020, {{2020, 1, 1}, {2020, 1, 20}, {2020, 2, 17}, {2020, 4, 10}, {2020, 5, 25}, {2020, 7, 3}, {2020, 9, 7}, {2020, 11, 26}, {2020, 12, 25}}},
+        {2021, {{2021, 1, 1}, {2021, 1, 18}, {2021, 2, 15}, {2021, 4, 2}, {2021, 5, 31}, {2021, 7, 5}, {2021, 9, 6}, {2021, 11, 25}, {2021, 12, 24}}},
+        {2022, {{2022, 1, 17}, {2022, 2, 21}, {2022, 4, 15}, {2022, 5, 30}, {2022, 6, 20}, {2022, 7, 4}, {2022, 9, 5}, {2022, 11, 24}, {2022, 12, 26}}},
+        {2023, {{2023, 1, 2}, {2023, 1, 16}, {2023, 2, 20}, {2023, 4, 7}, {2023, 5, 29}, {2023, 6, 19}, {2023, 7, 4}, {2023, 9, 4}, {2023, 11, 23}, {2023, 12, 25}}},
+        {2024, {{2024, 1, 1}, {2024, 1, 15}, {2024, 2, 19}, {2024, 3, 29}, {2024, 5, 27}, {2024, 6, 19}, {2024, 7, 4}, {2024, 9, 2}, {2024, 11, 28}, {2024, 12, 25}}},
+        {2025, {{2025, 1, 1}, {2025, 1, 9}, {2025, 1, 20}, {2025, 2, 17}, {2025, 4, 18}, {2025, 5, 26}, {2025, 6, 19}, {2025, 7, 4}, {2025, 9, 1}, {2025, 11, 27}, {2025, 12, 25}}},
+        {2026, {{2026, 1, 1}, {2026, 1, 19}, {2026, 2, 16}, {2026, 4, 3}, {2026, 5, 25}, {2026, 6, 19}, {2026, 7, 3}, {2026, 9, 7}, {2026, 11, 26}, {2026, 12, 25}}},
+        {2027, {{2027, 1, 1}, {2027, 1, 18}, {2027, 2, 15}, {2027, 3, 26}, {2027, 5, 31}, {2027, 6, 18}, {2027, 7, 5}, {2027, 9, 6}, {2027, 11, 25}, {2027, 12, 24}}},
+    };
+    const QMap<int, QVector<QDate>> early = {
+        {2016, {{2016, 11, 25}}},
+        {2017, {{2017, 7, 3}, {2017, 11, 24}}},
+        {2018, {{2018, 7, 3}, {2018, 11, 23}, {2018, 12, 24}}},
+        {2019, {{2019, 7, 3}, {2019, 11, 29}, {2019, 12, 24}}},
+        {2020, {{2020, 11, 27}, {2020, 12, 24}}},
+        {2021, {{2021, 11, 26}}},
+        {2022, {{2022, 11, 25}}},
+        {2023, {{2023, 7, 3}, {2023, 11, 24}}},
+        {2024, {{2024, 7, 3}, {2024, 11, 29}, {2024, 12, 24}}},
+        {2025, {{2025, 7, 3}, {2025, 11, 28}, {2025, 12, 24}}},
+        {2026, {{2026, 11, 27}, {2026, 12, 24}}},
+        {2027, {{2027, 11, 26}}},
+    };
+    for (auto it = holidays.begin(); it != holidays.end(); ++it) {
+        INFO("year " << it.key());
+        for (const QDate& d : it.value()) {
+            INFO("holiday " << d.toString(Qt::ISODate).toStdString());
+            CHECK(UsCalendar::holiday(d).has_value());
+        }
+        // No other weekday of the year is closed.
+        int closed_weekdays = 0;
+        for (QDate d(it.key(), 1, 1); d.year() == it.key(); d = d.addDays(1))
+            if (d.dayOfWeek() <= 5 && UsCalendar::holiday(d)) ++closed_weekdays;
+        CHECK(closed_weekdays == it.value().size());
+        int early_days = 0;
+        for (QDate d(it.key(), 1, 1); d.year() == it.key(); d = d.addDays(1))
+            if (UsCalendar::early_close(d)) {
+                INFO("early close " << d.toString(Qt::ISODate).toStdString());
+                CHECK(early[it.key()].contains(d));
+                ++early_days;
+            }
+        CHECK(early_days == early[it.key()].size());
+    }
+}
+
+
+TEST_CASE("an instrument without an underlying stores NULL, an option its underlying's id", "[market][store]") {
+    TempStores s;
+    market::InstrumentMaster master(*s.market);
+    const auto stock_id = master.ensure(stock(0, "UND"));
+    const auto opt = master.resolve("UND261218P00100000");
+    REQUIRE(opt);
+    s.market->writer().flush();
+    auto db = store::Db::open(s.dir.path() + "/market.db", true);
+    REQUIRE(db);
+    auto st = db->prepare("SELECT underlying_id IS NULL FROM instrument WHERE id = ?");
+    st.bind(1, qint64(stock_id));
+    REQUIRE(st.step());
+    CHECK(st.i64(0) == 1);
+    auto st2 = db->prepare("SELECT underlying_id FROM instrument WHERE id = ?");
+    st2.bind(1, qint64(opt->id));
+    REQUIRE(st2.step());
+    CHECK(st2.i64(0) == stock_id);
+    CHECK(s.market->instrument(stock_id)->underlying == 0);
+}
+
+
+TEST_CASE("observed hours from a provider override the calendar rules", "[market][calendar]") {
     TempStores s;
     market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
-    const auto utc = [](int d, int h, int m = 0) {
-        return QDateTime(QDate(2026, 11, d), QTime(h, m), QTimeZone::UTC).toMSecsSinceEpoch();
+    REQUIRE(cal.is_open("US", utc_ms(2026, 3, 10, 15)) == true);
+    using D = store::CalendarDay;
+    const QVector<D> days = {
+        {QDate(2026, 3, 9), 570, 960, {}},    // agrees with the rules: not written
+        {QDate(2026, 3, 10), -1, -1, {}},     // an unscheduled closure
+        {QDate(2026, 3, 11), 570, 780, {}},   // an unscheduled early close
+        {QDate(2026, 11, 26), -1, -1, {}},    // Thanksgiving: agrees
     };
-    // 27 Nov 2026 is a Friday, 28 a Saturday, 29 a Sunday, 30 a Monday.
-    CHECK(cal.is_open("FOREX", utc(27, 21, 59)) == true);
-    CHECK(cal.is_open("FOREX", utc(27, 22, 0)) == false);  // closes Friday 22:00 UTC
-    CHECK(cal.is_open("FOREX", utc(28, 22, 0)) == false);  // the Saturday of the GBPEUR question
-    CHECK(cal.is_open("FOREX", utc(29, 21, 59)) == false);
-    CHECK(cal.is_open("FOREX", utc(29, 22, 0)) == true);   // opens Sunday 22:00 UTC
-    CHECK(cal.is_open("CC", utc(28, 22, 0)) == true);      // crypto trades every day
-    CHECK(cal.is_open("US", utc(28, 15, 0)) == false);
-    CHECK(cal.is_open("US", utc(30, 15, 0)) == true);      // 10:00 New York on a Monday
-    CHECK_FALSE(cal.is_open("INDX", utc(28, 3, 0)).has_value());  // index hours are not known
-    CHECK_FALSE(cal.is_open("XYZ", utc(30, 3, 0)).has_value());   // nor an unknown exchange's
-    // A forex weekend is not a gap in the data; an index night is never marked either.
-    CHECK(history::trading_time_between(cal.open_calendar("FOREX"), utc(27, 22, 0), utc(29, 22, 0)) == 0);
-    CHECK(history::trading_time_between(cal.open_calendar("FOREX"), utc(27, 21, 0), utc(29, 23, 0)) == 2 * 3600000LL);
-    CHECK(history::trading_time_between(cal.open_calendar("INDX"), utc(27, 21, 0), utc(30, 14, 0)) == 0);
+    CHECK(cal.apply_overrides("alpaca", days) == 2);
+    const auto stored = s.market->calendar_days();
+    REQUIRE(stored.size() == 2);
+    CHECK(stored[0].source == "alpaca");
+    CHECK(cal.is_open("US", utc_ms(2026, 3, 10, 15)) == false);
+    CHECK(cal.is_open("US", utc_ms(2026, 3, 11, 16)) == true);   // 12:00 (EDT from 8 March)
+    CHECK(cal.is_open("US", utc_ms(2026, 3, 11, 18)) == false);  // 14:00, after the observed 13:00 close
+    CHECK(cal.is_open("US", utc_ms(2026, 3, 9, 15)) == true);
+    // A second calendar on the same store reads the overrides too.
+    market::MarketCalendar again(*s.market, SWA_TEST_TZDATA);
+    CHECK(again.is_open("US", utc_ms(2026, 3, 10, 15)) == false);
+    CHECK(cal.apply_overrides("alpaca", days) == 2);  // idempotent
+    CHECK(s.market->calendar_days().size() == 2);
 }
 
 // ================================================================ Phase 1a: shared market helpers

@@ -30,24 +30,18 @@ double ushape(double f) {  // intraday volume profile over the regular session, 
 
 QVector<DemoSpec> DemoMarket::specs() {
     return {
-        {"DEMO1", "US", "Demo Industries Inc (synthetic)", "Common Stock", "USD", 152.40, 0.28, 0.06, 18000},
-        {"DEMO2", "US", "Demo Technologies Inc (synthetic)", "Common Stock", "USD", 418.00, 0.35, 0.10, 9000},
-        {"DEMOETF", "US", "Demo Total Market ETF (synthetic)", "ETF", "USD", 265.00, 0.16, 0.07, 22000},
-        {"DEMOUK", "LSE", "Demo Holdings plc (synthetic)", "Common Stock", "GBX", 2450.0, 0.22, 0.04, 15000},
-        {"DEMOWLD", "LSE", "Demo FTSE All-World UCITS ETF Distributing (synthetic)", "ETF", "GBX", 11240.0, 0.14, 0.07, 6000},
-        {"DEMODE", "XETRA", "Demo Werke AG (synthetic)", "Common Stock", "EUR", 88.50, 0.25, 0.05, 12000},
-        {"DEMOBTC-USD", "CC", "Demo Coin / US Dollar (synthetic)", "Crypto", "USD", 64250.0, 0.60, 0.15, 40},
-        {"GBPUSD", "FOREX", "British Pound / US Dollar (synthetic demo rate)", "Currency", "USD", 1.2710, 0.07, 0.0, 0},
-        {"EURUSD", "FOREX", "Euro / US Dollar (synthetic demo rate)", "Currency", "USD", 1.0850, 0.07, 0.0, 0},
-        {"USDJPY", "FOREX", "US Dollar / Japanese Yen (synthetic demo rate)", "Currency", "JPY", 151.20, 0.09, 0.0, 0},
+        {"DEMO1", "US", "Demo Industries Inc (synthetic)", InstrumentKind::Stock, "USD", 152.40, 0.28, 0.06, 18000},
+        {"DEMO2", "US", "Demo Technologies Inc (synthetic)", InstrumentKind::Stock, "USD", 418.00, 0.35, 0.10, 9000},
+        {"DEMOETF", "US", "Demo Total Market ETF (synthetic)", InstrumentKind::Etf, "USD", 265.00, 0.16, 0.07, 22000},
     };
 }
 
 DemoMarket::DemoMarket(hub::DataHub& hub, market::MarketCalendar& calendar, QObject* parent)
-    : QObject(parent), hub_(hub), cal_(calendar) {
-    timer_.setInterval(500);
-    connect(&timer_, &QTimer::timeout, this, &DemoMarket::tick);
-}
+    : QObject(parent), hub_(hub), cal_(calendar) {}
+
+DemoMarket::~DemoMarket() { stop_feed(); }
+
+void DemoMarket::stop_feed() { feed_.stop(); }
 
 QVector<Instrument> DemoMarket::instruments() const {
     QVector<Instrument> out;
@@ -56,9 +50,9 @@ QVector<Instrument> DemoMarket::instruments() const {
         i.code = s.code;
         i.exchange = s.exchange;
         i.name = s.name;
-        i.type = s.type;
+        i.kind = s.kind;
+        i.primary_exchange = "DEMO";
         i.currency = s.currency;
-        i.country = s.exchange == "US" ? "USA" : s.exchange == "LSE" ? "UK" : s.exchange == "XETRA" ? "Germany" : "Unknown";
         i.synthetic = true;
         out.push_back(i);
     }
@@ -79,7 +73,7 @@ DemoMarket::Model& DemoMarket::model(const QString& symbol) {
     if (it != models_.end()) return it->second;
     Model m;
     for (const auto& s : specs())
-        if (s.code + "." + s.exchange == symbol) m.spec = s;
+        if (s.code.compare(symbol, Qt::CaseInsensitive) == 0) m.spec = s;
     if (m.spec.code.isEmpty()) m.spec = specs().front();
     const auto sess = cal_.sessions(m.spec.exchange);
     const auto zone = cal_.zone(sess.timezone);
@@ -140,8 +134,7 @@ void DemoMarket::day_minutes(const Model& m, const Day& d, QVector<BarRec>& out)
     std::mt19937_64 rng(d.seed);
     std::normal_distribution<double> nd(0.0, 1.0);
     std::uniform_real_distribution<double> ud(0.0, 1.0);
-    const bool fx = m.spec.exchange == "FOREX";
-    const double per_day = fx || m.spec.exchange == "CC" ? 1440.0 : 390.0;
+    const double per_day = 390.0;
     const double sigma = m.spec.annual_vol / std::sqrt(252.0 * per_day);
     const double mu = m.spec.drift / (252.0 * per_day);
     double p = d.open;
@@ -163,7 +156,7 @@ void DemoMarket::day_minutes(const Model& m, const Day& d, QVector<BarRec>& out)
             const double base = regular ? m.spec.base_volume * ushape(f) : m.spec.base_volume * 0.04;
             b.v = std::round(base * std::exp(0.5 * nd(rng)) * (0.5 + ud(rng)));
         } else {
-            b.v = kNaN;  // FX has no volume
+            b.v = kNaN;
             (void)ud(rng);
         }
         b.status = 0;
@@ -217,7 +210,6 @@ QVector<BarRec> DemoMarket::daily_bars(const QString& symbol, Millis from, Milli
             b.status = 0;
             if (m.spec.base_volume <= 0) b.v = kNaN;
         }
-        b.adj_c = b.c;
         out.push_back(b);
     }
     return out;
@@ -265,8 +257,6 @@ void DemoMarket::fetch(const Instrument& in, SourceInterval iv, Millis from, Mil
     });
 }
 
-void DemoMarket::fetch_splits(const Instrument&, std::function<void(QVector<QPair<QString, double>>)> done) { done({}); }
-
 void DemoMarket::search(const QString& q, int limit, std::function<void(QVector<Instrument>)> done) {
     QVector<Instrument> out;
     for (const auto& i : instruments())
@@ -275,52 +265,131 @@ void DemoMarket::search(const QString& q, int limit, std::function<void(QVector<
     done(out);
 }
 
-void DemoMarket::exchange_symbols(const QString& exchange, std::function<void(QVector<Instrument>)> done) {
-    QVector<Instrument> out;
-    for (const auto& i : instruments())
-        if (i.exchange == exchange) out.push_back(i);
-    done(out);
+void DemoMarket::refresh_master(std::function<void(QVector<Instrument>)> done) { done(instruments()); }
+
+QVector<market::ResourcePool> DemoMarket::pools() const { return {{"lines", capacity_}}; }
+
+QVector<market::ResourceCost> DemoMarket::stream_cost(const market::LiveDemand&) const { return {{"lines", 1}}; }
+
+QHash<InstrumentId, market::SubState> DemoMarket::states() const {
+    std::lock_guard lock(mu_);
+    QHash<InstrumentId, market::SubState> out;
+    for (auto it = live_.begin(); it != live_.end(); ++it) out.insert(it.key(), market::SubState::Acknowledged);
+    return out;
 }
 
-void DemoMarket::set_demands(const QVector<QPair<Instrument, int>>& instruments, const QVector<QPair<QString, int>>& fx) {
-    QMetaObject::invokeMethod(this, [this, instruments, fx] {
-        live_.clear();
-        for (const auto& [i, p] : instruments) {
-            live_.push_back(i);
-            id_to_symbol_[i.id] = i.symbol();
-            hub_.publish(hub::FeedStatusTopic{i.id}, hub::FeedStatus{i.id, "demo", "synthetic demo feed", 0});
+int DemoMarket::streaming() const {
+    std::lock_guard lock(mu_);
+    return int(live_.size());
+}
+
+void DemoMarket::apply(const market::DemandDiff& diff) {
+    bool any = false;
+    {
+        std::lock_guard lock(mu_);
+        if (diff.generation != generation_) {
+            // A new generation (provider switch or reconnect): the diff's `added` is the whole set again.
+            live_.clear();
+            generation_ = diff.generation;
         }
-        live_fx_.clear();
-        for (const auto& [pair, p] : fx) live_fx_.push_back(pair);
-        if ((!live_.isEmpty() || !live_fx_.isEmpty()) && !timer_.isActive()) timer_.start();
-        if (live_.isEmpty() && live_fx_.isEmpty()) timer_.stop();
-    });
+        for (const auto id : diff.removed) live_.remove(id);
+        for (const auto& d : diff.added) live_[d.instrument.id] = {d.instrument.symbol(), d.channels};
+        for (const auto& d : diff.changed) live_[d.instrument.id] = {d.instrument.symbol(), d.channels};
+        any = !live_.isEmpty();
+    }
+    for (const auto& d : diff.added)
+        hub_.publish(hub::FeedStatusTopic{d.instrument.id}, hub::FeedStatus{d.instrument.id, "demo", "synthetic demo feed"});
+    if (any && !feed_.running()) {
+        feed_.start([this](QObject* ctx) {
+            auto* t = new QTimer(ctx);  // lives and dies on the feed thread
+            t->setInterval(500);
+            QObject::connect(t, &QTimer::timeout, ctx, [this] { tick(); });
+            t->start();
+        });
+    } else if (!any && feed_.running()) {
+        feed_.stop();
+    }
 }
 
-void DemoMarket::tick() {
-    const Millis now = QDateTime::currentMSecsSinceEpoch();
+std::optional<BarRec> DemoMarket::current_bar(const QString& sym, Millis now, int offset) {
+    Model& m = model(sym);
+    const Millis minute = (now / 60000) * 60000 + Millis(offset) * 60000;
+    const Day* day = nullptr;
+    for (auto it = m.days.rbegin(); it != m.days.rend(); ++it)
+        if (minute >= it->start && minute < it->start + std::int64_t(it->minutes) * 60000) {
+            day = &*it;
+            break;
+        }
+    if (!day) return std::nullopt;
+    std::lock_guard lock(mu_);
+    if (!today_cache_.contains(sym) || today_day_.value(sym) != day->day) {
+        QVector<BarRec> mins;
+        day_minutes(m, *day, mins);
+        today_cache_[sym] = mins;
+        today_day_[sym] = day->day;
+    }
+    const auto& mins = today_cache_[sym];
+    const int k = static_cast<int>((minute - day->start) / 60000);
+    if (k < 0 || k >= mins.size()) return std::nullopt;
+    return mins[k];
+}
+
+hub::SessionStats DemoMarket::session_stats(InstrumentId id, const QString& sym, Millis now, double last) {
+    hub::SessionStats st;
+    st.instrument = id;
+    st.provider = "demo";
+    Model& m = model(sym);
+    // Today's (or the latest) session and the one before it.
+    const Day* today = nullptr;
+    const Day* prev = nullptr;
+    for (int k = int(m.days.size()) - 1; k >= 0; --k) {
+        if (m.days[k].start <= now) {
+            today = &m.days[k];
+            if (k > 0) prev = &m.days[k - 1];
+            break;
+        }
+    }
+    if (!today) return st;
+    if (prev) st.previous_close = prev->daily.c;
+    st.session_open_time = today->daily.t;
+    if (now >= today->reg_end) {
+        st.open = today->daily.o;
+        st.high = today->daily.h;
+        st.low = today->daily.l;
+        st.last = today->daily.c;
+        st.volume = today->daily.v;
+        st.time = today->reg_end;
+        return st;
+    }
+    if (now < today->reg_start) {
+        // Before the open: the previous session's figures stand; last is the latest extended price.
+        st.last = std::isfinite(last) ? last : (prev ? prev->daily.c : kNaN);
+        st.time = now;
+        if (prev) st.session_open_time = prev->daily.t;
+        return st;
+    }
+    auto mins = minute_bars(sym, today->reg_start, today->reg_end, now);
+    if (mins.isEmpty()) return st;
+    st.open = mins.front().o;
+    st.high = mins.front().h;
+    st.low = mins.front().l;
+    st.volume = 0;
+    for (const auto& x : mins) {
+        st.high = std::max(st.high, x.h);
+        st.low = std::min(st.low, x.l);
+        st.volume += std::isfinite(x.v) ? x.v : 0;
+    }
+    st.last = std::isfinite(last) ? last : mins.back().c;
+    st.high = std::max(st.high, st.last);
+    st.low = std::min(st.low, st.last);
+    st.time = now;
+    return st;
+}
+
+void DemoMarket::publish_values(InstrumentId id, const QString& sym, Millis now, std::uint8_t channels, hub::FieldOrigin origin,
+                                quint64 gen) {
     const Millis minute = (now / 60000) * 60000;
     const double f = (now - minute) / 60000.0;
-    auto current_bar = [&](const QString& sym) -> std::optional<BarRec> {
-        Model& m = model(sym);
-        const Day* day = nullptr;
-        for (auto it = m.days.rbegin(); it != m.days.rend(); ++it)
-            if (now >= it->start && now < it->start + std::int64_t(it->minutes) * 60000) {
-                day = &*it;
-                break;
-            }
-        if (!day) return std::nullopt;
-        if (!today_cache_.contains(sym) || today_day_.value(sym) != day->day) {
-            QVector<BarRec> mins;
-            day_minutes(m, *day, mins);
-            today_cache_[sym] = mins;
-            today_day_[sym] = day->day;
-        }
-        const auto& mins = today_cache_[sym];
-        const int k = static_cast<int>((minute - day->start) / 60000);
-        if (k < 0 || k >= mins.size()) return std::nullopt;
-        return mins[k];
-    };
     auto path = [f](const BarRec& b) {
         const bool up = b.c >= b.o;
         const double first = up ? b.l : b.h, second = up ? b.h : b.l;
@@ -328,30 +397,97 @@ void DemoMarket::tick() {
         if (f < 0.7) return first + (second - first) * ((f - 0.3) / 0.4);
         return second + (b.c - second) * ((f - 0.7) / 0.3);
     };
-    for (const auto& in : live_) {
-        auto b = current_bar(in.symbol());
-        if (!b) continue;
-        hub::TradeEvent e;
-        e.instrument = in.id;
-        e.price = path(*b);
-        e.size = std::isfinite(b->v) ? std::max(1.0, std::round(b->v / 120.0 * (0.5 + QRandomGenerator::global()->generateDouble()))) : kNaN;
-        e.time = now;
-        e.market_status = "open";
-        e.synthetic = true;
-        hub_.publish(hub::TradeTopic{in.id}, e);
+    auto b = current_bar(sym, now);
+    double price = kNaN;
+    if (b) {
+        price = path(*b);
+        if (channels & market::Trades) {
+            hub::TradeEvent e;
+            e.instrument = id;
+            e.price = price;
+            e.size = origin == hub::FieldOrigin::Snapshot || !std::isfinite(b->v)
+                         ? kNaN
+                         : std::max(1.0, std::round(b->v / 120.0 * (0.5 + QRandomGenerator::global()->generateDouble())));
+            e.time = now;
+            e.market_status = "open";
+            e.synthetic = true;
+            e.origin = origin;
+            e.provider = "demo";
+            e.generation = gen;
+            hub_.publish(hub::TradeTopic{id}, e);
+        }
+        if (channels & market::Quotes) {
+            // Bid and ask about one tick around the trade (a cent, or a hundredth of a cent under $1).
+            const double tick = price >= 1.0 ? 0.01 : 0.0001;
+            hub::QuoteEvent q;
+            q.instrument = id;
+            q.bid = std::floor(price / tick) * tick;
+            q.ask = q.bid + tick;
+            q.bid_size = 100 * (1 + QRandomGenerator::global()->bounded(5));
+            q.ask_size = 100 * (1 + QRandomGenerator::global()->bounded(5));
+            q.time = now;
+            q.origin = origin;
+            q.provider = "demo";
+            q.generation = gen;
+            hub_.publish(hub::QuoteTopic{id}, q);
+        }
     }
-    for (const auto& pair : live_fx_) {
-        auto b = current_bar(pair + ".FOREX");
-        if (!b) continue;
-        hub::FxRate r;
-        r.pair = pair;
-        r.mid = path(*b);
-        r.bid = r.mid * (1 - 0.00005);
-        r.ask = r.mid * (1 + 0.00005);
-        r.time = now;
-        r.source = "demo";
-        hub_.publish(hub::FxTopic{pair}, r);
+    if (channels & market::SessionBar) {
+        auto st = session_stats(id, sym, now, price);
+        st.origin = origin;
+        st.generation = gen;
+        hub_.publish(hub::SessionTopic{id}, st);
     }
+}
+
+void DemoMarket::snapshot(const QVector<Instrument>& batch, std::uint8_t missing_channels, Millis,
+                          std::function<void(QVector<market::SnapshotResult>)> done) {
+    quint64 gen;
+    {
+        std::lock_guard lock(mu_);
+        gen = generation_;
+    }
+    const Millis now = QDateTime::currentMSecsSinceEpoch();
+    QVector<market::SnapshotResult> results;
+    for (const auto& in : batch) {
+        const std::uint8_t ch = missing_channels & std::uint8_t(~market::FinalBars);
+        publish_values(in.id, in.symbol(), now, ch ? ch : std::uint8_t(market::Trades | market::SessionBar), hub::FieldOrigin::Snapshot, gen);
+        results.push_back({in.id, true, market::FetchError::None, now});
+    }
+    QMetaObject::invokeMethod(this, [done, results] { done(results); }, Qt::QueuedConnection);
+}
+
+void DemoMarket::tick() {
+    const Millis now = QDateTime::currentMSecsSinceEpoch();
+    const Millis minute = (now / 60000) * 60000;
+    QHash<InstrumentId, Live> live;
+    quint64 gen;
+    {
+        std::lock_guard lock(mu_);
+        live = live_;
+        gen = generation_;
+    }
+    const bool session_due = ticks_++ % 10 == 0;
+    const bool minute_done = last_minute_ != 0 && minute > last_minute_;
+    for (auto it = live.begin(); it != live.end(); ++it) {
+        const auto& l = *it;
+        std::uint8_t ch = l.channels & std::uint8_t(market::Trades | market::Quotes);
+        if (session_due) ch |= l.channels & market::SessionBar;
+        publish_values(it.key(), l.symbol, now, ch, hub::FieldOrigin::Stream, gen);
+        if (minute_done && (l.channels & market::FinalBars))
+            if (auto b = current_bar(l.symbol, now, -1)) {
+                hub::LiveBar lb;
+                lb.instrument = it.key();
+                lb.bar = *b;
+                lb.bar.status = 0;
+                lb.final = true;
+                lb.closed = true;
+                lb.provider = "demo";
+                lb.generation = gen;
+                hub_.publish(hub::LiveBarTopic{it.key()}, lb);
+            }
+    }
+    last_minute_ = minute;
 }
 
 }  // namespace swa::demo

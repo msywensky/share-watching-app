@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // swa_market: HTTP transport and the generic request scheduler every REST provider uses
-// (docs/ib-alpaca-trading-plan.md, "Shared components"). Extracted from the EODHD request planner:
+// (docs/ib-alpaca-trading-plan.md, "Shared components"). Generic:
 // priority queue, in-flight de-duplication, token bucket, retry-after pauses, retries with back-off,
 // a maximum in flight and an injectable clock. Provider rules (authentication, daily budgets,
 // capability signals) plug in through the hooks; no provider runs its own rate limiter.

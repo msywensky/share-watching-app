@@ -70,16 +70,14 @@ public:
     int link_group() const { return link_; }
     void set_link_group(int g);
     void set_chart_type(chart::ChartType t);
-    void set_base_mode(bool on);
     void go_to_time(Millis t);
     void set_theme(const chart::Theme& t);
-    // Live / Delayed (toolbar toggle, saved with the window). Delayed releases this window's claim on
-    // a stream slot (at most 50 symbols stream at once) and updates the chart from EODHD's Live
-    // (Delayed) quotes instead, polled once a minute. A symbol switched to Delayed in the Live symbols
-    // panel is delayed in every window.
+    // Live on/off (toolbar toggle, saved with the window). Off releases this window's live demand;
+    // a symbol switched off in the Live symbols panel is off in every window.
     void set_live(bool on);
     bool live() const { return live_on_; }
     bool live_effective() const { return live_on_ && !muted_; }
+    bool load_pending() const { return load_pending_; }  // restored while hidden, history not loaded yet
 
     QJsonObject state() const;
     void restore(const QJsonObject& o);
@@ -152,6 +150,9 @@ Q_SIGNALS:
 
 protected:
     bool eventFilter(QObject* o, QEvent* e) override;
+    // Hidden means no demand: a window that isn't visible releases its live demand.
+    void showEvent(QShowEvent* e) override;
+    void hideEvent(QHideEvent* e) override;
 
 private:
     void build_toolbar(QWidget* bar);
@@ -172,11 +173,8 @@ private:
     QVector<PlotChoice> plot_choices(QVector<QPair<QString, QString>>* alerts) const;
     void update_badges();
     void update_live_demand();                    // (re)subscribes or releases this window's live demand
-    BarSeriesPtr shown(BarSeriesPtr s) const { return s; }  // live and delayed bars are both shown
-    void update_empty_hint();  // tells an empty chart why it is empty (demo mode, no key, limit, error)
-    // Locks out what the plan lacks: intraday intervals (switching to daily) and extended hours.
-    void apply_plan(const hub::PlanFeatures& f);
-    bool intraday_locked() const { return plan_.lacks(&hub::PlanFeatures::intraday); }
+    BarSeriesPtr shown(BarSeriesPtr s) const { return s; }
+    void update_empty_hint();  // tells an empty chart why it is empty (demo mode, no provider, error)
     void on_series(const SeriesKey& k, bool revised);
     void check_triggers();
     void choose_symbol();
@@ -190,8 +188,6 @@ private:
     Instrument in_;
     Interval iv_{Interval::D1};
     SessionMode session_{SessionMode::Regular};
-    AdjustMode adjust_{AdjustMode::Raw};
-    CurrencyMode currency_{CurrencyMode::Actual};
     int link_{0};
     bool series_open_{false};
     SeriesKey open_key_;
@@ -201,33 +197,23 @@ private:
     QLineEdit* symbol_;
     QComboBox* interval_;
     QToolButton* type_btn_;
-    QToolButton* currency_btn_;
     QToolButton* session_btn_;
     QToolButton* live_btn_;
-    // A gap EODHD did not fill: ask for a free source's key (once per source after start-up), and
-    // the gap block's right-click menu to enter a key or try again.
-    void maybe_ask_for_key(const BarSeriesPtr& snap);
-    void ask_for_source_key(const QString& source_id, Millis from, Millis to);
-    void retry_gap(Millis from, Millis to);
+    void retry_gap(Millis from, Millis to);  // the gap block's right-click menu: fetch the range again
     QToolButton* link_btn_;
     QToolButton* layers_btn_;
     QToolButton* draw_btn_;
     QLabel* status_;
     hub::Subscription live_demand_;
-    hub::Subscription gap_demand_;
-    QStringList fx_held_;  // currencies this window holds FX rates for (released when no longer needed)
-    void hold_fx(const QStringList& currencies);  // a delayed snapshot every 5 minutes while EODHD has not published a gap
-    void update_gap_demand(const BarSeriesPtr& s);
     hub::Subscription feed_sub_;
-    hub::Subscription plan_sub_;
     hub::Subscription muted_sub_;
     QStringList muted_names_;  // switched off in the Live symbols panel
     bool live_on_{true};
     bool muted_{false};        // this window's symbol is switched off in the Live symbols panel
-    hub::Subscription budget_sub_;
     QString last_fetch_error_;
-    bool budget_exhausted_{false};
-    hub::PlanFeatures plan_;  // what the market-data plan allows (intraday may be locked out)
+    // A window restored while hidden (a background tab) loads its history when first shown.
+    bool defer_load_{false};
+    bool load_pending_{false};
     QString feed_state_;
     QTimer repaint_;
     bool repaint_pending_{false};

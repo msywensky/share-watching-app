@@ -20,19 +20,15 @@ endif()
 swa_module(swa_hub SOURCES hub/hub.cpp hub/hub.hpp DEPS swa_base)
 # L2
 swa_module(swa_store SOURCES store/db.cpp store/stores.cpp store/db.hpp store/stores.hpp DEPS swa_base swa_sqlite3)
-swa_module(swa_eodhd SOURCES eodhd/eodhd.cpp eodhd/eodhd.hpp DEPS swa_market swa_hub swa_store Qt6::Network Qt6::WebSockets Qt6::Concurrent)
 # L3 (calendars, master) and L3.5 (demo provider)
 swa_module(swa_market SOURCES market/market.cpp market/market.hpp market/providers.hpp
   market/broker.cpp market/broker.hpp market/symbology.cpp market/symbology.hpp
   market/black_scholes.cpp market/black_scholes.hpp market/net.cpp market/net.hpp
-  market/reconnect.cpp market/reconnect.hpp DEPS swa_hub swa_store Qt6::Network Qt6::Concurrent)
+  market/reconnect.cpp market/reconnect.hpp market/live_alloc.cpp market/live_alloc.hpp DEPS swa_hub swa_store Qt6::Network Qt6::Concurrent)
 swa_module(swa_demo SOURCES demo/demo.cpp demo/demo.hpp DEPS swa_market Qt6::Concurrent)
 # L4
 swa_module(swa_history SOURCES history/history.cpp history/transforms.cpp history/history.hpp history/transforms.hpp
   DEPS swa_market Qt6::Concurrent)
-swa_module(swa_fx SOURCES fx/fx.cpp fx/fx.hpp DEPS swa_history)
-# Other free market-data sources that fill intraday gaps (design section 5.8)
-swa_module(swa_sources SOURCES sources/sources.cpp sources/sources.hpp DEPS swa_store Qt6::Network)
 # L5
 swa_module(swa_indicators SOURCES indicators/indicators.cpp indicators/indicators.hpp DEPS swa_history)
 # L6
@@ -41,17 +37,17 @@ get_filename_component(SWA_NINJA_PATH "${CMAKE_MAKE_PROGRAM}" ABSOLUTE)
 target_compile_definitions(swa_scripting PRIVATE
   SWA_SDK_CXX_COMPILER="${CMAKE_CXX_COMPILER}" SWA_SDK_C_COMPILER="${CMAKE_C_COMPILER}"
   SWA_CMAKE_COMMAND="${CMAKE_COMMAND}" SWA_NINJA_COMMAND="${SWA_NINJA_PATH}")
-swa_module(swa_portfolio SOURCES portfolio/portfolio.cpp portfolio/portfolio.hpp DEPS swa_fx)
+swa_module(swa_portfolio SOURCES portfolio/portfolio.cpp portfolio/portfolio.hpp DEPS swa_history)
 swa_module(swa_chart SOURCES chart/chart_types.cpp chart/chart_view.cpp chart/chart_types.hpp chart/chart_view.hpp
   DEPS swa_history Qt6::Widgets)
 # L7
-swa_module(swa_ui SOURCES ui/dialogs.cpp ui/panels.cpp ui/chart_window.cpp ui/script_editor.cpp ui/main_window.cpp
+swa_module(swa_ui SOURCES ui/dialogs.cpp ui/panels.cpp ui/chart_window.cpp ui/script_editor.cpp ui/main_window.cpp ui/live_table_model.cpp ui/live_table_model.hpp
   ui/app_context.hpp ui/dialogs.hpp ui/panels.hpp ui/chart_window.hpp ui/script_editor.hpp ui/main_window.hpp
-  DEPS swa_chart swa_indicators swa_scripting swa_portfolio swa_eodhd swa_sources ads::qtadvanceddocking-qt6 Qt6::Widgets)
+  DEPS swa_chart swa_indicators swa_scripting swa_portfolio ads::qtadvanceddocking-qt6 Qt6::Widgets)
 # L8: composition root
 add_library(swa_app_lib STATIC app/live.cpp app/live.hpp)
 target_include_directories(swa_app_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(swa_app_lib PUBLIC swa_ui swa_demo swa_eodhd)
+target_link_libraries(swa_app_lib PUBLIC swa_ui swa_demo)
 
 add_executable(swa app/main.cpp)
 target_link_libraries(swa PRIVATE swa_app_lib)
@@ -72,7 +68,7 @@ endif()
 # ---------------------------------------------------------------- self-contained bin folder
 # Everything the app reads at run time sits beside the executable, so bin can be copied to another
 # PC and run as it is (base::Paths never looks in the source tree):
-#   share/swa/{tzdata, aliases.json}   resources
+#   share/swa/tzdata                   resources
 #   share/swa/indicators               built-in indicator sources (shown in the script editor)
 #   share/swa/templates                templates for new scripts
 #   share/swa/plugins                  built-in indicator modules, for PCs without a C++ toolchain

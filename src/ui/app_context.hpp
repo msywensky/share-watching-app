@@ -17,15 +17,14 @@ class UserStore;
 namespace market {
 class MarketCalendar;
 class InstrumentMaster;
+class IBrokerAccount;
+class IOrderRouter;
 }  // namespace market
 namespace history {
 class HistoryService;
 class QuoteService;
 class LocalApi;
 }  // namespace history
-namespace fx {
-class FxService;
-}
 namespace indicators {
 class IndicatorHost;
 }
@@ -34,15 +33,6 @@ class ScriptRegistry;
 class BuildService;
 class PluginManager;
 }  // namespace scripting
-namespace portfolio {
-class PortfolioService;
-}
-namespace eodhd {
-class RequestPlanner;
-}
-namespace sources {
-class SourceManager;
-}
 
 namespace ui {
 
@@ -55,19 +45,16 @@ struct AppContext {
     history::HistoryService* history{nullptr};
     history::QuoteService* quotes{nullptr};
     history::LocalApi* local_api{nullptr};
-    fx::FxService* fx{nullptr};
     indicators::IndicatorHost* indicators{nullptr};
     scripting::ScriptRegistry* scripts{nullptr};
     scripting::BuildService* builds{nullptr};
     scripting::PluginManager* plugins{nullptr};
-    portfolio::PortfolioService* portfolio{nullptr};
-    eodhd::RequestPlanner* planner{nullptr};  // null in demo mode
-    sources::SourceManager* sources{nullptr};  // other free sources that fill intraday gaps
+    // Broker services (docs/ib-alpaca-trading-plan.md): null until Phase 7 (account) and Phase 8 (orders).
+    market::IBrokerAccount* broker_account{nullptr};
+    market::IOrderRouter* order_router{nullptr};
     bool demo{false};
-    QString data_source;  // "EODHD" or "Demo (synthetic)"
+    QString data_source;  // e.g. "Demo (synthetic)"
     std::function<void(const QString& script_id)> open_script;   // opens the script editor tab
-    std::function<void()> request_api_key;
-    std::function<void(const QString& source_id)> open_data_sources;  // Tools > Data sources, at that source
     std::function<void(const QString& id)> rebuild_script;       // build + hot reload
 };
 

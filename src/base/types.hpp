@@ -32,28 +32,39 @@ bool interval_intraday(Interval i);
 qint64 interval_nominal_ms(Interval i);
 QVector<Interval> all_intervals();
 
-// EODHD source intervals.
+// Resolutions a history provider is asked for (and stored at); coarser chart intervals are derived.
 enum class SourceInterval : std::uint8_t { M1, M5, H1, D1 };
 QString source_name(SourceInterval s);  // "1m","5m","1h","1d"
 int source_minutes(SourceInterval s);
 
 enum class SessionMode : std::uint8_t { Regular, Extended };
-enum class AdjustMode : std::uint8_t { Raw, Split, SplitDividend };
-enum class CurrencyMode : std::uint8_t { Actual, Base };
 
+enum class InstrumentKind : std::uint8_t { Stock, Etf, Option };
+QString kind_name(InstrumentKind k);  // "stock" | "etf" | "option" (as stored)
+InstrumentKind kind_from(const QString& s);
+
+// A US stock, ETF or listed option (docs/ib-alpaca-trading-plan.md, "Instrument"). No broker-specific
+// fields: each broker keeps its own contract data in user2.db broker_contract.
 struct Instrument {
     InstrumentId id{0};
-    QString code;       // exchange-native code, e.g. "VWRL"
-    QString exchange;   // EODHD exchange code, e.g. "LSE"
+    QString code;       // the symbol: a ticker ("AAPL", "BRK.B") or a compact OCC symbol ("AAPL261218C00250000")
+    QString exchange{"US"};  // calendar key, never displayed: "US" (stocks, ETFs) or "USOPT" (options)
     QString name;
-    QString type;       // "Common Stock", "ETF", "Currency", "Crypto", ...
-    QString country;
-    QString currency;   // as quoted (may be a minor unit, e.g. GBX)
-    QString isin;
-    QString figi;
-    QString cusip;
-    bool synthetic{false};  // demo-mode instrument
-    QString symbol() const { return code + "." + exchange; }  // EODHD REST symbol
+    InstrumentKind kind{InstrumentKind::Stock};
+    QString primary_exchange;  // listing venue, e.g. "NASDAQ"
+    QString currency{"USD"};
+    // Options.
+    InstrumentId underlying{0};
+    QDate expiry;
+    double strike{kNaN};
+    QChar right;               // 'C' | 'P'
+    double multiplier{1};
+    QString option_root;       // IB trading class / Alpaca root: tells standard from adjusted contracts
+    bool synthetic{false};     // demo-mode instrument
+    QString symbol() const { return code; }  // the whole string is the symbol: no splitting on '.'
+    bool is_option() const { return kind == InstrumentKind::Option; }
+    // e.g. "AAPL" or, for an option, "AAPL 18 Dec 26 250 C" (the OCC root, expiry, strike and right).
+    QString display_name() const;
     bool valid() const { return id != 0; }
 };
 
@@ -63,28 +74,17 @@ struct BarRec {
     Millis t_end{0};   // exclusive end
     double o{0}, h{0}, l{0}, c{0};
     double v{kNaN};
-    double adj_c{kNaN};
     quint16 status{0};  // kBar* bits; 0 = final
     bool has_volume() const { return std::isfinite(v); }
 };
 
-// BarRec::status bits (design §6.4).
+// BarRec::status bits (design §6.4). The values of the remaining bits are kept.
 constexpr quint16 kBarProvisional = 1;  // may still change (recent, or built from the live feed)
-constexpr quint16 kBarNoTrade = 2;      // EODHD's empty row: market open, nothing traded (no prices; never a chart bar)
 constexpr quint16 kBarKagiYang = 4;     // Kagi transform: a yang (thick) segment
-constexpr quint16 kBarMissing = 8;      // placeholder: market open, but no data from EODHD
-constexpr quint16 kBarPending = 16;     // placeholder: market open, not yet published by EODHD
-constexpr quint16 kBarAuction = 32;     // closing auction, stamped just after the regular close
+constexpr quint16 kBarMissing = 8;      // placeholder: trading time inside final coverage with no data
 constexpr quint16 kBarExtended = 64;    // pre-market or after-hours
 constexpr quint16 kBarIncomplete = 128; // built from fewer source bars than the market was open for
-constexpr quint16 kBarDelayed = 256;    // built from EODHD's Live (Delayed) snapshots, 15-20 min behind for stocks
-constexpr quint16 kBarAltSource = 512;  // filled from another free source (Data sources) until EODHD publishes its own
-constexpr int kBarAltSourceShift = 10;  // bits 10-12: which source (SourceInfo::index, 1..7)
-inline int alt_source_index(quint16 status) { return (status & kBarAltSource) ? (status >> kBarAltSourceShift) & 0x7 : 0; }
-inline quint16 alt_source_status(int index) { return quint16(kBarAltSource | ((index & 0x7) << kBarAltSourceShift)); }
-// Display name of an alternative source by its index (e.g. "Kraken"); empty if unknown.
-QString alt_source_name(int index);
-inline bool is_placeholder(const BarRec& b) { return (b.status & (kBarMissing | kBarPending)) != 0; }
+inline bool is_placeholder(const BarRec& b) { return (b.status & kBarMissing) != 0; }
 inline bool is_provisional(const BarRec& b) { return (b.status & kBarProvisional) != 0; }
 // The last bar with prices, skipping placeholders (nth = 1 gives the one before it); nullptr if none.
 inline const BarRec* last_real(const QVector<BarRec>& bars, int nth = 0) {
@@ -97,8 +97,6 @@ struct BarSeries {
     InstrumentId instrument{0};
     Interval interval{Interval::D1};
     SessionMode session{SessionMode::Regular};
-    AdjustMode adjust{AdjustMode::Raw};
-    QString fx;                  // empty = actual quoted currency; else converted to this currency
     QVector<BarRec> bars;        // history (shared, immutable once published)
     QVector<BarRec> tail;        // live provisional bars after history
     bool replace_last{false};    // tail[0] supersedes the last history bar
@@ -115,13 +113,7 @@ struct BarSeries {
     QString source;                          // "1m", "5m", "1h", "1d"
     QString notice;                          // e.g. "not available at this resolution for this range"
     int outside_hours{0};                    // source bars outside trading hours, not shown
-    // The latest Live (Delayed) snapshot of the session so far, for what a gap can still say.
-    struct SessionSoFar {
-        bool valid{false};
-        double open{kNaN}, high{kNaN}, low{kNaN}, last{kNaN};
-        Millis time{0};  // the snapshot's quote time
-    } session_so_far;
-    int missing_slots{0}, pending_slots{0};  // placeholders among `bars`
+    int missing_slots{0};                    // placeholders among `bars`
     quint64 revision{0};
 };
 using BarSeriesPtr = std::shared_ptr<const BarSeries>;
@@ -130,8 +122,6 @@ struct SeriesKey {
     InstrumentId instrument{0};
     Interval interval{Interval::D1};
     SessionMode session{SessionMode::Regular};
-    AdjustMode adjust{AdjustMode::Raw};
-    QString fx;  // target currency for base-currency mode; empty = actual
     friend bool operator==(const SeriesKey&, const SeriesKey&) = default;
     QString str() const;
 };

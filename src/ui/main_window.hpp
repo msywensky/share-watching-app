@@ -59,7 +59,6 @@ private:
     // Puts the given panel windows in their default places: a column on the right, stacked.
     void dock_panels_default(const QVector<ads::CDockWidget*>& panels);
     void update_new_action();
-    void show_plan(const hub::PlanFeatures& f);
     void schedule_save();
     void remove_chart_window(ChartWindow* w);
     void link_symbol(ChartWindow* from, int group, const Instrument& in);
@@ -81,14 +80,9 @@ private:
     TriggerEventsPanel* triggers_{nullptr};
     QAction* new_action_{nullptr};
     QLabel* feed_label_{nullptr};
-    QLabel* budget_label_{nullptr};
     QLabel* source_label_{nullptr};
     QLabel* build_label_{nullptr};
-    hub::Subscription budget_sub_;
     hub::Subscription feed_sub_;
-    QLabel* plan_label_{nullptr};  // what the market-data plan allows
-    hub::Subscription plan_sub_;
-    hub::PlanFeatures last_plan_;
     QTimer save_timer_;
     bool restoring_{false};
     int counter_{0};

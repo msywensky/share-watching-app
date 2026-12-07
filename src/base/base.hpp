@@ -40,8 +40,8 @@ public:
 };
 
 // ---------------------------------------------------------------- secrets (P18)
-// The EODHD API key lives only in the OS keychain (Windows Credential Manager). Without a
-// keychain backend the key is kept in memory for the session only and never written to disk.
+// Provider credentials live only in the OS keychain (Windows Credential Manager). Without a
+// keychain backend they are kept in memory for the session only and never written to disk.
 class SecretStore {
 public:
     static bool available();

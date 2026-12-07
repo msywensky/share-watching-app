@@ -18,9 +18,14 @@
 
 namespace swa::history {
 
+using market::FetchError;
+using market::fetch_error_name;
+using market::fetch_error_text;
+
 namespace {
 constexpr qint64 kDay = 86400000LL;
-constexpr qint64 kFinaliseMs = 27LL * 3600000;  // close + 3 h, conservatively a day + 3 h
+// Bars ending less than this long ago are provisional (the provider may still correct them).
+constexpr qint64 kFinaliseMs = 30LL * 60000;
 Millis now_ms() { return QDateTime::currentMSecsSinceEpoch(); }
 
 BarRec merge(BarRec a, const BarRec& b) {
@@ -31,8 +36,6 @@ BarRec merge(BarRec a, const BarRec& b) {
     a.status |= b.status;
     return a;
 }
-
-constexpr qint64 kAuctionMs = 10 * 60000;  // closing auctions are stamped up to 10 minutes after the close
 
 std::int64_t civil_day(const QDate& d) { return trading::time::days_from_civil(d.year(), unsigned(d.month()), unsigned(d.day())); }
 
@@ -142,31 +145,6 @@ QVector<BarRec> aggregate_calendar(const QVector<BarRec>& daily, bool weekly, co
     return out;
 }
 
-void apply_splits(QVector<BarRec>& bars, const QVector<QPair<Millis, double>>& splits) {
-    for (const auto& [when, ratio] : splits) {
-        if (!(ratio > 0) || ratio == 1.0) continue;
-        for (auto& b : bars) {
-            if (b.t >= when) break;
-            b.o /= ratio;
-            b.h /= ratio;
-            b.l /= ratio;
-            b.c /= ratio;
-            if (std::isfinite(b.v)) b.v *= ratio;
-        }
-    }
-}
-
-void apply_dividend_adjustment(QVector<BarRec>& bars) {
-    for (auto& b : bars) {
-        if (!std::isfinite(b.adj_c) || !(b.c > 0)) continue;
-        const double r = b.adj_c / b.c;
-        b.o *= r;
-        b.h *= r;
-        b.l *= r;
-        b.c = b.adj_c;
-    }
-}
-
 namespace {
 QString resolution_words(SourceInterval s) {
     switch (s) {
@@ -185,35 +163,29 @@ SourceInterval coarser(SourceInterval s) {
 }
 }  // namespace
 
-SourceInterval choose_source(Interval iv, qint64 range_days, bool intraday_available, bool& clock_aligned, QString& notice,
-                             int unavailable) {
+SourceInterval choose_source(Interval iv, qint64 range_days, bool& clock_aligned, QString& notice, int unavailable) {
     clock_aligned = false;
     if (!interval_intraday(iv)) return SourceInterval::D1;
-    if (!intraday_available) notice = "Intraday data is not available on this account";
     SourceInterval s = SourceInterval::M1;
     switch (iv) {
         case Interval::M1:
         case Interval::M2:
         case Interval::M3:
-            if (range_days > 120 && !(unavailable & source_bit(SourceInterval::M1)))
-                notice = "Not available at this resolution for this range (1-minute data is limited to 120 days per request)";
-            s = SourceInterval::M1;
-            break;
         case Interval::M5:
         case Interval::M10:
         case Interval::M15:
         case Interval::M30:
         case Interval::M45:
-            s = range_days <= 120 ? SourceInterval::M1 : SourceInterval::M5;
+            s = SourceInterval::M1;
             break;
         default:
-            s = range_days <= 600 ? SourceInterval::M5 : SourceInterval::H1;
+            s = range_days <= 400 ? SourceInterval::M1 : SourceInterval::H1;
     }
-    // Fall back to the next coarser resolution EODHD has for this symbol, up to daily.
+    // Fall back to the next coarser resolution the provider has for this symbol, up to daily.
     while (s != SourceInterval::D1 && (unavailable & source_bit(s))) s = coarser(s);
     if (s == SourceInterval::H1) clock_aligned = true;
     if (s == SourceInterval::D1 || source_minutes(s) > interval_minutes(iv))
-        notice = "EODHD has no prices at this resolution for this symbol; showing " + resolution_words(s) + " bars";
+        notice = "The data provider has no prices at this resolution for this symbol; showing " + resolution_words(s) + " bars";
     return s;
 }
 
@@ -233,16 +205,8 @@ QVector<BarRec> classify_session(const QVector<BarRec>& src, const trading::time
             out.push_back(b);
             continue;
         }
-        if (regular.valid()) {
-            const auto r = regular.instance_at(b.t - kAuctionMs);
-            if (r && b.t >= r->end && b.t < r->end + kAuctionMs) {
-                b.status |= kBarAuction;
-                out.push_back(b);
-                continue;
-            }
-        }
         // Not in the chosen session: pre-market in a regular-hours chart is left out quietly; data
-        // outside every trading session (forex quotes on a Saturday) is counted for the notice.
+        // outside every trading session (a print on a Saturday) is counted for the notice.
         if (outside && (!full.valid() || !full.instance_at(b.t))) ++*outside;
     }
     return out;
@@ -317,6 +281,7 @@ HistoryService::HistoryService(store::MarketStore& store, market::MarketCalendar
     refresh_.setInterval(60000);
     connect(&refresh_, &QTimer::timeout, this, &HistoryService::refresh_tick);
     refresh_.start();
+    generation_sub_ = hub_.subscribe(hub::LiveGenerationTopic{}, this, [this](const quint64& g) { live_generation_ = g; });
 }
 
 template <class F>
@@ -329,15 +294,45 @@ void HistoryService::run_async(F f) {
 }
 
 HistoryService::~HistoryService() {
-    // Loads and rebuilds on worker threads use this service (and the provider and hooks it was given).
+    // Loads and rebuilds on worker threads use this service (and the provider it was given).
     for (int i = 0; active_.load() > 0 && i < 3000; ++i) QThread::msleep(5);
 }
 
 void HistoryService::set_provider(market::IHistoryProvider* p) { provider_ = p; }
 
-void HistoryService::set_converter(Converter c, LiveRate r) {
-    converter_ = std::move(c);
-    live_rate_ = std::move(r);
+store::SeriesSpec HistoryService::series_spec(const Instrument& in, SourceInterval src) const {
+    store::SeriesSpec sp;
+    sp.instrument = in.id;
+    sp.interval = src;
+    if (provider_) {
+        sp.feed = provider_->feed(in);
+        sp.price_basis = provider_->price_basis(in);
+        sp.session_scope = provider_->session_scope(in);
+    } else {
+        sp.feed = in.synthetic ? "demo" : "none";
+        sp.price_basis = in.is_option() ? "midpoint" : "trades";
+        sp.session_scope = in.is_option() ? "regular" : "extended";
+    }
+    return sp;
+}
+
+qint64 HistoryService::series_id(const Instrument& in, SourceInterval src, bool create) {
+    return store_.series(series_spec(in, src), create);
+}
+
+qint64 HistoryService::live_series(InstrumentId id) {
+    Instrument in;
+    {
+        std::lock_guard lock(m_);
+        auto it = instruments_.find(id);
+        if (it != instruments_.end()) in = *it;
+    }
+    if (!in.id) {
+        auto x = master_.by_id(id);
+        if (!x) return 0;
+        in = *x;
+    }
+    return series_id(in, SourceInterval::M1);
 }
 
 trading::data::Bar HistoryService::to_ntf(const BarRec& b, bool confirmed) {
@@ -421,15 +416,14 @@ void HistoryService::extend_back(const SeriesKey& key) {
 
 void HistoryService::reload(const SeriesKey& key) { schedule_load(key, 1); }
 
-void HistoryService::reload_exchange(const QString& exchange) {
+void HistoryService::reload_all() {
     QVector<SeriesKey> keys;
     {
         std::lock_guard lock(m_);
         for (const auto& e : entries_)
             if (e.refs > 0) keys.push_back(e.key);
     }
-    for (const auto& k : keys)
-        if (auto in = master_.by_id(k.instrument); in && in->exchange.compare(exchange, Qt::CaseInsensitive) == 0) schedule_load(k, 1);
+    for (const auto& k : keys) schedule_load(k, 1);
 }
 
 void HistoryService::rebuild_instrument(InstrumentId id) {
@@ -454,74 +448,6 @@ void HistoryService::rebuild_instrument(InstrumentId id) {
         });
 }
 
-Millis HistoryService::eodhd_published_until(Millis now) {
-    return trading::time::floor_div(now - 2 * 3600000LL, kDay) * kDay;
-}
-
-Millis HistoryService::eodhd_backfilled_until(const Instrument& in, Millis now) {
-    Millis until = 0;
-    const std::int64_t today = trading::time::floor_div(now, kDay);
-    for (std::int64_t d = today - 5; d <= today; ++d)
-        if (store_.negative_has(QString("eodfill:%1:%2").arg(in.symbol()).arg(d))) until = (d + 1) * kDay;
-    return until;
-}
-
-Millis HistoryService::backfill_from_eodhd(const SeriesKey& key, const Instrument& in, int priority) {
-    const Millis now = now_ms();
-    const Millis published = eodhd_published_until(now);
-    {
-        std::lock_guard lock(m_);
-        if (now - backfill_tried_.value(in.id, 0) < 3600000LL) return 0;  // at most hourly per instrument (5 calls each)
-    }
-    // Free sources' bars on days EODHD has published (the free sources reach at most a few days back).
-    const auto span = store_.alt_bar_span(in.id, SourceInterval::M1, published - 7 * kDay, published);
-    if (!span) return 0;
-    {
-        std::lock_guard lock(m_);
-        backfill_tried_[in.id] = now;
-    }
-    const Millis from = trading::time::floor_div(span->first, kDay) * kDay;
-    const Millis to = published;
-    auto day_text = [](Millis t) { return QDateTime::fromMSecsSinceEpoch(t, QTimeZone::UTC).toString("dd MMM"); };
-    qInfo().noquote() << "Chart" << in.symbol() << key.str() << "- EODHD has published its 1-minute data up to"
-                      << day_text(to) << "00:00 UTC: replacing the free sources' bars from" << day_text(from);
-    provider_->fetch(in, SourceInterval::M1, from, to, priority, [this, in, from, to](market::FetchResult r) {
-        const Millis t_now = now_ms();
-        if (r.status != 200) {
-            qWarning().noquote() << "Chart" << in.symbol() << "- EODHD backfill failed (HTTP" << r.status << r.error + ")";
-            return;
-        }
-        QVector<Millis> quiet;
-        r.bars.erase(std::remove_if(r.bars.begin(), r.bars.end(),
-                                    [&](const BarRec& b) {
-                                        if (!(b.status & kBarNoTrade)) return false;
-                                        quiet.push_back(b.t);
-                                        return true;
-                                    }),
-                     r.bars.end());
-        if (r.bars.isEmpty()) {
-            qInfo().noquote() << "Chart" << in.symbol() << "- EODHD has not published these days yet; the free sources' bars stay";
-            return;
-        }
-        for (auto& b : r.bars)
-            if (b.t_end > t_now - kFinaliseMs) b.status = kBarProvisional;
-        // EODHD's bars overwrite the free sources' (the store keeps the lower status), and the free
-        // sources' minutes EODHD has no row for are removed: those days are EODHD's data only.
-        store_.write_bars(in.id, SourceInterval::M1, r.bars);
-        store_.write_no_trade(in.id, SourceInterval::M1, quiet);
-        const Millis last_day_end = (trading::time::floor_div(r.bars.back().t, kDay) + 1) * kDay;
-        const Millis until = std::min(to, last_day_end);
-        const int removed = store_.delete_alt_bars(in.id, SourceInterval::M1, from, until);
-        for (Millis d = from; d < until; d += kDay)
-            store_.negative_put(QString("eodfill:%1:%2").arg(in.symbol()).arg(d / kDay), t_now + 8 * kDay);  // day done
-        qInfo().noquote() << "Chart" << in.symbol() << "-" << r.bars.size() << "EODHD 1-minute bars replace the free sources' up to"
-                          << QDateTime::fromMSecsSinceEpoch(until, QTimeZone::UTC).toString("dd MMM HH:mm") << "UTC (" << removed
-                          << "free-source minutes without an EODHD bar removed)";
-        rebuild_instrument(in.id);
-    });
-    return to;
-}
-
 void HistoryService::reload_instrument(InstrumentId id) {
     QVector<SeriesKey> keys;
     {
@@ -532,25 +458,19 @@ void HistoryService::reload_instrument(InstrumentId id) {
     for (const auto& k : keys) schedule_load(k, 1);
 }
 
-Millis HistoryService::recent_gap_start(const Instrument& in, const BarSeriesPtr& s) {
-    // Gaps in the last three days (EODHD publishes intraday history hours after the fact) and a
-    // tail older than a few minutes are offered to the other sources.
-    if (!gap_filler_ || !s || in.synthetic || !interval_intraday(s->interval)) return 0;
-    const Millis now = now_ms();
-    const Millis horizon = now - 3 * kDay;
-    Millis from = 0;
-    for (const auto& b : s->bars)
-        if (is_placeholder(b) && b.t >= horizon) {
-            from = b.t;
-            break;
-        }
-    if (const BarRec* last = last_real(s->bars); last && last->t_end < now - 5 * 60000 && last->t_end >= horizon) {
-        const auto open = cal_.open_calendar(in.exchange, SessionMode::Extended);
-        // Only when the market traded since (a closed market has no gap to fill).
-        // From the start of the last bar: its bucket may be only partly filled.
-        if (!open.valid() || trading_time_between(open, last->t_end, now) > 5 * 60000) from = from ? std::min(from, last->t) : last->t;
+void HistoryService::reconcile(InstrumentId id, Millis from, Millis to) {
+    if (to <= from) return;
+    QVector<SeriesKey> keys;
+    {
+        std::lock_guard lock(m_);
+        for (auto& e : entries_)
+            if (e.refs > 0 && e.key.instrument == id) {
+                e.reconcile_from = e.reconcile_from ? std::min(e.reconcile_from, from) : from;
+                e.reconcile_to = std::max(e.reconcile_to, to);
+                keys.push_back(e.key);
+            }
     }
-    return from;
+    for (const auto& k : keys) schedule_load(k, 3);
 }
 
 void HistoryService::schedule_load(const SeriesKey& key, int priority) {
@@ -570,7 +490,45 @@ void HistoryService::schedule_load(const SeriesKey& key, int priority) {
 void HistoryService::ensure_live_sub(InstrumentId id) {
     std::lock_guard lock(m_);
     if (live_subs_.count(id)) return;
-    live_subs_.emplace(id, hub_.subscribe_direct(hub::LiveBarTopic{id}, [this](const hub::LiveBar& lb) { on_live_bar(lb); }));
+    // Ordered, queued delivery on this (the GUI) thread: providers publish from their feed threads.
+    auto bars = hub_.subscribe(hub::LiveBarTopic{id}, this, [this](const hub::LiveBar& lb) { on_live_bar(lb); },
+                               hub::Throttle::ordered());
+    auto session = hub_.subscribe(hub::SessionTopic{id}, this, [this](const hub::SessionStats& st) {
+        if (!std::isfinite(st.last)) return;
+        hub::LiveBar lb;
+        lb.instrument = st.instrument;
+        lb.session = true;
+        lb.bar.t = st.time;
+        lb.bar.t_end = st.time + 60000;
+        lb.bar.o = std::isfinite(st.open) ? st.open : st.last;
+        lb.bar.h = std::isfinite(st.high) ? std::max(st.high, st.last) : st.last;
+        lb.bar.l = std::isfinite(st.low) ? std::min(st.low, st.last) : st.last;
+        lb.bar.c = st.last;
+        lb.bar.v = st.volume;
+        lb.bar.status = kBarProvisional;
+        lb.provider = st.provider;
+        lb.generation = st.generation;
+        on_live_bar(lb);
+    }, hub::Throttle::ordered());
+    auto feed = hub_.subscribe(hub::FeedStatusTopic{id}, this, [this](const hub::FeedStatus& f) { on_feed_status(f); },
+                               hub::Throttle::ordered());
+    live_subs_.emplace(id, LiveSubs{std::move(bars), std::move(session), std::move(feed)});
+}
+
+void HistoryService::on_feed_status(const hub::FeedStatus& f) {
+    // A stream that stopped (disconnect, refusal, switched off) and streams again leaves a gap the
+    // stream can't fill: the instrument's open series fetch that range again, once. An unbroken
+    // stream costs no fetch.
+    const bool streaming = f.state == "live" || f.state == "demo";
+    auto& st = stream_[f.instrument];
+    const Millis now = now_ms();
+    if (st.streaming && !streaming) st.lost_at = now;
+    if (!st.streaming && streaming && st.lost_at) {
+        qInfo().noquote() << "Stream gap for instrument" << f.instrument << "-" << (now - st.lost_at) / 1000 << "s: fetching it again";
+        reconcile(f.instrument, st.lost_at - 60000, now);
+        st.lost_at = 0;
+    }
+    st.streaming = streaming;
 }
 
 void HistoryService::publish_snapshot(const SeriesKey& key, BarSeriesPtr s, bool revised) {
@@ -593,6 +551,13 @@ void HistoryService::publish_snapshot(const SeriesKey& key, BarSeriesPtr s, bool
     }, Qt::QueuedConnection);
 }
 
+void HistoryService::fail(const SeriesKey& key, const QString& message) {
+    QPointer<HistoryService> self(this);
+    QMetaObject::invokeMethod(this, [self, key, message] {
+        if (self) Q_EMIT self->fetch_failed(key, message);
+    }, Qt::QueuedConnection);
+}
+
 BarSeriesPtr HistoryService::build_now(const SeriesKey& key, Millis from) {
     auto in = master_.by_id(key.instrument);
     if (!in) return nullptr;
@@ -602,8 +567,10 @@ BarSeriesPtr HistoryService::build_now(const SeriesKey& key, Millis from) {
 
 int HistoryService::unavailable_sources(const Instrument& in) {
     int mask = 0;
-    for (const SourceInterval s : {SourceInterval::M1, SourceInterval::M5, SourceInterval::H1})
-        if (store_.negative_has("no" + source_name(s) + ":" + in.symbol())) mask |= source_bit(s);
+    for (const SourceInterval s : {SourceInterval::M1, SourceInterval::M5, SourceInterval::H1}) {
+        const auto sid = series_id(in, s, false);
+        if (sid && store_.negative_has(QString("unavailable:%1").arg(sid))) mask |= source_bit(s);
+    }
     return mask;
 }
 
@@ -612,8 +579,6 @@ BarSeriesPtr HistoryService::build(const SeriesKey& key, Millis from, const Inst
     s->instrument = key.instrument;
     s->interval = key.interval;
     s->session = key.session;
-    s->adjust = key.adjust;
-    s->fx = key.fx;
     s->synthetic = in.synthetic;
     s->revision = revision_++;
     const Millis now = now_ms();
@@ -622,75 +587,40 @@ BarSeriesPtr HistoryService::build(const SeriesKey& key, Millis from, const Inst
     QString notice;
     auto add_notice = [&](const QString& n) { notice = notice.isEmpty() ? n : notice + "; " + n; };
     const bool intraday = interval_intraday(key.interval);
-    const SourceInterval src = choose_source(key.interval, range_days, intraday_available_, clock, notice,
-                                             intraday ? unavailable_sources(in) : 0);
+    const SourceInterval src = choose_source(key.interval, range_days, clock, notice, intraday ? unavailable_sources(in) : 0);
     s->source = source_name(src);
     s->clock_aligned = clock;
+    const qint64 sid = series_id(in, src, false);
     // Read a little earlier than `from` so the first aggregated bucket is complete.
-    QVector<BarRec> bars = store_.read_bars(in.id, src, from - kDay, std::numeric_limits<Millis>::max());
+    QVector<BarRec> bars = sid ? store_.read_bars(sid, from - kDay, std::numeric_limits<Millis>::max()) : QVector<BarRec>{};
     const auto sess = cal_.sessions(in.exchange);
     const auto zone = cal_.zone(sess.timezone);
-    // Trading hours (design §6.4): `grid` places the chart's buckets (bars keep their UTC days for
-    // forex); `open` is when the market actually trades, invalid where the hours are not known.
-    // Extended hours exist only in EODHD's 1-minute data: other sources are judged by the regular session.
-    const SessionMode hours_mode = key.session == SessionMode::Extended && (src == SourceInterval::M1 || !intraday) ? SessionMode::Extended
-                                                                                                                   : SessionMode::Regular;
-    if (intraday && key.session == SessionMode::Extended && src != SourceInterval::M1 && src != SourceInterval::D1 &&
-        !(sess.extended == sess.regular))
-        add_notice("Extended hours are only in EODHD's 1-minute data (last 120 days); these bars are regular hours");
+    // Trading hours (design §6.4): `grid` places the chart's buckets; `open` is when the market
+    // actually trades, invalid where the hours are not known.
     const auto grid = cal_.calendar(in.exchange, key.session);
-    const auto open = in.synthetic ? trading::time::SessionCalendar() : cal_.open_calendar(in.exchange, hours_mode);
+    const auto open = in.synthetic ? trading::time::SessionCalendar() : cal_.open_calendar(in.exchange, key.session);
     const auto regular = in.synthetic ? trading::time::SessionCalendar() : cal_.open_calendar(in.exchange, SessionMode::Regular);
     const auto full = in.synthetic ? trading::time::SessionCalendar() : cal_.open_calendar(in.exchange, SessionMode::Extended);
-    QVector<Millis> source_times;  // source bars and no-trade rows, for completeness checks
-    const bool track_sources = intraday && open.valid() && (src == SourceInterval::M5 || src == SourceInterval::H1);
-    QVector<Millis> no_trade;
-    if (open.valid() && src != SourceInterval::D1) no_trade = store_.read_no_trade(in.id, src, from - kDay, std::numeric_limits<Millis>::max());
     if (intraday) {
         const int minutes = interval_minutes(key.interval);
-        if (src != SourceInterval::D1) {
+        if (src != SourceInterval::D1)
             bars = open.valid() ? classify_session(bars, open, regular, full, &s->outside_hours) : filter_session(bars, grid);
-            if (track_sources) {
-                for (const auto& b : bars) source_times.push_back(b.t);
-                source_times += no_trade;
-                std::sort(source_times.begin(), source_times.end());
-            }
-        }
-        // A closing auction joins the session's last bar when bars are aggregated.
-        auto fold_auctions = [&](QVector<BarRec> v) {
-            for (auto& b : v)
-                if (b.status & kBarAuction)
-                    if (const auto r = grid.instance_at(b.t - kAuctionMs); r && b.t >= r->end) b.t = r->end - 1;
-            return v;
-        };
         if (src == SourceInterval::D1) {
             // Fallback: no intraday prices for this symbol, so the chart shows daily bars as they are.
         } else if (source_minutes(src) > minutes) {
             // Fallback: coarser bars than the chart's interval, shown as they are (never split up).
         } else if (src == SourceInterval::H1) {
-            bars = minutes == 60 ? bars : aggregate_intraday(fold_auctions(bars), minutes, grid, true, zone.get());
+            bars = minutes == 60 ? bars : aggregate_intraday(bars, minutes, grid, true, zone.get());
         } else if (minutes != source_minutes(src)) {
-            bars = aggregate_intraday(fold_auctions(bars), minutes, grid, false, zone.get());
+            bars = aggregate_intraday(bars, minutes, grid, false, zone.get());
         } else {
             for (auto& b : bars)
                 if (auto inst = grid.instance_at(b.t)) b.t_end = std::min<Millis>(b.t_end, inst->end);
         }
-        // Bars built from fewer source bars than the market was open for (5-minute and hourly
-        // sources only: EODHD sends an empty row for a slot without trades, so a slot with no row is
-        // known to be missing).
-        if (track_sources && minutes > source_minutes(src)) {
-            const qint64 slen = qint64(source_minutes(src)) * 60000;
-            for (auto& b : bars) {
-                const qint64 expected = (trading_time_between(open, b.t, b.t_end) + slen - 1) / slen;
-                const auto lo = std::lower_bound(source_times.begin(), source_times.end(), b.t);
-                const auto hi = std::lower_bound(source_times.begin(), source_times.end(), b.t_end);
-                if (expected > 0 && hi - lo < expected) b.status |= kBarIncomplete;
-            }
-        }
     } else if (key.interval == Interval::W1 || key.interval == Interval::MN1) {
         bars = aggregate_calendar(bars, key.interval == Interval::W1, zone.get());
     } else if (open.valid()) {
-        // Daily bars on a weekend day the market does not trade (e.g. forex) are not shown.
+        // Daily bars on a day the market does not trade are not shown.
         const auto weekly = open.spec().day_mask;
         QVector<BarRec> kept;
         kept.reserve(bars.size());
@@ -702,39 +632,34 @@ BarSeriesPtr HistoryService::build(const SeriesKey& key, Millis from, const Inst
         bars = std::move(kept);
     }
     if (s->outside_hours > 0)
-        add_notice(QString("%1 bar%2 from EODHD outside trading hours not shown").arg(s->outside_hours).arg(s->outside_hours == 1 ? "" : "s"));
-    if (key.adjust != AdjustMode::Raw) {
-        if (key.adjust == AdjustMode::SplitDividend && !intraday) {
-            apply_dividend_adjustment(bars);
-        } else {
-            QVector<QPair<Millis, double>> sp;
-            for (const auto& x : store_.splits(in.id)) {
-                const QDate d = QDate::fromString(x.date, Qt::ISODate);
-                if (d.isValid()) sp.push_back({cal_.daily_bar_time(in.exchange, d), x.ratio()});
-            }
-            apply_splits(bars, sp);
-        }
-    }
-    if (!key.fx.isEmpty() && converter_) {
-        QString n;
-        if (!converter_(in, key.fx, intraday, bars, n) && !n.isEmpty()) add_notice(n);
-    }
+        add_notice(QString("%1 bar%2 outside trading hours not shown").arg(s->outside_hours).arg(s->outside_hours == 1 ? "" : "s"));
     // Trim to the requested range (keep the bucket containing `from`).
     auto first = std::lower_bound(bars.begin(), bars.end(), from, [](const BarRec& b, Millis t) { return b.t_end <= t; });
     if (first != bars.begin()) bars.erase(bars.begin(), first);
-    // Every slot of trading time gets its place (design §6.4): a slot with no bar is a placeholder
-    // with no prices, marked missing (EODHD has no data for it) or pending (EODHD has not published
-    // it yet), unless EODHD said nothing traded then (an empty row: compressed, like a closure).
-    if (open.valid() && !bars.isEmpty() && key.interval != Interval::W1 && key.interval != Interval::MN1) {
-        const SourceInterval slot_src = intraday ? src : SourceInterval::D1;
-        Millis final_end = 0;  // EODHD's data up to here is final; after it, gaps may still be filled
-        for (const auto& c : store_.coverage(in.id, slot_src))
-            if (c.status == 0) final_end = std::max(final_end, c.to);
+    // Every slot of trading time the provider answered for gets its place (design §6.4): a slot with
+    // no bar inside final or unavailable coverage is a placeholder with no prices, marked missing.
+    // Empty coverage (nothing traded) is compressed, like a closure; ranges not fetched yet are not
+    // marked.
+    if (open.valid() && sid && !bars.isEmpty() && key.interval != Interval::W1 && key.interval != Interval::MN1) {
+        QVector<Range> answered, empty;
+        for (const auto& c : store_.coverage(sid)) {
+            if (c.status == store::CoverageStatus::Final || c.status == store::CoverageStatus::Unavailable) answered.push_back({c.from, c.to});
+            else if (c.status == store::CoverageStatus::Empty) empty.push_back({c.from, c.to});
+        }
+        auto inside = [](const QVector<Range>& v, const Range& r) {
+            for (const auto& x : v)
+                if (r.from >= x.from && r.to <= x.to) return true;
+            return false;
+        };
+        auto touches = [](const QVector<Range>& v, const Range& r) {
+            for (const auto& x : v)
+                if (r.from < x.to && r.to > x.from) return true;
+            return false;
+        };
         QVector<Range> slots;
         const bool daily_slots = !intraday || src == SourceInterval::D1;
-        qint64 slot_len = kDay;
         if (daily_slots) {
-            // One slot per trading day, timed like EODHD's daily bars.
+            // One slot per trading day, timed like daily bars.
             Millis t = bars.front().t;
             auto inst = open.instance_at(t);
             if (!inst) inst = open.next_start_at_or_after(t);
@@ -752,18 +677,11 @@ BarSeriesPtr HistoryService::build(const SeriesKey& key, Millis from, const Inst
             }
         } else {
             const int minutes = interval_minutes(key.interval);
-            slot_len = qint64(std::max(minutes, source_minutes(src))) * 60000;
+            const qint64 slot_len = qint64(std::max(minutes, source_minutes(src))) * 60000;
             const bool clocked = src == SourceInterval::H1;
-            // Leave the newest two slots (at least 5 minutes) to the live feed and the next refresh.
+            // Leave the newest two slots (at least 5 minutes) to the live feed.
             const Millis limit = now - std::max<qint64>(2 * slot_len, 5 * 60000);
             slots = expected_slots(grid, open, slot_len, clocked, bars.front().t, limit);
-            if (key.session == SessionMode::Extended && hours_mode == SessionMode::Regular) {
-                // Judged by the regular session: drop slots outside it.
-                QVector<Range> reg;
-                for (const auto& r : slots)
-                    if (trading_time_between(regular, r.from, r.to) > 0) reg.push_back(r);
-                slots = std::move(reg);
-            }
         }
         // Empty slots, in runs.
         QVector<BarRec> holes;
@@ -773,7 +691,7 @@ BarSeriesPtr HistoryService::build(const SeriesKey& key, Millis from, const Inst
             if (run.isEmpty()) return;
             qint64 run_ms = 0;
             for (const auto& r : run) run_ms += r.to - r.from;
-            // EODHD sends no empty rows in 1-minute data, so a short run may just be a quiet market.
+            // 1-minute data has no rows for minutes without trades: a short run is a quiet market.
             const bool quiet = intraday && src == SourceInterval::M1 && run_ms < 15LL * 60000;
             if (!quiet)
                 for (const auto& r : run) {
@@ -781,7 +699,7 @@ BarSeriesPtr HistoryService::build(const SeriesKey& key, Millis from, const Inst
                     h.t = r.from;
                     h.t_end = r.to;
                     h.o = h.h = h.l = h.c = kNaN;
-                    h.status = r.to <= final_end ? kBarMissing : kBarPending;
+                    h.status = kBarMissing;
                     holes.push_back(h);
                 }
             run.clear();
@@ -789,20 +707,15 @@ BarSeriesPtr HistoryService::build(const SeriesKey& key, Millis from, const Inst
         for (const auto& r : slots) {
             while (bi < bars.size() && bars[bi].t < r.from) ++bi;
             const bool filled = bi < bars.size() && bars[bi].t < r.to;
-            if (filled) {
+            if (filled || touches(empty, r) || !inside(answered, {r.from, std::min(r.to, now)})) {
                 flush();
-                continue;
-            }
-            const auto nt = std::lower_bound(no_trade.begin(), no_trade.end(), r.from);
-            if (nt != no_trade.end() && *nt < r.to) {
-                flush();  // nothing traded: compressed
                 continue;
             }
             run.push_back(r);
         }
         flush();
         if (!holes.isEmpty()) {
-            for (const auto& h : holes) (h.status & kBarMissing ? s->missing_slots : s->pending_slots)++;
+            s->missing_slots += int(holes.size());
             QVector<BarRec> merged;
             merged.reserve(bars.size() + holes.size());
             std::merge(bars.begin(), bars.end(), holes.begin(), holes.end(), std::back_inserter(merged),
@@ -811,22 +724,20 @@ BarSeriesPtr HistoryService::build(const SeriesKey& key, Millis from, const Inst
         }
     }
     s->bars = std::move(bars);
-    s->session_so_far = session_so_far(in.id);
     s->notice = notice;
     if (notice_out) *notice_out = notice;
     return s;
 }
 
-BarSeries::SessionSoFar HistoryService::session_so_far(InstrumentId id) const {
-    std::lock_guard lock(session_m_);
-    return session_.value(id);
-}
-
 void HistoryService::load(const SeriesKey& key, int priority) {
-    Millis from;
+    Millis from, rec_from = 0, rec_to = 0;
     {
         std::lock_guard lock(m_);
-        from = entries_[key.str()].from;
+        auto& e = entries_[key.str()];
+        from = e.from;
+        rec_from = e.reconcile_from;
+        rec_to = e.reconcile_to;
+        e.reconcile_from = e.reconcile_to = 0;
     }
     auto inopt = master_.by_id(key.instrument);
     if (!inopt) {
@@ -838,109 +749,45 @@ void HistoryService::load(const SeriesKey& key, int priority) {
     // Publish what the store already has immediately; a request never blocks the UI.
     auto initial = build(key, from, in, nullptr);
     const Millis now = now_ms();
-    // One request to the free sources per load, from the earliest time that needs them.
-    Millis fill_from = recent_gap_start(in, initial);
     QVector<Range> missing;
     SourceInterval src = SourceInterval::D1;
-    if (provider_ && provider_->available()) {
+    qint64 sid = 0;
+    const bool can_fetch = provider_ && provider_->available();
+    if (can_fetch) {
         bool clock = false;
         QString notice;
-        src = choose_source(key.interval, std::max<qint64>(1, (now - from) / kDay), intraday_available_, clock, notice,
+        src = choose_source(key.interval, std::max<qint64>(1, (now - from) / kDay), clock, notice,
                             interval_intraday(key.interval) ? unavailable_sources(in) : 0);
-        // Repair: earlier versions recorded a range as fetched even when the request failed (no
-        // connection), leaving coverage with no bars that was never asked for again. Coverage of more
-        // than a week with not a single bar is cleared once per session so the range is fetched again.
-        bool check_repair = false;
-        {
-            std::lock_guard lock(m_);
-            check_repair = !splits_fetched_[in.id].contains("repair:" + QString::number(int(src)));
-            splits_fetched_[in.id].insert("repair:" + QString::number(int(src)));
-        }
-        if (check_repair && !store_.first_bar(in.id, src)) {
-            const auto cov = store_.coverage(in.id, src);
-            qint64 span = 0;
-            for (const auto& c : cov) span += c.to - c.from;
-            if (span > 7 * kDay) {
-                qWarning().noquote() << "Chart" << in.symbol() << key.str()
-                                     << "- the store says this range was fetched but holds no bars; fetching it again";
-                store_.clear_coverage(in.id, src, cov.front().from, cov.back().to);
-            }
-        }
-        // 5-minute and hourly data stored before EODHD's empty rows were kept is fetched once more,
-        // so a quiet market is not mistaken for missing data.
-        if (src == SourceInterval::M5 || src == SourceInterval::H1) {
-            const QString flag = "ntrows:" + source_name(src) + ":" + in.symbol();
-            if (!store_.negative_has(flag)) {
-                store_.negative_put(flag, now + 3650 * kDay);
-                if (!store_.coverage(in.id, src).isEmpty() && store_.read_no_trade(in.id, src, 0, std::numeric_limits<Millis>::max()).isEmpty()) {
-                    qInfo().noquote() << "Chart" << in.symbol() << key.str() << "- fetching" << resolution_words(src)
-                                      << "history again to learn which slots had no trades";
-                    store_.clear_coverage(in.id, src, 0, std::numeric_limits<Millis>::max());
-                }
-            }
-        }
+        if (!provider_->supports(src)) src = SourceInterval::D1;
+        sid = series_id(in, src);
         QVector<Range> covered;
-        for (const auto& c : store_.coverage(in.id, src)) {
-            // Provisional coverage of the recent past is refreshed after the refresh interval.
-            const bool stale_provisional = c.status == 1 && now - c.fetched_at > 5 * 60000 && c.to > now - kFinaliseMs;
+        for (const auto& c : store_.coverage(sid)) {
+            // Provisional coverage is fetched again once it is old enough to have become final.
+            const bool stale_provisional = c.status == store::CoverageStatus::Provisional && now - c.fetched_at > kFinaliseMs;
             if (!stale_provisional) covered.push_back({c.from, c.to});
         }
         missing = subtract({from, now}, covered);
-        // Free sources first: the part of an intraday 1-minute range they reach is asked of them, not
-        // of EODHD (each EODHD intraday request costs 5 calls, and its recent data is hours behind).
-        if (free_window_ && gap_filler_ && src == SourceInterval::M1 && interval_intraday(key.interval)) {
-            if (const Millis free_from = free_window_(in, now); free_from > 0) {
-                QVector<Range> eod;
-                for (const auto& r : missing)
-                    if (r.from < free_from) eod.push_back({r.from, std::min(r.to, free_from)});
-                if (eod.size() != missing.size() || (!eod.isEmpty() && eod.back().to != missing.back().to))
-                    qInfo().noquote() << "Chart" << in.symbol() << key.str() << "- since"
-                                      << QDateTime::fromMSecsSinceEpoch(free_from, QTimeZone::UTC).toString("dd MMM HH:mm")
-                                      << "UTC from the free data sources instead of EODHD";
-                // What EODHD would have been asked for in the free sources' reach goes to them.
-                for (const auto& r : missing)
-                    if (r.to > free_from) {
-                        const Millis f = std::max({r.from, free_from, from});
-                        fill_from = fill_from ? std::min(fill_from, f) : f;
-                    }
-                missing = std::move(eod);
-            }
-        }
-        // Without intraday on the account, intraday ranges are never requested (each refusal can
-        // still cost calls); the chart shows the notice and whatever the store already has.
-        if (src != SourceInterval::D1 && !intraday_available_) missing.clear();
-        // Skip a tiny tail gap: re-opening is served from the store (design §20.3).
+        // Skip a tiny tail gap: re-opening is served from the store (design §20.3); the live feed
+        // fills the newest minutes.
         const qint64 min_tail = src == SourceInterval::D1 ? 6LL * 3600000 : 5LL * 60000;
         missing.erase(std::remove_if(missing.begin(), missing.end(),
                                      [&](const Range& r) { return r.to >= now - 1000 && r.to - r.from < min_tail && r.from > from; }),
                       missing.end());
-        if (key.adjust != AdjustMode::Raw) {
-            bool need = false;
-            {
-                std::lock_guard lock(m_);
-                need = !splits_fetched_[in.id].contains("splits");
-                splits_fetched_[in.id].insert("splits");
+        // A reconciliation range is fetched again whatever its coverage says (even a short tail).
+        if (rec_to > rec_from) {
+            missing.push_back({std::max(rec_from, from), std::min(rec_to, now)});
+            std::sort(missing.begin(), missing.end(), [](const Range& a, const Range& b) { return a.from < b.from; });
+            QVector<Range> merged;
+            for (const auto& r : missing) {
+                if (r.to <= r.from) continue;
+                if (!merged.isEmpty() && r.from <= merged.back().to) merged.back().to = std::max(merged.back().to, r.to);
+                else merged.push_back(r);
             }
-            if (need) {
-                provider_->fetch_splits(in, [this, id = in.id](QVector<QPair<QString, double>> sp) {
-                    QVector<store::Split> rows;
-                    for (const auto& [d, r] : sp) rows.push_back({d, r, 1.0});
-                    if (!rows.isEmpty()) store_.write_splits(id, rows);
-                });
-            }
+            missing = merged;
         }
     }
-    if (provider_ && provider_->available() && intraday_available_ && src == SourceInterval::M1 && interval_intraday(key.interval) &&
-        !in.synthetic)
-        if (const Millis asked = backfill_from_eodhd(key, in, priority); asked > 0 && fill_from > 0 && fill_from < asked)
-            fill_from = asked < now - 60000 ? asked : 0;  // EODHD is filling those days: the free sources start after them
-    // Days whose free-source bars EODHD has replaced are not filled again from the free sources.
-    if (fill_from > 0)
-        if (const Millis eod = eodhd_backfilled_until(in, now); eod > fill_from) fill_from = eod < now - 60000 ? eod : 0;
-    if (fill_from > 0 && gap_filler_) gap_filler_(in, fill_from, now);
-    auto pending = std::make_shared<std::atomic<int>>(0);
     QVector<Range> segments;
-    const qint64 max_len = qint64(provider_ ? provider_->max_range_days(src) : 120) * kDay;
+    const qint64 max_len = qint64(provider_ ? std::max(1, provider_->max_range_days(src)) : 120) * kDay;
     for (const auto& m : missing)
         for (const auto& seg : split_range(m, max_len)) segments.push_back(seg);
     {
@@ -951,12 +798,8 @@ void HistoryService::load(const SeriesKey& key, int priority) {
     {
         // Diagnostics (design §18): one line per load that fetches, has nothing or cannot fetch.
         const int stored = initial ? int(initial->bars.size()) : 0;
-        const bool can_fetch = provider_ && provider_->available();
         if (!can_fetch && stored == 0)
-            qInfo().noquote() << "Chart" << in.symbol() << key.str() << "- no bars in the store and no data source"
-                              << (provider_ ? "(the data source is unavailable: no API key?)" : "(no data source)");
-        else if (can_fetch && src != SourceInterval::D1 && !intraday_available_ && stored == 0)
-            qInfo().noquote() << "Chart" << in.symbol() << key.str() << "- intraday is not in the plan, nothing to fetch";
+            qInfo().noquote() << "Chart" << in.symbol() << key.str() << "- no bars in the store and no data provider connected";
         else if (!segments.isEmpty() || stored == 0)
             qInfo().noquote() << "Chart" << in.symbol() << key.str() << "-" << stored << "bars in the store," << segments.size()
                               << "range(s) to fetch";
@@ -974,69 +817,53 @@ void HistoryService::load(const SeriesKey& key, int priority) {
         if (again) schedule_load(key, priority);
         return;
     }
-    *pending = segments.size();
-    auto no_m1 = std::make_shared<std::atomic<bool>>(false);  // an intraday request came back empty: fall back
-    auto empty = std::make_shared<std::atomic<bool>>(true);   // every answer so far held no bars
+    auto pending = std::make_shared<std::atomic<int>>(int(segments.size()));
+    auto fallback = std::make_shared<std::atomic<bool>>(false);  // the provider has no data at this resolution
+    auto any_bars = std::make_shared<std::atomic<bool>>(false);
+    auto last_error = std::make_shared<std::atomic<int>>(int(FetchError::None));
     const BarRec* initial_last = initial ? last_real(initial->bars) : nullptr;
     const Millis shown_last = initial_last ? initial_last->t : 0;
     for (const auto& seg : segments) {
-        provider_->fetch(in, src, seg.from, seg.to, priority, [this, key, in, src, seg, pending, from, shown_last, priority, no_m1, empty](market::FetchResult r) {
+        provider_->fetch(in, src, seg.from, seg.to, priority,
+                         [this, key, in, src, sid, seg, pending, shown_last, priority, fallback, any_bars, last_error](market::FetchResult r) {
             const Millis t_now = now_ms();
             bool revised = false;
-            // Only a 200 is data. A failed request (status 0 = no connection) records no coverage,
-            // so the range is asked for again on the next load.
-            // An answer that could not be read (r.error with no bars) is a failure too.
-            if (r.status == 200 && (r.error.isEmpty() || !r.bars.isEmpty())) {
-                // EODHD's empty rows (nothing traded) are kept apart from the bars.
-                QVector<Millis> quiet;
-                r.bars.erase(std::remove_if(r.bars.begin(), r.bars.end(),
-                                            [&](const BarRec& b) {
-                                                if (!(b.status & kBarNoTrade)) return false;
-                                                quiet.push_back(b.t);
-                                                return true;
-                                            }),
-                             r.bars.end());
-                qInfo().noquote() << "Chart" << in.symbol() << key.str() << "-" << r.bars.size() << "bars received"
-                                  << (quiet.isEmpty() ? QString() : QString("and %1 slots without trades").arg(quiet.size()))
-                                  << (r.error.isEmpty() ? QString() : "(" + r.error + ")");
-                for (auto& b : r.bars)
-                    if (b.t_end > t_now - kFinaliseMs) b.status = kBarProvisional;
-                store_.write_bars(in.id, src, r.bars);
-                store_.write_no_trade(in.id, src, quiet);
-                if (!quiet.isEmpty()) *empty = false;  // EODHD has this resolution: the market was just quiet
-                const Millis end = std::min(seg.to, t_now);
-                const Millis final_end = std::min(end, t_now - kFinaliseMs);
-                if (final_end > seg.from) store_.add_coverage(in.id, src, seg.from, final_end, 0);
-                if (end > std::max(seg.from, final_end)) store_.add_coverage(in.id, src, std::max(seg.from, final_end), end, 1);
-                revised = shown_last > 0 && !r.bars.isEmpty() && r.bars.front().t < shown_last;
-                if (!r.bars.isEmpty()) *empty = false;
-                // EODHD has no data at some resolutions for some exchanges (Euronext Brussels has no
-                // 1-minute data) and answers such requests with an empty list. Several days with not one
-                // bar means that: remember it, and the chart is rebuilt from the next coarser
-                // resolution (1m -> 5m -> 1h -> 1d).
-                if (src != SourceInterval::D1 && r.bars.isEmpty() && seg.to - seg.from >= 5 * kDay) {
-                    store_.negative_put("no" + source_name(src) + ":" + in.symbol(), t_now + 30 * kDay);
-                    store_.clear_coverage(in.id, src, seg.from, seg.to);
-                    *no_m1 = true;
-                    qWarning().noquote() << "Chart" << in.symbol() << key.str() << "- EODHD has no" << resolution_words(src)
+            const Millis end = std::min(seg.to, t_now);
+            if (r.ok() || r.error == FetchError::NoData) {
+                if (!r.bars.isEmpty()) {
+                    for (auto& b : r.bars) b.status = b.t_end > t_now - kFinaliseMs ? kBarProvisional : 0;
+                    store_.write_bars(sid, r.bars);
+                    any_bars->store(true);
+                    revised = shown_last > 0 && r.bars.front().t < shown_last;
+                    const Millis final_end = std::min(end, t_now - kFinaliseMs);
+                    if (final_end > seg.from) store_.add_coverage(sid, seg.from, final_end, store::CoverageStatus::Final);
+                    if (end > std::max(seg.from, final_end))
+                        store_.add_coverage(sid, std::max(seg.from, final_end), end, store::CoverageStatus::Provisional);
+                } else if (end > seg.from) {
+                    // Nothing traded in the range (or before the series begins): compressed, never re-asked.
+                    // The last half hour may still fill in, so it stays provisional.
+                    const Millis final_end = std::min(end, t_now - kFinaliseMs);
+                    if (final_end > seg.from) store_.add_coverage(sid, seg.from, final_end, store::CoverageStatus::Empty);
+                    if (end > std::max(seg.from, final_end))
+                        store_.add_coverage(sid, std::max(seg.from, final_end), end, store::CoverageStatus::Provisional);
+                }
+                qInfo().noquote() << "Chart" << in.symbol() << key.str() << "-" << r.bars.size() << "bars received";
+            } else if (r.error == FetchError::Unavailable) {
+                // The provider can't serve this resolution or range: remembered, and the chart falls back
+                // to the next coarser resolution.
+                if (end > seg.from) store_.add_coverage(sid, seg.from, end, store::CoverageStatus::Unavailable);
+                if (src != SourceInterval::D1) {
+                    store_.negative_put(QString("unavailable:%1").arg(sid), t_now + 30 * kDay);
+                    fallback->store(true);
+                    qWarning().noquote() << "Chart" << in.symbol() << key.str() << "- the provider has no" << resolution_words(src)
                                          << "prices for this symbol; trying" << resolution_words(coarser(src)) << "prices";
                 }
-            } else if (r.status == 404) {
-                store_.negative_put("bars:" + in.symbol(), t_now + kDay);
-                QPointer<HistoryService> self(this);
-                const QString msg = "Unknown symbol " + in.symbol();
-                qWarning().noquote() << "Chart" << in.symbol() << "- EODHD does not know this symbol (HTTP 404)";
-                QMetaObject::invokeMethod(this, [self, key, msg] { if (self) Q_EMIT self->fetch_failed(key, msg); }, Qt::QueuedConnection);
             } else {
-                QPointer<HistoryService> self(this);
-                const QString msg = r.status == 401   ? QString("EODHD rejected the API key (HTTP 401)")
-                                    : r.status == 402 ? QString("the EODHD daily API limit is reached (HTTP 402)")
-                                    : r.status == 403 ? QString("not included in your EODHD plan (HTTP 403)")
-                                    : r.status == 0   ? "no connection to EODHD (" + (r.error.isEmpty() ? QString("network error") : r.error) + ")"
-                                    : r.error.isEmpty() ? QString("request failed (HTTP %1)").arg(r.status)
-                                                        : r.error;
-                qWarning().noquote() << "Chart" << in.symbol() << key.str() << "- fetch failed:" << msg;
-                QMetaObject::invokeMethod(this, [self, key, msg] { if (self) Q_EMIT self->fetch_failed(key, msg); }, Qt::QueuedConnection);
+                // An error is never written as coverage: the range is asked for again on the next load.
+                last_error->store(int(r.error));
+                if (r.error == FetchError::UnknownSymbol) store_.negative_put("bars:" + in.symbol(), t_now + kDay);
+                qWarning().noquote() << "Chart" << in.symbol() << key.str() << "- fetch failed:" << fetch_error_name(r.error)
+                                     << (r.message.isEmpty() ? QString() : "(" + r.message + ")");
             }
             if (--*pending == 0) {
                 Millis f;
@@ -1047,18 +874,12 @@ void HistoryService::load(const SeriesKey& key, int priority) {
                 auto snap = build(key, f, in, nullptr);
                 {
                     auto s = std::const_pointer_cast<BarSeries>(snap);
-                    auto first = store_.first_bar(in.id, src);
+                    auto first = store_.first_bar(sid);
                     s->start_of_history = first && first->t > f + 7 * kDay;
                 }
                 publish_snapshot(key, snap, revised);
-                if (!*no_m1 && *empty && snap && snap->bars.isEmpty() && r.status == 200) {
-                    // EODHD answered, but with no prices for this symbol at this resolution and range.
-                    QPointer<HistoryService> self(this);
-                    const QString msg = QString("EODHD returned no %1 prices for %2 in this range").arg(source_name(src), in.symbol());
-                    qWarning().noquote() << "Chart" << in.symbol() << key.str() << "-" << msg;
-                    QMetaObject::invokeMethod(this, [self, key, msg] { if (self) Q_EMIT self->fetch_failed(key, msg); }, Qt::QueuedConnection);
-                }
-                bool again = *no_m1;  // load again from the next coarser resolution
+                if (last_error->load() != int(FetchError::None)) fail(key, fetch_error_text(FetchError(last_error->load())));
+                bool again = fallback->load();  // load again from the next coarser resolution
                 {
                     std::lock_guard lock(m_);
                     auto& e = entries_[key.str()];
@@ -1074,15 +895,32 @@ void HistoryService::load(const SeriesKey& key, int priority) {
 }
 
 void HistoryService::refresh_tick() {
-    QVector<SeriesKey> keys;
+    // No polling of open series: the stream keeps them current. Once per trading day, after the
+    // regular session ends, the day of each open intraday series is fetched again (reconciliation).
+    QVector<QPair<InstrumentId, QPair<Millis, Millis>>> todo;
     {
         std::lock_guard lock(m_);
         const Millis now = now_ms();
-        for (const auto& e : entries_)
-            if (e.refs > 0 && !e.loading && now - e.last_refresh >= (interval_intraday(e.key.interval) ? 5 * 60000 : 30 * 60000))
-                keys.push_back(e.key);
+        for (auto& e : entries_) {
+            if (e.refs <= 0 || e.loading || !interval_intraday(e.key.interval)) continue;
+            auto it = instruments_.find(e.key.instrument);
+            if (it == instruments_.end() || it->synthetic) continue;
+            const auto cal = cal_.open_calendar(it->exchange, SessionMode::Regular);
+            if (!cal.valid()) continue;
+            const QDate today = cal_.trading_date(it->exchange, now);
+            if (e.reconciled_day == today) continue;
+            // The last regular session that has ended, if it ended today.
+            auto inst = cal.instance_at(now - 1);
+            if (inst) continue;  // still open
+            const auto last = cal.next_start_at_or_after(now - kDay);
+            if (!last || last->start > now || last->end > now) continue;
+            if (cal_.trading_date(it->exchange, last->start) != today) continue;
+            if (now - last->end < 15 * 60000) continue;  // give the provider time to finalise
+            e.reconciled_day = today;
+            todo.push_back({e.key.instrument, {last->start, last->end}});
+        }
     }
-    for (const auto& k : keys) schedule_load(k, 5);
+    for (const auto& [id, r] : todo) reconcile(id, r.first, r.second);
 }
 
 int HistoryService::subscribe_live(const SeriesKey& key, LiveSink sink) {
@@ -1105,28 +943,22 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
         if (it == instruments_.end()) return;
         in = *it;
     }
+    if (hub::stale_generation(lb.generation, live_generation_)) return;  // late, from a previous generation
+    // A finished minute from the stream is stored when it belongs to this provider's series;
+    // otherwise it is a live overlay, shown but never stored.
+    if (lb.final && !lb.session && provider_ && lb.provider == provider_->id()) {
+        BarRec b = lb.bar;
+        b.status = 0;
+        if (const auto sid = series_id(in, SourceInterval::M1)) store_.post_bars(sid, {b});
+    }
     std::vector<std::pair<SeriesKey, std::vector<trading::data::DataEvent>>> events;
     QVector<SeriesKey> changed;
-    BarSeries::SessionSoFar so_far;
-    if (lb.session) {
-        so_far = {true, lb.bar.o, lb.bar.h, lb.bar.l, lb.bar.c, lb.bar.t};
-        std::lock_guard lock(session_m_);
-        session_[lb.instrument] = so_far;
-    }
     std::lock_guard lock(m_);
     for (auto& e : entries_) {
         if (e.key.instrument != lb.instrument || e.refs <= 0 || !e.snap) continue;
         const BarRec& m = lb.bar;
         const bool intraday = interval_intraday(e.key.interval);
-        if (lb.session && e.key.interval != Interval::D1) {
-            // Intraday and weekly charts keep the session snapshot as a summary (shown on a gap).
-            auto s = std::make_shared<BarSeries>(*e.snap);
-            s->session_so_far = so_far;
-            s->revision = revision_++;
-            e.snap = s;
-            changed.push_back(e.key);
-            continue;
-        }
+        if (lb.session && intraday) continue;  // a session summary only sets daily-and-above bars
         Millis start, end;
         if (intraday) {
             if (m.t < e.history_cutoff) continue;  // already part of history
@@ -1153,30 +985,21 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
                 if (m.t >= lastb.t && m.t < lastb.t + span) start = lastb.t;
             }
         }
-        double fx = 1.0;
-        if (!e.key.fx.isEmpty() && live_rate_) {
-            fx = live_rate_(in.currency, e.key.fx);
-            if (!std::isfinite(fx)) continue;  // no rate: never assume 1.0
-        }
         BarRec mm = m;
-        mm.o *= fx;
-        mm.h *= fx;
-        mm.l *= fx;
-        mm.c *= fx;
-        mm.status = kBarProvisional | (m.status & kBarDelayed);
+        mm.status = kBarProvisional;
         const BarRec* hist_last = last_real(e.snap->bars);
         std::vector<trading::data::DataEvent> evs;
         auto& lbs = e.live_bars;
         bool is_new = false;
         if (lbs.isEmpty() || lbs.back().t != start) {
             if (!lbs.isEmpty()) {
-                lbs.back().status = 1;
+                lbs.back().status = kBarProvisional;
                 evs.push_back({trading::data::DataEventType::BarClose, to_ntf(lbs.back(), true)});
             }
             BarRec nb;
             nb.t = start;
             nb.t_end = end;
-            nb.status = 1;
+            nb.status = kBarProvisional;
             e.bucket_minutes.clear();
             e.bucket_base_valid = false;
             if (lbs.isEmpty() && hist_last && hist_last->t == start) {
@@ -1194,16 +1017,13 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
             day.t_end = end;
             e.bucket_base = day;
             e.bucket_base_valid = true;
-            // Minutes up to the snapshot are in it; newer ones (a stream running ahead of the delayed
-            // snapshot) still extend the day.
             for (auto it = e.bucket_minutes.begin(); it != e.bucket_minutes.end();)
                 it = it.key() < m.t ? e.bucket_minutes.erase(it) : std::next(it);
             e.live_merge_last = hist_last && hist_last->t == start;
         } else {
-            e.bucket_minutes[mm.t] = mm;  // the latest version of each minute
+            e.bucket_minutes[mm.t] = mm;  // the latest version of each minute (a final bar corrects it)
         }
         BarRec& cur = lbs.back();
-        cur.status |= mm.status & kBarDelayed;
         bool first = true;
         if (e.bucket_base_valid) {
             cur.o = e.bucket_base.o;
@@ -1232,7 +1052,7 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
         auto s = std::make_shared<BarSeries>(*e.snap);
         // Placeholders the live feed has overtaken give way to the live bars.
         while (!s->bars.isEmpty() && is_placeholder(s->bars.back()) && !lbs.isEmpty() && s->bars.back().t >= lbs.front().t) {
-            (s->bars.back().status & kBarMissing ? s->missing_slots : s->pending_slots)--;
+            --s->missing_slots;
             s->bars.removeLast();
         }
         s->tail = lbs;
@@ -1255,147 +1075,72 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
     }
 }
 
-// ================================================================ DelayedBarBuilder
-DelayedBarBuilder::DelayedBarBuilder(hub::DataHub& hub, store::MarketStore& store, market::MarketCalendar& calendar, QObject* parent)
-    : QObject(parent), hub_(hub), store_(store), cal_(calendar) {}
-
-std::optional<BarRec> DelayedBarBuilder::add(InstrumentId id, const QString& exchange, const Snapshot& s, bool make_bars) {
-    if (!std::isfinite(s.close) || s.close <= 0 || s.time <= 0) return std::nullopt;
-    const bool crypto = exchange.compare("CC", Qt::CaseInsensitive) == 0;  // volume is a rolling 24 hours
-    BarRec bar;
-    bool have = false;
-    if (make_bars) {
-        std::lock_guard lock(m_);
-        const auto pit = prev_.find(id);
-        if (pit != prev_.end() && s.time <= pit->time) return std::nullopt;  // no newer quote
-        const bool same_session = pit != prev_.end() && pit->open == s.open && s.time - pit->time < 12 * 3600000LL;
-        // The bar covers the time since the previous snapshot: one stamped 10:07:00 closes minute 10:06.
-        const Millis minute = ((s.time - 1) / 60000) * 60000;
-        if (same_session) {
-            const auto& p = *pit;
-            bar.o = p.close;
-            bar.c = s.close;
-            bar.h = std::max(bar.o, bar.c);
-            bar.l = std::min(bar.o, bar.c);
-            if (std::isfinite(s.high) && s.high > p.high) bar.h = std::max(bar.h, s.high);
-            if (std::isfinite(s.low) && s.low < p.low) bar.l = std::min(bar.l, s.low);
-            bar.v = !crypto && std::isfinite(s.volume) && std::isfinite(p.volume) && s.volume >= p.volume ? s.volume - p.volume : kNaN;
-            bar.t = minute;
-        } else {
-            // First snapshot of a session: the whole session so far is one bar only near the open.
-            const auto open_cal = cal_.open_calendar(exchange);
-            const auto inst = open_cal.valid() ? open_cal.instance_at(s.time) : std::nullopt;
-            if (inst && s.time - inst->start <= 2 * 60000 && std::isfinite(s.open) && std::isfinite(s.high) && std::isfinite(s.low)) {
-                bar.o = s.open;
-                bar.h = std::max(s.high, s.close);
-                bar.l = std::min(s.low, s.close);
-                bar.c = s.close;
-                bar.v = crypto ? kNaN : s.volume;
-                bar.t = (inst->start / 60000) * 60000;
-            } else {
-                bar.o = bar.h = bar.l = bar.c = s.close;
-                bar.v = kNaN;
-                bar.t = minute;
-            }
-        }
-        bar.t_end = bar.t + 60000;
-        bar.status = kBarProvisional | kBarDelayed;
-        // Two snapshots in one minute (a faster poll): the minute grows.
-        auto& cur = cur_[id];
-        if (cur.t == bar.t) {
-            cur.h = std::max(cur.h, bar.h);
-            cur.l = std::min(cur.l, bar.l);
-            cur.c = bar.c;
-            if (std::isfinite(bar.v)) cur.v = (std::isfinite(cur.v) ? cur.v : 0) + bar.v;
-            bar = cur;
-        } else {
-            cur = bar;
-        }
-        prev_[id] = s;
-        have = true;
-    }
-    // The session snapshot first (today's daily bar), then the minute.
-    hub::LiveBar session;
-    session.instrument = id;
-    session.session = true;
-    session.bar.t = s.time;
-    session.bar.t_end = s.time + 60000;
-    session.bar.o = std::isfinite(s.open) ? s.open : s.close;
-    session.bar.h = std::isfinite(s.high) ? std::max(s.high, s.close) : s.close;
-    session.bar.l = std::isfinite(s.low) ? std::min(s.low, s.close) : s.close;
-    session.bar.c = s.close;
-    session.bar.v = crypto ? kNaN : s.volume;
-    session.bar.status = kBarProvisional | kBarDelayed;
-    hub_.publish(hub::LiveBarTopic{id}, session);
-    if (!have) return std::nullopt;
-    store_.write_bars(id, SourceInterval::M1, {bar});
-    hub_.publish(hub::LiveBarTopic{id}, hub::LiveBar{id, bar, true, false});
-    return bar;
-}
-
 // ================================================================ LiveBarBuilder
 LiveBarBuilder::LiveBarBuilder(hub::DataHub& hub, store::MarketStore& store, QObject* parent)
-    : QObject(parent), hub_(hub), store_(store) {}
+    : QObject(parent), hub_(hub), store_(store) {
+    generation_sub_ = hub_.subscribe(hub::LiveGenerationTopic{}, this, [this](const quint64& g) { generation_ = g; });
+}
 
 void LiveBarBuilder::track(InstrumentId id) {
-    std::lock_guard lock(m_);
     if (subs_.count(id)) return;
-    subs_.emplace(id, hub_.subscribe_direct(hub::TradeTopic{id}, [this](const hub::TradeEvent& e) { on_trade(e); }));
+    // Ordered, queued delivery on this (the GUI) thread: a trade is never dropped or reordered.
+    subs_.emplace(id, hub_.subscribe(hub::TradeTopic{id}, this, [this](const hub::TradeEvent& e) { on_trade(e); },
+                                     hub::Throttle::ordered()));
 }
 
 void LiveBarBuilder::untrack(InstrumentId id) {
-    std::lock_guard lock(m_);
     subs_.erase(id);
     current_.remove(id);
 }
 
 void LiveBarBuilder::on_trade(const hub::TradeEvent& e) {
-    if (!std::isfinite(e.price) || e.price <= 0) return;
+    if (!std::isfinite(e.price) || e.price <= 0 || !subs_.count(e.instrument)) return;
+    if (e.origin == hub::FieldOrigin::Snapshot) return;  // a snapshot's last price isn't a trade
+    if (hub::stale_generation(e.generation, generation_)) return;  // late, from a previous generation
     const Millis minute = (e.time / 60000) * 60000;
     hub::LiveBar closed;
     bool have_closed = false;
-    hub::LiveBar cur;
-    {
-        std::lock_guard lock(m_);
-        auto& b = current_[e.instrument];
-        if (b.t != minute) {
-            if (b.t != 0 && minute > b.t) {
-                closed.instrument = e.instrument;
-                closed.bar = b;
-                closed.closed = true;
-                have_closed = true;
-            } else if (b.t != 0 && minute < b.t) {
-                return;  // out of order trade for a closed minute
-            }
-            b = BarRec{};
-            b.t = minute;
-            b.t_end = minute + 60000;
-            b.o = b.h = b.l = b.c = e.price;
-            b.v = std::isfinite(e.size) ? e.size : kNaN;
-            b.status = 1;
-        } else {
-            b.h = std::max(b.h, e.price);
-            b.l = std::min(b.l, e.price);
-            b.c = e.price;
-            if (std::isfinite(e.size)) b.v = (std::isfinite(b.v) ? b.v : 0) + e.size;
+    auto& b = current_[e.instrument];
+    if (b.t != minute) {
+        if (b.t != 0 && minute > b.t) {
+            closed.instrument = e.instrument;
+            closed.bar = b;
+            closed.closed = true;
+            closed.provider = e.provider;
+            closed.generation = e.generation;
+            have_closed = true;
+        } else if (b.t != 0 && minute < b.t) {
+            return;  // out of order trade for a closed minute
         }
-        cur.instrument = e.instrument;
-        cur.bar = b;
+        b = BarRec{};
+        b.t = minute;
+        b.t_end = minute + 60000;
+        b.o = b.h = b.l = b.c = e.price;
+        b.v = std::isfinite(e.size) ? e.size : kNaN;
+        b.status = kBarProvisional;
+    } else {
+        b.h = std::max(b.h, e.price);
+        b.l = std::min(b.l, e.price);
+        b.c = e.price;
+        if (std::isfinite(e.size)) b.v = (std::isfinite(b.v) ? b.v : 0) + e.size;
     }
+    hub::LiveBar cur;
+    cur.instrument = e.instrument;
+    cur.bar = b;
+    cur.provider = e.provider;
+    cur.generation = e.generation;
     if (have_closed) {
-        store_.write_bars(e.instrument, SourceInterval::M1, {closed.bar});
+        if (series_)
+            if (const auto sid = series_(e.instrument)) store_.post_bars(sid, {closed.bar});
         hub_.publish(hub::LiveBarTopic{e.instrument}, closed);
     }
     hub_.publish(hub::LiveBarTopic{e.instrument}, cur);
 }
 
 // ================================================================ QuoteService
-QuoteService::QuoteService(hub::DataHub& hub, HistoryService& history, market::MarketCalendar& cal, QObject* parent)
-    : QObject(parent), hub_(hub), history_(history), cal_(cal) {
-    connect(&history_, &HistoryService::series_updated, this, [this](const SeriesKey& k, bool) {
-        auto it = w_.find(k.instrument);
-        if (k.interval == Interval::D1 && it != w_.end() && it->second.daily == k) refresh_from_daily(k.instrument);
-    });
+QuoteService::QuoteService(hub::DataHub& hub, market::MarketCalendar& cal, QObject* parent)
+    : QObject(parent), hub_(hub), cal_(cal) {
+    generation_sub_ = hub_.subscribe(hub::LiveGenerationTopic{}, this, [this](const quint64& g) { generation_ = g; });
 }
 
 void QuoteService::watch(const Instrument& in) {
@@ -1403,31 +1148,66 @@ void QuoteService::watch(const Instrument& in) {
     if (w.refs++ > 0) return;
     w.in = in;
     w.snap.instrument = in.id;
-    w.daily = SeriesKey{in.id, Interval::D1, SessionMode::Regular, AdjustMode::Raw, {}};
-    history_.open(w.daily);
     const InstrumentId id = in.id;
     w.trade = hub_.subscribe(hub::TradeTopic{id}, this, [this, id](const hub::TradeEvent& e) {
         auto it = w_.find(id);
-        if (it == w_.end()) return;
+        if (it == w_.end() || !std::isfinite(e.price) || hub::stale_generation(e.generation, generation_)) return;
         auto& s = it->second.snap;
+        // A snapshot older than the stream value never overwrites it.
+        if (e.origin == hub::FieldOrigin::Snapshot && s.last_origin == hub::FieldOrigin::Stream && e.time <= s.time) return;
         s.last = e.price;
         s.time = e.time;
-        if (!std::isfinite(s.high) || e.price > s.high) s.high = e.price;
-        if (!std::isfinite(s.low) || e.price < s.low) s.low = e.price;
-        s.live = true;
+        s.last_origin = e.origin;
+        if (std::isfinite(s.high) && e.price > s.high) s.high = e.price;
+        if (std::isfinite(s.low) && e.price < s.low) s.low = e.price;
+        s.live = e.origin == hub::FieldOrigin::Stream;
         s.stale = false;
-        s.delay_minutes = 0;
-        s.source = e.synthetic ? "demo" : "ws";
+        s.source = e.synthetic ? "demo" : e.origin == hub::FieldOrigin::Stream ? "stream" : "snapshot";
+        s.provider = e.provider;
+        s.generation = e.generation;
         publish(id);
     }, hub::Throttle::latest(100));
-    refresh_from_daily(id);
+    w.quote = hub_.subscribe(hub::QuoteTopic{id}, this, [this, id](const hub::QuoteEvent& q) {
+        auto it = w_.find(id);
+        if (it == w_.end() || hub::stale_generation(q.generation, generation_)) return;
+        auto& s = it->second.snap;
+        if (q.origin == hub::FieldOrigin::Snapshot && s.quote_origin == hub::FieldOrigin::Stream && q.time <= s.quote_time) return;
+        s.bid = q.bid;
+        s.ask = q.ask;
+        s.bid_size = q.bid_size;
+        s.ask_size = q.ask_size;
+        s.quote_time = q.time;
+        s.quote_origin = q.origin;
+        publish(id);
+    }, hub::Throttle::latest(100));
+    w.session = hub_.subscribe(hub::SessionTopic{id}, this, [this, id](const hub::SessionStats& st) {
+        auto it = w_.find(id);
+        if (it == w_.end() || hub::stale_generation(st.generation, generation_)) return;
+        auto& s = it->second.snap;
+        if (std::isfinite(st.open)) s.open = st.open;
+        if (std::isfinite(st.high)) s.high = std::isfinite(s.last) && s.last_origin == hub::FieldOrigin::Stream ? std::max(st.high, s.last) : st.high;
+        if (std::isfinite(st.low)) s.low = std::isfinite(s.last) && s.last_origin == hub::FieldOrigin::Stream ? std::min(st.low, s.last) : st.low;
+        if (std::isfinite(st.volume)) s.volume = st.volume;
+        if (std::isfinite(st.previous_close)) s.previous_close = st.previous_close;
+        if (st.session_open_time) s.session_open_time = st.session_open_time;
+        s.session_origin = st.origin;
+        // The session's last price fills in until a newer one arrives.
+        if (std::isfinite(st.last) && (!std::isfinite(s.last) || st.time > s.time)) {
+            s.last = st.last;
+            s.time = st.time;
+            s.last_origin = st.origin;
+            if (s.source.isEmpty()) s.source = it->second.in.synthetic ? "demo" : st.origin == hub::FieldOrigin::Stream ? "stream" : "snapshot";
+        }
+        s.provider = st.provider;
+        s.generation = st.generation;
+        publish(id);
+    }, hub::Throttle::ordered());
 }
 
 void QuoteService::unwatch(InstrumentId id) {
     auto it = w_.find(id);
     if (it == w_.end()) return;
     if (--it->second.refs > 0) return;
-    history_.close(it->second.daily);
     w_.erase(it);
 }
 
@@ -1437,45 +1217,16 @@ std::optional<hub::QuoteSnapshot> QuoteService::snapshot(InstrumentId id) const 
     return it->second.snap;
 }
 
-void QuoteService::refresh_from_daily(InstrumentId id) {
+std::uint8_t QuoteService::missing_channels(InstrumentId id, std::uint8_t wanted) const {
     auto it = w_.find(id);
-    if (it == w_.end()) return;
-    auto snap = history_.snapshot(it->second.daily);
-    if (!snap || !last_real(snap->bars)) return;
-    const BarRec& last = *last_real(snap->bars);
-    auto& s = it->second.snap;
-    s.open = last.o;
-    s.session_open_time = last.t;
-    if (!s.live || !std::isfinite(s.last)) {
-        s.last = last.c;
-        s.time = last.status == 0 ? last.t_end : QDateTime::currentMSecsSinceEpoch();
-        s.source = it->second.in.synthetic ? "demo" : "store";
-    }
-    if (!std::isfinite(s.high) || last.h > s.high) s.high = last.h;
-    if (!std::isfinite(s.low) || last.l < s.low) s.low = last.l;
-    s.volume = last.v;
-    const BarRec* prev = last_real(snap->bars, 1);
-    s.previous_close = prev ? prev->c : kNaN;
-    publish(id);
-}
-
-void QuoteService::apply_delayed(InstrumentId id, double open, double high, double low, double last, double volume,
-                                 double previous_close, Millis time, int delay_minutes) {
-    auto it = w_.find(id);
-    if (it == w_.end()) return;
-    auto& s = it->second.snap;
-    if (s.live) return;  // a live slot wins over delayed polling
-    if (std::isfinite(open)) s.open = open;
-    if (std::isfinite(high)) s.high = high;
-    if (std::isfinite(low)) s.low = low;
-    if (std::isfinite(last)) s.last = last;
-    s.volume = volume;
-    if (std::isfinite(previous_close)) s.previous_close = previous_close;
-    s.time = time;
-    s.delay_minutes = delay_minutes;
-    s.source = "delayed";
-    s.stale = QDateTime::currentMSecsSinceEpoch() - time > 3LL * 3600000;
-    publish(id);
+    if (it == w_.end()) return wanted;
+    const auto& s = it->second.snap;
+    std::uint8_t m = wanted;
+    if (std::isfinite(s.last)) m &= std::uint8_t(~hub::TradesChannel);
+    if (std::isfinite(s.bid) || std::isfinite(s.ask)) m &= std::uint8_t(~hub::QuotesChannel);
+    if (std::isfinite(s.previous_close) && std::isfinite(s.open)) m &= std::uint8_t(~hub::SessionBarChannel);
+    m &= std::uint8_t(~hub::FinalBarsChannel);  // never primed
+    return m;
 }
 
 void QuoteService::publish(InstrumentId id) {
@@ -1487,13 +1238,27 @@ void QuoteService::publish(InstrumentId id) {
 // ================================================================ LocalApi
 std::optional<Instrument> LocalApi::find(const QString& symbol) const { return master_.resolve(symbol); }
 
+qint64 LocalApi::series_for(const Instrument& in, SourceInterval iv) const {
+    // The series with the most bars at this resolution (any feed: the cache holds one provider).
+    qint64 best = 0, most = -1;
+    for (const auto& [sid, spec] : store_.series_of(in.id)) {
+        if (spec.interval != iv) continue;
+        const qint64 n = store_.bar_count(sid);
+        if (n > most) {
+            most = n;
+            best = sid;
+        }
+    }
+    return best;
+}
+
 QJsonArray LocalApi::eod(const QString& symbol, const QDate& from, const QDate& to, QChar period) const {
     QJsonArray out;
     auto in = find(symbol);
     if (!in) return out;
     const Millis a = cal_.daily_bar_time(in->exchange, from);
     const Millis b = cal_.daily_bar_time(in->exchange, to.addDays(1));
-    auto bars = store_.read_bars(in->id, SourceInterval::D1, a, b);
+    auto bars = store_.read_bars(series_for(*in, SourceInterval::D1), a, b);
     if (period == 'w' || period == 'm') {
         const auto z = cal_.zone(cal_.sessions(in->exchange).timezone);
         bars = aggregate_calendar(bars, period == 'w', z.get());
@@ -1505,7 +1270,6 @@ QJsonArray LocalApi::eod(const QString& symbol, const QDate& from, const QDate& 
         o["high"] = x.h;
         o["low"] = x.l;
         o["close"] = x.c;
-        o["adjusted_close"] = std::isfinite(x.adj_c) ? QJsonValue(x.adj_c) : QJsonValue(x.c);
         o["volume"] = std::isfinite(x.v) ? QJsonValue(x.v) : QJsonValue();
         out.append(o);
     }
@@ -1517,11 +1281,9 @@ QJsonArray LocalApi::intraday(const QString& symbol, const QString& interval, qi
     auto in = find(symbol);
     if (!in) return out;
     const SourceInterval iv = interval == "5m" ? SourceInterval::M5 : interval == "1h" ? SourceInterval::H1 : SourceInterval::M1;
-    const auto z = cal_.zone(cal_.sessions(in->exchange).timezone);
-    for (const auto& x : store_.read_bars(in->id, iv, from_s * 1000, to_s * 1000)) {
+    for (const auto& x : store_.read_bars(series_for(*in, iv), from_s * 1000, to_s * 1000)) {
         QJsonObject o;
         o["timestamp"] = static_cast<qint64>(x.t / 1000);
-        o["gmtoffset"] = 0;
         o["datetime"] = QDateTime::fromMSecsSinceEpoch(x.t, QTimeZone::UTC).toString("yyyy-MM-dd HH:mm:ss");
         o["open"] = x.o;
         o["high"] = x.h;
@@ -1534,67 +1296,11 @@ QJsonArray LocalApi::intraday(const QString& symbol, const QString& interval, qi
     return out;
 }
 
-QJsonObject LocalApi::real_time(const QString& symbol) const {
-    QJsonObject o;
-    auto in = find(symbol);
-    if (!in) return o;
-    o["code"] = in->symbol();
-    std::optional<BarRec> m1 = store_.last_bar(in->id, SourceInterval::M1);
-    std::optional<BarRec> d1 = store_.last_bar(in->id, SourceInterval::D1);
-    const BarRec* b = m1 && (!d1 || m1->t > d1->t) ? &*m1 : (d1 ? &*d1 : nullptr);
-    if (!b) return o;
-    o["timestamp"] = static_cast<qint64>(b->t_end / 1000);
-    o["close"] = b->c;
-    if (d1) {
-        o["open"] = d1->o;
-        o["high"] = d1->h;
-        o["low"] = d1->l;
-        o["volume"] = std::isfinite(d1->v) ? QJsonValue(d1->v) : QJsonValue();
-    }
-    o["delayed"] = true;
-    o["stale"] = QDateTime::currentMSecsSinceEpoch() - b->t_end > 3LL * 3600000;
-    return o;
-}
-
-QJsonArray LocalApi::exchange_symbol_list(const QString& exchange) const {
-    QJsonArray out;
-    for (const auto& i : store_.search("*", 100000, store::SearchFilter{exchange, {}})) {
-        out.append(QJsonObject{{"Code", i.code}, {"Name", i.name}, {"Country", i.country}, {"Exchange", i.exchange},
-                               {"Currency", i.currency}, {"Type", i.type}, {"Isin", i.isin}});
-    }
-    return out;
-}
-
 QJsonArray LocalApi::search(const QString& query, int limit) const {
     QJsonArray out;
-    for (const auto& i : store_.search(master_.normalise(query), limit))
-        out.append(QJsonObject{{"Code", i.code}, {"Exchange", i.exchange}, {"Name", i.name}, {"Type", i.type},
-                               {"Country", i.country}, {"Currency", i.currency}, {"ISIN", i.isin}});
-    return out;
-}
-
-QJsonArray LocalApi::splits(const QString& symbol, const QDate& from, const QDate& to) const {
-    QJsonArray out;
-    auto in = find(symbol);
-    if (!in) return out;
-    for (const auto& s : store_.splits(in->id)) {
-        const QDate d = QDate::fromString(s.date, Qt::ISODate);
-        if (d < from || d > to) continue;
-        out.append(QJsonObject{{"date", s.date}, {"split", QString("%1/%2").arg(s.numerator, 0, 'f', 6).arg(s.denominator, 0, 'f', 6)}});
-    }
-    return out;
-}
-
-QJsonArray LocalApi::div(const QString& symbol, const QDate& from, const QDate& to) const {
-    QJsonArray out;
-    auto in = find(symbol);
-    if (!in) return out;
-    for (const auto& d : store_.dividends(in->id)) {
-        const QDate x = QDate::fromString(d.ex_date, Qt::ISODate);
-        if (x < from || x > to) continue;
-        out.append(QJsonObject{{"date", d.ex_date}, {"value", d.value}, {"unadjustedValue", d.unadjusted},
-                               {"currency", d.currency}, {"paymentDate", d.payment_date}});
-    }
+    for (const auto& i : store_.search(query, limit))
+        out.append(QJsonObject{{"Code", i.code}, {"Name", i.name}, {"Type", kind_name(i.kind)}, {"Exchange", i.primary_exchange},
+                               {"Currency", i.currency}});
     return out;
 }
 
@@ -1603,18 +1309,20 @@ QJsonObject LocalApi::coverage(const QString& symbol) const {
     auto in = find(symbol);
     if (!in) return o;
     o["code"] = in->symbol();
-    for (auto iv : {SourceInterval::M1, SourceInterval::M5, SourceInterval::H1, SourceInterval::D1}) {
+    static const char* names[] = {"final", "provisional", "empty", "unavailable"};
+    QJsonArray series;
+    for (const auto& [sid, spec] : store_.series_of(in->id)) {
         QJsonArray arr;
-        for (const auto& c : store_.coverage(in->id, iv)) {
+        for (const auto& c : store_.coverage(sid)) {
             arr.append(QJsonObject{{"from", QDateTime::fromMSecsSinceEpoch(c.from, QTimeZone::UTC).toString(Qt::ISODate)},
                                    {"to", QDateTime::fromMSecsSinceEpoch(c.to, QTimeZone::UTC).toString(Qt::ISODate)},
-                                   {"status", QString(c.status == 0 ? "final" : "provisional")}});
+                                   {"status", QString(names[std::clamp(int(c.status), 0, 3)])}});
         }
-        QJsonObject x;
-        x["ranges"] = arr;
-        x["bars"] = static_cast<qint64>(store_.bar_count(in->id, iv));
-        o[source_name(iv)] = x;
+        series.append(QJsonObject{{"interval", source_name(spec.interval)}, {"feed", spec.feed}, {"price_basis", spec.price_basis},
+                                  {"session_scope", spec.session_scope}, {"adjustment", spec.adjustment}, {"ranges", arr},
+                                  {"bars", static_cast<qint64>(store_.bar_count(sid))}});
     }
+    o["series"] = series;
     return o;
 }
 

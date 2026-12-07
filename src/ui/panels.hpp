@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// swa_ui panel windows: watchlist (design §16), portfolio (§17) and trigger events (§14).
+// swa_ui panel windows: watchlist (design §16), portfolio (placeholder until Phase 7), live symbols and
+// trigger events (§14).
 #pragma once
 
 #include <QHash>
@@ -8,16 +9,19 @@
 #include <QWidget>
 
 #include <map>
+#include <QSet>
 #include <memory>
 
 #include "base/types.hpp"
 #include "hub/hub.hpp"
 #include "store/stores.hpp"
 #include "ui/app_context.hpp"
+#include "ui/live_table_model.hpp"
 
 class QHeaderView;
 
 class QTableWidget;
+class QTableView;
 class QToolButton;
 class QComboBox;
 class QTreeWidget;
@@ -27,12 +31,12 @@ class QTabWidget;
 
 namespace swa::ui {
 
-// A symbol's state now, shown as an icon at the start of every symbol in the Watchlist, Portfolio,
-// Live symbols and Trigger events panels: a lightning bolt (Live: streamed), a snail (Delayed:
-// polled, 15-20 min behind for shares) or a closed eye (Closed: its market is not trading).
-enum class SymbolState { Unknown, Live, Delayed, Closed };
+// A symbol's state now, shown as an icon at the start of every symbol in the Watchlist, Live symbols
+// and Trigger events panels: a lightning bolt (Live: streamed), a snail (Snapshot: refreshed by
+// snapshots because no stream line is free) or a closed eye (Closed: its market is not trading).
+enum class SymbolState { Unknown, Live, Snapshot, Closed };
 // Closed whenever the market is closed (whatever the feed); else Live when it streams (or the demo
-// feed), Delayed when it is polled; Unknown when nothing feeds it.
+// feed), Snapshot when it is refreshed by snapshots; Unknown when nothing feeds it.
 SymbolState symbol_state(AppContext& ctx, const Instrument& in);
 QIcon symbol_state_icon(SymbolState s);  // vector-drawn, so the same on every system
 QString symbol_state_tip(SymbolState s);
@@ -40,6 +44,52 @@ QString symbol_state_tip(SymbolState s);
 // Columns of a panel table can be dragged to a new place. Their order and widths are remembered in
 // the user settings under `key` (none without a store); right-clicking the header offers "Reset column order".
 void remember_columns(QHeaderView* header, store::UserStore* user, const QString& key);
+
+// The watchlist's rows: a LiveTableModel (updates coalesced to 10 Hz).
+class WatchlistModel : public LiveTableModel {
+    Q_OBJECT
+public:
+    struct Row {
+        store::WatchItem item;
+        Instrument in;
+        hub::QuoteSnapshot snap;
+        bool has_snap{false};
+        double last_shown{kNaN};
+        Millis flash_until{0};
+        bool flash_up{true};
+        hub::Subscription snap_sub;
+        hub::Subscription demand;
+    };
+    WatchlistModel(AppContext& ctx, QObject* parent = nullptr);
+    int rowCount(const QModelIndex& parent = {}) const override;
+    int columnCount(const QModelIndex& parent = {}) const override;
+    QVariant data(const QModelIndex& idx, int role) const override;
+    QVariant headerData(int section, Qt::Orientation o, int role) const override;
+
+    void set_columns(const QStringList& cols);
+    const QStringList& columns() const { return cols_; }
+    void set_decimals(int d) { decimals_ = d; }
+    void set_flash(bool on) { flash_ = on; }
+    void set_muted(const QStringList& m) { muted_ = m; }
+    std::vector<std::unique_ptr<Row>>& rows() { return rows_; }
+    void reset_rows(std::vector<std::unique_ptr<Row>> rows);
+    void append(std::unique_ptr<Row> row);
+    void remove(int r);
+    void swap(int a, int b);
+    void apply_snapshot(InstrumentId id, const hub::QuoteSnapshot& s);
+    void refresh_all();  // market open/closed changes
+    QString status_text(const Row& row) const;
+    QString cell_text(int r, const QString& col) const;  // tests
+
+private:
+    AppContext& ctx_;
+    std::vector<std::unique_ptr<Row>> rows_;
+    QStringList cols_;
+    QStringList muted_;
+    int decimals_{-1};
+    bool flash_{true};
+    QColor up_{38, 166, 154}, down_{239, 83, 80};
+};
 
 class WatchlistPanel : public QWidget {
     Q_OBJECT
@@ -49,53 +99,39 @@ public:
     bool live() const { return live_on_; }
     QJsonObject state() const;
     void restore(const QJsonObject& o);
+    WatchlistModel* model() { return model_; }
+    QTableView* view() { return table_; }
+    // Instruments holding live demand now (visible rows while the panel is shown and Live is on).
+    QSet<InstrumentId> demanded() const;
+    void update_demand();
 
 Q_SIGNALS:
     void open_symbol(swa::Instrument in, bool new_window);
 
+protected:
+    void showEvent(QShowEvent* e) override;
+    void hideEvent(QHideEvent* e) override;
+    bool eventFilter(QObject* o, QEvent* e) override;
+
 private:
-    struct Row {
-        store::WatchItem item;
-        Instrument in;
-        hub::QuoteSnapshot snap;
-        bool has_snap{false};
-        double fx_at_open{kNaN};
-        Millis fx_open_time{0};
-        double last_shown{kNaN};
-        hub::Subscription snap_sub;
-        hub::Subscription demand;
-    };
     void reload();
-    void rebuild_table();
-    void update_row(int r);
-    void subscribe_row(Row& row);
+    void subscribe_row(WatchlistModel::Row& row);
     void add_dialog();
     void settings_dialog();
     void context_menu(const QPoint& p);
     void persist_order();
-    QStringList columns() const;
     AppContext& ctx_;
     qint64 list_id_{0};
-    std::vector<std::unique_ptr<Row>> rows_;
-    QTableWidget* table_;
+    WatchlistModel* model_;
+    QTableView* table_;
     QToolButton* live_;
     QToolButton* display_;
-    QComboBox* mode_;
     bool live_on_{true};
-    bool base_mode_{false};
-    QStringList cols_;
-    int decimals_{-1};
-    bool flash_{true};
-    QColor up_{38, 166, 154}, down_{239, 83, 80};
-    hub::Subscription plan_sub_;  // what Live means on this market-data plan
+    QTimer demand_timer_;
     hub::Subscription muted_sub_;
-    QStringList muted_;           // switched off in the Live symbols panel
 };
 
-// Sets a Live toggle's tooltip for the plan (stream, delayed polling), or disables it when the
-// plan has no quotes at all.
-void apply_plan_to_live_button(QToolButton* live, const hub::PlanFeatures& f);
-
+// Until Phase 7 adds the broker portfolio, the Portfolio panel says to connect a broker.
 class PortfolioPanel : public QWidget {
     Q_OBJECT
 public:
@@ -105,23 +141,7 @@ Q_SIGNALS:
     void open_symbol(swa::Instrument in, bool new_window);
 
 private:
-    void refresh();
-    void add_transaction(const store::TxnRow& initial);
-    void edit_selected();
-    void delete_selected();
-    void settings_dialog();
-    void export_csv();
-    void import_csv();
-    void check_splits();
     AppContext& ctx_;
-    QToolButton* live_;
-    QToolButton* display_;
-    QHash<QString, QLabel*> status_;
-    QTabWidget* tabs_;
-    QTableWidget* positions_;
-    QTableWidget* txns_;
-    QLineEdit* filter_;
-    hub::Subscription plan_sub_;
 };
 
 struct TriggerEvent {
@@ -129,10 +149,10 @@ struct TriggerEvent {
     QString symbol, window_title, window_id, layer, message;
 };
 
-// Live symbols: every symbol something wants live (chart windows, watchlist, portfolio, currency
-// conversion), how it is fed (real-time stream slot or delayed polling) and who uses it. Its Live
-// toggle switches a symbol off everywhere: it then takes no stream slot and is not polled, and the
-// windows that use it show their last prices with "Live off".
+// Live symbols: every symbol something wants live (chart windows, watchlist, ...), how it is fed
+// (a stream line, or snapshots when no line is free) and who uses it. Its Live toggle switches a
+// symbol off everywhere: it then takes no stream line and gets no snapshots, and the windows that use
+// it show their last prices with "Live off".
 class LiveSymbolsPanel : public QWidget {
     Q_OBJECT
 public:

@@ -459,14 +459,9 @@ TEST_CASE("an empty chart says why it is empty", "[ui]") {
     TempStores s;
     hub::DataHub hub;
     market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
-    market::InstrumentMaster master(*s.market, "");
+    market::InstrumentMaster master(*s.market);
     history::HistoryService hist(*s.market, cal, master, hub);
-    fx::FxService fx(hub, hist, master, *s.market);
     indicators::IndicatorHost host(hist, master, cal, SWA_TEST_TZDATA);
-    struct NoRest final : eodhd::HttpTransport {
-        void get(const eodhd::HttpRequest&, std::function<void(eodhd::HttpResponse)>) override {}
-    };
-    eodhd::RequestPlanner planner(hub, *s.market, std::make_unique<NoRest>(), "https://fake.invalid/api/");  // no key set
     ui::AppContext ctx;
     ctx.hub = &hub;
     ctx.market = s.market.get();
@@ -474,12 +469,9 @@ TEST_CASE("an empty chart says why it is empty", "[ui]") {
     ctx.calendar = &cal;
     ctx.master = &master;
     ctx.history = &hist;
-    ctx.fx = &fx;
     ctx.indicators = &host;
     Instrument real;
     real.code = "ORY";
-    real.exchange = "MC";
-    real.currency = "EUR";
     real.id = master.ensure(real);
     // Demo mode with a real symbol: only the demo symbols have data.
     ctx.demo = true;
@@ -489,20 +481,22 @@ TEST_CASE("an empty chart says why it is empty", "[ui]") {
         auto* v = w.findChild<chart::ChartView*>();
         REQUIRE(v);
         CHECK(v->empty_hint().startsWith("Demo mode"));
+        CHECK_FALSE(v->empty_hint().contains("API key"));
     }
-    // Live mode on a PC without the key.
+    // No data provider connected.
     ctx.demo = false;
-    ctx.planner = &planner;
-    ui::ChartWindow w(ctx, "chart-nokey");
+    ui::ChartWindow w(ctx, "chart-noprovider");
     w.set_instrument(real);
     auto* v = w.findChild<chart::ChartView*>();
-    CHECK(v->empty_hint().contains("No EODHD API key on this PC"));
+    CHECK(v->empty_hint().contains("No data provider"));
     // A refused request says what the refusal means.
-    planner.set_api_key("TESTKEY");
-    hub.publish(hub::BudgetTopic{}, hub::ApiBudget{});
-    Q_EMIT hist.fetch_failed(SeriesKey{real.id, Interval::D1, SessionMode::Regular, AdjustMode::Raw, {}}, "EODHD rejected the API key (HTTP 401)");
+    ScriptedHistory src;
+    src.error = market::FetchError::Other;
+    hist.set_provider(&src);
+    Q_EMIT hist.fetch_failed(SeriesKey{real.id, Interval::D1, SessionMode::Regular}, market::fetch_error_text(market::FetchError::Auth));
     spin(20);
-    CHECK(v->empty_hint().contains("HTTP 401"));
+    CHECK(v->empty_hint().contains(market::fetch_error_text(market::FetchError::Auth)));
+    hist.set_provider(nullptr);
 }
 
 
@@ -640,9 +634,8 @@ TEST_CASE("chart window: drawings belong to layers; setups are saved per symbol"
     TempStores s;
     hub::DataHub hub;
     market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
-    market::InstrumentMaster master(*s.market, "");
+    market::InstrumentMaster master(*s.market);
     history::HistoryService hist(*s.market, cal, master, hub);
-    fx::FxService fx(hub, hist, master, *s.market);
     indicators::IndicatorHost host(hist, master, cal, SWA_TEST_TZDATA);
     ui::AppContext ctx;
     ctx.hub = &hub;
@@ -651,7 +644,6 @@ TEST_CASE("chart window: drawings belong to layers; setups are saved per symbol"
     ctx.calendar = &cal;
     ctx.master = &master;
     ctx.history = &hist;
-    ctx.fx = &fx;
     ctx.indicators = &host;
     auto make = [&](const QString& code) {
         Instrument in;
@@ -691,7 +683,7 @@ TEST_CASE("chart window: drawings belong to layers; setups are saved per symbol"
     // Save: the setup for AAA, drawings included.
     w.save_symbol_setup();
     CHECK(!w.dirty());
-    REQUIRE(s.user->layout_template("AAA.US"));
+    REQUIRE(s.user->layout_template("AAA"));
 
     // BBB has no setup and there is no default: the layers stay, the drawings (AAA's) do not.
     w.set_instrument(bbb);
@@ -717,7 +709,7 @@ TEST_CASE("chart window: drawings belong to layers; setups are saved per symbol"
     CHECK(w.active_layer(chart::LayerKind::Drawings) == "drawings");
 
     // Workspaces from before layers held items: each indicator layer becomes a layer holding it.
-    QJsonObject legacy{{"symbol", "AAA.US"},
+    QJsonObject legacy{{"symbol", "AAA"},
                        {"interval", "1D"},
                        {"layers", QJsonArray{QJsonObject{{"id", "chart"}, {"kind", "chart"}, {"name", "Chart"}},
                                              QJsonObject{{"id", "ind-old"}, {"kind", "indicator"}, {"name", "SMA"}, {"script", "swa.sma"},
@@ -746,9 +738,8 @@ TEST_CASE("one built indicator module serves instances with different inputs, wi
     TempStores s;
     hub::DataHub hub;
     market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
-    market::InstrumentMaster master(*s.market, "");
+    market::InstrumentMaster master(*s.market);
     history::HistoryService hist(*s.market, cal, master, hub);
-    fx::FxService fx(hub, hist, master, *s.market);
     indicators::IndicatorHost host(hist, master, cal, SWA_TEST_TZDATA);
     int lookups = 0;
     host.set_module_lookup([&](const QString& id) -> std::optional<trading::plugin::PluginModule> {
@@ -763,7 +754,6 @@ TEST_CASE("one built indicator module serves instances with different inputs, wi
     ctx.calendar = &cal;
     ctx.master = &master;
     ctx.history = &hist;
-    ctx.fx = &fx;
     ctx.indicators = &host;
     Instrument in;
     in.code = "EMAT";
@@ -782,7 +772,7 @@ TEST_CASE("one built indicator module serves instances with different inputs, wi
         }
         d = d.addDays(1);
     }
-    s.market->write_bars(in.id, SourceInterval::D1, bars);
+    s.market->write_bars(hist.series_id(in, SourceInterval::D1), bars);
     ui::ChartWindow w(ctx, "chart-ema");
     w.set_instrument(in);
     // Three EMAs of one script: lengths 7, 14 and 20, plus a saved value the script never declared.
@@ -856,46 +846,6 @@ TEST_CASE("one built indicator module serves instances with different inputs, wi
 }
 
 
-TEST_CASE("a chart window locks out intraday when the plan lacks it", "[ui][plan]") {
-    TempStores s;
-    hub::DataHub hub;
-    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
-    market::InstrumentMaster master(*s.market, "");
-    history::HistoryService hist(*s.market, cal, master, hub);
-    fx::FxService fx(hub, hist, master, *s.market);
-    indicators::IndicatorHost host(hist, master, cal, SWA_TEST_TZDATA);
-    ui::AppContext ctx;
-    ctx.hub = &hub;
-    ctx.market = s.market.get();
-    ctx.user = s.user.get();
-    ctx.calendar = &cal;
-    ctx.master = &master;
-    ctx.history = &hist;
-    ctx.fx = &fx;
-    ctx.indicators = &host;
-    ui::ChartWindow w(ctx, "chart-plan");
-    w.set_interval(Interval::M5);
-    CHECK(w.interval() == Interval::M5);
-    hub::PlanFeatures f;
-    f.intraday = hub::Availability::No;
-    hub.publish(hub::PlanTopic{}, f);
-    spin(50);
-    CHECK(w.interval() == Interval::D1);  // switched to daily
-    w.set_interval(Interval::H1);         // e.g. from a linked window
-    CHECK(w.interval() == Interval::D1);
-    auto* combo = w.findChild<QComboBox*>();
-    REQUIRE(combo);
-    auto* model = qobject_cast<QStandardItemModel*>(combo->model());
-    REQUIRE(model);
-    CHECK(!model->item(combo->findData(int(Interval::M5)))->isEnabled());
-    CHECK(model->item(combo->findData(int(Interval::D1)))->isEnabled());
-    f.intraday = hub::Availability::Yes;  // e.g. after an upgrade
-    hub.publish(hub::PlanTopic{}, f);
-    spin(50);
-    CHECK(model->item(combo->findData(int(Interval::M5)))->isEnabled());
-}
-
-
 TEST_CASE("the chart draws a slot run without data as a band that keeps its width", "[chart][gaps]") {
     auto series = std::make_shared<BarSeries>();
     series->interval = Interval::M1;
@@ -905,32 +855,29 @@ TEST_CASE("the chart draws a slot run without data as a band that keeps its widt
         if (i >= 120 && i < 150) {
             b.o = b.h = b.l = b.c = kNaN;
             b.v = kNaN;
-            b.status = i < 140 ? kBarMissing : kBarPending;
+            b.status = kBarMissing;
         }
         series->bars << b;
     }
     chart::ChartView v;
     v.resize(800, 500);
-    v.set_header("BTC-USD.CC", "USD", Interval::M1, 2);
+    v.set_header("SYNTH", "USD", Interval::M1, 2);
     v.set_series(series, false);
     CHECK(v.display_bars().size() == 200);  // the slots keep their places on the axis
     const auto gaps = v.data_gaps();
-    REQUIRE(gaps.size() == 2);
+    REQUIRE(gaps.size() == 1);
     CHECK(gaps[0].first == 120);
-    CHECK(gaps[0].last == 139);
-    CHECK_FALSE(gaps[0].pending);
-    CHECK(gaps[0].trading == 20 * 60000LL);
-    CHECK(gaps[1].pending);
+    CHECK(gaps[0].last == 149);
+    CHECK(gaps[0].trading == 30 * 60000LL);
     v.set_render_log(true);
     v.grab();
-    CHECK(v.render_log().filter("gap 120..139 missing minutes=20").size() == 1);
-    CHECK(v.render_log().filter("gap 140..149 pending minutes=10").size() == 1);
+    CHECK(v.render_log().filter("gap 120..149 missing minutes=30").size() == 1);
 }
 
 
-TEST_CASE("live, delayed and closed symbols get distinct icons", "[ui]") {
+TEST_CASE("live, snapshot and closed symbols get distinct icons", "[ui]") {
     const QIcon live = ui::symbol_state_icon(ui::SymbolState::Live);
-    const QIcon delayed = ui::symbol_state_icon(ui::SymbolState::Delayed);
+    const QIcon delayed = ui::symbol_state_icon(ui::SymbolState::Snapshot);
     const QIcon closed = ui::symbol_state_icon(ui::SymbolState::Closed);
     CHECK_FALSE(live.isNull());
     CHECK_FALSE(delayed.isNull());
@@ -940,7 +887,7 @@ TEST_CASE("live, delayed and closed symbols get distinct icons", "[ui]") {
     CHECK(a != b);
     CHECK(b != c);
     CHECK(a != c);
-    CHECK(ui::symbol_state_tip(ui::SymbolState::Delayed).startsWith("Delayed"));
+    CHECK(ui::symbol_state_tip(ui::SymbolState::Snapshot).startsWith("Snapshot"));
 }
 
 
@@ -948,10 +895,9 @@ TEST_CASE("panel columns can be dragged to a new place and keep it", "[ui][colum
     TempStores s;
     hub::DataHub hub;
     market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
-    market::InstrumentMaster master(*s.market, "");
+    market::InstrumentMaster master(*s.market);
     history::HistoryService hist(*s.market, cal, master, hub);
-    history::QuoteService quotes(hub, hist, cal);
-    fx::FxService fx(hub, hist, master, *s.market);
+    history::QuoteService quotes(hub, cal);
     ui::AppContext ctx;
     ctx.hub = &hub;
     ctx.market = s.market.get();
@@ -960,7 +906,6 @@ TEST_CASE("panel columns can be dragged to a new place and keep it", "[ui][colum
     ctx.master = &master;
     ctx.history = &hist;
     ctx.quotes = &quotes;
-    ctx.fx = &fx;
     // Live symbols (a tree): "Feed" dragged to the front is remembered for the next panel.
     {
         ui::LiveSymbolsPanel p(ctx);
@@ -986,7 +931,7 @@ TEST_CASE("panel columns can be dragged to a new place and keep it", "[ui][colum
     // Watchlist: dragging a column reorders the chosen columns (Settings shows the same order).
     {
         ui::WatchlistPanel w(ctx);
-        auto* table = w.findChild<QTableWidget*>();
+        auto* table = w.findChild<QTableView*>();
         REQUIRE(table);
         auto* h = table->horizontalHeader();
         CHECK(h->sectionsMovable());
@@ -1000,9 +945,62 @@ TEST_CASE("panel columns can be dragged to a new place and keep it", "[ui][colum
         CHECK(after[1] == before[2]);
         CHECK(after[2] == before[0]);
         // The table is rebuilt in that order, with no section left out of place.
-        for (int i = 0; i < table->columnCount(); ++i) {
+        spin(20);
+        for (int i = 0; i < table->model()->columnCount(); ++i) {
             CHECK(h->visualIndex(i) == i);
-            CHECK(table->horizontalHeaderItem(i)->text() == after[i]);
+            CHECK(table->model()->headerData(i, Qt::Horizontal).toString() == after[i]);
         }
     }
+}
+
+
+TEST_CASE("visibility drives demand: a hidden watchlist and a hidden chart window release theirs", "[ui][live]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market);
+    history::HistoryService hist(*s.market, cal, master, hub);
+    history::QuoteService quotes(hub, cal);
+    indicators::IndicatorHost host(hist, master, cal, SWA_TEST_TZDATA);
+    ui::AppContext ctx;
+    ctx.hub = &hub;
+    ctx.market = s.market.get();
+    ctx.user = s.user.get();
+    ctx.calendar = &cal;
+    ctx.master = &master;
+    ctx.history = &hist;
+    ctx.quotes = &quotes;
+    ctx.indicators = &host;
+    ctx.demo = false;
+    for (const char* code : {"AAPL", "MSFT", "SPY", "QQQ"}) master.ensure(stock(0, code));
+    {
+        ui::WatchlistPanel w(ctx);
+        REQUIRE(w.model()->rows().size() == 4);  // the default seeds
+        CHECK(w.demanded().isEmpty());           // not shown yet
+        w.resize(400, 300);
+        w.show();
+        for (int i = 0; i < 50 && w.demanded().isEmpty(); ++i) spin(20);
+        CHECK(w.demanded().size() == 4);
+        CHECK(hub.demand_priority("trade", QString::number(w.model()->rows()[0]->in.id)) == hub::WatchlistDemand);
+        w.hide();
+        spin(20);
+        CHECK(w.demanded().isEmpty());
+        CHECK(hub.demand_priority("trade", QString::number(w.model()->rows()[0]->in.id)) == hub::NoDemand);
+    }
+    // A chart window demands live data only while shown; restored while hidden, it loads its
+    // history only when first shown.
+    const auto aapl = *master.resolve("AAPL");
+    ui::ChartWindow w(ctx, "chart-vis");
+    w.restore(QJsonObject{{"symbol", "AAPL"}, {"interval", "5m"}});
+    CHECK(w.load_pending());
+    CHECK(hub.demand_priority("trade", QString::number(aapl.id)) == hub::NoDemand);
+    w.resize(600, 400);
+    w.show();
+    spin(20);
+    CHECK_FALSE(w.load_pending());
+    CHECK(hub.demand_priority("trade", QString::number(aapl.id)) == hub::ChartDemand);
+    CHECK(hub.demand_channels("trade", QString::number(aapl.id)) & hub::FinalBarsChannel);
+    w.hide();
+    spin(20);
+    CHECK(hub.demand_priority("trade", QString::number(aapl.id)) == hub::NoDemand);
 }

@@ -9,8 +9,8 @@ TEST_CASE("demo generator is deterministic and session-aware", "[demo]") {
     market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
     demo::DemoMarket dm(hub, cal);
     const Millis now = QDateTime::currentMSecsSinceEpoch();
-    auto a = dm.daily_bars("DEMO1.US", now - 40LL * 86400000, now, now);
-    auto b = dm.daily_bars("DEMO1.US", now - 40LL * 86400000, now, now);
+    auto a = dm.daily_bars("DEMO1", now - 40LL * 86400000, now, now);
+    auto b = dm.daily_bars("DEMO1", now - 40LL * 86400000, now, now);
     REQUIRE(a.size() > 20);
     REQUIRE(a.size() == b.size());
     CHECK(a[5].c == b[5].c);
@@ -18,7 +18,7 @@ TEST_CASE("demo generator is deterministic and session-aware", "[demo]") {
         CHECK(x.l <= x.o);
         CHECK(x.h >= x.c);
     }
-    auto mins = dm.minute_bars("DEMO1.US", now - 5LL * 86400000, now, now);
+    auto mins = dm.minute_bars("DEMO1", now - 5LL * 86400000, now, now);
     REQUIRE(!mins.isEmpty());
     auto ext = market::builtin_sessions("US").extended;
     trading::time::SessionCalendar ecal(cal.zone("America/New_York"), ext);
@@ -28,8 +28,8 @@ TEST_CASE("demo generator is deterministic and session-aware", "[demo]") {
 
 TEST_CASE("the log never shows a registered API key", "[base]") {
     base::add_secret("SyntheticKey123.abc");
-    CHECK(base::redact("GET https://eodhd.com/api/eod/X?api_token=SyntheticKey123.abc&fmt=json") ==
-          "GET https://eodhd.com/api/eod/X?api_token=<redacted>&fmt=json");
+    CHECK(base::redact("GET https://data.example.invalid/v2/bars?api_token=SyntheticKey123.abc&fmt=json") ==
+          "GET https://data.example.invalid/v2/bars?api_token=<redacted>&fmt=json");
     CHECK(base::redact("wss://ws/us?x=1 key SyntheticKey123.abc in text") == "wss://ws/us?x=1 key <redacted> in text");
     CHECK(base::redact("Authorization: Bearer abc.def") == "Authorization: Bearer <redacted>");
     base::add_secret("ab");  // too short to mask safely: ignored

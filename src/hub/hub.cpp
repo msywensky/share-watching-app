@@ -51,6 +51,31 @@ int DataHub::demand_priority(const QString& kind, const QString& key) const {
     return best;
 }
 
+std::uint8_t DataHub::demand_channels(const QString& kind, const QString& key) const {
+    std::lock_guard<std::mutex> lock(m_);
+    auto it = entries_.find(entry_key(kind, key));
+    std::uint8_t out = 0;
+    if (it != entries_.end())
+        for (const auto& s : it->second.subs)
+            if (s->priority != NoDemand) out |= s->channels;
+    return out;
+}
+
+bool DataHub::demand_pinned(const QString& kind, const QString& key) const {
+    std::lock_guard<std::mutex> lock(m_);
+    auto it = entries_.find(entry_key(kind, key));
+    if (it != entries_.end())
+        for (const auto& s : it->second.subs)
+            if (s->priority != NoDemand && s->pinned) return true;
+    return false;
+}
+
+void DataHub::clear_last_any(const QString& kind, const QString& key) {
+    std::lock_guard<std::mutex> lock(m_);
+    auto it = entries_.find(entry_key(kind, key));
+    if (it != entries_.end()) it->second.last.reset();
+}
+
 QStringList DataHub::demand_users(const QString& kind, const QString& key) const {
     std::vector<QPointer<QObject>> contexts;
     {
@@ -133,7 +158,39 @@ void DataHub::deliver(const std::shared_ptr<detail::Sub>& s, const std::any& pay
     }
     QObject* ctx = s->context.data();
     if (!ctx) return;
-    if (s->throttle_ms <= 0) {
+    if (s->throttle_ms < 0) {
+        // Ordered: FIFO, never dropped; one drain runs at a time on the context's thread.
+        bool schedule = false;
+        {
+            std::lock_guard<std::mutex> lock(s->m);
+            s->ordered.push_back(payload);
+            if (!s->scheduled) {
+                s->scheduled = true;
+                schedule = true;
+            }
+        }
+        if (!schedule) return;
+        QMetaObject::invokeMethod(
+            ctx,
+            [s] {
+                for (;;) {
+                    std::deque<std::any> batch;
+                    {
+                        std::lock_guard<std::mutex> lock(s->m);
+                        if (s->ordered.empty()) {
+                            s->scheduled = false;
+                            return;
+                        }
+                        batch.swap(s->ordered);
+                    }
+                    for (const auto& p : batch)
+                        if (s->alive) s->fn(p);
+                }
+            },
+            Qt::QueuedConnection);
+        return;
+    }
+    if (s->throttle_ms == 0) {
         // Bounded queue: beyond the limit, older payloads are dropped in favour of the newest.
         if (s->in_flight.load() >= kMaxQueued) {
             std::lock_guard<std::mutex> lock(s->m);

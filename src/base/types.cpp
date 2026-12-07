@@ -88,7 +88,7 @@ int source_minutes(SourceInterval s) {
 }
 
 QString SeriesKey::str() const {
-    return QString("%1/%2/%3/%4/%5").arg(instrument).arg(interval_name(interval)).arg(int(session)).arg(int(adjust)).arg(fx);
+    return QString("%1/%2/%3").arg(instrument).arg(interval_name(interval)).arg(int(session));
 }
 
 int auto_decimals(double price) {
@@ -106,16 +106,27 @@ QString format_price(double v, int decimals) {
     return QLocale::c().toString(v, 'f', decimals < 0 ? auto_decimals(v) : decimals);
 }
 
-QString alt_source_name(int index) {
-    // Indexes are stored in the market cache: never reuse or renumber them.
-    switch (index) {
-        case 1: return "Kraken";
-        case 2: return "Coinbase";
-        case 3: return "Binance";
-        case 4: return "Alpaca";
-        case 5: return "OANDA";
-        default: return {};
+QString kind_name(InstrumentKind k) {
+    switch (k) {
+        case InstrumentKind::Etf: return "etf";
+        case InstrumentKind::Option: return "option";
+        default: return "stock";
     }
+}
+
+InstrumentKind kind_from(const QString& s) {
+    if (s.compare("etf", Qt::CaseInsensitive) == 0) return InstrumentKind::Etf;
+    if (s.compare("option", Qt::CaseInsensitive) == 0) return InstrumentKind::Option;
+    return InstrumentKind::Stock;
+}
+
+QString Instrument::display_name() const {
+    if (!is_option()) return code;
+    // The OCC root is the code before its 15-character tail (yyMMdd, C/P, 8-digit strike x 1000).
+    const QString root = code.size() > 15 ? code.left(code.size() - 15).trimmed() : code;
+    QString k = QString::number(strike, 'f', 3);
+    while (k.contains('.') && (k.endsWith('0') || k.endsWith('.'))) k.chop(1);
+    return QString("%1 %2 %3 %4").arg(root, QLocale::c().toString(expiry, "dd MMM yy"), k, QString(right));
 }
 
 }  // namespace swa

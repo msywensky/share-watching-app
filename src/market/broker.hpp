@@ -16,13 +16,14 @@
 #include <optional>
 
 #include "base/types.hpp"
+#include "hub/hub.hpp"
 
 namespace swa::market {
 
 enum class Side : std::uint8_t { Buy, Sell };
 enum class OrderType : std::uint8_t { Limit, Market };
 enum class Tif : std::uint8_t { Day };
-enum class PaperFlag : std::uint8_t { Paper, Live, Unknown };  // Unknown always refuses trading
+using PaperFlag = hub::BrokerPaper;  // Paper, Live, Unknown; Unknown always refuses trading
 
 inline size_t qHash(OrderType t, size_t seed = 0) { return ::qHash(int(t), seed); }
 inline size_t qHash(Tif t, size_t seed = 0) { return ::qHash(int(t), seed); }
@@ -124,6 +125,38 @@ struct OrderOp {
     QString profile, account;
     PaperFlag paper{PaperFlag::Unknown};
     quint64 connection_generation{0};
+};
+
+// ---------------------------------------------------------------- hub topics with broker payloads
+// (declared here rather than in swa_hub because the payload types live in this module)
+struct AccountSummary {
+    QString broker, account, currency;
+    std::optional<double> net_liquidation, cash, buying_power, maintenance_margin, day_pnl, unrealised, realised;
+    Millis time{0};
+};
+struct PositionsTopic {
+    using Payload = QVector<Position>;
+    QString broker;
+    static constexpr const char* kind = "positions";
+    QString key() const { return broker; }
+};
+struct AccountSummaryTopic {
+    using Payload = AccountSummary;
+    QString broker, account;
+    static constexpr const char* kind = "accountsummary";
+    QString key() const { return broker + "/" + account; }
+};
+struct OrdersTopic {
+    using Payload = OrderUpdate;
+    QString broker;
+    static constexpr const char* kind = "orders";
+    QString key() const { return broker; }
+};
+struct ExecutionsTopic {
+    using Payload = Execution;
+    QString broker;
+    static constexpr const char* kind = "executions";
+    QString key() const { return broker; }
 };
 
 class IBrokerAccount {

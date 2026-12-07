@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// swa_market: provider interfaces, exchange calendars, instrument master/search, quote snapshots.
+// swa_market: provider interfaces, US trading calendars, the instrument master and search.
 #pragma once
 
+#include <QDate>
 #include <QHash>
-#include <QJsonObject>
-#include <QSet>
 #include <QObject>
+#include <QSet>
 #include <QString>
-#include <QTimer>
 #include <QVector>
 
 #include <functional>
@@ -20,31 +19,40 @@
 
 #include "base/types.hpp"
 #include "hub/hub.hpp"
+#include "market/providers.hpp"
 
 namespace swa::store {
 class MarketStore;
+struct CalendarDay;
 }
 
 namespace swa::market {
 
-// ---------------------------------------------------------------- provider interfaces (design §5.7)
+// ---------------------------------------------------------------- history and symbols
+// A history answer. Errors are typed (providers map their own codes to FetchError); the text for
+// the user comes from fetch_error_text(), with `message` as detail for the log.
 struct FetchResult {
     QVector<BarRec> bars;
-    QString error;
-    int status{200};
+    FetchError error{FetchError::None};
+    QString message;
+    bool ok() const { return error == FetchError::None; }
 };
 
 class IHistoryProvider {
 public:
     virtual ~IHistoryProvider() = default;
-    virtual QString id() const = 0;  // "eodhd" | "demo"
+    virtual QString id() const = 0;  // "alpaca" | "ib" | "demo"
     virtual bool available() const = 0;
     virtual bool supports(SourceInterval iv) const = 0;
     virtual int max_range_days(SourceInterval iv) const = 0;
-    // Fetches [from, to). The callback may run on any thread.
+    // The series a fetch fills (store::SeriesSpec): the feed ('sip', 'iex', 'ib', 'demo', ...), the
+    // price basis and the session scope of this provider's bars for an instrument.
+    virtual QString feed(const Instrument& in) const = 0;
+    virtual QString price_basis(const Instrument& in) const { return in.is_option() ? "midpoint" : "trades"; }
+    virtual QString session_scope(const Instrument& in) const { return in.is_option() ? "regular" : "extended"; }
+    // Fetches split-adjusted bars in [from, to). The callback may run on any thread.
     virtual void fetch(const Instrument& in, SourceInterval iv, Millis from, Millis to, int priority,
                        std::function<void(FetchResult)> done) = 0;
-    virtual void fetch_splits(const Instrument& in, std::function<void(QVector<QPair<QString, double>>)> done) = 0;
 };
 
 class ISymbolProvider {
@@ -52,30 +60,36 @@ public:
     virtual ~ISymbolProvider() = default;
     virtual bool available() const = 0;
     virtual void search(const QString& q, int limit, std::function<void(QVector<Instrument>)> done) = 0;
-    virtual void exchange_symbols(const QString& exchange, std::function<void(QVector<Instrument>)> done) = 0;
-};
-
-// Live demand sink implemented by the EODHD live stack and by the demo feed.
-class ILiveProvider {
-public:
-    virtual ~ILiveProvider() = default;
-    virtual void set_demands(const QVector<QPair<Instrument, int>>& instruments, const QVector<QPair<QString, int>>& fx_pairs) = 0;
-    // Symbols whose charts have a gap EODHD has not published, with the smallest chart interval in
-    // minutes: a delayed snapshot of the session so far once per bar (design §5.4).
-    virtual void set_gap_fill(const QVector<QPair<Instrument, int>>& instruments) { (void)instruments; }
+    // The provider's whole list of US stocks and ETFs (e.g. the Nasdaq Trader symbol files).
+    virtual void refresh_master(std::function<void(QVector<Instrument>)> done) = 0;
 };
 
 // ---------------------------------------------------------------- calendars
+// NYSE holiday and early-close rules (docs/ib-alpaca-trading-plan.md, Phase 1 item 8). Observed
+// trading hours from a provider (store calendar_day rows) override them.
+class UsCalendar {
+public:
+    static QDate easter(int year);  // Gregorian computus
+    // A full-day closure, with its name (e.g. "Good Friday"), or nullopt.
+    static std::optional<QString> holiday(const QDate& d);
+    // The regular session's close on an early-close day (13:00 = 780 minutes), or nullopt.
+    static std::optional<int> early_close(const QDate& d);
+    static QVector<QDate> holidays(int year);
+    static QVector<QDate> early_closes(int year);
+    static constexpr int kOpen = 9 * 60 + 30, kClose = 16 * 60, kEarlyClose = 13 * 60;
+    static constexpr int kPreOpen = 4 * 60, kPostClose = 20 * 60;
+};
+
 struct ExchangeSessions {
-    QString timezone{"UTC"};
+    QString timezone{"America/New_York"};
     trading::time::SessionSpec regular;
     trading::time::SessionSpec extended;
-    bool all_day{false};
-    // False where the sessions are a placeholder (indices, money market, commodities, an exchange
-    // with no details yet): the app then never claims the market is open or closed.
+    // False for an unknown calendar key: the app then never claims the market is open or closed.
     bool hours_known{true};
 };
 
+// Calendar keys: "US" (stocks and ETFs: 09:30-16:00 regular, 04:00-20:00 extended) and "USOPT"
+// (options: 09:30-16:00, no extended hours), both America/New_York.
 class MarketCalendar {
 public:
     MarketCalendar(store::MarketStore& store, QString tzdata_dir);
@@ -83,9 +97,7 @@ public:
     std::shared_ptr<const trading::time::TimeZone> zone(const QString& name) const;
     trading::time::SessionCalendar calendar(const QString& exchange, SessionMode mode) const;
     // When the market actually trades, for "market closed" badges, gaps in the data and silent
-    // streams. Same as calendar() except: FOREX trades Sunday 22:00 to Friday 22:00 UTC (its bars
-    // keep UTC days, so calendar() lists it as always open), and it is invalid where the trading
-    // hours are not known (ExchangeSessions::hours_known).
+    // streams; invalid where the trading hours are not known.
     trading::time::SessionCalendar open_calendar(const QString& exchange, SessionMode mode = SessionMode::Regular) const;
     // Whether the market is open at t; nullopt where the trading hours are not known.
     std::optional<bool> is_open(const QString& exchange, Millis t, SessionMode mode = SessionMode::Regular) const;
@@ -94,59 +106,48 @@ public:
     QDate trading_date(const QString& exchange, Millis t) const;
     trading::data::SymbolInfo symbol_info(const Instrument& in) const;
     const trading::time::TzDatabase& tzdb() const { return tzdb_; }
-    void invalidate(const QString& exchange);
-    // Exchange details (the normalised form ExchangeDetailsLoader stores, design §6.4) -> sessions:
-    // regular hours with any lunch break, pre-market and after-hours (extended session), working days,
-    // holidays and early closes. Missing parts keep the built-in values.
-    static ExchangeSessions from_details(const QString& exchange, const QJsonObject& details);
-    // Called (from any thread) for an exchange whose details are missing or over 30 days old, at most
-    // once per exchange and session; the app fetches them and calls invalidate().
-    void set_details_wanted(std::function<void(const QString& exchange)> f) { details_wanted_ = std::move(f); }
-    // Built-in only: forex and crypto, and placeholders whose hours EODHD does not publish.
-    static bool builtin_only(const QString& exchange);
+    void invalidate();
+    // Observed hours from a provider (Alpaca /v2/calendar, IB liquidHours): days that disagree with
+    // the UsCalendar rules are written to calendar_day and logged; agreeing days are not written.
+    // Returns how many days were written. `source` is "alpaca" or "ib".
+    int apply_overrides(const QString& source, const QVector<store::CalendarDay>& days);
 
 private:
+    ExchangeSessions build(const QString& exchange) const;
     store::MarketStore& store_;
     trading::time::TzDatabase tzdb_;
     mutable std::mutex m_;
     mutable QHash<QString, ExchangeSessions> cache_;
-    mutable QSet<QString> asked_;
-    std::function<void(const QString&)> details_wanted_;
 };
 
-ExchangeSessions builtin_sessions(const QString& exchange);
+ExchangeSessions builtin_sessions(const QString& exchange);  // the rules only, no overrides
 
 // ---------------------------------------------------------------- instrument master and search
 class InstrumentMaster : public QObject {
     Q_OBJECT
 public:
-    InstrumentMaster(store::MarketStore& store, QString aliases_json_path, QObject* parent = nullptr);
+    explicit InstrumentMaster(store::MarketStore& store, QObject* parent = nullptr);
     void set_symbol_provider(ISymbolProvider* p) { provider_ = p; }
 
-    // Applies the versioned suffix-alias table (VWRL.L -> VWRL.LSE). Unknown suffixes stay literal.
-    QString normalise(const QString& user_symbol) const;
-    std::optional<Instrument> resolve(const QString& user_symbol);
+    // A ticker ("AAPL", "BRK.B") or an OCC symbol (compact or padded). An option not in the store yet
+    // is created from its OCC symbol, its underlying stock first.
+    std::optional<Instrument> resolve(const QString& symbol);
     std::optional<Instrument> by_id(InstrumentId id);
+    // Upserts (an option's underlying first, when `underlying` is 0) and returns the id.
     InstrumentId ensure(const Instrument& in);
     // Local search (wildcards, FTS5 prefix). Remote fallback when fewer than 5 local results.
     // `done` runs on the GUI thread; it may be called twice (local, then merged remote results).
-    void search(const QString& query, int limit, const QString& exchange_filter, const QString& type_filter,
-                std::function<void(QVector<Instrument>, bool final)> done);
-    void ensure_exchange_master(const QString& exchange);
-    QHash<QString, QString> aliases() const { return aliases_; }
+    void search(const QString& query, int limit, const QString& kind_filter, std::function<void(QVector<Instrument>, bool final)> done);
+    // Refreshes the provider's symbol list at most weekly.
+    void refresh_master();
 
 Q_SIGNALS:
-    void master_updated(QString exchange);
+    void master_updated();
 
 private:
     store::MarketStore& store_;
     ISymbolProvider* provider_{nullptr};
-    QHash<QString, QString> aliases_;
-    QSet<QString> fetching_;
+    bool fetching_{false};
 };
-
-bool valid_isin(const QString& isin);  // ISO 6166 check digit
-bool valid_sedol(const QString& s);
-bool valid_cusip(const QString& s);
 
 }  // namespace swa::market
