@@ -3174,7 +3174,8 @@ TEST_CASE("panel columns can be dragged to a new place and keep it", "[ui][colum
         auto* h = p.findChild<QTreeWidget*>()->header();
         CHECK(h->sectionsMovable());
         h->moveSection(h->visualIndex(2), 0);
-        spin(600);  // saved once dragging settles
+        // saved once dragging settles (400 ms debounce); wait for it rather than a fixed time
+        for (int i = 0; i < 150 && s.user->setting("live_symbols_columns").toString().isEmpty(); ++i) spin(20);
     }
     CHECK_FALSE(s.user->setting("live_symbols_columns").toString().isEmpty());
     {
