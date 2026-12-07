@@ -1,0 +1,1008 @@
+// SPDX-License-Identifier: Apache-2.0
+// SWA tests: chart view, chart window and UI. Synthetic fixtures only (P21).
+#include "test_support.hpp"
+
+
+TEST_CASE("Heikin Ashi, Renko and Kagi transforms", "[chart]") {
+    QVector<BarRec> b = {bar(0, 10, 12, 9, 11), bar(60000, 11, 13, 10, 12)};
+    auto ha = history::heikin_ashi(b);
+    CHECK(ha[0].c == Approx((10 + 12 + 9 + 11) / 4.0));
+    CHECK(ha[0].o == Approx((10 + 11) / 2.0));
+    CHECK(ha[1].o == Approx((ha[0].o + ha[0].c) / 2.0));
+    QVector<BarRec> rise;
+    for (int k = 0; k < 10; ++k) rise.push_back(bar(k * 60000LL, 10 + k, 10 + k, 10 + k, 10 + k));
+    history::RenkoOptions ro;
+    ro.box = 2;
+    auto bricks = history::renko(rise, ro);
+    REQUIRE(bricks.size() == 4);
+    CHECK(bricks[0].c - bricks[0].o == 2);
+    history::KagiOptions ko;
+    ko.reversal = 2;
+    QVector<BarRec> zig = {bar(0, 10, 10, 10, 10), bar(1, 14, 14, 14, 14), bar(2, 11, 11, 11, 11), bar(3, 16, 16, 16, 16)};
+    auto k = history::kagi(zig, ko);
+    REQUIRE(k.size() >= 2);
+    CHECK(k[0].c == 14);
+}
+
+
+TEST_CASE("trigger rules use NTF cross semantics", "[chart]") {
+    chart::TriggerRule r;
+    r.op = chart::TriggerOp::CrossesAbove;
+    auto m = chart::evaluate_rule(r, {1, 3, 4, 2, 5}, {2.5, 2.5, 2.5, 2.5, 2.5}, {});
+    CHECK(m == QVector<char>({0, 1, 0, 0, 1}));
+    r.op = chart::TriggerOp::InsideRange;
+    auto in = chart::evaluate_rule(r, {1, 3, 5}, {2, 2, 2}, {4, 4, 4});
+    CHECK(in == QVector<char>({0, 1, 0}));
+    CHECK(chart::edges({0, 1, 1, 0, 1}) == QVector<char>({0, 1, 0, 0, 1}));
+}
+
+
+TEST_CASE("chart view renders chart, volume and drawings layers (render-command log)", "[ui]") {
+    chart::ChartView v;
+    v.resize(900, 500);
+    v.set_render_log(true);
+    auto s = std::make_shared<BarSeries>();
+    for (int k = 0; k < 120; ++k) {
+        BarRec b = bar(utc(2026, 7, 1, 13, 30) + k * 60000LL, 100 + k * 0.1, 101 + k * 0.1, 99 + k * 0.1, 100.5 + k * 0.1, 1000 + k);
+        if (k == 119) b.status = 1;
+        s->bars.push_back(b);
+    }
+    s->interval = Interval::M1;
+    chart::LayerState c;
+    c.id = "chart";
+    c.kind = chart::LayerKind::Chart;
+    chart::LayerState vol;
+    vol.id = "volume";
+    vol.kind = chart::LayerKind::Volume;
+    vol.z = -10;
+    chart::LayerState dr;
+    dr.id = "drawings";
+    dr.kind = chart::LayerKind::Drawings;
+    chart::LayerState dr2;
+    dr2.id = "support";
+    dr2.kind = chart::LayerKind::Drawings;
+    dr2.visible = false;
+    v.layers() = {c, vol, dr, dr2};
+    v.layers_changed();
+    chart::Drawing d;
+    d.uid = "d1";
+    d.tool = chart::DrawTool::HorizontalLine;
+    d.anchors = {chart::Anchor{utc(2026, 7, 1, 14, 0), 105.0}};
+    d.layer = "drawings";
+    chart::Drawing d2 = d;
+    d2.uid = "d2";
+    d2.layer = "support";
+    v.drawings() = {d, d2};
+    v.set_series(s, false);
+    (void)v.grab();
+    const QString log = v.render_log().join(QChar('\n'));
+    CHECK(log.contains("chart candles"));
+    CHECK(log.contains("volume"));
+    CHECK(log.contains("drawings drawings count 1"));    // each drawing is drawn by its own layer only
+    CHECK(!log.contains("drawings support"));            // a hidden layer hides its drawings
+    // Y-axis zoom turns auto-scale off; the scale stays shared by the main pane's layers.
+    CHECK(v.y_auto(0));
+    // Renko replaces the time axis with bricks.
+    auto cfg = v.config();
+    cfg.type = chart::ChartType::Renko;
+    cfg.renko_box = 1.0;
+    v.set_config(cfg);
+    (void)v.grab();
+    CHECK(v.display_bars().size() > 5);
+    CHECK(v.display_bars().size() < 120);
+    // Drawings use the shared axes, so the time-anchored drawing is also shown on the bricks.
+    CHECK(v.render_log().join(QChar(0x0A)).contains("drawings drawings count 1"));
+}
+
+
+TEST_CASE("hiding layers keeps the axes; the magnet snaps only to visible items", "[ui]") {
+    chart::ChartView v;
+    v.resize(600, 400);
+    auto s = std::make_shared<BarSeries>();
+    for (int k = 0; k < 40; ++k) s->bars.push_back(bar(utc(2026, 7, 1, 13, 30) + k * 60000LL, 100, 105, 95, 100));
+    s->interval = Interval::M1;
+    // An indicator line at 103 in the main pane.
+    trading::chart::StudyDescriptor desc;
+    trading::chart::PlotDecl pd;
+    pd.id = trading::PlotId(1);
+    pd.title = "line";
+    desc.plots.push_back(pd);
+    trading::chart::OutputModel model;
+    model.plots[1].values.assign(40, 103.0);
+    v.set_study_lookup([&](const QString& id) {
+        chart::StudyView sv;
+        if (id == "ind") {
+            sv.desc = &desc;
+            sv.model = &model;
+        }
+        return sv;
+    });
+    chart::LayerState c;
+    c.id = "chart";
+    c.kind = chart::LayerKind::Chart;
+    chart::LayerState ind;
+    ind.id = "ind";
+    ind.kind = chart::LayerKind::Indicator;
+    chart::LayerState dl;
+    dl.id = "drawings";
+    dl.kind = chart::LayerKind::Drawings;
+    v.layers() = {c, ind, dl};
+    v.layers_changed();
+    v.set_series(s, false);
+    (void)v.grab();
+    auto range = [&] {
+        const auto p = v.view_state()["panes"].toArray()[0].toObject();
+        return std::pair{p["min"].toDouble(), p["max"].toDouble()};
+    };
+    const auto shown = range();
+    // Hide the chart and the indicator: the price axis stays the chart's.
+    v.layers()[0].visible = false;
+    v.layers()[1].visible = false;
+    v.layers_changed();
+    (void)v.grab();
+    CHECK(range().first == Approx(shown.first));
+    CHECK(range().second == Approx(shown.second));
+
+    // Magnet: click a horizontal line 6 px below the bar high (105) and see where it lands.
+    QVector<chart::Drawing> made;
+    QObject::connect(&v, &chart::ChartView::drawing_created, [&](const chart::Drawing& d) { made.push_back(d); });
+    const auto [lo, hi] = shown;
+    const int bottom = 400 - 24 - 1, height = 400 - 24;
+    auto y_of = [&](double price) { return int(std::lround(bottom - (price - lo) / (hi - lo) * height)); };
+    const int x = 600 - 72 - (5 + 10) * 8 - 4;  // bar 29
+    auto click = [&](int y) {
+        v.set_magnet(true);
+        v.set_tool(chart::DrawTool::HorizontalLine);
+        QMouseEvent press(QEvent::MouseButtonPress, QPointF(x, y), QPointF(v.mapToGlobal(QPoint(x, y))), Qt::LeftButton,
+                          Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(&v, &press);
+        REQUIRE(!made.isEmpty());
+        return made.back().anchors[0].price;
+    };
+    // Chart hidden: the hidden high is not a target.
+    CHECK(click(y_of(105) + 6) != Approx(105));
+    // Chart shown: it snaps to the high.
+    v.layers()[0].visible = true;
+    v.layers_changed();
+    (void)v.grab();
+    CHECK(click(y_of(105) + 6) == Approx(105));
+    // A visible indicator line is a target; hidden, it is not.
+    v.layers()[0].visible = false;
+    v.layers()[1].visible = true;
+    v.layers_changed();
+    (void)v.grab();
+    CHECK(click(y_of(103) + 6) == Approx(103));
+    v.layers()[1].visible = false;
+    v.layers_changed();
+    (void)v.grab();
+    CHECK(click(y_of(103) + 6) != Approx(103));
+}
+
+
+TEST_CASE("Fibonacci levels have their own colours and fill the bands between them", "[ui]") {
+    chart::ChartView v;
+    v.resize(600, 400);
+    v.set_render_log(true);
+    auto s = std::make_shared<BarSeries>();
+    for (int k = 0; k < 40; ++k) s->bars.push_back(bar(utc(2026, 7, 1, 13, 30) + k * 60000LL, 100, 105, 95, 100));
+    s->interval = Interval::M1;
+    chart::LayerState c;
+    c.id = "chart";
+    c.kind = chart::LayerKind::Chart;
+    chart::LayerState dl;
+    dl.id = "drawings";
+    dl.kind = chart::LayerKind::Drawings;
+    v.layers() = {c, dl};
+    v.layers_changed();
+    chart::Drawing d;
+    d.uid = "fib";
+    d.layer = "drawings";
+    d.tool = chart::DrawTool::Fibonacci;
+    // Level 0 = the second point (96), 0.5 = 100, 1 = the first point (104).
+    d.anchors = {chart::Anchor{utc(2026, 7, 1, 13, 35), 104}, chart::Anchor{utc(2026, 7, 1, 13, 40), 96}};
+    d.fib_levels = {{0, QColor(255, 0, 0), true}, {0.5, QColor(0, 255, 0), true}, {1.0, QColor(0, 0, 255), true}};
+    v.layers()[0].visible = false;  // the chart is hidden: the drawing still uses its axis
+    d.fib_fill = true;
+    d.fib_fill_opacity = 100;
+    v.drawings() = {d};
+    v.set_series(s, false);
+    const QImage img = v.grab().toImage();
+    if (qEnvironmentVariableIsSet("SWA_SHOT_DIR")) img.save(qEnvironmentVariable("SWA_SHOT_DIR") + "/fib_fill.png");
+    CHECK(v.render_log().join(QChar(0x0A)).contains("fib levels 3 fill on"));
+    // A column near the right edge: green band (100..104) above the red band (96..100).
+    const int x = 600 - 72 - 20;
+    int red_top = -1, green_bottom = -1, reds = 0, greens = 0;
+    for (int y = 0; y < img.height(); ++y) {
+        const QColor px = img.pixelColor(x, y);
+        if (px.red() > 200 && px.green() < 60 && px.blue() < 60) {
+            ++reds;
+            if (red_top < 0) red_top = y;
+        }
+        if (px.green() > 200 && px.red() < 60 && px.blue() < 60) {
+            ++greens;
+            green_bottom = y;
+        }
+    }
+    CHECK(reds > 10);
+    CHECK(greens > 10);
+    CHECK(green_bottom < red_top + 3);  // green sits above red
+    // With fill off, only the level lines are drawn.
+    v.drawings()[0].fib_fill = false;
+    v.drawings_changed();
+    const QImage plain = v.grab().toImage();
+    int fill_px = 0;
+    for (int y = 0; y < plain.height(); ++y)
+        if (plain.pixelColor(x, y).red() > 200 && plain.pixelColor(x, y).green() < 60) ++fill_px;
+    CHECK(fill_px < 5);  // at most the red level line itself
+}
+
+
+TEST_CASE("screenshot of the drawing settings dialog", "[.shot]") {
+    // Hidden (run with "[.shot]"): saves the dialog to $SWA_SHOT_DIR for a visual check.
+    chart::Drawing d;
+    d.tool = chart::DrawTool::Fibonacci;
+    d.anchors = {chart::Anchor{utc(2026, 7, 1, 14, 0), 101.25}, chart::Anchor{utc(2026, 7, 2, 15, 30), 98.5}};
+    d.interval = "5m";
+    ui::DrawingStyleDialog dlg(d);
+    dlg.show();
+    spin(100);
+    const QString dir = qEnvironmentVariable("SWA_SHOT_DIR", QDir::tempPath());
+    int k = 0;
+    for (auto* tabs : dlg.findChildren<QTabWidget*>()) {
+        for (int i = 0; i < tabs->count(); ++i) {
+            tabs->setCurrentIndex(i);
+            spin(50);
+            dlg.grab().save(dir + QString("/drawing_dialog_%1.png").arg(k++));
+        }
+    }
+    if (k == 0) dlg.grab().save(dir + "/drawing_dialog_0.png");
+}
+
+
+TEST_CASE("the colour picker takes the application's style, not the swatch colour", "[ui]") {
+    chart::Drawing d;
+    d.tool = chart::DrawTool::TrendLine;
+    d.color = QColor(255, 0, 0);
+    d.anchors = {chart::Anchor{utc(2026, 7, 1, 14, 0), 100}, chart::Anchor{utc(2026, 7, 1, 15, 0), 101}};
+    ui::DrawingStyleDialog dlg(d);
+    dlg.show();
+    QPushButton* swatch = nullptr;
+    for (auto* b : dlg.findChildren<QPushButton*>())
+        if (b->objectName() == "colourSwatch") swatch = b;
+    REQUIRE(swatch);
+    bool seen = false;
+    QColor background;
+    QTimer::singleShot(200, [&] {
+        auto* picker = qobject_cast<QColorDialog*>(QApplication::activeModalWidget());
+        CHECK(picker);
+        if (!picker) return;
+        seen = true;
+        CHECK(!swatch->isAncestorOf(picker));  // not inside the swatch, so its style cannot cascade
+        const QImage img = picker->grab().toImage();
+        background = img.pixelColor(2, img.height() - 2);
+        picker->reject();
+    });
+    swatch->click();
+    CHECK(seen);
+    const QColor app = QApplication::palette().color(QPalette::Window);
+    CHECK(std::abs(background.red() - app.red()) < 12);
+    CHECK(std::abs(background.green() - app.green()) < 12);
+    CHECK(std::abs(background.blue() - app.blue()) < 12);
+    CHECK(background != QColor(255, 0, 0));
+}
+
+
+TEST_CASE("drawing settings: tabs with fields for style, levels and coordinates", "[ui]") {
+    chart::Drawing d;
+    d.tool = chart::DrawTool::Fibonacci;
+    d.anchors = {chart::Anchor{utc(2026, 7, 1, 14, 0) + 1234, 101.25}, chart::Anchor{utc(2026, 7, 2, 15, 30), 98.123456}};
+    ui::DrawingStyleDialog dlg(d);
+    auto* tabs = dlg.findChild<QTabWidget*>();
+    REQUIRE(tabs);
+    QStringList titles;
+    for (int i = 0; i < tabs->count(); ++i) titles << tabs->tabText(i);
+    CHECK(titles == QStringList{"Style", "Levels", "Coordinates", "Visibility"});
+    // Every visible field sits inside a tab or the button row: nothing floats over the tabs.
+    dlg.show();
+    for (auto* w : dlg.findChildren<QWidget*>(Qt::FindDirectChildrenOnly))
+        if (w->isVisible()) CHECK((qobject_cast<QTabWidget*>(w) || qobject_cast<QDialogButtonBox*>(w)));
+    // Levels: one spin box per level (7 by default); change one, remove one, add one.
+    auto* levels_page = tabs->widget(1);
+    auto spins = levels_page->findChildren<QDoubleSpinBox*>();
+    REQUIRE(spins.size() == 7);
+    spins[1]->setValue(0.25);
+    levels_page->findChildren<QToolButton*>().last()->click();  // remove level 7 (1.0)
+    spin(10);
+    QPushButton* add = nullptr;
+    for (auto* b : levels_page->findChildren<QPushButton*>())
+        if (b->text() == "+ Add level") add = b;
+    REQUIRE(add);
+    add->click();
+    // Each level has its own colour button and Fill switch; filling is off until switched on.
+    QCheckBox* fill_all = nullptr;
+    QVector<QCheckBox*> level_fills;
+    for (auto* c : levels_page->findChildren<QCheckBox*>()) {
+        if (c->text() == "Fill between levels") fill_all = c;
+        else level_fills << c;
+    }
+    REQUIRE(fill_all);
+    REQUIRE(level_fills.size() == 7);
+    CHECK(!level_fills[0]->isEnabled());
+    fill_all->setChecked(true);
+    CHECK(level_fills[0]->isEnabled());
+    level_fills[2]->setChecked(false);  // no band above 0.382
+    QVector<QPushButton*> colours;
+    for (auto* b : levels_page->findChildren<QPushButton*>())
+        if (b != add) colours << b;
+    REQUIRE(colours.size() == 7);
+    colours[3]->setProperty("colour", QColor(1, 2, 3));  // as the colour picker does
+    Q_EMIT colours[3]->toggled(true);
+    // Coordinates: two points, each with a time and a price; move the second point's price.
+    auto* coords = tabs->widget(2);
+    REQUIRE(coords->findChildren<QDateTimeEdit*>().size() == 2);
+    auto prices = coords->findChildren<QDoubleSpinBox*>();
+    REQUIRE(prices.size() == 2);
+    prices[1]->setValue(97.5);
+    const auto out = dlg.drawing();
+    QVector<double> values;
+    for (const auto& lv : out.fib_levels) values << lv.value;
+    CHECK(values.size() == 7);
+    CHECK(values.contains(0.25));
+    CHECK(!values.contains(0.236));
+    CHECK(std::is_sorted(values.begin(), values.end()));
+    CHECK(out.fib_fill);
+    for (const auto& lv : out.fib_levels) {
+        if (lv.value == 0.382) CHECK(!lv.fill);
+        if (lv.value == 0.5) CHECK(lv.color == QColor(1, 2, 3));  // level 4 of the dialog
+    }
+    // Colours and fills survive saving; drawings saved before (values only) keep their one colour.
+    const auto back = chart::Drawing::from_json(out.to_json());
+    CHECK(back.fib_levels == out.fib_levels);
+    CHECK(back.fib_fill);
+    QJsonObject legacy = out.to_json();
+    legacy["fib"] = QJsonArray{0.0, 0.5, 1.0};
+    legacy.remove("fib_fill");
+    const auto old = chart::Drawing::from_json(legacy);
+    REQUIRE(old.fib_levels.size() == 3);
+    CHECK(old.fib_levels[1].color == out.color);
+    CHECK(!old.fib_fill);
+    CHECK(out.anchors[1].price == Approx(97.5));
+    CHECK(out.anchors[0].t == d.anchors[0].t);          // untouched: full precision kept
+    CHECK(out.anchors[0].price == d.anchors[0].price);
+    // Text tool: a Text tab and no line or levels fields.
+    chart::Drawing t;
+    t.tool = chart::DrawTool::Text;
+    t.anchors = {chart::Anchor{utc(2026, 7, 1, 14, 0), 100}};
+    ui::DrawingStyleDialog tdlg(t);
+    auto* tt = tdlg.findChild<QTabWidget*>();
+    QStringList ttitles;
+    for (int i = 0; i < tt->count(); ++i) ttitles << tt->tabText(i);
+    CHECK(ttitles == QStringList{"Style", "Text", "Coordinates", "Visibility"});
+}
+
+
+TEST_CASE("a fill item shades between a centre and an outlier line, under the lines", "[ui]") {
+    chart::ChartView v;
+    v.resize(600, 400);
+    v.set_render_log(true);
+    auto s = std::make_shared<BarSeries>();
+    for (int k = 0; k < 40; ++k) s->bars.push_back(bar(utc(2026, 7, 1, 13, 30) + k * 60000LL, 100, 101, 99, 100));
+    s->interval = Interval::M1;
+    // One indicator with two lines: "centre" flat at 100, "outlier" above it, then below it.
+    trading::chart::StudyDescriptor desc;
+    for (int id : {1, 2}) {
+        trading::chart::PlotDecl pd;
+        pd.id = trading::PlotId(id);
+        pd.title = id == 1 ? "centre" : "outlier";
+        pd.color = trading::Color::rgb(255, 255, 255);
+        desc.plots.push_back(pd);
+    }
+    trading::chart::OutputModel model;
+    model.plots[1].values.assign(40, 100.0);
+    for (int k = 0; k < 40; ++k) model.plots[2].values.push_back(k < 20 ? 100.5 : 99.5);
+    v.set_study_lookup([&](const QString& id) {
+        chart::StudyView sv;
+        if (id == "ind") {
+            sv.desc = &desc;
+            sv.model = &model;
+        }
+        return sv;
+    });
+    chart::LayerState c;
+    c.id = "chart";
+    c.kind = chart::LayerKind::Chart;
+    chart::LayerState ind;
+    ind.id = "ind";
+    ind.kind = chart::LayerKind::Indicator;
+    ind.z = 10;
+    chart::LayerState f;
+    f.id = "fill-1";
+    f.kind = chart::LayerKind::Indicator;
+    f.z = 20;  // above the indicator in the layer order, still drawn under its lines
+    f.config = QJsonObject{{"fill", QJsonObject{{"centre", QJsonObject{{"item", "ind"}, {"plot", 1}}},
+                                                {"outlier", QJsonObject{{"item", "ind"}, {"plot", 2}}},
+                                                {"above", "#ff00ff00"},
+                                                {"below", "#ffff0000"}}}};
+    v.layers() = {c, ind, f};
+    v.layers_changed();
+    v.set_series(s, false);
+    const QImage img = v.grab().toImage();
+    const QString log = v.render_log().join(QChar(0x0A));
+    const int fill_at = log.indexOf("fill fill-1"), line_at = log.indexOf("layer ind plot 1");
+    REQUIRE(fill_at >= 0);
+    REQUIRE(line_at >= 0);
+    CHECK(fill_at < line_at);  // drawn before (under) the source lines
+    // Green between the lines where the outlier is above the centre, red where it is below.
+    // Bar i is centred at x = plot right - (5 + 39 - i) * 8 - 4 (8 px spacing, 5 bars of margin);
+    // the columns are half a bar off-centre, clear of the candle wicks.
+    const int right = 600 - 72;
+    auto column = [&](int bar_index) {
+        const int x = right - (5 + 39 - bar_index) * 8 - 4 + 3;
+        int green = 0, red = 0;
+        for (int y = 0; y < img.height(); ++y) {
+            const QColor px = img.pixelColor(x, y);
+            if (px.green() > 200 && px.red() < 60 && px.blue() < 60) ++green;
+            if (px.red() > 200 && px.green() < 60 && px.blue() < 60) ++red;
+        }
+        return std::pair{green, red};
+    };
+    const auto [g1, r1] = column(10);
+    const auto [g2, r2] = column(30);
+    CHECK(g1 > 5);
+    CHECK(r1 == 0);
+    CHECK(r2 > 5);
+    CHECK(g2 == 0);
+}
+
+
+TEST_CASE("an empty chart says why it is empty", "[ui]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market, "");
+    history::HistoryService hist(*s.market, cal, master, hub);
+    fx::FxService fx(hub, hist, master, *s.market);
+    indicators::IndicatorHost host(hist, master, cal, SWA_TEST_TZDATA);
+    struct NoRest final : eodhd::HttpTransport {
+        void get(const QUrl&, const QByteArray&, std::function<void(eodhd::HttpResponse)>) override {}
+    };
+    eodhd::RequestPlanner planner(hub, *s.market, std::make_unique<NoRest>(), "https://fake.invalid/api/");  // no key set
+    ui::AppContext ctx;
+    ctx.hub = &hub;
+    ctx.market = s.market.get();
+    ctx.user = s.user.get();
+    ctx.calendar = &cal;
+    ctx.master = &master;
+    ctx.history = &hist;
+    ctx.fx = &fx;
+    ctx.indicators = &host;
+    Instrument real;
+    real.code = "ORY";
+    real.exchange = "MC";
+    real.currency = "EUR";
+    real.id = master.ensure(real);
+    // Demo mode with a real symbol: only the demo symbols have data.
+    ctx.demo = true;
+    {
+        ui::ChartWindow w(ctx, "chart-demo");
+        w.set_instrument(real);
+        auto* v = w.findChild<chart::ChartView*>();
+        REQUIRE(v);
+        CHECK(v->empty_hint().startsWith("Demo mode"));
+    }
+    // Live mode on a PC without the key.
+    ctx.demo = false;
+    ctx.planner = &planner;
+    ui::ChartWindow w(ctx, "chart-nokey");
+    w.set_instrument(real);
+    auto* v = w.findChild<chart::ChartView*>();
+    CHECK(v->empty_hint().contains("No EODHD API key on this PC"));
+    // A refused request says what the refusal means.
+    planner.set_api_key("TESTKEY");
+    hub.publish(hub::BudgetTopic{}, hub::ApiBudget{});
+    Q_EMIT hist.fetch_failed(SeriesKey{real.id, Interval::D1, SessionMode::Regular, AdjustMode::Raw, {}}, "EODHD rejected the API key (HTTP 401)");
+    spin(20);
+    CHECK(v->empty_hint().contains("HTTP 401"));
+}
+
+
+TEST_CASE("Reset Axis: latest bar, zoom 1, visible bars in the centre 75%", "[ui]") {
+    chart::ChartView v;
+    v.resize(900, 500);
+    auto s = std::make_shared<BarSeries>();
+    for (int k = 0; k < 300; ++k)
+        s->bars.push_back(bar(utc(2026, 7, 1, 13, 30) + k * 60000LL, 100 + k * 0.1, 101 + k * 0.1, 99 + k * 0.1, 100.5 + k * 0.1));
+    s->interval = Interval::M1;
+    chart::LayerState c;
+    c.id = "chart";
+    c.kind = chart::LayerKind::Chart;
+    v.layers() = {c};
+    v.layers_changed();
+    v.set_series(s, false);
+    (void)v.grab();
+    // Move away from the defaults: zoom in, scroll back, and take the price axis off auto-scale.
+    v.zoom(2.5);
+    QKeyEvent left(QEvent::KeyPress, Qt::Key_Left, Qt::NoModifier);
+    for (int i = 0; i < 10; ++i) QApplication::sendEvent(&v, &left);
+    auto drag = [&](QPoint from, QPoint to) {
+        for (auto [type, at] : {std::pair{QEvent::MouseButtonPress, from}, std::pair{QEvent::MouseMove, to}, std::pair{QEvent::MouseButtonRelease, to}}) {
+            QMouseEvent e(type, QPointF(at), QPointF(v.mapToGlobal(at)), Qt::LeftButton,
+                          type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(&v, &e);
+        }
+    };
+    drag({400, 150}, {400, 260});
+    (void)v.grab();
+    REQUIRE(!v.y_auto(0));
+    REQUIRE(v.bar_spacing() != Approx(chart::ChartView::kDefaultSpacing));
+    REQUIRE(v.visible_range().second < 299);
+
+    v.reset_axes();
+    (void)v.grab();
+    CHECK(v.bar_spacing() == Approx(chart::ChartView::kDefaultSpacing));  // zoom 1
+    CHECK(v.visible_range().second == 299);                              // the latest bar is in view
+    CHECK(v.y_auto(0));
+    // The visible bars' range fills exactly the centre 75% of the price axis.
+    const auto [a, b] = v.visible_range();
+    double lo = 1e9, hi = -1e9;
+    for (int i = a; i <= b; ++i) {
+        lo = std::min(lo, v.display_bars()[i].l);
+        hi = std::max(hi, v.display_bars()[i].h);
+    }
+    const auto p = v.view_state()["panes"].toArray()[0].toObject();
+    const double vmin = p["min"].toDouble(), vmax = p["max"].toDouble();
+    CHECK((hi - lo) / (vmax - vmin) == Approx(0.75));
+    CHECK(lo - vmin == Approx(vmax - hi));  // centred
+    // End does the same.
+    v.zoom(2.0);
+    QKeyEvent end(QEvent::KeyPress, Qt::Key_End, Qt::NoModifier);
+    QApplication::sendEvent(&v, &end);
+    CHECK(v.bar_spacing() == Approx(chart::ChartView::kDefaultSpacing));
+}
+
+
+TEST_CASE("dragging the chart moves the bars with the pointer", "[ui]") {
+    chart::ChartView v;
+    v.resize(900, 500);
+    auto s = std::make_shared<BarSeries>();
+    for (int k = 0; k < 300; ++k)
+        s->bars.push_back(bar(utc(2026, 7, 1, 13, 30) + k * 60000LL, 100 + k * 0.1, 101 + k * 0.1, 99 + k * 0.1, 100.5 + k * 0.1, 1000));
+    s->interval = Interval::M1;
+    chart::LayerState c;
+    c.id = "chart";
+    c.kind = chart::LayerKind::Chart;
+    v.layers() = {c};
+    v.layers_changed();
+    v.set_series(s, false);
+    (void)v.grab();
+    auto send = [&](QEvent::Type type, QPoint at, Qt::MouseButtons held) {
+        QMouseEvent e(type, QPointF(at), QPointF(v.mapToGlobal(at)), type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton, held, Qt::NoModifier);
+        QApplication::sendEvent(&v, &e);
+    };
+    auto drag = [&](QPoint from, QPoint to) {
+        send(QEvent::MouseButtonPress, from, Qt::LeftButton);
+        send(QEvent::MouseMove, (from + to) / 2, Qt::LeftButton);
+        send(QEvent::MouseMove, to, Qt::LeftButton);
+        send(QEvent::MouseButtonRelease, to, Qt::NoButton);
+        (void)v.grab();
+    };
+    auto price_range = [&] {
+        const auto p = v.view_state()["panes"].toArray()[0].toObject();
+        return std::pair{p["min"].toDouble(), p["max"].toDouble()};
+    };
+
+    // Right: the bars move right, so earlier bars come into view; nearly level drags keep auto-scale.
+    const auto before = v.visible_range();
+    drag({400, 200}, {560, 203});
+    CHECK(v.visible_range().first < before.first);
+    CHECK(v.visible_range().second < before.second);
+    CHECK(v.y_auto(0));
+    drag({560, 200}, {400, 200});
+    CHECK(v.visible_range() == before);
+
+    // Down: the bars move down, so the pane shows higher prices; it leaves auto-scale.
+    const auto [lo, hi] = price_range();
+    drag({400, 150}, {400, 250});
+    CHECK(!v.y_auto(0));
+    const auto [lo2, hi2] = price_range();
+    CHECK(lo2 > lo);
+    CHECK(hi2 > hi);
+    CHECK(hi2 - lo2 == Catch::Approx(hi - lo));
+    // Up again by the same distance returns to (about) the same prices.
+    drag({400, 250}, {400, 150});
+    CHECK(price_range().first == Catch::Approx(lo).epsilon(0.02));
+}
+
+
+TEST_CASE("layers hold items and round-trip through JSON", "[ui]") {
+    chart::LayerState l;
+    l.id = "lyr-1";
+    l.kind = chart::LayerKind::Indicator;
+    l.name = "Trend";
+    chart::LayerItem a;
+    a.id = "ind-a";
+    a.script = "swa.ma";
+    a.inputs = QJsonObject{{"length", 50}};
+    chart::LayerItem b = a;
+    b.id = "ind-b";
+    b.script = "swa.rsi";
+    b.pane = 1;
+    l.items = {a, b};
+    const auto back = chart::LayerState::from_json(l.to_json());
+    REQUIRE(back.items.size() == 2);
+    CHECK(back.items[0].inputs["length"].toInt() == 50);
+    CHECK(back.items[1].pane == 1);
+    CHECK(back.kind == chart::LayerKind::Indicator);
+}
+
+
+TEST_CASE("chart window: drawings belong to layers; setups are saved per symbol", "[ui][integration]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market, "");
+    history::HistoryService hist(*s.market, cal, master, hub);
+    fx::FxService fx(hub, hist, master, *s.market);
+    indicators::IndicatorHost host(hist, master, cal, SWA_TEST_TZDATA);
+    ui::AppContext ctx;
+    ctx.hub = &hub;
+    ctx.market = s.market.get();
+    ctx.user = s.user.get();
+    ctx.calendar = &cal;
+    ctx.master = &master;
+    ctx.history = &hist;
+    ctx.fx = &fx;
+    ctx.indicators = &host;
+    auto make = [&](const QString& code) {
+        Instrument in;
+        in.code = code;
+        in.exchange = "US";
+        in.currency = "USD";
+        in.synthetic = true;
+        in.id = master.ensure(in);
+        return in;
+    };
+    const Instrument aaa = make("AAA"), bbb = make("BBB");
+    ui::ChartWindow w(ctx, "chart-test");
+    w.set_instrument(aaa);
+    REQUIRE(w.layers().size() == 3);  // chart, volume, drawings
+    CHECK(w.active_layer(chart::LayerKind::Drawings) == "drawings");
+
+    // A new drawings layer becomes the target for new drawings.
+    QString support;
+    w.change([&] { support = w.add_layer(chart::LayerKind::Drawings, "Support"); });
+    CHECK(w.active_layer(chart::LayerKind::Drawings) == support);
+    chart::Drawing d;
+    d.uid = "d1";
+    d.tool = chart::DrawTool::HorizontalLine;
+    d.anchors = {chart::Anchor{utc(2026, 7, 1), 100.0}};
+    d.layer = support;  // what the view sets from its drawing target
+    Q_EMIT w.view()->drawing_created(d);
+    REQUIRE(w.drawings().size() == 1);
+    CHECK(w.drawings()[0].layer == support);
+    CHECK(w.dirty());
+
+    // Moving it between layers is undoable.
+    w.move_drawing_to_layer("d1", "drawings");
+    CHECK(w.drawings()[0].layer == "drawings");
+    w.undo();
+    CHECK(w.drawings()[0].layer == support);
+
+    // Save: the setup for AAA, drawings included.
+    w.save_symbol_setup();
+    CHECK(!w.dirty());
+    REQUIRE(s.user->layout_template("AAA.US"));
+
+    // BBB has no setup and there is no default: the layers stay, the drawings (AAA's) do not.
+    w.set_instrument(bbb);
+    CHECK(w.drawings().isEmpty());
+    CHECK(w.layer(support));
+    // Back on AAA, its saved setup returns with its drawing on its layer.
+    w.set_instrument(aaa);
+    REQUIRE(w.drawings().size() == 1);
+    CHECK(w.drawings()[0].layer == support);
+
+    // The default setup carries the layers but never drawings.
+    w.save_default_setup();
+    const auto def = s.user->layout_template(QString());
+    REQUIRE(def);
+    for (const auto& v : (*def)["layers"].toArray()) CHECK(v.toObject()["drawings"].toArray().isEmpty());
+    w.set_instrument(bbb);
+    CHECK(w.drawings().isEmpty());
+    CHECK(w.layer(support));
+
+    // Deleting an empty layer; the drawing target moves to a remaining drawings layer.
+    w.remove_layer(support);
+    CHECK(!w.layer(support));
+    CHECK(w.active_layer(chart::LayerKind::Drawings) == "drawings");
+
+    // Workspaces from before layers held items: each indicator layer becomes a layer holding it.
+    QJsonObject legacy{{"symbol", "AAA.US"},
+                       {"interval", "1D"},
+                       {"layers", QJsonArray{QJsonObject{{"id", "chart"}, {"kind", "chart"}, {"name", "Chart"}},
+                                             QJsonObject{{"id", "ind-old"}, {"kind", "indicator"}, {"name", "SMA"}, {"script", "swa.sma"},
+                                                         {"pane", 0}, {"z", 10}}}}};
+    ui::ChartWindow w2(ctx, "chart-test-2");
+    w2.restore(legacy);
+    const chart::LayerState* ind = nullptr;
+    for (const auto& l : w2.layers())
+        if (l.kind == chart::LayerKind::Indicator) ind = &l;
+    REQUIRE(ind);
+    REQUIRE(ind->items.size() == 1);
+    CHECK(ind->items[0].id == "ind-old");
+    // The former SMA script is the MA script with its type set.
+    CHECK(ind->items[0].script == "swa.ma");
+    CHECK(ind->items[0].inputs["ma_type"] == "sma");
+    CHECK(ind->items[0].name == "MA");
+}
+
+
+TEST_CASE("one built indicator module serves instances with different inputs, without rebuilding", "[ui][integration][indicators]") {
+    // The MA module the build put in bin (built once through the indicator pipeline).
+    const QString path = QCoreApplication::applicationDirPath() + "/share/swa/plugins/swa_ma.ntfplugin" SWA_TEST_MODULE_SUFFIX;
+    if (!QFileInfo::exists(path)) SKIP("the bundled EMA module is built with the app (target swa_bundle)");
+    auto mod = trading::plugin::PluginModule::load(path.toStdString(), trading::plugin::TrustDecision{true, "test"});
+    REQUIRE(mod);
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market, "");
+    history::HistoryService hist(*s.market, cal, master, hub);
+    fx::FxService fx(hub, hist, master, *s.market);
+    indicators::IndicatorHost host(hist, master, cal, SWA_TEST_TZDATA);
+    int lookups = 0;
+    host.set_module_lookup([&](const QString& id) -> std::optional<trading::plugin::PluginModule> {
+        ++lookups;
+        if (id == "swa.ma") return mod.value();
+        return std::nullopt;
+    });
+    ui::AppContext ctx;
+    ctx.hub = &hub;
+    ctx.market = s.market.get();
+    ctx.user = s.user.get();
+    ctx.calendar = &cal;
+    ctx.master = &master;
+    ctx.history = &hist;
+    ctx.fx = &fx;
+    ctx.indicators = &host;
+    Instrument in;
+    in.code = "EMAT";
+    in.exchange = "US";
+    in.currency = "USD";
+    in.synthetic = true;
+    in.id = master.ensure(in);
+    QVector<BarRec> bars;
+    std::vector<double> closes;
+    QDate d(2026, 3, 2);
+    while (bars.size() < 60) {
+        if (d.dayOfWeek() <= 5) {
+            const double c = 100 + bars.size() * 0.5 + (bars.size() % 3);
+            closes.push_back(c);
+            bars.push_back(bar(utc(d.year(), d.month(), d.day()), c, c + 1, c - 1, c, 1000, 86400000LL));
+        }
+        d = d.addDays(1);
+    }
+    s.market->write_bars(in.id, SourceInterval::D1, bars);
+    ui::ChartWindow w(ctx, "chart-ema");
+    w.set_instrument(in);
+    // Three EMAs of one script: lengths 7, 14 and 20, plus a saved value the script never declared.
+    w.add_indicator("swa.ma", QJsonObject{{"ma_type", "ema"}, {"length", 7}});
+    w.add_indicator("swa.ema", QJsonObject{{"length", 14}});  // the former EMA id still works
+    w.add_indicator("swa.ma", QJsonObject{{"ma_type", "ema"}, {"length", 20}, {"color", "#FF0000FF"}});
+    QVector<chart::LayerItem> items;
+    for (const auto& l : w.layers())
+        for (const auto& it : l.items) items.push_back(it);
+    REQUIRE(items.size() == 3);
+    auto last_value = [&](const chart::LayerItem& it) {
+        const auto* st = host.study(w.study_uid(it.id));
+        if (!st) return std::nan("");
+        auto p = st->model.plots.find(1);
+        return p == st->model.plots.end() || p->second.values.empty() ? std::nan("") : p->second.values.back();
+    };
+    for (int i = 0; i < 100; ++i) {
+        spin(30);
+        if (std::isfinite(last_value(items[0])) && std::isfinite(last_value(items[1])) && std::isfinite(last_value(items[2]))) break;
+    }
+    auto ema = [&](int n) {
+        double e = 0;
+        for (int i = 0; i < n; ++i) e += closes[i] / n;
+        for (std::size_t i = n; i < closes.size(); ++i) e += (closes[i] - e) * 2.0 / (n + 1);
+        return e;
+    };
+    CHECK(last_value(items[0]) == Approx(ema(7)));
+    CHECK(last_value(items[1]) == Approx(ema(14)));
+    CHECK(last_value(items[2]) == Approx(ema(20)));
+    // The legend and layer manager show each instance's inputs.
+    CHECK(w.input_summary(items[0]).startsWith("EMA 7 close"));
+    CHECK(w.input_summary(items[2]).startsWith("EMA 20 close"));
+    // The undeclared saved value was dropped from the item, not reported on every reload.
+    spin(50);
+    for (const auto& l : w.layers())
+        for (const auto& it : l.items)
+            if (it.id == items[2].id) CHECK(it.inputs == QJsonObject{{"ma_type", "ema"}, {"length", 20}});
+    CHECK(host.study(w.study_uid(items[2].id))->notices.isEmpty());
+    // The Settings dialog: OK keeps a new length as one undo step; Cancel restores the previous one.
+    auto length_of = [&](const QString& id) {
+        for (const auto& l : w.layers())
+            for (const auto& it : l.items)
+                if (it.id == id) return it.inputs.value("length").toInt();
+        return -1;
+    };
+    auto edit_length = [&](int value, bool ok) {
+        QTimer::singleShot(150, [value, ok] {
+            auto* dlg = qobject_cast<ui::LayerSettingsDialog*>(QApplication::activeModalWidget());
+            CHECK(dlg);
+            if (!dlg) return;
+            dlg->findChildren<QSpinBox*>().front()->setValue(value);  // the first input is Length
+            auto* bb = dlg->findChild<QDialogButtonBox*>();
+            bb->button(ok ? QDialogButtonBox::Ok : QDialogButtonBox::Cancel)->click();
+        });
+        w.edit_item_settings(items[0].id);
+    };
+    edit_length(9, true);
+    CHECK(length_of(items[0].id) == 9);
+    edit_length(30, false);
+    CHECK(length_of(items[0].id) == 9);
+    w.undo();
+    CHECK(length_of(items[0].id) == 7);
+    // A saved default applies to new instances.
+    s.user->set_setting("indicator_defaults/swa.ma", QJsonObject{{"inputs", QJsonObject{{"length", 9}}}}.toVariantMap());
+    w.add_indicator("swa.ma");
+    bool found = false;
+    for (const auto& l : w.layers())
+        for (const auto& it : l.items)
+            if (it.inputs == QJsonObject{{"length", 9}}) found = true;
+    CHECK(found);
+}
+
+
+TEST_CASE("a chart window locks out intraday when the plan lacks it", "[ui][plan]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market, "");
+    history::HistoryService hist(*s.market, cal, master, hub);
+    fx::FxService fx(hub, hist, master, *s.market);
+    indicators::IndicatorHost host(hist, master, cal, SWA_TEST_TZDATA);
+    ui::AppContext ctx;
+    ctx.hub = &hub;
+    ctx.market = s.market.get();
+    ctx.user = s.user.get();
+    ctx.calendar = &cal;
+    ctx.master = &master;
+    ctx.history = &hist;
+    ctx.fx = &fx;
+    ctx.indicators = &host;
+    ui::ChartWindow w(ctx, "chart-plan");
+    w.set_interval(Interval::M5);
+    CHECK(w.interval() == Interval::M5);
+    hub::PlanFeatures f;
+    f.intraday = hub::Availability::No;
+    hub.publish(hub::PlanTopic{}, f);
+    spin(50);
+    CHECK(w.interval() == Interval::D1);  // switched to daily
+    w.set_interval(Interval::H1);         // e.g. from a linked window
+    CHECK(w.interval() == Interval::D1);
+    auto* combo = w.findChild<QComboBox*>();
+    REQUIRE(combo);
+    auto* model = qobject_cast<QStandardItemModel*>(combo->model());
+    REQUIRE(model);
+    CHECK(!model->item(combo->findData(int(Interval::M5)))->isEnabled());
+    CHECK(model->item(combo->findData(int(Interval::D1)))->isEnabled());
+    f.intraday = hub::Availability::Yes;  // e.g. after an upgrade
+    hub.publish(hub::PlanTopic{}, f);
+    spin(50);
+    CHECK(model->item(combo->findData(int(Interval::M5)))->isEnabled());
+}
+
+
+TEST_CASE("the chart draws a slot run without data as a band that keeps its width", "[chart][gaps]") {
+    auto series = std::make_shared<BarSeries>();
+    series->interval = Interval::M1;
+    const Millis t0 = utc_ms(2026, 11, 27, 22);
+    for (int i = 0; i < 200; ++i) {
+        BarRec b = bar(t0 + i * 60000LL, 100, 101, 99, 100.5);
+        if (i >= 120 && i < 150) {
+            b.o = b.h = b.l = b.c = kNaN;
+            b.v = kNaN;
+            b.status = i < 140 ? kBarMissing : kBarPending;
+        }
+        series->bars << b;
+    }
+    chart::ChartView v;
+    v.resize(800, 500);
+    v.set_header("BTC-USD.CC", "USD", Interval::M1, 2);
+    v.set_series(series, false);
+    CHECK(v.display_bars().size() == 200);  // the slots keep their places on the axis
+    const auto gaps = v.data_gaps();
+    REQUIRE(gaps.size() == 2);
+    CHECK(gaps[0].first == 120);
+    CHECK(gaps[0].last == 139);
+    CHECK_FALSE(gaps[0].pending);
+    CHECK(gaps[0].trading == 20 * 60000LL);
+    CHECK(gaps[1].pending);
+    v.set_render_log(true);
+    v.grab();
+    CHECK(v.render_log().filter("gap 120..139 missing minutes=20").size() == 1);
+    CHECK(v.render_log().filter("gap 140..149 pending minutes=10").size() == 1);
+}
+
+
+TEST_CASE("live, delayed and closed symbols get distinct icons", "[ui]") {
+    const QIcon live = ui::symbol_state_icon(ui::SymbolState::Live);
+    const QIcon delayed = ui::symbol_state_icon(ui::SymbolState::Delayed);
+    const QIcon closed = ui::symbol_state_icon(ui::SymbolState::Closed);
+    CHECK_FALSE(live.isNull());
+    CHECK_FALSE(delayed.isNull());
+    CHECK_FALSE(closed.isNull());
+    CHECK(ui::symbol_state_icon(ui::SymbolState::Unknown).isNull());
+    const QImage a = live.pixmap(16, 16).toImage(), b = delayed.pixmap(16, 16).toImage(), c = closed.pixmap(16, 16).toImage();
+    CHECK(a != b);
+    CHECK(b != c);
+    CHECK(a != c);
+    CHECK(ui::symbol_state_tip(ui::SymbolState::Delayed).startsWith("Delayed"));
+}
+
+
+TEST_CASE("panel columns can be dragged to a new place and keep it", "[ui][columns]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market, "");
+    history::HistoryService hist(*s.market, cal, master, hub);
+    history::QuoteService quotes(hub, hist, cal);
+    fx::FxService fx(hub, hist, master, *s.market);
+    ui::AppContext ctx;
+    ctx.hub = &hub;
+    ctx.market = s.market.get();
+    ctx.user = s.user.get();
+    ctx.calendar = &cal;
+    ctx.master = &master;
+    ctx.history = &hist;
+    ctx.quotes = &quotes;
+    ctx.fx = &fx;
+    // Live symbols (a tree): "Feed" dragged to the front is remembered for the next panel.
+    {
+        ui::LiveSymbolsPanel p(ctx);
+        auto* h = p.findChild<QTreeWidget*>()->header();
+        CHECK(h->sectionsMovable());
+        h->moveSection(h->visualIndex(2), 0);
+        // saved once dragging settles (400 ms debounce); wait for it rather than a fixed time
+        for (int i = 0; i < 150 && s.user->setting("live_symbols_columns").toString().isEmpty(); ++i) spin(20);
+    }
+    CHECK_FALSE(s.user->setting("live_symbols_columns").toString().isEmpty());
+    {
+        ui::LiveSymbolsPanel p(ctx);
+        auto* h = p.findChild<QTreeWidget*>()->header();
+        CHECK(h->logicalIndex(0) == 2);  // Feed first
+        CHECK(h->logicalIndex(1) == 0);  // then Symbol
+        CHECK(h->sectionsMovable());
+    }
+    // Trigger events without a store: movable, nothing saved.
+    {
+        ui::TriggerEventsPanel t;
+        CHECK(t.findChild<QTreeWidget*>()->header()->sectionsMovable());
+    }
+    // Watchlist: dragging a column reorders the chosen columns (Settings shows the same order).
+    {
+        ui::WatchlistPanel w(ctx);
+        auto* table = w.findChild<QTableWidget*>();
+        REQUIRE(table);
+        auto* h = table->horizontalHeader();
+        CHECK(h->sectionsMovable());
+        const QStringList before = s.user->setting("watchlist_columns", QStringList{"Symbol", "Last", "Chg", "Chg %", "Currency", "Status"}).toStringList();
+        REQUIRE(before.size() >= 3);
+        h->moveSection(0, 2);  // Symbol to third place
+        spin(50);
+        const QStringList after = s.user->setting("watchlist_columns").toStringList();
+        REQUIRE(after.size() == before.size());
+        CHECK(after[0] == before[1]);
+        CHECK(after[1] == before[2]);
+        CHECK(after[2] == before[0]);
+        // The table is rebuilt in that order, with no section left out of place.
+        for (int i = 0; i < table->columnCount(); ++i) {
+            CHECK(h->visualIndex(i) == i);
+            CHECK(table->horizontalHeaderItem(i)->text() == after[i]);
+        }
+    }
+}

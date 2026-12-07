@@ -1,0 +1,132 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project state
+
+Share Watching App (SWA) is a Qt 6 / C++20 desktop charting app, currently built around **EODHD** data.
+A planned rewrite replaces EODHD with **Alpaca** and **Interactive Brokers**, adds option chains, a
+broker-only portfolio and single-leg trading: `docs/ib-alpaca-trading-plan.md` (phased plan, the source
+of truth for that work), `docs/plan-review-ib-alpaca-trading.md` and `docs/decisions/0009-…` (untracked,
+"proposed"). When a task belongs to that plan, follow its phase order and decisions rather than the
+EODHD-era design in the README.
+
+Design decisions and deviations from the original design live in `docs/decisions/` (0002 lists the
+implementation choices: GUI-thread networking, one SQLite connection per database, `QT_NO_KEYWORDS`, …).
+`docs/requirements-traceability.md` maps requirements to code and tests; keep it updated.
+
+## Build
+
+Every build puts executables, Qt DLLs and a self-contained runtime tree in `<build>/bin`
+(`share/swa/{tzdata,indicators,templates,plugins}`, `sdk/`). Nothing is read from the source tree at run time.
+
+```powershell
+# Windows, MinGW (the README's verified configuration)
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=C:/Qt/6.8.3/mingw_64 `
+      -DCMAKE_C_COMPILER=C:/Qt/Tools/mingw1310_64/bin/gcc.exe -DCMAKE_CXX_COMPILER=C:/Qt/Tools/mingw1310_64/bin/g++.exe
+cmake --build build
+
+# Windows, MSVC (needs VCVARS and VSCMAKE env vars; optional SWA_QT_DIR) -> build-msvc\bin
+scripts\build-msvc.bat            # configure on first run, then build
+scripts\build-msvc.bat test       # build and run both test suites
+scripts\build-msvc.bat clean      # rebuild from scratch
+```
+
+- macOS: `buildmac.sh` (Homebrew Qt). Linux: same CMake project, Qt 6.8 with Qt WebSockets.
+- Presets: `cmake --preset default` (Ninja Release into `build/`), `cmake --preset framework-only`
+  (NTF framework and its tests only, no Qt; same as `-DSWA_BUILD_APP=OFF`).
+- CI (`.github/workflows/ci.yml`) builds and runs `ctest` on Linux GCC, macOS AppleClang and Windows MSVC,
+  Qt 6.8.3, with `QT_QPA_PLATFORM=offscreen`.
+
+## Tests
+
+Catch2 (amalgamated, in `third_party`). Two executables:
+
+```powershell
+build\bin\ntf_tests.exe                       # framework: TA golden vectors, runtime/rollback, time zones, built-in plugins
+$env:QT_QPA_PLATFORM = "offscreen"; build\bin\swa_tests.exe   # app: everything in tests/app/test_app.cpp
+ctest --test-dir build --output-on-failure    # both (ctest sets offscreen for swa_tests)
+
+build\bin\swa_tests.exe "[history]"                                     # one tag
+build\bin\swa_tests.exe "coverage subtraction and range splitting"      # one test case by name
+build\bin\swa_tests.exe --list-tests
+```
+
+- App tests are split by area: `tests/app/test_<area>.cpp` (`base`, `market`, `history`, `live`,
+  `portfolio`, `scripting`, `ui`, plus the EODHD-era `eodhd`, `sources`, `fx`, deleted in Phase 1), with
+  `test_main.cpp` (entry point, offscreen `QApplication`). Sentence-style names and `[tag]`s. Shared fixtures
+  are in `tests/app/test_support.hpp` (namespace `swa_test`, inline): `TempStores` (temp SQLite stores),
+  `spin(ms)` (pump the Qt event loop), fake providers, a local `QWebSocketServer` fake. New files go in
+  `tests/app/CMakeLists.txt`. UI tests run widgets under the offscreen platform.
+- `ntf_tests` loads plugins built from `indicators/swa_*/plugin.cpp` into `build/test-plugins`.
+- **Fixtures must be synthetic.** The repo never contains market data, API keys or recorded vendor
+  responses (THIRD_PARTY_NOTICES "Market data"). `.gitignore` blocks `*.db`, logs and key files.
+
+## Running
+
+```powershell
+build\bin\ShareWatchingApp.exe --demo                      # synthetic offline data, separate cache
+build\bin\ShareWatchingApp.exe --demo --symbol DEMO1 --interval 5m --indicators swa.vwap,swa.rsi --screenshot out.png --exit-after 10000
+build\bin\ShareWatchingApp.exe --build-indicators --demo   # build and load every indicator script, then exit
+```
+
+Other options: `--data-dir`, `--layout 2x2`, `--chart-type`, `--fresh-workspace`, `--prebuilt-indicators`
+(no compiler), `--screenshot-delay`. `--screenshot` is the standard smoke test for UI changes. Log:
+`bin/logs/swa.log` (keys redacted by `base::redact()`).
+
+## Architecture
+
+Two halves:
+
+1. **NTF, the Native C++ Trading Framework** (`framework/`, target `trading_core`, no Qt). The indicator
+   scripting environment: series, TA functions, inputs, plots, alerts, time zones (own TZif reader over
+   bundled tzdata), runtime with bar rollback, and a **C ABI plugin interface**. `sdk/` + the installed
+   `sdk` component make it a relocatable SDK.
+2. **SWA, the Qt app** (`src/`). Modules are static libraries declared with `swa_module()` in
+   `src/CMakeLists.txt`; **link dependencies enforce the layering**, so a module can only include what
+   it links. Don't add an upward dependency:
+
+   | Layer | Modules |
+   |---|---|
+   | L0 | `swa_base` (types, `Instrument`, `BarRec`, paths, logging/redaction, `SecretStore`) |
+   | L1 | `swa_hub` (`hub::DataHub`: typed pub/sub topics and live-demand priorities) |
+   | L2 | `swa_store` (SQLite: market cache db and user db, `PRAGMA user_version` migrations) |
+   | L3 / L3.5 | `swa_market` (provider interfaces, calendars/sessions, instrument master), `swa_demo` (synthetic provider), vendor modules (`swa_eodhd`, `swa_sources`) |
+   | L4 | `swa_history` (`HistoryService`, transforms), `swa_fx` |
+   | L5–L6 | `swa_indicators`, `swa_scripting`, `swa_portfolio`, `swa_chart` |
+   | L7 | `swa_ui` (main window, ADS docks, panels, dialogs, chart windows, script editor) |
+   | L8 | `swa_app_lib` (`app/live.*`) + `app/main.cpp`: the composition root |
+
+**Data flow.** Vendor code implements the `swa_market` interfaces (`IHistoryProvider`, `ISymbolProvider`,
+`ILiveProvider`); one global instance of each is chosen and wired in `main.cpp`. `HistoryService` is a
+read-through cache: it checks stored **coverage**, fetches only missing ranges, stores bars, and derives
+coarser intervals locally (session-anchored), so reopening a chart costs zero requests. Live data goes
+`DataHub` demand priorities → `LiveCoordinator` (`app/live.cpp`) → `ILiveProvider::set_demands` →
+`TradeTopic`/`QuoteTopic` → `LiveBarBuilder` (provisional 1-minute bars) and `QuoteService`
+(`SnapshotTopic`). UI code reaches services only through `AppContext` (`ui/app_context.hpp`), never by
+linking vendor modules.
+
+**Indicators.** Every indicator, built-ins included, is a C++ script compiled into a plugin module and
+loaded through the NTF C ABI (decision 0001). Built-ins live in `indicators/swa_*/` and go through the
+same pipeline as user scripts (`%APPDATA%/ShareWatchingApp/scripts`): `swa_scripting`'s build service
+runs the detected toolchain + CMake + Ninja, caching modules by source hash. The app build also
+pre-builds the built-ins into `bin/share/swa/plugins` (`packaging/bundle_plugins.cmake`) for PCs without
+a compiler. A script compiles once; each instance has its own inputs (decision 0005).
+
+**Threading.** Networking (`QNetworkAccessManager`, `QWebSocket`) runs asynchronously on the GUI thread;
+parsing and SQL go to the thread pool (`Qt6::Concurrent`). Never block the GUI thread.
+
+## Conventions
+
+- SWA targets compile with `QT_NO_KEYWORDS`: write `Q_SIGNALS`, `Q_SLOTS`, `Q_EMIT` (NTF uses
+  `trading::signals`).
+- `SecretStore` uses Windows Credential Manager; on other platforms it is session-memory only.
+- Dependencies must be permissively licensed; Qt and ADS are linked dynamically (LGPL). Record new
+  third-party components in `THIRD_PARTY_NOTICES.md`. Write code from public documentation only (see the
+  clean-room statement there); for IB, that means no IB SDK code.
+- Subagents in `.claude/agents/`: `infra-dev` (everything outside `swa_ui`/`swa_chart`, owns `AppContext`),
+  `ui-dev` (`swa_ui`/`swa_chart`, spec in `docs/mockups/new-ui.html`), `code-reviewer` and
+  `trading-safety-reviewer` (read-only), `qa` (edits only `tests/`). Dev agents hand off with the
+  `implementer-handoff` skill; reviewers report and never fix.
+- Commits use Conventional Commit prefixes (`feat:`, `fix:`, `docs:`, `test:`, …); release-please derives
+  versions from them. Never edit `version.txt`, `CHANGELOG.md` or `.release-please-manifest.json` by hand.

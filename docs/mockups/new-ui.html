@@ -1,0 +1,1020 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>SWA new UI mockups (IB / Alpaca plan)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+/* Colours taken from the app's dark theme (demo screenshot) and its light counterpart. */
+:root, [data-theme=dark] {
+  --bg:#0f1115; --win:#1b1d22; --panel:#16181d; --chart:#131722; --hdr:#24272e; --hdr2:#2b2e36;
+  --line:#30333b; --text:#d6d6d6; --dim:#8a8f98; --faint:#5d626b; --accent:#2a6fdb; --accentText:#fff;
+  --up:#26a69a; --down:#ef5350; --upBg:#1f4d48; --downBg:#5a2a2c; --itm:#1d2533; --sel:#264f78;
+  --warn:#e0a03a; --warnBg:#3a2d16; --bad:#ef5350; --badBg:#3c1d1f; --ok:#4caf50; --okBg:#1c3320;
+  --paper:#3d7be0; --live:#e5484d; --demo:#7b3fb8; --input:#101216; --shadow:0 8px 28px rgba(0,0,0,.55);
+  --sugg:#c792ea; --suggBg:#2b2138;
+}
+[data-theme=light] {
+  --bg:#e9ebef; --win:#ffffff; --panel:#f6f7f9; --chart:#ffffff; --hdr:#eceef2; --hdr2:#e2e5ea;
+  --line:#d3d7de; --text:#1f2329; --dim:#616873; --faint:#9aa1ab; --accent:#2a6fdb; --accentText:#fff;
+  --up:#089981; --down:#d9363e; --upBg:#d4efe9; --downBg:#f8dadb; --itm:#eef3fb; --sel:#cfe0fb;
+  --warn:#9a6300; --warnBg:#fff2d6; --bad:#c62828; --badBg:#fde4e4; --ok:#2e7d32; --okBg:#e3f3e4;
+  --paper:#2a62c9; --live:#d32f2f; --demo:#7b3fb8; --input:#ffffff; --shadow:0 8px 28px rgba(0,0,0,.18);
+  --sugg:#7b3fb8; --suggBg:#f1e8fb;
+}
+* { box-sizing:border-box; }
+html,body { margin:0; height:100%; }
+body { background:var(--bg); color:var(--text); font:12px/1.4 "Segoe UI", system-ui, -apple-system, sans-serif; display:flex; flex-direction:column; }
+button, select, input, textarea { font:inherit; color:inherit; }
+code { font-family:Consolas, "SF Mono", monospace; font-size:11px; }
+
+/* ---------- page chrome (not part of the mockups) ---------- */
+#top { display:flex; align-items:center; gap:14px; padding:8px 14px; background:var(--win); border-bottom:1px solid var(--line); }
+#top h1 { font-size:14px; margin:0; font-weight:600; }
+#top .sp { flex:1; }
+#top .legend { color:var(--dim); display:flex; gap:12px; align-items:center; }
+#main { flex:1; display:flex; min-height:0; }
+#nav { width:220px; background:var(--win); border-right:1px solid var(--line); overflow:auto; padding:6px 0; }
+#nav .grp { color:var(--faint); text-transform:uppercase; font-size:10px; letter-spacing:.06em; padding:10px 14px 4px; }
+#nav a { display:flex; justify-content:space-between; padding:5px 14px; color:var(--text); text-decoration:none; cursor:pointer; }
+#nav a:hover { background:var(--hdr); }
+#nav a.on { background:var(--sel); }
+#nav a .rv { font-size:10px; color:var(--faint); }
+#nav a .rv.ok { color:var(--ok); } #nav a .rv.chg { color:var(--warn); }
+#stage { flex:1; overflow:auto; padding:16px 20px 40px; }
+.screen { display:none; max-width:1280px; }
+.screen.on { display:block; }
+.screen > h2 { margin:0 0 2px; font-size:16px; font-weight:600; }
+.screen > .sub { color:var(--dim); margin-bottom:10px; }
+.states { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0 12px; align-items:center; }
+.states .lbl { color:var(--dim); margin-right:4px; }
+.states button { background:var(--hdr); border:1px solid var(--line); border-radius:3px; padding:3px 9px; cursor:pointer; }
+.states button.on { background:var(--accent); border-color:var(--accent); color:var(--accentText); }
+.layout { display:grid; grid-template-columns:minmax(0,1fr) 330px; gap:16px; align-items:start; }
+.notes { background:var(--win); border:1px solid var(--line); border-radius:4px; padding:10px 12px; position:sticky; top:0; }
+.notes h3 { font-size:12px; margin:8px 0 4px; color:var(--dim); text-transform:uppercase; letter-spacing:.05em; }
+.notes h3:first-child { margin-top:0; }
+.notes ul { margin:0; padding-left:16px; } .notes li { margin:3px 0; }
+.notes .q { color:var(--warn); }
+.review { margin-top:10px; border-top:1px solid var(--line); padding-top:8px; }
+.review label { margin-right:10px; cursor:pointer; }
+.review textarea { width:100%; height:70px; margin-top:6px; background:var(--input); border:1px solid var(--line); border-radius:3px; padding:5px; resize:vertical; }
+.sugg { display:inline-block; background:var(--suggBg); color:var(--sugg); border:1px dashed var(--sugg); border-radius:3px; padding:0 5px; font-size:10px; font-weight:600; vertical-align:middle; }
+.suggOutline { outline:1px dashed var(--sugg); outline-offset:2px; }
+.st { } .hide { display:none !important; }
+
+/* ---------- app look ---------- */
+.win { background:var(--panel); border:1px solid var(--line); border-radius:4px; overflow:hidden; box-shadow:var(--shadow); position:relative; }
+.titlebar { display:flex; align-items:center; background:var(--hdr); border-bottom:1px solid var(--line); height:26px; }
+.titlebar .tab { padding:0 10px; height:26px; display:flex; align-items:center; gap:6px; font-weight:600; border-bottom:2px solid var(--accent); background:var(--panel); }
+.titlebar .tab.off { font-weight:400; border-bottom-color:transparent; background:transparent; color:var(--dim); }
+.titlebar .x { color:var(--dim); font-weight:400; }
+.titlebar .sp { flex:1; }
+.titlebar .ctl { color:var(--faint); padding:0 6px; letter-spacing:4px; }
+.toolbar { display:flex; align-items:center; gap:8px; padding:5px 8px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+.tb-btn { background:transparent; border:1px solid transparent; border-radius:3px; padding:2px 7px; cursor:default; }
+.tb-btn.box, .tb-btn:hover { border-color:var(--line); background:var(--hdr); }
+.tb-btn.on { border-color:var(--line); background:var(--hdr2); }
+.combo { display:inline-flex; align-items:center; gap:6px; background:var(--input); border:1px solid var(--line); border-radius:3px; padding:2px 6px; min-height:22px; }
+.combo::after { content:"▾"; color:var(--dim); font-size:10px; margin-left:auto; }
+.field { background:var(--input); border:1px solid var(--line); border-radius:3px; padding:2px 6px; min-height:22px; display:inline-flex; align-items:center; }
+.field.focus { border-color:var(--accent); }
+.field.err { border-color:var(--bad); }
+.dim { color:var(--dim); } .faint { color:var(--faint); }
+.up { color:var(--up); } .down { color:var(--down); }
+.badge { display:inline-block; border-radius:3px; padding:0 5px; font-size:10px; font-weight:700; letter-spacing:.03em; color:#fff; line-height:16px; }
+.b-paper { background:var(--paper); } .b-live { background:var(--live); } .b-demo { background:var(--demo); }
+.b-delayed { background:#8d6e00; } .b-ind { background:#6b5a00; } .b-snap { background:var(--hdr2); color:var(--dim); border:1px solid var(--line); }
+.pill { display:inline-flex; gap:5px; align-items:center; border:1px solid var(--line); border-radius:10px; padding:0 8px; background:var(--hdr); }
+.dot { width:7px; height:7px; border-radius:50%; display:inline-block; background:var(--faint); }
+.dot.ok { background:var(--ok); } .dot.warn { background:var(--warn); } .dot.bad { background:var(--bad); } .dot.blue { background:var(--paper); }
+.statusbar { display:flex; gap:14px; align-items:center; padding:3px 8px; background:var(--hdr); border-top:1px solid var(--line); color:var(--dim); min-height:22px; }
+.statusbar .sp { flex:1; }
+.statusbar .seg { display:inline-flex; align-items:center; gap:5px; color:var(--text); cursor:default; }
+
+/* tables */
+table.grid { border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums; }
+table.grid th { background:var(--hdr); font-weight:400; color:var(--text); border-right:1px solid var(--line); border-bottom:1px solid var(--line); padding:2px 6px; white-space:nowrap; text-align:right; }
+table.grid th.l, table.grid td.l { text-align:left; }
+table.grid td { padding:2px 6px; text-align:right; white-space:nowrap; border-bottom:1px solid transparent; }
+table.grid tr:hover td { background:var(--hdr); }
+table.grid tr.sel td { background:var(--sel) !important; }
+.scroll { overflow:auto; }
+
+/* chain */
+.chain td.k { background:var(--hdr2); text-align:center; font-weight:600; border-left:1px solid var(--line); border-right:1px solid var(--line); }
+.chain th.k { text-align:center; background:var(--hdr2); }
+.chain th.side { text-align:center; color:var(--dim); text-transform:uppercase; font-size:10px; letter-spacing:.08em; }
+.chain td.itm { background:var(--itm); }
+.chain tr.und td { padding:0; height:0; border-top:2px solid var(--accent); }
+.chain tr.und td.lab { position:relative; }
+.chain tr.und td.lab span { position:absolute; left:50%; transform:translate(-50%,-55%); background:var(--accent); color:#fff; font-size:10px; padding:0 6px; border-radius:8px; }
+.chain td.bidc:hover, .chain td.askc:hover { outline:1px solid var(--accent); cursor:pointer; }
+.stale { color:var(--warn) !important; text-decoration:underline dotted; }
+.snaprow td:not(.k) { opacity:.55; }
+.age { font-size:9px; color:var(--faint); margin-left:2px; font-style:normal; }
+.blank { color:var(--faint); }
+.footer { display:flex; gap:12px; padding:4px 8px; border-top:1px solid var(--line); color:var(--dim); background:var(--panel); }
+.banner { display:flex; gap:8px; align-items:center; padding:5px 10px; border-bottom:1px solid var(--line); }
+.banner.warn { background:var(--warnBg); color:var(--warn); }
+.banner.bad { background:var(--badBg); color:var(--bad); }
+.banner.info { background:var(--hdr); color:var(--dim); }
+.banner .sp { flex:1; }
+.banner button { background:transparent; border:1px solid currentColor; border-radius:3px; padding:1px 8px; color:inherit; }
+
+/* menus & dialogs */
+.menu { position:absolute; background:var(--win); border:1px solid var(--line); box-shadow:var(--shadow); padding:4px 0; min-width:190px; z-index:5; }
+.menu > div { padding:4px 14px; display:flex; justify-content:space-between; gap:20px; }
+.menu .kv span { padding:0; }
+.menu > div:hover { background:var(--sel); }
+.menu hr { border:0; border-top:1px solid var(--line); margin:4px 0; }
+.menu .new { color:var(--accent); }
+.dialog { background:var(--panel); border:1px solid var(--line); border-radius:6px; box-shadow:var(--shadow); overflow:hidden; }
+.dialog .dt { background:var(--hdr); padding:6px 10px; display:flex; align-items:center; border-bottom:1px solid var(--line); font-weight:600; }
+.dialog .dt .sp { flex:1; } .dialog .dt .x { color:var(--dim); font-weight:400; }
+.dialog .db { padding:12px 14px; }
+.dialog .df { display:flex; gap:8px; justify-content:flex-end; padding:8px 12px; border-top:1px solid var(--line); background:var(--win); align-items:center; }
+.dialog .df .sp { flex:1; }
+.btn { background:var(--hdr2); border:1px solid var(--line); border-radius:3px; padding:4px 14px; cursor:default; }
+.btn.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+.btn.danger { background:var(--live); border-color:var(--live); color:#fff; }
+.btn.paperbtn { background:var(--paper); border-color:var(--paper); color:#fff; }
+.btn.buyb { background:var(--up); border-color:var(--up); color:#fff; }
+.btn.sellb { background:var(--down); border-color:var(--down); color:#fff; }
+.btn[disabled] { opacity:.45; }
+.form { display:grid; grid-template-columns:150px 1fr; gap:7px 10px; align-items:center; }
+.form .full { grid-column:1 / -1; }
+.form > label { color:var(--dim); text-align:right; }
+.chk { display:inline-flex; gap:6px; align-items:center; }
+.chk i { width:13px; height:13px; border:1px solid var(--dim); border-radius:2px; display:inline-block; position:relative; background:var(--input); }
+.chk i.on { background:var(--accent); border-color:var(--accent); }
+.chk i.on::after { content:"✓"; color:#fff; position:absolute; font-size:10px; left:2px; top:-2px; font-style:normal; }
+.chk.disabled { opacity:.45; }
+.radio i { border-radius:50%; }
+.radio i.on::after { content:""; width:5px; height:5px; background:#fff; border-radius:50%; left:3px; top:3px; }
+.issues { border:1px solid var(--line); border-radius:4px; overflow:hidden; }
+.issue { display:flex; gap:8px; padding:6px 8px; border-bottom:1px solid var(--line); align-items:flex-start; }
+.issue:last-child { border-bottom:0; }
+.issue.refuse { background:var(--badBg); color:var(--bad); }
+.issue.warnI { background:var(--warnBg); color:var(--warn); }
+.issue.okI { background:var(--okBg); color:var(--ok); }
+.issue .ic { font-weight:700; width:14px; }
+.issue .txt { flex:1; }
+.issue .txt small { display:block; color:var(--dim); }
+.kv { display:grid; grid-template-columns:auto 1fr; gap:3px 12px; }
+.kv > span:nth-child(odd) { color:var(--dim); }
+.seg-ctl { display:inline-flex; border:1px solid var(--line); border-radius:3px; overflow:hidden; }
+.seg-ctl span { padding:2px 12px; border-right:1px solid var(--line); }
+.seg-ctl span:last-child { border-right:0; }
+.seg-ctl span.on.buy { background:var(--up); color:#fff; } .seg-ctl span.on.sell { background:var(--down); color:#fff; }
+.seg-ctl span.on { background:var(--accent); color:#fff; }
+.tabs { display:flex; gap:0; border-bottom:1px solid var(--line); padding:0 6px; background:var(--panel); }
+.tabs span { padding:5px 12px; border:1px solid transparent; border-bottom:0; margin-bottom:-1px; border-radius:3px 3px 0 0; color:var(--dim); }
+.tabs span.on { background:var(--win); border-color:var(--line); color:var(--text); }
+.tabs .cnt { background:var(--hdr2); border-radius:8px; padding:0 5px; font-size:10px; margin-left:4px; }
+.tabs .cnt.warnc { background:var(--warn); color:#000; }
+.summary { display:grid; grid-template-columns:repeat(7, 1fr); gap:6px 10px; padding:8px 10px; border-bottom:1px solid var(--line); }
+.summary div small { display:block; color:var(--dim); font-size:10px; }
+.summary div b { font-weight:600; font-size:13px; font-variant-numeric:tabular-nums; }
+.ccyhead { padding:4px 10px 0; color:var(--dim); font-size:10px; text-transform:uppercase; letter-spacing:.06em; }
+.markdot { color:var(--paper); font-size:9px; vertical-align:super; }
+.confirmHead { padding:12px 14px; color:#fff; font-weight:700; font-size:14px; display:flex; align-items:center; gap:10px; }
+.confirmHead.paper { background:var(--paper); } .confirmHead.live { background:var(--live); }
+.big { font-size:15px; font-weight:600; }
+.grid2 { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+.side-list { border-right:1px solid var(--line); background:var(--win); }
+.side-list div { padding:6px 12px; display:flex; gap:8px; align-items:center; }
+.side-list div.on { background:var(--sel); }
+.sect { font-weight:600; margin:10px 0 4px; padding-bottom:3px; border-bottom:1px solid var(--line); }
+.help { color:var(--dim); font-size:11px; }
+.help.warnT { color:var(--warn); }
+.metric { border:1px solid var(--line); border-radius:4px; padding:6px 10px; }
+.metric small { color:var(--dim); display:block; }
+.metric b { font-size:15px; }
+.pass { color:var(--ok); font-weight:600; } .fail { color:var(--bad); font-weight:600; }
+.overlay { position:absolute; inset:0; background:rgba(0,0,0,.45); display:flex; align-items:center; justify-content:center; z-index:4; }
+[data-theme=light] .overlay { background:rgba(40,40,60,.25); }
+</style>
+</head>
+<body>
+<div id="top">
+  <h1>Share Watching App: new UI mockups</h1>
+  <span class="dim">for <code>docs/ib-alpaca-trading-plan.md</code>, phases 2 to 9</span>
+  <span class="sp"></span>
+  <span class="legend"><span class="badge b-paper" style="background:var(--ok)">REVISED</span> after your review (all approved) · <span class="sugg">SUGGESTION</span> = accepted suggestion, now in the plan</span>
+  <span class="states" style="margin:0"><span class="lbl">Theme</span><button id="thDark" class="on">Dark</button><button id="thLight">Light</button></span>
+  <button class="btn" id="copyReview" title="Copies your approvals and comments as Markdown">Copy review</button>
+</div>
+<div id="main">
+<nav id="nav"></nav>
+<div id="stage">
+
+<!-- ================================================================= STATUS BAR -->
+<section class="screen" id="s-status" data-title="Status bar broker widget" data-phase="Phase 2+" data-grp="Everywhere">
+  <h2>Status bar: broker and feed status</h2>
+  <div class="sub">One widget renders every <code>BrokerStatusTopic</code>, whichever provider publishes it. It replaces "Feed: … API budget: …" at the bottom left.</div>
+  <div class="states" data-for="s-status">
+    <span class="lbl">State</span>
+    <button data-st="normal">Windows/Mac: IB + Alpaca</button>
+    <button data-st="linux">Linux: Alpaca only</button>
+    <button data-st="trouble">Problems</button>
+    <button data-st="popup">Click → details popup</button>
+  </div>
+  <div class="layout">
+    <div>
+      <div class="win" style="overflow:visible">
+        <div style="height:60px;background:var(--chart);display:flex;align-items:center;justify-content:center" class="faint">… main window …</div>
+        <div class="statusbar st" data-st="normal popup">
+          <span class="seg"><span class="dot ok"></span>IB: connected · <span class="badge b-paper">PAPER</span> DU•••123 · lines 64/100</span>
+          <span class="seg"><span class="dot ok"></span>Alpaca: connected · sip · opra</span>
+          <span class="seg dim">Live: IB · Chain: IB · History: IB</span>
+          <span class="sp"></span>
+          <span class="seg suggOutline" title="Suggestion"><span class="dot warn"></span>1 order Unknown</span>
+          <span>Trading: paper on</span>
+        </div>
+        <div class="statusbar st" data-st="linux">
+          <span class="seg"><span class="dot ok"></span>Alpaca: connected · sip · opra</span>
+          <span class="seg dim">IB: not configured</span>
+          <span class="seg dim">Live: Alpaca · Chain: Alpaca · History: Alpaca</span>
+          <span class="sp"></span>
+          <span>Trading: no order router</span>
+        </div>
+        <div class="statusbar st" data-st="trouble" style="flex-wrap:wrap">
+          <span class="seg"><span class="dot warn"></span>IB: reconnecting in 8 s (attempt 3)</span>
+          <span class="seg"><span class="dot bad"></span>Alpaca: stream in use elsewhere (406) · REST snapshots</span>
+          <span class="seg"><span class="dot warn"></span>Alpaca: SIP not entitled (409) · using iex</span>
+          <span class="seg"><span class="dot warn"></span>IB: <span class="badge b-delayed">DELAYED</span> MSFT (no subscription)</span>
+          <span class="seg"><span class="dot bad"></span>Trading paused: order events behind · resyncing</span>
+        </div>
+        <div class="st" data-st="popup" style="position:relative;height:0">
+          <div class="menu" style="left:8px;bottom:26px;min-width:360px;padding:10px 12px">
+            <div style="display:block;padding:0"><b>Interactive Brokers</b> <span class="dim">· TWS 10.30 · server v176 · client id 17 · 127.0.0.1:7497</span></div>
+            <div style="display:grid;padding:6px 0 0" class="kv">
+              <span>Accounts</span><span>DU•••123 <span class="badge b-paper">PAPER</span> &nbsp; DU•••456 <span class="badge b-paper">PAPER</span></span>
+              <span>Market data lines</span><span>64 of 100 (stocks 22 · options 38 · bars 4)</span>
+              <span>Snapshot budget</span><span>8 per cycle · oldest row 6 s</span>
+              <span>Order events</span><span>in sync · last reconcile 14:02:11</span>
+              <span>Master client id</span><span class="warnT" style="color:var(--warn)">not set: use Refresh in the Orders dock</span>
+            </div>
+            <hr>
+            <div style="padding:0;display:flex;gap:6px;justify-content:flex-end"><span class="btn">Reconnect</span><span class="btn">Settings…</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="notes">
+      <h3>From the plan</h3>
+      <ul>
+        <li><code>BrokerStatusTopic</code>: state, accounts, paper flag per account, server version, lines used/capacity, message.</li>
+        <li>"IB: connected · paper DU•••123", "Alpaca: connected · sip", "lines 64/100".</li>
+        <li>406 "in use elsewhere", 409 not entitled, delayed labelling, trading paused on order backlog.</li>
+      </ul>
+      <h3>Suggestions</h3>
+      <ul>
+        <li><span class="sugg">SUGGESTION</span> A "Live / Chain / History" segment showing which provider each feature uses.</li>
+        <li><span class="sugg">SUGGESTION</span> An amber "N orders Unknown" segment that opens the Orders dock's Unknown tab.</li>
+        <li><span class="sugg">SUGGESTION</span> Clicking a segment opens a details popup (lines breakdown, reconnect).</li>
+      </ul>
+      <h3>Questions (answered in your review; see the plan's decisions table)</h3>
+      <ul><li class="q">Account numbers masked to the last 3 characters here too (as in logs)?</li></ul>
+    </div>
+  </div>
+</section>
+
+<!-- ================================================================= SETTINGS BROKERS -->
+<section class="screen" id="s-brokers" data-title="Settings → Brokers" data-phase="Phase 2, 4" data-grp="Settings">
+  <h2>Settings → Brokers</h2>
+  <div class="sub">Built from <code>BrokerRegistry</code>: the list, each broker's fields and the "Use for" combos are generated; no per-broker dialog code.</div>
+  <div class="states">
+    <span class="lbl">State</span>
+    <button data-st="alpaca">Alpaca</button>
+    <button data-st="ib">Interactive Brokers</button>
+    <button data-st="remote">IB: remote host opt-in</button>
+    <button data-st="nokey">Linux: no Secret Service</button>
+  </div>
+  <div class="layout">
+    <div class="dialog">
+      <div class="dt">Settings<span class="sp"></span><span class="x">✕</span></div>
+      <div class="tabs" style="padding-top:6px"><span>General</span><span>Display</span><span class="on">Brokers</span><span>Trading</span><span>Indicators</span></div>
+      <div style="display:grid;grid-template-columns:170px 1fr;min-height:430px">
+        <div class="side-list">
+          <div class="st" data-st="alpaca nokey" style="background:var(--sel)"><span class="dot ok"></span>Alpaca</div>
+          <div class="st" data-st="ib remote"><span class="dot ok"></span>Alpaca</div>
+          <div class="st" data-st="alpaca nokey"><span class="dot ok"></span>Interactive Brokers</div>
+          <div class="st" data-st="ib remote" style="background:var(--sel)"><span class="dot ok"></span>Interactive Brokers</div>
+          <div><span class="dot"></span>Demo (synthetic)</div>
+          <div style="margin-top:12px;color:var(--faint);font-size:11px">Brokers come from the registry. A new broker adds itself here.</div>
+        </div>
+        <div style="padding:12px 16px">
+          <div class="sect">Use for</div>
+          <div class="form">
+            <label>Stock history</label><span class="combo st" data-st="ib remote alpaca">Interactive Brokers</span><span class="combo st" data-st="nokey">Alpaca</span>
+            <label>Live stocks</label><span class="combo st" data-st="ib remote alpaca">Interactive Brokers</span><span class="combo st" data-st="nokey">Alpaca</span>
+            <label>Option chain</label><span class="combo st" data-st="ib remote alpaca">Interactive Brokers</span><span class="combo st" data-st="nokey">Alpaca</span>
+            <span class="help full">Each list shows only the registered brokers that provide that feature. Default: IB when configured, otherwise Alpaca.</span>
+          </div>
+          <!-- Alpaca fields -->
+          <div class="st" data-st="alpaca nokey">
+            <div class="sect">Alpaca</div>
+            <div class="form">
+              <label>Key ID</label><span class="field">PK••••••••••••••7QX</span>
+              <label>Secret key</label><span class="field">••••••••••••••••••••••••</span>
+              <label></label><span class="help st" data-st="alpaca">Stored in Windows Credential Manager / macOS Keychain / Secret Service.</span>
+              <label class="st" data-st="nokey"></label>
+              <span class="st" data-st="nokey"><span class="issue warnI" style="border:1px solid var(--line);border-radius:3px"><span class="ic">!</span><span class="txt">No Secret Service is running, so the key is kept for this session only and will be asked for again next time.<small>Alternatively set APCA_API_KEY_ID and APCA_API_SECRET_KEY in the environment. The key is never written to a plain file.</small></span></span></span>
+              <label>Plan</label><span class="combo">Algo Trader Plus</span>
+              <label>Stock feed</label><span class="combo">sip (SIP, all exchanges)</span>
+              <label></label><span class="help">Basic offers only iex stocks and indicative options. A feed change starts a new history series.</span>
+              <label>Rate limit</label><span class="field" style="width:120px">10000 / min</span>
+              <label>Connection</label><span><span class="dot ok"></span> stocks stream connected · options stream connected</span>
+              <label></label><span class="help">Alpaca allows one stream connection per endpoint on most plans: another app using this key disconnects this one (shown as "in use elsewhere").</span>
+              <label></label><span><span class="btn">Test connection</span></span>
+            </div>
+          </div>
+          <!-- IB fields -->
+          <div class="st" data-st="ib remote">
+            <div class="sect">Interactive Brokers (TWS or IB Gateway)</div>
+            <div class="form">
+              <label>Host</label><span class="field st" data-st="ib">127.0.0.1</span><span class="field st" data-st="remote">127.0.0.1 <span class="dim">&nbsp;(SSH tunnel to the Windows PC)</span></span>
+              <label>Port</label><span><span class="combo">7497 TWS paper</span> <span class="help">7496 TWS live · 4002/4001 Gateway</span></span>
+              <label>Client id</label><span class="field" style="width:80px">17</span>
+              <label>Market data lines</label><span><span class="field" style="width:80px">100</span> <span class="help">raise after buying a Quote Booster; lowered automatically on error 101</span></span>
+              <label></label><span class="chk"><i class="on"></i>Connect on start</span>
+              <label></label><span class="chk st" data-st="ib"><i></i>This is a remote connection through a protected tunnel</span><span class="chk st" data-st="remote"><i class="on"></i>This is a remote connection through a protected tunnel</span>
+              <label class="st" data-st="remote"></label>
+              <span class="st" data-st="remote">
+                <span class="issue warnI" style="border:1px solid var(--line);border-radius:3px"><span class="ic">!</span><span class="txt">The IB API connection is unencrypted. Use only an SSH tunnel (or similar) ending on the TWS machine's loopback. A TWS trusted-IP entry is not encryption.<small>Over this connection: <b>market data only</b>. Trading stays disabled unless you approve this transport for trading below.</small></span></span>
+                <span class="chk" style="margin-top:6px"><i></i>I approve this protected transport for trading</span>
+              </span>
+            </div>
+            <div class="sect">TWS settings needed</div>
+            <ul style="margin:0;padding-left:18px">
+              <li>Configure → API → Settings: <b>Enable ActiveX and Socket Clients</b> on</li>
+              <li><b>Read-Only API</b> off (only needed for trading)</li>
+              <li>Trusted IPs: 127.0.0.1</li>
+              <li><b>Master API client ID</b> = 17 (recommended: orders placed in TWS or by other clients stream to the app)</li>
+            </ul>
+            <div class="form" style="margin-top:8px"><label>Status</label><span><span class="dot ok"></span> connected · TWS 10.30 · server v176 · <span class="badge b-paper">PAPER</span> DU•••123, DU•••456</span><label></label><span><span class="btn">Connect</span> <span class="btn">Disconnect</span></span></div>
+          </div>
+        </div>
+      </div>
+      <div class="df"><span class="sp"></span><span class="btn">Cancel</span><span class="btn primary">OK</span></div>
+    </div>
+    <div class="notes">
+      <h3>From the plan</h3>
+      <ul>
+        <li>Registry fields (text, number, bool, choice, secret); secrets in <code>SecretStore</code> as <code>broker_&lt;id&gt;_&lt;key&gt;</code>.</li>
+        <li>Alpaca: key, plan, feed (only what the plan includes), rate limit; 406 note.</li>
+        <li>IB: host, port, client id (17), auto-connect, lines (100), TWS requirements, Master API client ID tip.</li>
+        <li>Remote host only with explicit opt-in; data only unless separately approved.</li>
+        <li>Linux without Secret Service: <code>APCA_*</code> env vars, else session-only with a visible note.</li>
+      </ul>
+      <h3>Suggestions</h3>
+      <ul><li><span class="sugg">SUGGESTION</span> A Test connection button per broker (Alpaca: one REST call plus stream auth).</li></ul>
+      <h3>Questions (answered in your review; see the plan's decisions table)</h3>
+      <ul>
+        <li class="q">Settings as a tab of the existing Settings dialog (shown), or a separate Brokers dialog?</li>
+        <li class="q">Should the "Use for" combos sit on this page (shown) or on each broker's page?</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- ================================================================= SETTINGS TRADING -->
+<section class="screen" id="s-trading" data-title="Settings → Trading" data-phase="Phase 8" data-grp="Settings">
+  <h2>Settings → Trading</h2>
+  <div class="sub">Trading is off by default, enabled per account. Live accounts have their own checkbox, unavailable until live enablement is signed off.</div>
+  <div class="states">
+    <span class="lbl">State</span>
+    <button data-st="off">Default (all off)</button>
+    <button data-st="paper">Paper enabled</button>
+    <button data-st="signed">After owner sign-off</button>
+  </div>
+  <div class="layout">
+    <div class="dialog">
+      <div class="dt">Settings<span class="sp"></span><span class="x">✕</span></div>
+      <div class="tabs" style="padding-top:6px"><span>General</span><span>Display</span><span>Brokers</span><span class="on">Trading</span><span>Indicators</span></div>
+      <div class="db">
+        <div class="sect" style="margin-top:0">Accounts</div><div class="help" style="margin-bottom:6px">Accounts come from the connected brokers; they are never added by hand. IB shows the accounts of the current login (paper <b>or</b> live). Accounts seen before but not on this login stay listed, greyed out.</div>
+        <table class="grid" style="max-width:700px">
+          <tr><th class="l">Account</th><th class="l">Broker</th><th class="l">Type</th><th class="l">Trading</th><th class="l">Note</th></tr>
+          <tr><td class="l">DU•••123</td><td class="l">Interactive Brokers</td><td class="l"><span class="badge b-paper">PAPER</span></td>
+            <td class="l"><span class="chk st" data-st="off"><i></i>Enabled</span><span class="chk st" data-st="paper signed"><i class="on"></i>Enabled</span></td><td class="l dim"></td></tr>
+          <tr><td class="l">U•••456</td><td class="l">Interactive Brokers</td><td class="l"><span class="badge b-live">LIVE</span></td>
+            <td class="l"><span class="chk disabled"><i></i>Enable live trading</span></td><td class="l dim">Not on the current IB login (paper)</td></tr>
+          <tr><td class="l">U•••789</td><td class="l">Interactive Brokers</td><td class="l"><span class="badge b-live">LIVE</span></td>
+            <td class="l"><span class="chk disabled st" data-st="off paper"><i></i>Enable live trading</span><span class="chk st" data-st="signed"><i></i>Enable live trading</span></td>
+            <td class="l"><span class="st dim" data-st="off paper">Not on the current IB login (paper) · live trading needs the sign-off setting</span><span class="st dim" data-st="signed">Sign-off set in the config file</span></td></tr>
+          <tr><td class="l">PA•••5Z1</td><td class="l">Alpaca</td><td class="l"><span class="badge b-paper">PAPER</span></td><td class="l"><span class="chk disabled"><i></i>Enabled</span></td><td class="l dim">Alpaca trading is a future phase</td></tr>
+          <tr><td class="l">XX•••001</td><td class="l">Interactive Brokers</td><td class="l"><span class="badge" style="background:var(--faint)">UNKNOWN</span></td>
+            <td class="l"><span class="chk disabled"><i></i>Enabled</span></td><td class="l" style="color:var(--bad)">Unrecognised account type: trading refused</td></tr>
+        </table>
+        <div class="sect">Limits per order</div>
+        <div class="form" style="max-width:640px">
+          <label>Maximum quantity</label><span><span class="field" style="width:70px">10</span> contracts &nbsp; <span class="field" style="width:70px">500</span> shares</span>
+          <label>Maximum notional</label><span><span class="field" style="width:100px">10,000</span> USD <span class="help">(an estimate for market orders)</span></span>
+          <label>Quote freshness</label><span><span class="field" style="width:70px">5</span> s <span class="help">older quotes can't be used for live market-order checks</span></span>
+          <label></label><span class="help">Closing orders up to the quantity held are never blocked by these limits (paper and live).</span>
+        </div>
+      </div>
+      <div class="df"><span class="sp"></span><span class="btn">Cancel</span><span class="btn primary">OK</span></div>
+    </div>
+    <div class="notes">
+      <h3>From the plan</h3>
+      <ul>
+        <li>Off by default; per account; separate live checkbox; live unavailable until the sign-off step.</li>
+        <li>Limits 10 contracts / 500 shares / $10,000, editable; notional labelled an estimate.</li>
+        <li>Unrecognised account types and <code>PaperFlag::Unknown</code> refused.</li>
+        <li>Covered-close exemption: paper only in v1.</li>
+      </ul>
+      <h3>Suggestions</h3>
+      <ul><li><span class="sugg">SUGGESTION</span> Quote freshness as a visible setting (the plan has a limit but doesn't name its home). Default 5 s shown.</li></ul>
+      <h3>Questions (answered in your review; see the plan's decisions table)</h3>
+      <ul><li class="q">How should sign-off be recorded: a settings flag you tick with a typed confirmation, or something outside the app?</li></ul>
+    </div>
+  </div>
+</section>
+
+<!-- ================================================================= OPTION CHAIN -->
+<section class="screen" id="s-chain" data-title="Option Chain dock" data-phase="Phase 3, 8" data-grp="Docks">
+  <h2>Option Chain dock</h2>
+  <div class="sub">Docked as a tab beside Portfolio. Calls left, strike in the middle, puts right. Demand only while visible.</div>
+  <div class="states">
+    <span class="lbl">State</span>
+    <button data-st="stream">Streaming (Alpaca OPRA)</button>
+    <button data-st="snap">IB: rows beyond the line limit</button>
+    <button data-st="switch">Provider switch in progress</button>
+    <button data-st="basic">Alpaca Basic (indicative)</button>
+    <button data-st="classes">Several option classes</button>
+    <button data-st="menu">Phase 8: Buy/Sell menu</button>
+  </div>
+  <div class="layout">
+    <div class="win">
+      <div class="titlebar"><span class="tab off">Portfolio</span><span class="tab">Option Chain <span class="x">✕</span></span><span class="sp"></span><span class="ctl">▾ ⧉ ✕</span></div>
+      <div class="toolbar">
+        <span class="combo" style="width:90px"><span style="color:#4fc3f7">●</span> AAPL</span>
+        <span class="combo st" data-st="classes" title="Option class">AAPL ×100</span>
+        <span class="combo" style="min-width:210px">Fri 18 Dec 2026 · 11d · M</span>
+        <span class="dim">Strikes</span><span class="combo" style="width:56px">10</span>
+        <span class="tb-btn box">Centre</span>
+        <span><b>247.83</b> <span class="up">+2.14 +0.87%</span></span>
+        <span class="sp" style="flex:1"></span>
+        <span class="dim st" data-st="stream menu classes">streaming 20 · not streaming 0</span>
+        <span class="dim st" data-st="snap">streaming 12 · not streaming 8</span>
+        <span class="dim st" data-st="switch">loading from Alpaca…</span>
+        <span class="st" data-st="basic"><span class="badge b-ind">INDICATIVE</span> <span class="dim">streaming 20</span></span>
+        <span class="dim">· IV/greeks: local</span>
+        <span class="tb-btn">⚙</span>
+      </div>
+      <div class="banner info st" data-st="switch">Chain provider changed to Alpaca: values from IB were cleared and fill in as Alpaca delivers.</div>
+      <div class="banner warn st" data-st="basic">Alpaca Basic: options are indicative (derived from OPRA, not real-time quotes). Not usable for live order checks.</div>
+      <div class="banner info st" data-st="classes">This underlying has more than one option class. Showing <b>AAPL</b> (×100, standard). Others: <b>AAPL1</b> (adjusted, 128 shares): view only, not tradable in v1.</div>
+      <div class="scroll" style="position:relative">
+        <table class="grid chain" id="chainTbl"></table>
+        <div class="menu st" data-st="menu" style="left:120px;top:150px">
+          <div><b>AAPL 18 Dec 26 245 C</b></div><hr>
+          <div class="new">Buy… <span class="faint">double-click Ask</span></div>
+          <div class="new">Sell… <span class="faint">double-click Bid</span></div><hr>
+          <div>Add to watchlist</div>
+        </div>
+      </div>
+      <div class="footer"><span>AAPL 18 Dec 26 245 C · ×100</span><span class="sp" style="flex:1"></span><span class="st" data-st="snap">dimmed rows = not streaming (beyond the IB line limit); no snapshots</span><span>Data: <span class="st" data-st="stream menu classes basic switch">Alpaca opra</span><span class="st" data-st="snap">IB</span></span></div>
+    </div>
+    <div class="notes">
+      <h3>From the plan</h3>
+      <ul>
+        <li>Toolbar: symbol with link group, expiry "Fri 18 Dec 2026 · 14d · M", strikes 6/10/16/20/30/40/All, Centre, underlying last/change, "streaming N · snapshot M".</li>
+        <li>Default columns: Bid, Ask, Last, Volume, OI, IV, Delta per side; optional Gamma, Theta, Vega, Change, Mid; movable, remembered.</li>
+        <li>ITM shading; separator line at the underlying price.</li>
+        <li>Class selector only when there's more than one class; default root = ticker, ×100.</li>
+        <li>Footer shows the selected contract. Phase 8 adds double-click Bid = Sell, Ask = Buy, and Buy…/Sell….</li>
+        <li>Provider switch clears per-field values until the new provider delivers.</li>
+      </ul>
+      <h3>Suggestions</h3>
+      <ul>
+        <li><span class="sugg">SUGGESTION</span> Snapshot rows in italics with a small age; stale values amber with a dotted underline (tooltip: age and origin).</li>
+        <li><span class="sugg">SUGGESTION</span> "IV/greeks: local" label in the toolbar, since greeks are computed locally.</li>
+        <li><span class="sugg">SUGGESTION</span> Underlying price as a pill on the separator line.</li>
+      </ul>
+      <h3>Questions (answered in your review; see the plan's decisions table)</h3>
+      <ul><li class="q">Should the underlying ever open a chart from here (e.g. double-click the strike column)?</li></ul>
+    </div>
+  </div>
+</section>
+
+<!-- ================================================================= WATCHLIST -->
+<section class="screen" id="s-watch" data-title="Watchlist with options" data-phase="Phase 3" data-grp="Docks">
+  <h2>Watchlist with option rows</h2>
+  <div class="sub">Existing watchlist; accepts OCC symbols and gets optional IV and Delta columns. Option rows never open history.</div>
+  <div class="states"><span class="lbl">State</span><button data-st="n">Normal</button><button data-st="d">Delayed / stale rows</button></div>
+  <div class="layout">
+    <div class="win">
+      <div class="titlebar"><span class="tab">Watchlist <span class="x">✕</span></span><span class="sp"></span><span class="ctl">▾ ⧉ ✕</span></div>
+      <div class="toolbar"><span class="tb-btn box">Live</span><span class="tb-btn">Hide</span><span class="combo" style="width:260px">Default</span><span class="sp" style="flex:1"></span><span>+ Add</span><span class="tb-btn">⚙</span></div>
+      <table class="grid">
+        <tr><th class="l">Symbol</th><th>Last</th><th>Chg</th><th>Chg %</th><th>Bid</th><th>Ask</th><th>IV</th><th>Delta</th><th class="l">Source</th></tr>
+        <tr><td class="l">⚡ AAPL</td><td style="background:var(--upBg)">247.83</td><td class="up">+2.14</td><td class="up">+0.87%</td><td>247.82</td><td>247.84</td><td class="blank">—</td><td class="blank">—</td><td class="l">Alpaca sip</td></tr>
+        <tr><td class="l">⚡ MSFT</td><td>512.40</td><td class="down">-3.11</td><td class="down">-0.60%</td><td>512.38</td><td>512.43</td><td class="blank">—</td><td class="blank">—</td><td class="l"><span class="st" data-st="n">Alpaca sip</span><span class="st" data-st="d"><span class="badge b-delayed">DELAYED</span> IB</span></td></tr>
+        <tr><td class="l">⚡ NVDA</td><td style="background:var(--downBg)">181.06</td><td class="down">-1.20</td><td class="down">-0.66%</td><td>181.05</td><td>181.07</td><td class="blank">—</td><td class="blank">—</td><td class="l">Alpaca sip</td></tr>
+        <tr><td class="l">⚡ AAPL 18 Dec 26 250 C</td><td>3.45</td><td class="up">+0.62</td><td class="up">+21.9%</td><td>3.40</td><td>3.50</td><td>24.1%</td><td>0.43</td><td class="l">Alpaca opra</td></tr>
+        <tr><td class="l">⚡ AAPL 18 Dec 26 240 P</td><td><span class="st" data-st="n">1.62</span><span class="st stale" data-st="d" title="age 41 s · snapshot">1.62</span></td><td class="down">-0.38</td><td class="down">-19.0%</td><td>1.60</td><td>1.65</td><td>26.0%</td><td>-0.24</td><td class="l"><span class="st" data-st="n">Alpaca opra</span><span class="st" data-st="d">snapshot · 41 s</span></td></tr>
+      </table>
+    </div>
+    <div class="notes">
+      <h3>From the plan</h3>
+      <ul><li>OCC symbols, "Add to watchlist" from the chain, optional IV and Delta columns; same live path as stocks.</li><li>Session high/low/previous close from the SessionBar channel.</li></ul>
+      <h3>Suggestions</h3>
+      <ul><li><span class="sugg">SUGGESTION</span> Option rows shown as "AAPL 18 Dec 26 250 C" (OCC code in the tooltip), and a Source column with feed or delay.</li></ul>
+    </div>
+  </div>
+</section>
+
+<!-- ================================================================= PORTFOLIO -->
+<section class="screen" id="s-portfolio" data-title="Portfolio panel" data-phase="Phase 7" data-grp="Docks">
+  <h2>Portfolio panel (broker positions)</h2>
+  <div class="sub">Rewritten: broker values only, no local cost basis, no FX. Live marks between IB's ~3-minute updates.</div>
+  <div class="states">
+    <span class="lbl">State</span>
+    <button data-st="one">One paper account</button>
+    <button data-st="all">All accounts</button>
+    <button data-st="fills">Transactions tab</button>
+    <button data-st="menu">Context menu</button>
+    <button data-st="none">Linux: no broker</button>
+  </div>
+  <div class="layout">
+    <div class="win" style="overflow:visible">
+      <div class="titlebar"><span class="tab">Portfolio <span class="x">✕</span></span><span class="tab off">Option Chain</span><span class="sp"></span><span class="ctl">▾ ⧉ ✕</span></div>
+      <div class="st" data-st="none" style="padding:50px;text-align:center">
+        <div class="big">Connect a broker</div>
+        <div class="dim" style="margin:6px 0 12px">Positions come from your broker. On this machine no IB connection is configured.<br>Alpaca positions are a future phase.</div>
+        <span class="btn">Settings → Brokers…</span>
+      </div>
+      <div class="st" data-st="one all fills menu">
+        <div class="toolbar">
+          <span class="dim">Account</span>
+          <span class="combo st" data-st="one fills menu" style="width:200px">DU•••123 <span class="badge b-paper">PAPER</span></span>
+          <span class="combo st" data-st="all" style="width:200px">All accounts</span>
+          <span class="sp" style="flex:1"></span>
+          <span class="dim">IB · updated 14:01:52</span>
+          <span class="tb-btn">⚙</span>
+        </div>
+        <div class="st" data-st="one fills menu">
+          <div class="summary">
+            <div><small>Net liq</small><b>1,004,218.40</b></div><div><small>Cash</small><b>962,110.05</b></div><div><small>Buying power</small><b>3,848,440.20</b></div>
+            <div><small>Day P&amp;L</small><b class="up">+1,284.10</b></div><div><small>Unrealised</small><b class="up">+3,906.35</b></div><div><small>Realised</small><b class="down">-212.40</b></div><div><small>Maint. margin</small><b>11,822.70</b></div>
+          </div>
+        </div>
+        <div class="st" data-st="all">
+          <div class="summary">
+            <div><small>Net liq</small><b>1,151,904.12</b></div><div><small>Cash</small><b>1,083,551.30</b></div><div><small>Buying power</small><b>4,412,003.66</b></div>
+            <div><small>Day P&amp;L</small><b class="up">+1,511.80</b></div><div><small>Unrealised</small><b class="up">+4,233.95</b></div><div><small>Realised</small><b class="down">-212.40</b></div><div><small>Maint. margin</small><b>14,006.10</b></div>
+          </div>
+        </div>
+        <div class="tabs"><span class="st" data-st="one all menu" style="background:var(--win);border-color:var(--line);color:var(--text)">Positions</span><span class="st" data-st="fills">Positions</span><span class="st" data-st="one all menu">Transactions</span><span class="st" data-st="fills" style="background:var(--win);border-color:var(--line);color:var(--text)">Transactions</span></div>
+        <div class="scroll st" data-st="one all menu" style="position:relative;overflow:visible">
+          <table class="grid">
+            <tr><th class="l">Symbol</th><th class="l st" data-st="all">Account</th><th class="l">Description</th><th class="l">Type</th><th>Expiry</th><th>Strike</th><th>Qty</th><th>Avg cost</th><th>Last</th><th>Mkt value</th><th>Unrealised</th><th>Unrl %</th><th>Day P&amp;L</th><th>Realised</th><th>% net liq</th></tr>
+            <tr><td class="l">AAPL</td><td class="l st" data-st="all">DU•••123</td><td class="l">Apple Inc</td><td class="l">Stock</td><td></td><td></td><td>200</td><td>231.40</td><td>247.83</td><td>49,566.00<span class="markdot" title="live mark · mid · 1 s">●</span></td><td class="up">+3,286.00</td><td style="background:var(--upBg)">+7.10%</td><td class="up">+428.00</td><td class="blank">—</td><td>4.9%</td></tr>
+            <tr class="sel"><td class="l">AAPL</td><td class="l st" data-st="all">DU•••123</td><td class="l">AAPL 18 Dec 26 250 C</td><td class="l">Call</td><td>18 Dec 26</td><td>250</td><td>3</td><td>2.80</td><td>3.45</td><td>1,035.00<span class="markdot" title="live mark · mid · 2 s">●</span></td><td class="up">+195.00</td><td style="background:var(--upBg)">+23.2%</td><td class="up">+186.00</td><td class="blank">—</td><td>0.1%</td></tr>
+            <tr><td class="l">AAPL</td><td class="l st" data-st="all">DU•••123</td><td class="l">AAPL 18 Dec 26 240 P</td><td class="l">Put</td><td>18 Dec 26</td><td>240</td><td>-2</td><td>1.95</td><td>1.62</td><td>-324.00</td><td class="up">+66.00</td><td style="background:var(--upBg)">+16.9%</td><td class="blank" title="beyond the 50 reqPnLSingle subscriptions">—</td><td class="blank">—</td><td>0.0%</td></tr>
+            <tr class="st" data-st="all"><td class="l">MSFT</td><td class="l">U•••789</td><td class="l">Microsoft Corp</td><td class="l">Stock</td><td></td><td></td><td>40</td><td>488.10</td><td>512.40</td><td>20,496.00</td><td class="up">+972.00</td><td style="background:var(--upBg)">+4.98%</td><td class="down">-124.40</td><td class="blank">—</td><td>1.8%</td></tr>
+          </table>
+          <div class="menu st" data-st="menu" style="left:230px;top:58px">
+            <div>Chart</div><div>Add to watchlist</div><hr>
+            <div class="new">Close position…</div><div class="new">Trade…</div>
+          </div>
+        </div>
+        <div class="scroll st" data-st="fills">
+          <table class="grid">
+            <tr><th class="l">Time</th><th class="l">Account</th><th class="l">Symbol</th><th class="l">Side</th><th>Qty</th><th>Price</th><th>Commission</th><th class="l">Order</th><th class="l">Source</th></tr>
+            <tr><td class="l">14:00:31</td><td class="l">DU•••123</td><td class="l">AAPL 18 Dec 26 250 C</td><td class="l up">BUY</td><td>2</td><td>2.80</td><td>1.30</td><td class="l">this app</td><td class="l">IB</td></tr>
+            <tr><td class="l">14:00:29</td><td class="l">DU•••123</td><td class="l">AAPL 18 Dec 26 250 C</td><td class="l up">BUY</td><td>1</td><td>2.80</td><td>0.65</td><td class="l">this app</td><td class="l">IB</td></tr>
+            <tr><td class="l">11:42:07</td><td class="l">DU•••123</td><td class="l">AAPL</td><td class="l up">BUY</td><td>200</td><td>231.40</td><td>1.00</td><td class="l dim">TWS</td><td class="l">IB</td></tr>
+            <tr><td class="l">10:05:12</td><td class="l">DU•••123</td><td class="l">AAPL 18 Dec 26 240 P</td><td class="l down">SELL</td><td>2</td><td>1.95</td><td class="blank">—</td><td class="l dim">TWS</td><td class="l">IB</td></tr>
+          </table>
+        </div>
+        <div class="footer"><span><span class="markdot">●</span> live mark (mid of a fresh quote) until IB's next update</span><span class="sp" style="flex:1"></span><span>— = not reported by the broker</span></div>
+      </div>
+    </div>
+    <div class="notes">
+      <h3>From the plan</h3>
+      <ul>
+        <li>Account selector All / each, PAPER badge; summary Net liq, Cash, Buying power, Day P&amp;L, Unrealised, Realised, Maint. margin.</li>
+        <li>Columns as listed in Phase 7; movable; existing Unrealised % colouring.</li>
+        <li>Fills tab; context menu Chart, Add to watchlist, Close position…, Trade….</li>
+        <li>All view never sums across currencies; cross-currency ratios unavailable.</li>
+        <li>Live marks shown as such; missing values "—" with a tooltip.</li>
+      </ul>
+      <h3>Suggestions</h3>
+      <ul>
+        <li><span class="sugg">SUGGESTION</span> Live mark as a small blue dot (tooltip: basis and age) rather than a separate column.</li>
+        <li><span class="sugg">SUGGESTION</span> An Account column appears only in the All view.</li>
+      </ul>
+      <h3>Questions (answered in your review; see the plan's decisions table)</h3>
+      <ul>
+        <li class="q">Is the per-currency summary block acceptable for All, or would you rather All show only positions and no totals?</li>
+        <li class="q">Keep the old Transactions tab name for Fills, or "Fills" as in the plan?</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- ================================================================= ORDER TICKET -->
+<section class="screen" id="s-ticket" data-title="Order ticket" data-phase="Phase 8" data-grp="Trading">
+  <h2>Order ticket</h2>
+  <div class="sub">Every field change re-runs <code>OrderService::validate()</code>; the ticket only shows its refusals and warnings and collects acknowledgements.</div>
+  <div class="states">
+    <span class="lbl">State</span>
+    <button data-st="ok">Paper limit buy: clean</button>
+    <button data-st="warn">Notices (0DTE / open)</button>
+    <button data-st="stale">Live market: stale quote</button>
+    <button data-st="close">Live close above limit (allowed)</button>
+    <button data-st="amend">Amend part-filled order</button>
+  </div>
+  <div class="layout">
+    <div class="dialog" style="max-width:620px">
+      <div class="dt"><span class="st" data-st="ok warn stale close">Order ticket <span class="dim" style="font-weight:400">· floating window</span></span><span class="st" data-st="amend">Amend order · this app · #1043</span><span class="sp"></span><span class="x">✕</span></div>
+      <div class="db">
+        <div class="form">
+          <label>Account</label>
+          <span><span class="combo st" data-st="ok warn amend" style="width:240px">DU•••123 · Interactive Brokers</span><span class="combo st" data-st="stale close" style="width:240px">U•••789 · Interactive Brokers</span>
+            <span class="badge b-paper st" data-st="ok warn amend">PAPER</span><span class="badge b-live st" data-st="stale close">LIVE</span></span>
+          <label>Contract</label>
+          <span><b class="st" data-st="ok warn stale amend">AAPL 18 Dec 26 250 C</b><b class="st" data-st="close">AAPL</b> <span class="dim st" data-st="ok warn stale amend">· ×100 · conId 7••••••41</span>
+            <span class="dim st" data-st="close">· Apple Inc · stock</span></span>
+          <label>Quote</label>
+          <span class="st" data-st="ok warn amend">bid <b>3.40</b> · mid 3.45 · ask <b>3.50</b> <span class="age">1 s</span> <span class="dim">· IB</span></span>
+          <span class="st" data-st="stale">bid <b class="stale">3.40</b> · ask <b class="stale">3.50</b> <span class="age" style="color:var(--warn)">snapshot · 23 s</span> <span class="dim">· IB</span></span>
+          <span class="st" data-st="close">bid <b>247.82</b> · ask <b>247.84</b> <span class="age">0 s</span> <span class="dim">· IB</span></span>
+          <label>Side</label>
+          <span><span class="seg-ctl st" data-st="ok warn stale amend"><span class="buy on">Buy</span><span class="sell">Sell</span></span><span class="seg-ctl st" data-st="close"><span class="buy">Buy</span><span class="sell on">Sell</span></span>
+            <span class="dim st" data-st="ok warn stale">&nbsp; opens a long position</span><span class="dim st" data-st="amend">&nbsp; adds to a long position</span><span class="dim st" data-st="close">&nbsp; closes 600 of 600 shares</span></span>
+          <label class="st" data-st="ok warn stale close">Quantity</label>
+          <span class="st" data-st="ok warn stale close"><span class="field st" data-st="ok stale" style="width:80px">2</span><span class="field st" data-st="warn" style="width:80px">2</span><span class="field st" data-st="close" style="width:80px">600</span>
+            <span class="dim st" data-st="ok warn stale">contracts</span><span class="dim st" data-st="close">shares</span></span>
+          <label class="st" data-st="amend">Total quantity</label>
+          <span class="st" data-st="amend"><span class="field focus" style="width:80px">5</span> <span class="dim">contracts (2 already filled)</span></span>
+          <label>Type</label>
+          <span><span class="seg-ctl st" data-st="ok warn amend"><span class="on">Limit</span><span>Market</span></span><span class="seg-ctl st" data-st="stale close"><span>Limit</span><span class="on">Market</span></span>
+            &nbsp;<span class="dim">TIF</span> <span class="combo" style="width:80px">DAY</span></span>
+          <label class="st" data-st="ok warn amend">Limit price</label>
+          <span class="st" data-st="ok warn amend"><span class="field focus st" data-st="ok amend" style="width:90px">3.45 ⇕</span><span class="field focus st" data-st="warn" style="width:90px">3.85 ⇕</span>
+            <span class="btn" style="padding:2px 8px">Bid</span><span class="btn" style="padding:2px 8px">Mid</span><span class="btn" style="padding:2px 8px">Ask</span> <span class="help">tick 0.01 (from the IB market rule)</span></span>
+          <label>Estimated cost</label>
+          <span class="st" data-st="ok amend"><b>690.00</b> <span class="dim">USD (2 × 3.45 × 100) · estimate</span></span>
+          <span class="st" data-st="warn"><b>770.00</b> <span class="dim">USD (2 × 3.85 × 100) · estimate</span></span>
+          <span class="st" data-st="stale"><span class="blank">— no usable quote</span></span>
+          <span class="st" data-st="close"><b>148,692.00</b> <span class="dim">USD (600 × 247.82) · estimate</span></span>
+        </div>
+        <div class="sect">Checks</div>
+        <div class="issues">
+          <div class="issue okI st" data-st="ok"><span class="ic">✓</span><span class="txt">All checks passed.</span></div>
+          <div class="issue st" data-st="warn" style="color:var(--dim)"><span class="ic">i</span><span class="txt">Limit 3.85 is 10% through the ask (3.50); it will likely fill at the market.</span></div>
+          <div class="issue st" data-st="warn" style="color:var(--dim)"><span class="ic">i</span><span class="txt">Spread 0.10 is 2.9% of mid.</span></div>
+          <div class="issue warnI st" data-st="warn"><span class="ic">!</span><span class="txt">Same order sent 3 s ago (buy 2 AAPL 18 Dec 26 250 C at 3.85).</span><span class="chk"><i class="on"></i>Acknowledge</span></div>
+          <div class="issue refuse st" data-st="stale"><span class="ic">✕</span><span class="txt">Market order refused: no fresh real-time quote.<small>Live market orders need a real-time bid/ask under 5 s old, not crossed. This quote is a 23 s snapshot. Use a limit order or wait for the stream.</small></span></div>
+          <div class="issue st" data-st="stale" style="color:var(--dim)"><span class="ic">i</span><span class="txt">Spread 0.10 is 2.9% of mid.</span></div>
+          <div class="issue st" data-st="close" style="color:var(--dim)"><span class="ic">i</span><span class="txt">Above the 500-share limit, allowed: closes no more than the 600 shares held.</span></div>
+          <div class="issue okI st" data-st="close"><span class="ic">✓</span><span class="txt">Closing quantity checked against position 600 minus working/Unknown closing orders (0).</span></div>
+          <div class="issue okI st" data-st="amend"><span class="ic">✓</span><span class="txt">New total 5 is above the 2 already filled.</span></div>
+        </div>
+        <div class="st" data-st="ok amend">
+          <div class="sect">Preview <span class="dim" style="font-weight:400">(IB what-if · 14:02:40)</span></div>
+          <div class="kv"><span>Commission</span><span>1.30 – 1.30 USD</span><span>Initial margin change</span><span>+690.00</span><span>Maint. margin change</span><span>+690.00</span><span>Equity with loan after</span><span>1,003,528.40</span><span>Buying power after</span><span class="dim">N/A (not reported)</span></div>
+        </div>
+      </div>
+      <div class="df">
+        <span class="btn">Preview</span><span class="sp"></span><span class="btn">Cancel</span>
+        <span class="btn buyb st" data-st="ok warn">Buy…</span>
+        <span class="btn buyb st" data-st="stale" disabled>Buy…</span>
+        <span class="btn sellb st" data-st="close">Sell…</span>
+        <span class="btn buyb st" data-st="amend">Send amendment…</span>
+      </div>
+    </div>
+    <div class="notes">
+      <h3>From the plan</h3>
+      <ul>
+        <li>Account with PAPER/LIVE badge; contract read-only with live bid/ask/mid; side with opens/closes/adds; quantity with × multiplier.</li>
+        <li>Type and TIF only as capabilities allow (LMT/MKT, DAY); limit spin box stepping by the tick ladder; Bid/Mid/Ask buttons.</li>
+        <li>Preview only when the broker supports it (IB what-if); DBL_MAX shown as N/A.</li>
+        <li>Strict quotes for live market orders; 5% through-the-market warning; spread warning; duplicate guard; notional an estimate.</li>
+        <li>Amend: "Total quantity (X already filled)".</li>
+        <li>Submit opens a separate confirmation; no hot keys or one-click.</li>
+      </ul>
+      <h3>Suggestions</h3>
+      <ul>
+        <li><span class="sugg">SUGGESTION</span> Quote age next to the bid/ask; stale values amber.</li>
+        <li><span class="sugg">SUGGESTION</span> Passed checks listed in green (e.g. how the close quantity was computed) so you can see what was checked.</li>
+        <li><span class="sugg">SUGGESTION</span> Submit disabled until every warning is acknowledged.</li>
+      </ul>
+      <h3>Questions (answered in your review; see the plan's decisions table)</h3>
+      <ul><li class="q">Should the ticket be modal (blocks the app) or a floating window you can keep open beside the chain?</li></ul>
+    </div>
+  </div>
+</section>
+
+<!-- ================================================================= CONFIRM -->
+<section class="screen" id="s-confirm" data-title="Order confirmation" data-phase="Phase 8" data-grp="Trading">
+  <h2>Order confirmation and dispatch re-check</h2>
+  <div class="sub">Bound to the exact order, account, paper flag and connection; expires after 30 s; validated again immediately before sending.</div>
+  <div class="states"><span class="lbl">State</span><button data-st="paper">Paper (buy)</button><button data-st="live">Live (sell)</button><button data-st="changed">Re-check failed at dispatch</button><button data-st="expired">Expired</button></div>
+  <div class="layout">
+    <div style="max-width:520px">
+      <div class="dialog">
+        <div class="confirmHead paper st" data-st="paper changed expired"><span class="badge" style="background:#fff;color:var(--paper)">PAPER</span> DU•••123 · Interactive Brokers</div>
+        <div class="confirmHead live st" data-st="live"><span class="badge" style="background:#fff;color:var(--live)">LIVE</span> U•••789 · Interactive Brokers · real money</div>
+        <div class="db st" data-st="paper live">
+          <div class="big st" data-st="paper" style="margin-bottom:8px"><span class="up">BUY</span> 2 AAPL 18 Dec 26 250 C</div><div class="big st" data-st="live" style="margin-bottom:8px"><span class="down">SELL</span> 2 AAPL 18 Dec 26 250 C</div>
+          <div class="kv">
+            <span>Order</span><span>Limit 3.45 · DAY</span>
+            <span>Multiplier</span><span>× 100 (200 shares)</span>
+            <span>Estimated cost</span><span>690.00 USD + commission 1.30</span>
+            <span>Quote now</span><span>3.40 / 3.50 <span class="age">1 s</span></span>
+            <span>Acknowledged</span><span class="dim">none needed</span>
+          </div>
+          <div class="help" style="margin-top:10px">Checks run again when you click Place order. If anything changed (account, connection, quotes, positions) the order is not sent and the ticket asks again.</div>
+        </div>
+        <div class="db st" data-st="changed">
+          <div class="issue refuse" style="border:1px solid var(--line);border-radius:4px"><span class="ic">✕</span><span class="txt"><b>Order not sent.</b> The IB connection was re-established after you confirmed.<small>Confirmations are tied to one connection. Nothing was transmitted. Review the ticket and confirm again.</small></span></div>
+        </div>
+        <div class="db st" data-st="expired">
+          <div class="issue warnI" style="border:1px solid var(--line);border-radius:4px"><span class="ic">!</span><span class="txt"><b>Confirmation expired</b> (older than 30 s). Nothing was sent.</span></div>
+        </div>
+        <div class="df">
+          <span class="dim st" data-st="paper live">expires in 0:24</span><span class="sp"></span>
+          <span class="btn st" data-st="paper live">Back</span>
+          <span class="btn buyb st" data-st="paper">Place order</span>
+          <span class="btn sellb st" data-st="live">Place LIVE order</span>
+          <span class="btn primary st" data-st="changed expired">Back to ticket</span>
+        </div>
+      </div>
+    </div>
+    <div class="notes">
+      <h3>From the plan</h3>
+      <ul>
+        <li>Separate confirmation, LIVE (red) or PAPER (blue) at the top, explicit "Place order".</li>
+        <li>Confirmation bound to payload hash, connection generation, account and paper flag; expires after 30 s; re-validated before dispatch.</li>
+        <li>Never retried or re-sent automatically.</li>
+      </ul>
+      <h3>Suggestions</h3>
+      <ul>
+        <li><span class="sugg">SUGGESTION</span> A visible countdown; the live button labelled "Place LIVE order".</li>
+        <li><span class="sugg">SUGGESTION</span> On a failed re-check, say plainly that nothing was transmitted.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- ================================================================= ORDERS DOCK -->
+<section class="screen" id="s-orders" data-title="Orders dock" data-phase="Phase 8" data-grp="Trading">
+  <h2>Orders dock</h2>
+  <div class="sub">Working, Filled, Cancelled/Rejected and Unknown. Unknown orders persist across restarts until resolved.</div>
+  <div class="states"><span class="lbl">State</span><button data-st="work">Working</button><button data-st="unk">Unknown after a crash</button><button data-st="cancelall">Cancel all working</button><button data-st="paused">Trading paused</button></div>
+  <div class="layout">
+    <div class="win" style="overflow:visible">
+      <div class="titlebar"><span class="tab">Orders <span class="x">✕</span></span><span class="tab off">Trigger events</span><span class="sp"></span><span class="ctl">▾ ⧉ ✕</span></div>
+      <div class="banner warn st" data-st="unk">⚠ 1 order is Unknown: the app stopped after recording it and may or may not have sent it. A duplicate is blocked until it's resolved.<span class="sp"></span><button>Show</button></div>
+      <div class="banner bad st" data-st="paused">⏸ Trading paused for IB: order events fell behind. Resyncing with TWS (open orders, completed orders, executions)…</div>
+      <div class="toolbar">
+        <span class="dim">Account</span><span class="combo" style="width:180px">DU•••123 <span class="badge b-paper">PAPER</span></span>
+        <span class="sp" style="flex:1"></span>
+        <span class="tb-btn box">Refresh</span><span class="tb-btn box">Amend…</span><span class="tb-btn box">Cancel</span><span class="tb-btn box">Cancel all working…</span>
+      </div>
+      <div class="tabs">
+        <span class="st" data-st="work cancelall paused" style="background:var(--win);border-color:var(--line);color:var(--text)">Working<span class="cnt">3</span></span><span class="st" data-st="unk">Working<span class="cnt">2</span></span>
+        <span>Filled<span class="cnt">4</span></span><span>Cancelled/Rejected<span class="cnt">1</span></span>
+        <span class="st" data-st="unk" style="background:var(--win);border-color:var(--line);color:var(--text)">Unknown<span class="cnt warnc">1</span></span><span class="st" data-st="work cancelall paused">Unknown</span>
+      </div>
+      <div style="position:relative">
+        <table class="grid st" data-st="work cancelall paused">
+          <tr><th class="l">Time</th><th class="l">Symbol</th><th class="l">Side</th><th>Qty</th><th class="l">Type</th><th>Limit</th><th class="l">Status</th><th>Filled</th><th>Avg fill</th><th>Commission</th><th class="l">Source</th></tr>
+          <tr class="sel"><td class="l">14:02:44</td><td class="l">AAPL 18 Dec 26 250 C</td><td class="l up">BUY</td><td>5</td><td class="l">LMT</td><td>3.45</td><td class="l" title="IB: Submitted">Part filled</td><td>2</td><td>3.45</td><td>1.30</td><td class="l">this app</td></tr>
+          <tr><td class="l">13:58:10</td><td class="l">AAPL</td><td class="l down">SELL</td><td>100</td><td class="l">LMT</td><td>255.00</td><td class="l" title="IB: PreSubmitted">Working</td><td>0</td><td></td><td></td><td class="l">this app</td></tr>
+          <tr><td class="l">12:15:03</td><td class="l">MSFT</td><td class="l up">BUY</td><td>10</td><td class="l">LMT</td><td>500.00</td><td class="l" title="IB: Submitted">Working</td><td>0</td><td></td><td></td><td class="l dim">TWS (read-only)</td></tr>
+        </table>
+        <table class="grid st" data-st="unk">
+          <tr><th class="l">Recorded</th><th class="l">Symbol</th><th class="l">Side</th><th>Qty</th><th class="l">Type</th><th>Limit</th><th class="l">Status</th><th class="l">What's known</th><th class="l"></th></tr>
+          <tr class="sel"><td class="l">Yesterday 15:41:09</td><td class="l">AAPL 18 Dec 26 245 P</td><td class="l down">SELL</td><td>1</td><td class="l">LMT</td><td>2.10</td><td class="l" style="color:var(--warn)">Unknown</td><td class="l">Recorded; send not confirmed (app closed). Not found in open or completed orders or executions (IB keeps ~1 day).</td><td class="l"><span class="btn" style="padding:1px 8px">Check again</span> <span class="btn" style="padding:1px 8px" title="asks for confirmation; no reason needed">Mark resolved…</span></td></tr>
+        </table>
+        <div class="overlay st" data-st="cancelall">
+          <div class="dialog" style="width:430px">
+            <div class="dt">Cancel all working orders?<span class="sp"></span><span class="x">✕</span></div>
+            <div class="db">This cancels <b>2 orders placed by this app</b> in <b>DU•••123</b>, one by one:
+              <ul style="margin:6px 0"><li>BUY 5 AAPL 18 Dec 26 250 C @ 3.45 (2 filled)</li><li>SELL 100 AAPL @ 255.00</li></ul>
+              <span class="dim">1 order from TWS (MSFT) is not touched. Orders in other accounts are not touched.</span></div>
+            <div class="df"><span class="sp"></span><span class="btn">Keep orders</span><span class="btn danger">Cancel 2 orders</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="notes">
+      <h3>From the plan</h3>
+      <ul>
+        <li>Tabs Working, Filled, Cancelled/Rejected (today), Unknown (until resolved, across restarts).</li>
+        <li>Columns: Time, Account, Symbol, Side, Qty, Type, Limit, Status, Filled, Avg fill, Commission, Source; raw broker status in the tooltip.</li>
+        <li>Amend, Cancel; Cancel all: app-owned, selected account, one by one, after confirmation; never a global cancel.</li>
+        <li>Refresh = reconcile; TWS orders read-only; trading paused on order-event backlog.</li>
+      </ul>
+      <h3>Suggestions</h3>
+      <ul>
+        <li><span class="sugg">SUGGESTION</span> An Unknown banner with a "What's known" column and Check again / Mark resolved actions.</li>
+        <li><span class="sugg">SUGGESTION</span> Account as a selector (as shown) instead of a column, matching Portfolio.</li>
+      </ul>
+      <h3>Questions (answered in your review; see the plan's decisions table)</h3>
+      <ul><li class="q">"Mark resolved…" lets you clear an Unknown order manually after checking TWS. Is that acceptable, and should it require typing a reason?</li></ul>
+    </div>
+  </div>
+</section>
+
+<!-- ================================================================= COMPARE -->
+<section class="screen" id="s-compare" data-title="Compare data sources" data-phase="Phase 9" data-grp="Tools">
+  <h2>Tools → Compare data sources</h2>
+  <div class="sub">Runs through <code>CompareService</code>; fetches into memory, not the caches. Thresholds are agreed first and shown with every result.</div>
+  <div class="states"><span class="lbl">Tab</span><button data-st="hist">History</button><button data-st="live">Live</button><button data-st="chain">Chain</button><button data-st="ref">Reference data</button></div>
+  <div class="layout">
+    <div class="dialog">
+      <div class="dt">Compare data sources: IB vs Alpaca<span class="sp"></span><span class="x">✕</span></div>
+      <div class="tabs" style="padding-top:6px">
+        <span class="st" data-st="hist" style="background:var(--win);border-color:var(--line);color:var(--text)">History</span><span class="st" data-st="live chain ref">History</span>
+        <span class="st" data-st="live" style="background:var(--win);border-color:var(--line);color:var(--text)">Live</span><span class="st" data-st="hist chain ref">Live</span>
+        <span class="st" data-st="chain" style="background:var(--win);border-color:var(--line);color:var(--text)">Chain</span><span class="st" data-st="hist live ref">Chain</span>
+        <span class="st" data-st="ref" style="background:var(--win);border-color:var(--line);color:var(--text)">Reference data</span><span class="st" data-st="hist live chain">Reference data</span>
+      </div>
+      <div class="db">
+        <div class="toolbar" style="padding:0 0 8px;border:0">
+          <span class="st" data-st="hist"><span class="combo" style="width:80px">AAPL</span> <span class="combo" style="width:60px">1m</span> <span class="combo" style="width:110px">last 5 days</span></span>
+          <span class="st" data-st="live"><span class="field" style="width:200px">AAPL, MSFT, NVDA, SPY, QQQ</span> for <span class="field" style="width:50px">10</span> min</span>
+          <span class="st" data-st="chain"><span class="combo" style="width:80px">AAPL</span> <span class="combo" style="width:200px">Fri 18 Dec 2026 · 11d · M</span> <span class="combo" style="width:60px">All</span></span>
+          <span class="st" data-st="ref"><span class="combo" style="width:160px">Assets vs Nasdaq list</span></span>
+          <span class="sp" style="flex:1"></span><span class="btn primary">Run</span><span class="btn">Copy report</span>
+        </div>
+        <div class="help" style="margin-bottom:8px">Thresholds (agreed 2027-02-01, in 0009) · matched sessions only · quote time tolerance 250 ms · sample sizes shown</div>
+        <div class="st" data-st="hist">
+          <div class="grid2" style="grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:10px">
+            <div class="metric"><small>Bars missing (IB / Alpaca)</small><b>3 / 0</b> <span class="pass">pass</span></div>
+            <div class="metric"><small>OHLC beyond 1 tick</small><b>0.4%</b> <span class="pass">pass</span></div>
+            <div class="metric"><small>Volume difference</small><b>-6.2%</b> <span class="dim">info</span></div>
+            <div class="metric"><small>Request time</small><b>4.1 s / 1.3 s</b></div>
+          </div>
+          <table class="grid"><tr><th class="l">Time (ET)</th><th>IB O/H/L/C</th><th>Alpaca O/H/L/C</th><th>Vol IB</th><th>Vol Alpaca</th><th class="l">Note</th></tr>
+            <tr><td class="l">03 Dec 09:31</td><td>246.10 / 246.42 / 245.98 / 246.30</td><td>246.10 / 246.45 / 245.98 / 246.30</td><td>311,204</td><td>334,880</td><td class="l dim">high differs 0.03</td></tr>
+            <tr><td class="l">03 Dec 04:12</td><td class="blank">missing</td><td>244.80 / 244.80 / 244.75 / 244.75</td><td></td><td>412</td><td class="l dim">pre-market, thin</td></tr></table>
+          <div class="help" style="margin-top:6px">n = 4,862 bars (5 sessions incl. extended hours)</div>
+        </div>
+        <div class="st" data-st="live">
+          <div class="grid2" style="grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:10px">
+            <div class="metric"><small>Trade lag p50 / p95 (IB)</small><b>38 / 210 ms</b></div>
+            <div class="metric"><small>Trade lag p50 / p95 (Alpaca)</small><b>22 / 95 ms</b></div>
+            <div class="metric"><small>Quote gaps &gt; 2 s</small><b>4 / 1</b> <span class="pass">pass</span></div>
+            <div class="metric"><small>Update rate</small><b>sampled / full</b></div>
+          </div>
+          <div class="help">IB stock ticks are <b>sampled</b> (labelled); Alpaca SIP is every trade. n = 5 symbols × 10 min · used 5 IB lines (displaced 0 subscriptions).</div>
+        </div>
+        <div class="st" data-st="chain">
+          <div class="grid2" style="grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:10px">
+            <div class="metric"><small>Contracts missing</small><b>0 / 2</b> <span class="pass">pass</span></div>
+            <div class="metric"><small>IV &amp; delta complete</small><b>97% / 100%</b></div>
+            <div class="metric"><small>Quote age p95</small><b>9.8 s / 0.4 s</b> <span class="fail">fail</span></div>
+            <div class="metric"><small>IB line pressure</small><b>62 streaming · 338 snapshot</b></div>
+          </div>
+          <table class="grid"><tr><th>Strike</th><th>IB bid/ask</th><th>Alpaca bid/ask</th><th>IB IV (broker)</th><th>Alpaca IV (local)</th><th>Δ IB</th><th>Δ Alpaca</th></tr>
+            <tr><td>245</td><td>4.85 / 4.95</td><td>4.85 / 4.95</td><td>23.8%</td><td>24.0%</td><td>0.56</td><td>0.56</td></tr>
+            <tr><td>300</td><td><i>0.01 / 0.03</i> <span class="age">snapshot 11 s</span></td><td>0.01 / 0.02</td><td>41.2%</td><td>39.5%</td><td>0.01</td><td>0.01</td></tr></table>
+          <div class="help" style="margin-top:6px">n = 400 contracts · one expiry is a smoke test, not decision evidence</div>
+        </div>
+        <div class="st" data-st="ref">
+          <table class="grid"><tr><th class="l">Check</th><th>Count</th><th class="l">Result</th></tr>
+            <tr><td class="l">Alpaca assets not in the Nasdaq list</td><td>14</td><td class="l dim">mostly OTC / test symbols</td></tr>
+            <tr><td class="l">Nasdaq symbols Alpaca doesn't list</td><td>3</td><td class="l">listed below</td></tr>
+            <tr><td class="l">Calendar: Alpaca vs IB liquidHours (next 60 days)</td><td>0 differences</td><td class="l pass">pass</td></tr></table>
+        </div>
+      </div>
+      <div class="df"><span class="dim">Results stay in memory; caches untouched.</span><span class="sp"></span><span class="btn">Close</span></div>
+    </div>
+    <div class="notes">
+      <h3>From the plan</h3>
+      <ul>
+        <li>History: missing bars, OHLC beyond 1 tick, volume %, timestamps, request time.</li>
+        <li>Live: trade lag, update rate, quote gaps. Chain: differences, missing contracts, refresh latency, greeks/IV completeness, IB line pressure.</li>
+        <li>Reference: assets and calendar vs Nasdaq list, IB contract details, liquidHours.</li>
+        <li>Thresholds agreed first; matched sessions; labels for sampled data and local greeks; sample sizes and line displacement; Copy report.</li>
+      </ul>
+      <h3>Suggestions</h3>
+      <ul><li><span class="sugg">SUGGESTION</span> Pass/fail against the agreed thresholds shown on each metric tile.</li></ul>
+      <h3>Questions (answered in your review; see the plan's decisions table)</h3>
+      <ul><li class="q">A dialog (shown) or a dockable panel so it can run while you keep trading/charting?</li></ul>
+    </div>
+  </div>
+</section>
+
+</div>
+</div>
+
+<script>
+// ---------- navigation, states, theme, review ----------
+const screens = [...document.querySelectorAll('.screen')];
+const nav = document.getElementById('nav');
+const KEY = 'swa-mockup-review-v1';
+const review = JSON.parse(localStorage.getItem(KEY) || '{}');
+function save(){ localStorage.setItem(KEY, JSON.stringify(review)); }
+
+let lastGrp = null;
+screens.forEach(s => {
+  if (s.dataset.grp !== lastGrp) { const g = document.createElement('div'); g.className='grp'; g.textContent = s.dataset.grp; nav.appendChild(g); lastGrp = s.dataset.grp; }
+  const a = document.createElement('a'); a.dataset.id = s.id;
+  a.innerHTML = `<span>${s.dataset.title}</span><span class="rv"></span>`;
+  a.onclick = () => show(s.id); nav.appendChild(a);
+  // review box
+  const notes = s.querySelector('.notes');
+  const r = review[s.id] || {};
+  const box = document.createElement('div'); box.className = 'review';
+  box.innerHTML = `<b>Your review</b> <span class="faint">(${s.dataset.phase})</span><br>
+    <label><input type="radio" name="r-${s.id}" value="approve"> Approve</label>
+    <label><input type="radio" name="r-${s.id}" value="changes"> Needs changes</label>
+    <textarea placeholder="Comments, answers to questions, accepted/rejected suggestions…"></textarea>`;
+  notes.appendChild(box);
+  const ta = box.querySelector('textarea'); ta.value = r.note || '';
+  box.querySelectorAll('input').forEach(i => { if (i.value === r.v) i.checked = true;
+    i.onchange = () => { review[s.id] = {...(review[s.id]||{}), v:i.value}; save(); markNav(); }; });
+  ta.oninput = () => { review[s.id] = {...(review[s.id]||{}), note:ta.value}; save(); };
+  // states
+  const btns = [...s.querySelectorAll('.states button[data-st]')];
+  btns.forEach(b => b.onclick = () => setState(s, b.dataset.st));
+  if (btns.length) setState(s, btns[0].dataset.st);
+});
+function setState(s, st){
+  s.querySelectorAll('.states button[data-st]').forEach(b => b.classList.toggle('on', b.dataset.st === st));
+  s.querySelectorAll('.st').forEach(e => e.classList.toggle('hide', !e.dataset.st.split(' ').includes(st)));
+  if (s.id === 's-chain') buildChain(st);
+}
+function markNav(){
+  nav.querySelectorAll('a').forEach(a => { const r = review[a.dataset.id]; const rv = a.querySelector('.rv');
+    rv.className = 'rv' + (r && r.v === 'approve' ? ' ok' : r && r.v === 'changes' ? ' chg' : '');
+    rv.textContent = r && r.v === 'approve' ? '✓' : r && r.v === 'changes' ? '✎' : ''; });
+}
+function show(id){
+  screens.forEach(s => s.classList.toggle('on', s.id === id));
+  nav.querySelectorAll('a').forEach(a => a.classList.toggle('on', a.dataset.id === id));
+  history.replaceState(null, '', '#' + id);
+}
+markNav();
+show(location.hash && document.querySelector(location.hash) ? location.hash.slice(1) : screens[0].id);
+
+function setTheme(t){ document.documentElement.dataset.theme = t;
+  document.getElementById('thDark').classList.toggle('on', t==='dark'); document.getElementById('thLight').classList.toggle('on', t==='light');
+  localStorage.setItem('swa-mockup-theme', t); }
+document.getElementById('thDark').onclick = () => setTheme('dark');
+document.getElementById('thLight').onclick = () => setTheme('light');
+setTheme(localStorage.getItem('swa-mockup-theme') || 'dark');
+
+document.getElementById('copyReview').onclick = () => {
+  let md = '# UI mockup review\n\n';
+  screens.forEach(s => { const r = review[s.id] || {};
+    md += `## ${s.dataset.title} (${s.dataset.phase})\n\n**${r.v === 'approve' ? 'Approved' : r.v === 'changes' ? 'Needs changes' : 'Not reviewed'}**\n\n${(r.note||'').trim() ? r.note.trim() + '\n\n' : ''}`; });
+  navigator.clipboard.writeText(md).then(() => { const b = document.getElementById('copyReview'); b.textContent = 'Copied'; setTimeout(() => b.textContent = 'Copy review', 1500); });
+};
+
+// ---------- option chain (synthetic numbers from Black-Scholes) ----------
+function ncdf(x){ const t = 1/(1+0.2316419*Math.abs(x)); const d = 0.3989423*Math.exp(-x*x/2);
+  const p = d*t*(0.3193815+t*(-0.3565638+t*(1.781478+t*(-1.821256+t*1.330274)))); return x>0 ? 1-p : p; }
+function bs(S,K,T,r,v,call){ const d1=(Math.log(S/K)+(r+v*v/2)*T)/(v*Math.sqrt(T)), d2=d1-v*Math.sqrt(T);
+  return call ? {p:S*ncdf(d1)-K*Math.exp(-r*T)*ncdf(d2), d:ncdf(d1)} : {p:K*Math.exp(-r*T)*ncdf(-d2)-S*ncdf(-d1), d:ncdf(d1)-1}; }
+function rnd(seed){ let x = Math.sin(seed)*10000; return x - Math.floor(x); }
+function buildChain(st){
+  const S = 247.83, T = 11/365, r = 0.04, strikes = [];
+  for (let k = 237.5; k <= 260; k += 2.5) strikes.push(k);
+  const cols = ['Bid','Ask','Last','Volume','OI','IV','Delta'];
+  const snapSet = new Set([0,1,8,9]); // outer strikes rotate as snapshots when lines are short
+  let h = `<tr><th class="side" colspan="7">Calls</th><th class="k"></th><th class="side" colspan="7">Puts</th></tr><tr>`;
+  h += [...cols].reverse().map(c=>`<th>${c}</th>`).join('') + `<th class="k">Strike</th>` + cols.map(c=>`<th>${c}</th>`).join('') + '</tr>';
+  let sepDone = false;
+  strikes.forEach((K, i) => {
+    if (!sepDone && K > S) { h += `<tr class="und"><td colspan="7"></td><td class="lab"><span>247.83</span></td><td colspan="7"></td></tr>`; sepDone = true; }
+    const iv = 0.235 + 0.9*Math.pow(Math.log(K/S),2) + 0.02*(S-K)/S;
+    const cell = (call) => {
+      const o = bs(S,K,T,r,iv,call), sp = Math.max(0.02, o.p*0.025);
+      const bid = Math.max(0.01, o.p - sp/2), ask = o.p + sp/2, last = o.p + (rnd(i*7+(call?1:2))-0.5)*sp;
+      const vol = Math.round(200 + 9000*Math.exp(-Math.pow((K-S)/6,2)) * rnd(i+(call?3:5)));
+      const oi = Math.round(1500 + 30000*Math.exp(-Math.pow((K-S)/9,2)) * rnd(i*3+(call?11:13)));
+      return {bid:bid.toFixed(2), ask:ask.toFixed(2), last:last.toFixed(2), vol:vol.toLocaleString(), oi:oi.toLocaleString(), iv:(iv*100).toFixed(1)+'%', d:o.d.toFixed(2)};
+    };
+    const c = cell(true), p = cell(false);
+    const snap = st === 'snap' && snapSet.has(i);
+    const age = '';
+    const clr = st === 'switch' && i % 3 !== 1;
+    const v = (x) => (clr || snap) ? '<span class="blank">·</span>' : x + age;
+    const itmC = K < S ? ' itm' : '', itmP = K > S ? ' itm' : '';
+    const staleCell = '';
+    h += `<tr class="${snap?'snaprow':''}${K===245?' sel':''}">`;
+    h += [c.d,c.iv,c.oi,c.vol,c.last].map(x=>`<td class="${itmC}">${v(x)}</td>`).join('');
+    h += `<td class="askc${itmC}${staleCell}" title="double-click: Buy at the ask (Phase 8)">${v(c.ask)}</td><td class="bidc${itmC}${staleCell}" title="double-click: Sell at the bid (Phase 8)">${v(c.bid)}</td>`;
+    h += `<td class="k">${K.toFixed(1)}</td>`;
+    h += `<td class="bidc${itmP}">${v(p.bid)}</td><td class="askc${itmP}">${v(p.ask)}</td>`;
+    h += [p.last,p.vol,p.oi,p.iv,p.d].map(x=>`<td class="${itmP}">${v(x)}</td>`).join('');
+    h += '</tr>';
+  });
+  document.getElementById('chainTbl').innerHTML = h;
+}
+</script>
+</body>
+</html>
