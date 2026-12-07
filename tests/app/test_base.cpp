@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: Apache-2.0
+// SWA tests: base utilities and demo provider. Synthetic fixtures only (P21).
+#include "test_support.hpp"
+
+
+TEST_CASE("demo generator is deterministic and session-aware", "[demo]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    demo::DemoMarket dm(hub, cal);
+    const Millis now = QDateTime::currentMSecsSinceEpoch();
+    auto a = dm.daily_bars("DEMO1.US", now - 40LL * 86400000, now, now);
+    auto b = dm.daily_bars("DEMO1.US", now - 40LL * 86400000, now, now);
+    REQUIRE(a.size() > 20);
+    REQUIRE(a.size() == b.size());
+    CHECK(a[5].c == b[5].c);
+    for (const auto& x : a) {
+        CHECK(x.l <= x.o);
+        CHECK(x.h >= x.c);
+    }
+    auto mins = dm.minute_bars("DEMO1.US", now - 5LL * 86400000, now, now);
+    REQUIRE(!mins.isEmpty());
+    auto ext = market::builtin_sessions("US").extended;
+    trading::time::SessionCalendar ecal(cal.zone("America/New_York"), ext);
+    for (const auto& m : mins) REQUIRE(ecal.instance_at(m.t));  // never outside 04:00-20:00 ET
+}
+
+
+TEST_CASE("the log never shows a registered API key", "[base]") {
+    base::add_secret("SyntheticKey123.abc");
+    CHECK(base::redact("GET https://eodhd.com/api/eod/X?api_token=SyntheticKey123.abc&fmt=json") ==
+          "GET https://eodhd.com/api/eod/X?api_token=<redacted>&fmt=json");
+    CHECK(base::redact("wss://ws/us?x=1 key SyntheticKey123.abc in text") == "wss://ws/us?x=1 key <redacted> in text");
+    CHECK(base::redact("Authorization: Bearer abc.def") == "Authorization: Bearer <redacted>");
+    base::add_secret("ab");  // too short to mask safely: ignored
+    CHECK(base::redact("tab") == "tab");
+}
