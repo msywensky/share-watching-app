@@ -13,6 +13,10 @@ namespace swa::base {
 void init_logging(const QString& directory);
 void add_secret(const QString& secret);
 QString redact(const QString& text);
+// Account numbers in logs and on screen: the first two characters, a mask and the last three,
+// e.g. "DU1234123" -> "DU•••123". Shorter values keep only the last character. add_secret() doesn't
+// fit account numbers (it ignores short strings and hides the whole value).
+QString mask_account(const QString& account);
 QString log_file_path();
 
 // ---------------------------------------------------------------- paths

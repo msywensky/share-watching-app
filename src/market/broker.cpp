@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "market/broker.hpp"
+#include "market/providers.hpp"
+
+#include <QObject>
+
+#include <cmath>
+
+namespace swa::market {
+
+namespace {
+constexpr double kEps = 1e-9;
+// Index of the tier that applies at `price` (the last tier starting at or below it), or -1.
+int tier_at(const TickLadder& l, double price) {
+    int idx = -1;
+    for (int i = 0; i < l.tiers.size(); ++i)
+        if (price + kEps >= l.tiers[i].first) idx = i;
+    return l.tiers.isEmpty() ? -1 : (idx < 0 ? 0 : idx);
+}
+}  // namespace
+
+double TickLadder::increment_at(double price) const {
+    const int i = tier_at(*this, price);
+    return i < 0 ? 0.0 : tiers[i].second;
+}
+
+bool TickLadder::on_ladder(double price) const {
+    const int i = tier_at(*this, price);
+    if (i < 0 || !std::isfinite(price)) return false;
+    const double inc = tiers[i].second;
+    if (inc <= 0) return false;
+    const double base = price + kEps >= tiers[i].first ? tiers[i].first : 0.0;
+    const double n = (price - base) / inc;
+    return std::abs(n - std::round(n)) < 1e-6;
+}
+
+double TickLadder::step(double price, int steps) const {
+    if (tiers.isEmpty() || !std::isfinite(price)) return price;
+    double p = price;
+    for (int k = 0; k < std::abs(steps); ++k) {
+        int i = tier_at(*this, p);
+        if (steps > 0) {
+            // The smallest valid price above p; landing past the next tier's start snaps to it.
+            const double base = tiers[i].first, inc = tiers[i].second;
+            if (inc <= 0) return p;
+            double next = base + (std::floor((p - base) / inc + kEps) + 1) * inc;
+            if (i + 1 < tiers.size() && next > tiers[i + 1].first - kEps) next = tiers[i + 1].first;
+            p = next;
+        } else {
+            // The largest valid price below p. At a tier's start, step with the tier below.
+            if (i > 0 && std::abs(p - tiers[i].first) < kEps) --i;
+            const double base = tiers[i].first, inc = tiers[i].second;
+            if (inc <= 0) return p;
+            const double n = std::ceil((p - base) / inc - kEps) - 1;
+            if (n < 0) return p;  // already at the lowest valid price
+            p = base + n * inc;
+        }
+        p = std::round(p * 1e8) / 1e8;
+    }
+    return p;
+}
+
+QString order_state_name(OrderState s) {
+    switch (s) {
+    case OrderState::Draft: return "Draft";
+    case OrderState::Previewed: return "Previewed";
+    case OrderState::Submitting: return "Submitting";
+    case OrderState::Working: return "Working";
+    case OrderState::PartiallyFilled: return "Part filled";
+    case OrderState::PendingReplace: return "Amending";
+    case OrderState::Replaced: return "Replaced";
+    case OrderState::PendingCancel: return "Cancelling";
+    case OrderState::Filled: return "Filled";
+    case OrderState::Cancelled: return "Cancelled";
+    case OrderState::Rejected: return "Rejected";
+    case OrderState::Unknown: return "Unknown";
+    }
+    return "Unknown";
+}
+
+bool order_state_terminal(OrderState s) {
+    return s == OrderState::Filled || s == OrderState::Cancelled || s == OrderState::Rejected ||
+           s == OrderState::Replaced;
+}
+
+QString fetch_error_text(FetchError e) {
+    switch (e) {
+    case FetchError::None: return {};
+    case FetchError::Auth: return QObject::tr("The broker rejected the credentials. Check the keys in Settings → Brokers.");
+    case FetchError::NotEntitled: return QObject::tr("Your data plan or subscription doesn't include this data.");
+    case FetchError::UnknownSymbol: return QObject::tr("The data provider doesn't know this symbol.");
+    case FetchError::Pacing: return QObject::tr("The data provider's request limit was reached; retrying shortly.");
+    case FetchError::Disconnected: return QObject::tr("Not connected to the data provider.");
+    case FetchError::NoData: return QObject::tr("No data in this range.");
+    case FetchError::Unavailable: return QObject::tr("The data provider has no data for this range or interval.");
+    case FetchError::Other: return QObject::tr("The data request failed.");
+    }
+    return {};
+}
+
+QString fetch_error_name(FetchError e) {
+    switch (e) {
+    case FetchError::None: return "none";
+    case FetchError::Auth: return "auth";
+    case FetchError::NotEntitled: return "not_entitled";
+    case FetchError::UnknownSymbol: return "unknown_symbol";
+    case FetchError::Pacing: return "pacing";
+    case FetchError::Disconnected: return "disconnected";
+    case FetchError::NoData: return "no_data";
+    case FetchError::Unavailable: return "unavailable";
+    case FetchError::Other: return "other";
+    }
+    return "other";
+}
+
+}  // namespace swa::market

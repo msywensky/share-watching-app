@@ -35,3 +35,14 @@ TEST_CASE("the log never shows a registered API key", "[base]") {
     base::add_secret("ab");  // too short to mask safely: ignored
     CHECK(base::redact("tab") == "tab");
 }
+
+TEST_CASE("account numbers are masked and Alpaca credentials are redacted", "[base]") {
+    CHECK(base::mask_account("DU1234123") == QString::fromUtf8("DU•••123"));
+    CHECK(base::mask_account("U7654789") == QString::fromUtf8("U7•••789"));
+    CHECK(base::mask_account("ABC") == QString::fromUtf8("•••C"));
+    CHECK(base::mask_account("").isEmpty());
+    CHECK(base::redact("APCA-API-KEY-ID: PKSYNTHETIC123") == "APCA-API-KEY-ID: <redacted>");
+    CHECK(base::redact("apca-api-secret-key=abcSYNTHETIC&x=1") == "apca-api-secret-key=<redacted>&x=1");
+    CHECK(base::redact(R"({"action":"auth","key":"PKSYNTH","secret":"SECSYNTH"})") ==
+          R"({"action":"auth","key":"<redacted>","secret":"<redacted>"})");
+}
