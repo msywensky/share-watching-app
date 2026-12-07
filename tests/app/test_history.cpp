@@ -104,7 +104,8 @@ TEST_CASE("reopening a chart is served from the store with zero requests", "[int
     hub::DataHub hub;
     struct FakeEod final : eodhd::HttpTransport {
         int calls = 0;
-        void get(const QUrl& url, const QByteArray&, std::function<void(eodhd::HttpResponse)> done) override {
+        void get(const eodhd::HttpRequest& req, std::function<void(eodhd::HttpResponse)> done) override {
+            const QUrl& url = req.url;
             ++calls;
             QUrlQuery q(url);
             const QDate from = QDate::fromString(q.queryItemValue("from"), Qt::ISODate);

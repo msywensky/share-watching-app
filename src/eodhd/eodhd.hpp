@@ -24,6 +24,7 @@
 
 #include "base/types.hpp"
 #include "hub/hub.hpp"
+#include "market/net.hpp"
 
 class QNetworkAccessManager;
 class QWebSocket;
@@ -36,31 +37,20 @@ class MarketStore;
 namespace swa::eodhd {
 
 // ---------------------------------------------------------------- transport
-struct HttpResponse {
-    int status{0};  // 0 = network error
-    QByteArray body;
-    QString error;
-    int retry_after_s{0};
-};
-
-class HttpTransport {
-public:
-    virtual ~HttpTransport() = default;
-    // Called on the planner's thread; `done` must be invoked on the same thread.
-    virtual void get(const QUrl& url, const QByteArray& bearer, std::function<void(HttpResponse)> done) = 0;
-};
-
-class QtHttpTransport final : public HttpTransport {
-public:
-    explicit QtHttpTransport(QObject* owner);
-    void get(const QUrl& url, const QByteArray& bearer, std::function<void(HttpResponse)> done) override;
-
-private:
-    QNetworkAccessManager* nam_;
-};
+// The shared HTTP layer (swa_market): EODHD only adds its own rules on top.
+using market::HttpRequest;
+using market::HttpResponse;
+using market::HttpTransport;
+using market::QtHttpTransport;
 
 // ---------------------------------------------------------------- planner
-enum Priority : int { Interactive = 1, VisibleBackfill = 2, FxConversion = 3, PanelRefresh = 4, Background = 5 };
+enum Priority : int {
+    Interactive = market::Interactive,
+    VisibleBackfill = market::VisibleBackfill,
+    FxConversion = market::Conversion,
+    PanelRefresh = market::PanelRefresh,
+    Background = market::Background,
+};
 
 struct ApiRequest {
     QString path;                          // e.g. "eod/AAPL.US"
@@ -101,13 +91,13 @@ public:
     Capabilities capabilities() const;
     hub::ApiBudget budget() const;
     void set_reserve_percent(double p) { reserve_percent_ = p; }
-    void set_rate_per_minute(int r) { rate_per_minute_ = r; }
+    void set_rate_per_minute(int r);
     // Hook to confirm requests costing more than 100 calls (async; runs `answer` with the decision).
     void set_confirm_hook(std::function<void(int cost, const QString& what, std::function<void(bool)> answer)> hook);
     int queued() const;
-    qint64 sent_requests() const { return sent_; }
+    qint64 sent_requests() const;
     // Holds every queued request (the free /user read still goes out): used by --check-plan.
-    void hold(bool on) { held_ = on; }
+    void hold(bool on);
 
 Q_SIGNALS:
     void unauthorized();
@@ -119,31 +109,23 @@ Q_SIGNALS:
     void user_synced();
 
 private:
-    void pump();
-    void dispatch(ApiRequest r);
-    void finish(const QString& key, const HttpResponse& resp);
+    // EODHD's rules on top of the shared scheduler: 401 retry with api_token, 402 exhausted, 403
+    // capability denied, 422 programming error, first-success capability signal.
+    market::RequestScheduler::Outcome on_response(market::RequestScheduler::Request& r, const HttpResponse& resp);
+    void queue(ApiRequest r);
     static void log_response(const QString& path, const HttpResponse& resp, qint64 ms);
     void publish_budget();
     qint64 remaining() const;
     QString today() const;
-    QUrl make_url(const ApiRequest& r, bool token_in_query) const;
+    QUrl make_url(const QString& path, const QList<QPair<QString, QString>>& query, bool token_in_query) const;
 
     hub::DataHub& hub_;
     store::MarketStore& store_;
-    std::unique_ptr<HttpTransport> transport_;
+    market::RequestScheduler* sched_;  // child of this
     QString base_;
     mutable std::mutex m_;
     QString key_;
-    std::map<int, std::deque<ApiRequest>> queue_;
-    QHash<QString, std::vector<std::function<void(const HttpResponse&)>>> inflight_;
-    QTimer pump_timer_;
-    double tokens_{0};
-    qint64 last_refill_{0};
-    qint64 paused_until_{0};
     bool exhausted_{false};
-    int active_{0};
-    int max_active_{6};
-    int rate_per_minute_{900};
     double reserve_percent_{5.0};
     qint64 daily_limit_{100000};
     qint64 extra_limit_{0};
@@ -152,8 +134,6 @@ private:
     bool token_in_query_{false};
     Capabilities caps_;
     QSet<QString> confirmed_;
-    std::atomic<bool> held_{false};
-    qint64 sent_{0};
     std::function<void(int, const QString&, std::function<void(bool)>)> confirm_;
 };
 

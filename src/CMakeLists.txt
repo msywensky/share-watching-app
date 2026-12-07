@@ -20,11 +20,12 @@ endif()
 swa_module(swa_hub SOURCES hub/hub.cpp hub/hub.hpp DEPS swa_base)
 # L2
 swa_module(swa_store SOURCES store/db.cpp store/stores.cpp store/db.hpp store/stores.hpp DEPS swa_base swa_sqlite3)
-swa_module(swa_eodhd SOURCES eodhd/eodhd.cpp eodhd/eodhd.hpp DEPS swa_hub swa_store Qt6::Network Qt6::WebSockets Qt6::Concurrent)
+swa_module(swa_eodhd SOURCES eodhd/eodhd.cpp eodhd/eodhd.hpp DEPS swa_market swa_hub swa_store Qt6::Network Qt6::WebSockets Qt6::Concurrent)
 # L3 (calendars, master) and L3.5 (demo provider)
 swa_module(swa_market SOURCES market/market.cpp market/market.hpp market/providers.hpp
   market/broker.cpp market/broker.hpp market/symbology.cpp market/symbology.hpp
-  market/black_scholes.cpp market/black_scholes.hpp DEPS swa_hub swa_store Qt6::Concurrent)
+  market/black_scholes.cpp market/black_scholes.hpp market/net.cpp market/net.hpp
+  market/reconnect.cpp market/reconnect.hpp DEPS swa_hub swa_store Qt6::Network Qt6::Concurrent)
 swa_module(swa_demo SOURCES demo/demo.cpp demo/demo.hpp DEPS swa_market Qt6::Concurrent)
 # L4
 swa_module(swa_history SOURCES history/history.cpp history/transforms.cpp history/history.hpp history/transforms.hpp

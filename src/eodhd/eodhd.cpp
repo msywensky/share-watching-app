@@ -7,10 +7,7 @@
 #include <QJsonDocument>
 #include <QMetaObject>
 #include <QNetworkAccessManager>
-#include <QNetworkReply>
 #include <QNetworkRequest>
-#include <QRandomGenerator>
-#include <QSslError>
 #include <QThread>
 #include <QThreadPool>
 #include <QUrlQuery>
@@ -20,13 +17,10 @@
 #include <cmath>
 
 #include "base/base.hpp"
+#include "market/reconnect.hpp"
 #include "store/stores.hpp"
 
 namespace swa::eodhd {
-
-namespace {
-qint64 now_ms() { return QDateTime::currentMSecsSinceEpoch(); }
-}  // namespace
 
 double json_number(const QJsonValue& v) {
     if (v.isDouble()) return v.toDouble();
@@ -38,38 +32,23 @@ double json_number(const QJsonValue& v) {
     return kNaN;
 }
 
-// ================================================================ transport
-QtHttpTransport::QtHttpTransport(QObject* owner) : nam_(new QNetworkAccessManager(owner)) {}
-
-void QtHttpTransport::get(const QUrl& url, const QByteArray& bearer, std::function<void(HttpResponse)> done) {
-    QNetworkRequest req(url);
-    req.setRawHeader("Accept", "application/json");
-    req.setHeader(QNetworkRequest::UserAgentHeader, "ShareWatchingApp/0.1 (open-source desktop client)");
-    if (!bearer.isEmpty()) req.setRawHeader("Authorization", "Bearer " + bearer);
-    req.setTransferTimeout(60000);
-    QNetworkReply* reply = nam_->get(req);
-    QObject::connect(reply, &QNetworkReply::sslErrors, reply, [](const QList<QSslError>& errors) {
-        for (const QSslError& e : errors) qWarning().noquote() << "TLS problem talking to EODHD:" << e.errorString();
-    });
-    QObject::connect(reply, &QNetworkReply::finished, reply, [reply, done = std::move(done)] {
-        HttpResponse r;
-        r.status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        r.body = reply->readAll();
-        if (reply->error() != QNetworkReply::NoError && r.status == 0) r.error = reply->errorString();
-        if (reply->hasRawHeader("Retry-After")) r.retry_after_s = reply->rawHeader("Retry-After").toInt();
-        reply->deleteLater();
-        done(std::move(r));
-    });
-}
-
 // ================================================================ planner
 RequestPlanner::RequestPlanner(hub::DataHub& hub, store::MarketStore& store, std::unique_ptr<HttpTransport> transport,
                                QString base_url, QObject* parent)
-    : QObject(parent), hub_(hub), store_(store), transport_(std::move(transport)), base_(std::move(base_url)) {
-    pump_timer_.setSingleShot(true);
-    connect(&pump_timer_, &QTimer::timeout, this, &RequestPlanner::pump);
-    tokens_ = 30;
-    last_refill_ = now_ms();
+    : QObject(parent), hub_(hub), store_(store), base_(std::move(base_url)) {
+    market::SchedulerRules rules;
+    rules.rate_per_minute = 900;
+    rules.burst = 30;
+    rules.max_in_flight = 6;
+    rules.max_retries = 3;
+    rules.retry_base_ms = 1000;
+    rules.default_pause_s = 60;
+    sched_ = new market::RequestScheduler(std::move(transport), rules, nullptr, this);
+    sched_->set_before_send([this](const market::RequestScheduler::Request& r) {
+        store_.add_calls(today(), r.cost);  // counted as charged until /user reconciles (design §5.2)
+    });
+    sched_->set_response_hook([this](market::RequestScheduler::Request& r, const HttpResponse& resp) { return on_response(r, resp); });
+    connect(sched_, &market::RequestScheduler::queue_changed, this, &RequestPlanner::publish_budget);
 }
 
 RequestPlanner::~RequestPlanner() = default;
@@ -95,12 +74,10 @@ void RequestPlanner::set_confirm_hook(std::function<void(int, const QString&, st
     confirm_ = std::move(hook);
 }
 
-int RequestPlanner::queued() const {
-    std::lock_guard lock(m_);
-    int n = 0;
-    for (const auto& [p, q] : queue_) n += static_cast<int>(q.size());
-    return n;
-}
+void RequestPlanner::set_rate_per_minute(int r) { sched_->set_rate_per_minute(r); }
+int RequestPlanner::queued() const { return sched_->queued(); }
+qint64 RequestPlanner::sent_requests() const { return sched_->sent(); }
+void RequestPlanner::hold(bool on) { sched_->hold(on); }
 
 QString RequestPlanner::today() const { return QDateTime::currentDateTimeUtc().date().toString(Qt::ISODate); }
 
@@ -122,10 +99,10 @@ hub::ApiBudget RequestPlanner::budget() const {
 
 void RequestPlanner::publish_budget() { hub_.publish(hub::BudgetTopic{}, budget()); }
 
-QUrl RequestPlanner::make_url(const ApiRequest& r, bool token_in_query) const {
-    QUrl url(base_ + r.path);
+QUrl RequestPlanner::make_url(const QString& path, const QList<QPair<QString, QString>>& query, bool token_in_query) const {
+    QUrl url(base_ + path);
     QUrlQuery q;
-    for (const auto& [k, v] : r.query) q.addQueryItem(k, v);
+    for (const auto& [k, v] : query) q.addQueryItem(k, v);
     q.addQueryItem("fmt", "json");
     if (token_in_query) q.addQueryItem("api_token", key_);
     url.setQuery(q);
@@ -133,184 +110,121 @@ QUrl RequestPlanner::make_url(const ApiRequest& r, bool token_in_query) const {
 }
 
 void RequestPlanner::submit(ApiRequest r) {
-    QMetaObject::invokeMethod(
-        this,
-        [this, r = std::move(r)]() mutable {
-            QString key;
-            {
-                std::lock_guard lock(m_);
-                if (key_.isEmpty()) {
+    QMetaObject::invokeMethod(this, [this, r = std::move(r)]() mutable { queue(std::move(r)); }, Qt::QueuedConnection);
+}
+
+// Runs on the planner's thread.
+void RequestPlanner::queue(ApiRequest r) {
+    {
+        std::lock_guard lock(m_);
+        if (key_.isEmpty()) {
+            HttpResponse resp;
+            resp.status = 401;
+            resp.error = "no EODHD API key configured";
+            if (r.done) r.done(resp);
+            return;
+        }
+    }
+    QString k = r.dedupe;
+    if (k.isEmpty()) {
+        k = r.path;
+        for (const auto& [a, b] : r.query) k += "&" + a + "=" + b;
+    }
+    // A request already queued or in flight is shared, whatever the rules below say now.
+    if (!sched_->pending(k)) {
+        if (exhausted_ && r.priority > Interactive) {
+            HttpResponse resp;
+            resp.status = 402;
+            resp.error = "daily API limit exhausted; serving from the local store";
+            if (r.done) r.done(resp);
+            return;
+        }
+        if (r.cost > 100 && !r.confirmed && confirm_) {
+            const QString what = r.path;
+            confirm_(r.cost, what, [this, r](bool yes) mutable {
+                if (!yes) {
                     HttpResponse resp;
-                    resp.status = 401;
-                    resp.error = "no EODHD API key configured";
+                    resp.status = -1;
+                    resp.error = "request declined by the user";
                     if (r.done) r.done(resp);
                     return;
                 }
-            }
-            QString k = r.dedupe;
-            if (k.isEmpty()) {
-                k = r.path;
-                for (const auto& [a, b] : r.query) k += "&" + a + "=" + b;
-            }
-            if (inflight_.contains(k)) {
-                inflight_[k].push_back(std::move(r.done));
-                return;
-            }
-            if (exhausted_ && r.priority > Interactive) {
-                HttpResponse resp;
-                resp.status = 402;
-                resp.error = "daily API limit exhausted; serving from the local store";
-                if (r.done) r.done(resp);
-                return;
-            }
-            if (r.cost > 100 && !r.confirmed && confirm_) {
-                auto self = this;
-                const QString what = r.path;
-                confirm_(r.cost, what, [self, r](bool yes) mutable {
-                    if (!yes) {
-                        HttpResponse resp;
-                        resp.status = -1;
-                        resp.error = "request declined by the user";
-                        if (r.done) r.done(resp);
-                        return;
-                    }
-                    r.confirmed = true;
-                    self->submit(std::move(r));
-                });
-                return;
-            }
-            const qint64 reserve = static_cast<qint64>(daily_limit_ * reserve_percent_ / 100.0);
-            if (r.priority >= PanelRefresh && remaining() - r.cost < reserve) {
-                HttpResponse resp;
-                resp.status = -2;
-                resp.error = "background request held back to keep the interactive reserve";
-                if (r.done) r.done(resp);
-                return;
-            }
-            inflight_[k].push_back(std::move(r.done));
-            r.done = nullptr;
-            r.dedupe = k;
+                r.confirmed = true;
+                submit(std::move(r));
+            });
+            return;
+        }
+        const qint64 reserve = static_cast<qint64>(daily_limit_ * reserve_percent_ / 100.0);
+        if (r.priority >= PanelRefresh && remaining() - r.cost < reserve) {
+            HttpResponse resp;
+            resp.status = -2;
+            resp.error = "background request held back to keep the interactive reserve";
+            if (r.done) r.done(resp);
+            return;
+        }
+    }
+    market::RequestScheduler::Request sr;
+    sr.dedupe = k;
+    sr.priority = r.priority;
+    sr.cost = r.cost;
+    sr.label = r.path;
+    sr.build = [this, path = r.path, query = r.query](const market::RequestScheduler::Request& req) {
+        HttpRequest h;
+        std::lock_guard lock(m_);
+        h.url = make_url(path, query, token_in_query_);
+        if (!token_in_query_) h.headers.append({"Authorization", "Bearer " + key_.toUtf8()});
+        qInfo().noquote() << "EODHD GET" << base::redact(h.url.toString()) << "cost" << req.cost << "priority" << req.priority;
+        return h;
+    };
+    sched_->submit(std::move(sr), std::move(r.done));
+}
+
+market::RequestScheduler::Outcome RequestPlanner::on_response(market::RequestScheduler::Request& r, const HttpResponse& resp) {
+    using O = market::RequestScheduler::Outcome;
+    log_response(r.label, resp, resp.elapsed_ms);
+    const QString what = r.label.section('/', 0, 0);
+    switch (resp.status) {
+        case 200: {
+            bool first = false;
             {
                 std::lock_guard lock(m_);
-                queue_[r.priority].push_back(std::move(r));
+                first = !confirmed_.contains(what);
+                confirmed_.insert(what);
             }
-            pump();
-        },
-        Qt::QueuedConnection);
-}
-
-void RequestPlanner::pump() {
-    if (held_) return;
-    const qint64 now = now_ms();
-    const double per_ms = rate_per_minute_ / 60000.0;
-    tokens_ = std::min(30.0, tokens_ + (now - last_refill_) * per_ms);
-    last_refill_ = now;
-    if (now < paused_until_) {
-        pump_timer_.start(static_cast<int>(paused_until_ - now));
-        return;
-    }
-    while (active_ < max_active_ && tokens_ >= 1.0) {
-        ApiRequest r;
-        {
-            std::lock_guard lock(m_);
-            auto it = std::find_if(queue_.begin(), queue_.end(), [](const auto& kv) { return !kv.second.empty(); });
-            if (it == queue_.end()) break;
-            r = std::move(it->second.front());
-            it->second.pop_front();
+            if (first) Q_EMIT capability_confirmed(what);
+            return O::Finish;
         }
-        tokens_ -= 1.0;
-        dispatch(std::move(r));
-    }
-    if (queued() > 0 && !pump_timer_.isActive()) {
-        const int wait = tokens_ >= 1.0 ? 50 : static_cast<int>((1.0 - tokens_) / per_ms) + 1;
-        pump_timer_.start(std::max(10, wait));
-    }
-    publish_budget();
-}
-
-void RequestPlanner::dispatch(ApiRequest r) {
-    ++active_;
-    ++sent_;
-    store_.add_calls(today(), r.cost);  // counted as charged until /user reconciles (design §5.2)
-    QByteArray bearer;
-    QUrl url;
-    {
-        std::lock_guard lock(m_);
-        bearer = token_in_query_ ? QByteArray() : key_.toUtf8();
-        url = make_url(r, token_in_query_);
-    }
-    qInfo().noquote() << "EODHD GET" << base::redact(url.toString()) << "cost" << r.cost << "priority" << r.priority;
-    QElapsedTimer took;
-    took.start();
-    transport_->get(url, bearer, [this, r = std::move(r), took](HttpResponse resp) mutable {
-        --active_;
-        log_response(r.path, resp, took.elapsed());
-        const QString k = r.dedupe;
-        switch (resp.status) {
-            case 200: {
-                const QString what = r.path.section('/', 0, 0);
-                bool first = false;
-                {
-                    std::lock_guard lock(m_);
-                    first = !confirmed_.contains(what);
-                    confirmed_.insert(what);
-                }
-                if (first) Q_EMIT capability_confirmed(what);
-                finish(k, resp);
-                break;
-            }
-            case 401:
+        case 401: {
+            bool retry = false;
+            {
+                std::lock_guard lock(m_);
                 if (!token_in_query_ && r.attempts == 0) {
                     // Some accounts reject the Authorization header; retry once with api_token.
                     token_in_query_ = true;
                     r.attempts = 1;
-                    std::lock_guard lock(m_);
-                    queue_[r.priority].push_front(std::move(r));
-                    break;
+                    retry = true;
                 }
-                Q_EMIT unauthorized();
-                finish(k, resp);
-                break;
-            case 402:
-                exhausted_ = true;
-                qWarning() << "EODHD daily limit exhausted (402)";
-                finish(k, resp);
-                break;
-            case 403:
-                Q_EMIT capability_denied(r.path.section('/', 0, 0), r.path);
-                finish(k, resp);
-                break;
-            case 404:
-                finish(k, resp);
-                break;
-            case 422:
-                qWarning() << "EODHD 422 (request error) for" << r.path;
-                Q_ASSERT_X(false, "RequestPlanner", "EODHD rejected request parameters (422)");
-                finish(k, resp);
-                break;
-            case 429: {
-                paused_until_ = now_ms() + 1000LL * (resp.retry_after_s > 0 ? resp.retry_after_s : 60);
-                std::lock_guard lock(m_);
-                queue_[r.priority].push_front(std::move(r));
-                break;
             }
-            default:
-                if (r.attempts < 3) {
-                    const int delay = 1000 << r.attempts;
-                    ++r.attempts;
-                    QTimer::singleShot(delay, this, [this, r = std::move(r)]() mutable {
-                        {
-                            std::lock_guard lock(m_);
-                            queue_[r.priority].push_front(std::move(r));
-                        }
-                        pump();
-                    });
-                } else {
-                    finish(k, resp);
-                }
+            if (retry) return O::RetryNow;
+            Q_EMIT unauthorized();
+            return O::Finish;
         }
-        pump();
-    });
+        case 402:
+            exhausted_ = true;
+            qWarning() << "EODHD daily limit exhausted (402)";
+            return O::Finish;
+        case 403:
+            Q_EMIT capability_denied(what, r.label);
+            return O::Finish;
+        case 404:
+            return O::Finish;
+        case 422:
+            qWarning() << "EODHD 422 (request error) for" << r.label;
+            Q_ASSERT_X(false, "RequestPlanner", "EODHD rejected request parameters (422)");
+            return O::Finish;
+        default:
+            return O::Default;  // 429 pause, network errors and 5xx retried with back-off
+    }
 }
 
 // One line per answer: what was asked (without the key), the HTTP status, size and time, and for
@@ -363,12 +277,6 @@ void RequestPlanner::log_response(const QString& path, const HttpResponse& resp,
     qWarning().noquote() << "EODHD answer" << resp.status << "for" << path << "in" << ms << "ms -" << base::redact(why);
 }
 
-void RequestPlanner::finish(const QString& key, const HttpResponse& resp) {
-    auto cbs = inflight_.take(key);
-    for (auto& cb : cbs)
-        if (cb) cb(resp);
-}
-
 void RequestPlanner::sync_user() {
     QMetaObject::invokeMethod(
         this,
@@ -379,18 +287,16 @@ void RequestPlanner::sync_user() {
                 key = key_;
             }
             if (key.isEmpty()) return;
-            ApiRequest r;
-            r.path = "user";
-            QUrl url;
-            QByteArray bearer;
+            HttpRequest h;
             {
                 std::lock_guard lock(m_);
-                url = make_url(r, token_in_query_);
-                bearer = token_in_query_ ? QByteArray() : key_.toUtf8();
+                h.url = make_url("user", {}, token_in_query_);
+                if (!token_in_query_) h.headers.append({"Authorization", "Bearer " + key_.toUtf8()});
             }
             QElapsedTimer took;
             took.start();
-            transport_->get(url, bearer, [this, took](HttpResponse resp) {
+            // Free (0 calls) and not rate limited: straight to the transport, even while held.
+            sched_->transport().get(h, [this, took](HttpResponse resp) {
                 log_response("user", resp, took.elapsed());
                 if (resp.status == 401 && !token_in_query_) {
                     token_in_query_ = true;
@@ -907,11 +813,10 @@ struct WsManager::Conn {
     QSet<QString> wanted;
     QSet<QString> subscribed;
     QHash<QString, WsSymbol> map;
-    int backoff_ms{1000};
+    market::ReconnectPolicy policy;  // back-off and refusal (the stream refused the key: no reconnecting until clear_refusals())
     bool connected{false};
     bool closing{false};
     bool authorised{false};  // the stream accepted the key on this connection
-    bool refused{false};     // the stream refused the key: no reconnecting until clear_refusals()
     std::mutex seen_m;
     QHash<QString, qint64> seen;  // symbol -> last data time (ms)
 };
@@ -941,7 +846,7 @@ void WsManager::clear_refusals() {
         QMetaObject::invokeMethod(
             c->ctx,
             [this, c] {
-                c->refused = false;
+                c->policy.clear_refusal();
                 if (!c->ws || c->closing || c->wanted.isEmpty() || c->ws->state() != QAbstractSocket::UnconnectedState) return;
                 QString k;
                 {
@@ -1038,12 +943,12 @@ void WsManager::apply(Stream st) {
         }
         return;
     }
-    if (key.isEmpty() || c->refused) return;
+    if (key.isEmpty() || c->policy.refused()) return;
     if (!c->ws) {
         c->ws = new QWebSocket(QString(), QWebSocketProtocol::VersionLatest, c->ctx);
         QObject::connect(c->ws, &QWebSocket::connected, c->ctx, [this, c] {
             c->connected = true;
-            c->backoff_ms = 1000;
+            c->policy.on_connected();
             c->subscribed.clear();  // re-subscribe after every reconnect
             Q_EMIT status_changed(stream_name(c->stream), "live");
             apply(c->stream);
@@ -1051,13 +956,12 @@ void WsManager::apply(Stream st) {
         QObject::connect(c->ws, &QWebSocket::disconnected, c->ctx, [this, c] {
             c->connected = false;
             c->subscribed.clear();
-            if (c->closing || c->refused) return;
+            if (c->closing || c->policy.refused()) return;
+            const int delay = c->policy.next_delay_ms();
+            if (delay < 0) return;
             Q_EMIT status_changed(stream_name(c->stream), "connecting");
-            const int jitter = static_cast<int>(QRandomGenerator::global()->bounded(500));
-            const int delay = c->backoff_ms + jitter;
-            c->backoff_ms = std::min(60000, c->backoff_ms * 2);
             QTimer::singleShot(delay, c->ctx, [this, c] {
-                if (c->closing || c->refused || c->wanted.isEmpty()) return;
+                if (c->closing || c->policy.refused() || c->wanted.isEmpty()) return;
                 QString k;
                 {
                     std::lock_guard lock(m_);
@@ -1074,7 +978,7 @@ void WsManager::apply(Stream st) {
                     c->authorised = true;
                 } else if (code >= 400) {
                     // The plan (or key) has no real-time streaming: stop, never retry.
-                    c->refused = true;
+                    c->policy.on_refused();
                     Q_EMIT status_changed(stream_name(c->stream), "unauthorized");
                     Q_EMIT refused(stream_name(c->stream), QString("%1 %2").arg(code).arg(o["message"].toString()).trimmed());
                     c->ws->close();

@@ -464,7 +464,7 @@ TEST_CASE("an empty chart says why it is empty", "[ui]") {
     fx::FxService fx(hub, hist, master, *s.market);
     indicators::IndicatorHost host(hist, master, cal, SWA_TEST_TZDATA);
     struct NoRest final : eodhd::HttpTransport {
-        void get(const QUrl&, const QByteArray&, std::function<void(eodhd::HttpResponse)>) override {}
+        void get(const eodhd::HttpRequest&, std::function<void(eodhd::HttpResponse)>) override {}
     };
     eodhd::RequestPlanner planner(hub, *s.market, std::make_unique<NoRest>(), "https://fake.invalid/api/");  // no key set
     ui::AppContext ctx;

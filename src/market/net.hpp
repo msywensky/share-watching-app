@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: Apache-2.0
+// swa_market: HTTP transport and the generic request scheduler every REST provider uses
+// (docs/ib-alpaca-trading-plan.md, "Shared components"). Extracted from the EODHD request planner:
+// priority queue, in-flight de-duplication, token bucket, retry-after pauses, retries with back-off,
+// a maximum in flight and an injectable clock. Provider rules (authentication, daily budgets,
+// capability signals) plug in through the hooks; no provider runs its own rate limiter.
+//
+// Order traffic never goes through this scheduler (no retry, de-duplication or replay of orders).
+#pragma once
+
+#include <QByteArray>
+#include <QHash>
+#include <QList>
+#include <QObject>
+#include <QPair>
+#include <QString>
+#include <QTimer>
+#include <QUrl>
+
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+class QNetworkAccessManager;
+
+namespace swa::market {
+
+// ---------------------------------------------------------------- transport
+struct HttpRequest {
+    QUrl url;
+    QList<QPair<QByteArray, QByteArray>> headers;
+    QByteArray header(const QByteArray& name) const;  // case-insensitive; empty if absent
+};
+
+struct HttpResponse {
+    int status{0};  // 0 = network error
+    QByteArray body;
+    QString error;
+    int retry_after_s{0};
+    qint64 elapsed_ms{0};  // filled by RequestScheduler
+};
+
+class HttpTransport {
+public:
+    virtual ~HttpTransport() = default;
+    // Called on the scheduler's thread; `done` must be invoked on the same thread.
+    virtual void get(const HttpRequest& request, std::function<void(HttpResponse)> done) = 0;
+};
+
+class QtHttpTransport final : public HttpTransport {
+public:
+    explicit QtHttpTransport(QObject* owner, QByteArray user_agent = "ShareWatchingApp/0.1 (open-source desktop client)");
+    void get(const HttpRequest& request, std::function<void(HttpResponse)> done) override;
+
+private:
+    QNetworkAccessManager* nam_;
+    QByteArray user_agent_;
+};
+
+// ---------------------------------------------------------------- scheduler
+// Lower value = served first.
+enum RequestPriority : int { Interactive = 1, VisibleBackfill = 2, Conversion = 3, PanelRefresh = 4, Background = 5 };
+
+struct SchedulerRules {
+    int rate_per_minute{60};
+    double burst{30};          // token bucket size
+    int max_in_flight{6};
+    int max_retries{3};        // network errors and 5xx
+    int retry_base_ms{1000};   // back-off: base, 2 x base, 4 x base, ...
+    int default_pause_s{60};   // 429 without Retry-After
+};
+
+class RequestScheduler : public QObject {
+    Q_OBJECT
+public:
+    struct Request {
+        QString dedupe;            // requests with the same key while one is queued or in flight share its answer
+        int priority{Interactive};
+        int cost{1};               // provider units (e.g. API calls); informational for hooks
+        int attempts{0};
+        QString label;             // for logs; never contains secrets
+        // Builds the HTTP request at dispatch time, so credentials and auth mode are current.
+        std::function<HttpRequest(const Request&)> build;
+    };
+    using Done = std::function<void(const HttpResponse&)>;
+    // What a provider's response hook decides.
+    enum class Outcome {
+        Default,   // the scheduler's rules: 2xx finish; 429 pause and requeue; network/5xx retry; else finish
+        Finish,    // deliver the response to every waiting callback
+        RetryNow,  // requeue at the front (e.g. after changing the auth mode), no back-off
+    };
+
+    RequestScheduler(std::unique_ptr<HttpTransport> transport, SchedulerRules rules,
+                     std::function<qint64()> clock = nullptr, QObject* parent = nullptr);
+    ~RequestScheduler() override;
+
+    // Thread-safe: the request is queued on the scheduler's thread. `done` runs on that thread.
+    void submit(Request r, Done done);
+    // Called on the scheduler's thread just before each request is sent (counting, logging).
+    void set_before_send(std::function<void(const Request&)> f) { before_send_ = std::move(f); }
+    // Called on the scheduler's thread with every response before the default rules apply.
+    void set_response_hook(std::function<Outcome(Request&, const HttpResponse&)> f) { hook_ = std::move(f); }
+
+    void set_rules(const SchedulerRules& r);
+    SchedulerRules rules() const;
+    void set_rate_per_minute(int r);
+    // Holds every queued request (nothing is sent) until released.
+    void hold(bool on);
+    bool pending(const QString& dedupe) const;  // queued or in flight
+    int queued() const;
+    int in_flight() const { return active_; }
+    qint64 sent() const { return sent_; }
+    qint64 paused_until() const { return paused_until_; }
+    // For out-of-band calls that aren't rate limited (e.g. a free account query).
+    HttpTransport& transport() { return *transport_; }
+    // Sends what the rules allow now. Called by the scheduler's own timers; public for tests.
+    void process();
+
+Q_SIGNALS:
+    void queue_changed();
+
+private:
+    void enqueue(Request r, Done done);
+    void dispatch(Request r);
+    void finish(const QString& key, const HttpResponse& resp);
+    void requeue_front(Request r);
+    qint64 now() const;
+
+    std::unique_ptr<HttpTransport> transport_;
+    SchedulerRules rules_;
+    std::function<qint64()> clock_;
+    std::function<void(const Request&)> before_send_;
+    std::function<Outcome(Request&, const HttpResponse&)> hook_;
+    mutable std::mutex m_;
+    std::map<int, std::deque<Request>> queue_;
+    QHash<QString, std::vector<Done>> waiting_;
+    QTimer timer_;
+    double tokens_{0};
+    qint64 last_refill_{0};
+    qint64 paused_until_{0};
+    int active_{0};
+    bool held_{false};
+    qint64 sent_{0};
+    quint64 seq_{0};
+};
+
+}  // namespace swa::market

@@ -48,6 +48,8 @@
 #include "market/market.hpp"
 #include "market/black_scholes.hpp"
 #include "market/broker.hpp"
+#include "market/net.hpp"
+#include "market/reconnect.hpp"
 #include "market/providers.hpp"
 #include "market/symbology.hpp"
 #include "portfolio/portfolio.hpp"

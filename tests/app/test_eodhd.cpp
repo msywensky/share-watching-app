@@ -8,10 +8,11 @@ TEST_CASE("request planner counts calls and refuses background work below the re
     hub::DataHub hub;
     struct FakeTransport final : eodhd::HttpTransport {
         int calls = 0;
-        void get(const QUrl& url, const QByteArray& bearer, std::function<void(eodhd::HttpResponse)> done) override {
+        void get(const eodhd::HttpRequest& req, std::function<void(eodhd::HttpResponse)> done) override {
+            const QUrl& url = req.url;
             ++calls;
             CHECK_FALSE(url.toString().contains("api_token"));  // key travels in the Authorization header
-            CHECK(bearer == "TESTKEY");
+            CHECK(req.header("authorization") == "Bearer TESTKEY");
             eodhd::HttpResponse r;
             r.status = 200;
             r.body = R"([{"date":"2026-01-02","open":1,"high":2,"low":0.5,"close":1.5,"adjusted_close":1.5,"volume":10}])";
@@ -104,7 +105,8 @@ TEST_CASE("the plan monitor learns what the key allows and locks out the rest", 
     TempStores s;
     hub::DataHub hub;
     struct FakeEod final : eodhd::HttpTransport {
-        void get(const QUrl& url, const QByteArray&, std::function<void(eodhd::HttpResponse)> done) override {
+        void get(const eodhd::HttpRequest& req, std::function<void(eodhd::HttpResponse)> done) override {
+            const QUrl& url = req.url;
             eodhd::HttpResponse r;
             const QString p = url.path();
             if (p.endsWith("/user")) {
@@ -186,7 +188,7 @@ TEST_CASE("streamed symbols that never deliver while their market is open fall b
     TempStores s;
     hub::DataHub hub;
     struct NoRest final : eodhd::HttpTransport {
-        void get(const QUrl&, const QByteArray&, std::function<void(eodhd::HttpResponse)> done) override {
+        void get(const eodhd::HttpRequest&, std::function<void(eodhd::HttpResponse)> done) override {
             eodhd::HttpResponse r;
             r.status = 404;
             QTimer::singleShot(1, [done, r] { done(r); });

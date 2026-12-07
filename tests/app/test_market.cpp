@@ -266,3 +266,177 @@ TEST_CASE("fetch errors have one user text each and order states have display na
     CHECK_FALSE(market::order_state_terminal(market::OrderState::Unknown));
     CHECK_FALSE(market::order_state_terminal(market::OrderState::PendingCancel));
 }
+
+
+namespace {
+// Holds every request until the test answers it (on the test thread, like the real transport).
+struct ManualTransport final : market::HttpTransport {
+    struct Call {
+        market::HttpRequest req;
+        std::function<void(market::HttpResponse)> done;
+    };
+    std::vector<Call> calls;
+    std::vector<Call> open;
+    void get(const market::HttpRequest& req, std::function<void(market::HttpResponse)> done) override {
+        calls.push_back({req, done});
+        open.push_back({req, std::move(done)});
+    }
+    void answer(int i, int status, QByteArray body = {}, int retry_after = 0) {
+        auto c = std::move(open.at(i));
+        open.erase(open.begin() + i);
+        market::HttpResponse r;
+        r.status = status;
+        r.body = std::move(body);
+        r.retry_after_s = retry_after;
+        c.done(r);
+    }
+};
+
+market::RequestScheduler::Request sched_req(const QString& path, int priority = market::Interactive) {
+    market::RequestScheduler::Request r;
+    r.dedupe = path;
+    r.priority = priority;
+    r.label = path;
+    r.build = [path](const market::RequestScheduler::Request&) {
+        market::HttpRequest h;
+        h.url = QUrl("https://fake.invalid/" + path);
+        return h;
+    };
+    return r;
+}
+}  // namespace
+
+TEST_CASE("the request scheduler shares identical requests and serves priorities in order", "[scheduler]") {
+    auto t = std::make_unique<ManualTransport>();
+    auto* tp = t.get();
+    market::SchedulerRules rules;
+    rules.max_in_flight = 1;
+    qint64 clock = 1'000'000;
+    market::RequestScheduler s(std::move(t), rules, [&clock] { return clock; });
+    int a = 0, b = 0;
+    s.hold(true);
+    s.submit(sched_req("background", market::Background), [&b](const market::HttpResponse&) { ++b; });
+    for (int i = 0; i < 3; ++i) s.submit(sched_req("chart"), [&a](const market::HttpResponse& r) { a += r.status == 200; });
+    spin(5);
+    CHECK(tp->calls.empty());  // held
+    CHECK(s.queued() == 2);    // the three chart requests are one
+    s.hold(false);
+    spin(5);
+    REQUIRE(tp->open.size() == 1);
+    CHECK(tp->open[0].req.url.path() == "/chart");  // the interactive request goes first
+    tp->answer(0, 200);
+    CHECK(a == 3);
+    REQUIRE(tp->open.size() == 1);
+    CHECK(tp->open[0].req.url.path() == "/background");
+    tp->answer(0, 200);
+    CHECK(b == 1);
+    CHECK(s.sent() == 2);
+    CHECK_FALSE(s.pending("chart"));
+}
+
+TEST_CASE("the request scheduler keeps to its rate and pauses after a 429", "[scheduler]") {
+    auto t = std::make_unique<ManualTransport>();
+    auto* tp = t.get();
+    market::SchedulerRules rules;
+    rules.rate_per_minute = 60;  // one a second
+    rules.burst = 2;
+    rules.max_in_flight = 10;
+    qint64 clock = 1'000'000;
+    market::RequestScheduler s(std::move(t), rules, [&clock] { return clock; });
+    std::vector<int> got;
+    for (int i = 0; i < 5; ++i)
+        s.submit(sched_req("r" + QString::number(i)), [&got, i](const market::HttpResponse& r) {
+            if (r.status == 200) got.push_back(i);
+        });
+    spin(5);
+    CHECK(tp->calls.size() == 2);  // the burst
+    clock += 1000;
+    s.process();
+    CHECK(tp->calls.size() == 3);  // one more token a second
+
+    // 429 with Retry-After: the request goes back to the front and nothing is sent until the pause ends.
+    tp->answer(0, 429, {}, 5);
+    CHECK(s.paused_until() == clock + 5000);
+    clock += 4000;
+    s.process();
+    CHECK(tp->calls.size() == 3);
+    clock += 1001;
+    s.process();
+    REQUIRE(tp->calls.size() >= 4);
+    CHECK(tp->calls[3].req.url.path() == "/r0");  // the refused one is retried first
+}
+
+TEST_CASE("the request scheduler retries network errors and server errors, not client errors", "[scheduler]") {
+    auto t = std::make_unique<ManualTransport>();
+    auto* tp = t.get();
+    market::SchedulerRules rules;
+    rules.retry_base_ms = 1;
+    rules.max_retries = 3;
+    market::RequestScheduler s(std::move(t), rules);
+    int status = -99, calls = 0;
+    s.submit(sched_req("flaky"), [&](const market::HttpResponse& r) {
+        status = r.status;
+        ++calls;
+    });
+    spin(5);
+    tp->answer(0, 0);  // network error
+    for (int i = 0; i < 50 && tp->open.empty(); ++i) spin(5);
+    tp->answer(0, 503);
+    for (int i = 0; i < 50 && tp->open.empty(); ++i) spin(5);
+    tp->answer(0, 200);
+    CHECK(status == 200);
+    CHECK(calls == 1);
+    CHECK(tp->calls.size() == 3);
+
+    s.submit(sched_req("missing"), [&](const market::HttpResponse& r) { status = r.status; });
+    for (int i = 0; i < 50 && tp->open.empty(); ++i) spin(5);
+    tp->answer(0, 404);
+    spin(10);
+    CHECK(status == 404);
+    CHECK(tp->calls.size() == 4);  // no retry
+
+    // A provider hook can retry at once (e.g. after switching how it authenticates).
+    bool switched = false;
+    s.set_response_hook([&switched](market::RequestScheduler::Request& r, const market::HttpResponse& resp) {
+        if (resp.status == 401 && !switched) {
+            switched = true;
+            ++r.attempts;
+            return market::RequestScheduler::Outcome::RetryNow;
+        }
+        return market::RequestScheduler::Outcome::Default;
+    });
+    s.submit(sched_req("auth"), [&](const market::HttpResponse& r) { status = r.status; });
+    for (int i = 0; i < 50 && tp->open.empty(); ++i) spin(5);
+    tp->answer(0, 401);
+    REQUIRE(tp->open.size() == 1);
+    tp->answer(0, 200);
+    CHECK(status == 200);
+}
+
+TEST_CASE("the reconnect policy backs off, resets on connect and stops when refused", "[reconnect]") {
+    market::ReconnectPolicy::Rules rules;
+    rules.initial_ms = 1000;
+    rules.max_ms = 8000;
+    rules.jitter_ms = 500;
+    market::ReconnectPolicy p(rules, [](int) { return 0; });
+    CHECK(p.next_delay_ms() == 1000);
+    CHECK(p.next_delay_ms() == 2000);
+    CHECK(p.next_delay_ms() == 4000);
+    CHECK(p.next_delay_ms() == 8000);
+    CHECK(p.next_delay_ms() == 8000);  // ceiling
+    CHECK(p.attempts() == 5);
+    p.on_connected();
+    CHECK(p.next_delay_ms() == 1000);
+    p.on_refused();
+    CHECK(p.refused());
+    CHECK(p.next_delay_ms() == -1);  // never reconnect on its own
+    p.clear_refusal();
+    CHECK_FALSE(p.refused());
+    CHECK(p.next_delay_ms() == 1000);
+
+    rules.refused_retry_ms = 30000;  // a slow retry instead of stopping
+    market::ReconnectPolicy slow(rules, [](int bound) { return bound; });
+    CHECK(slow.next_delay_ms() == 1500);  // jitter is added
+    slow.on_refused();
+    CHECK(slow.next_delay_ms() == 30000);
+}
