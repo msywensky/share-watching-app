@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SWA unit and integration tests (design §20). Synthetic fixtures only (P21).
+#include <atomic>
 #include <catch_amalgamated.hpp>
 
 #include <QApplication>
@@ -414,16 +415,17 @@ TEST_CASE("request planner counts calls and refuses background work below the re
     eodhd::RequestPlanner planner(hub, *s.market, std::move(t), "https://fake.invalid/api/");
     planner.set_api_key("TESTKEY");
     eodhd::EodhdClient client(planner);
-    int done = 0;
+    // Callbacks arrive on QtConcurrent worker threads, so count atomically and assert on this thread.
+    std::atomic<int> done{0}, good{0};
     for (int k = 0; k < 3; ++k)  // identical requests are de-duplicated
         client.eod("DEMO1.US", QDate(2026, 1, 1), QDate(2026, 1, 5), eodhd::Interactive, [](const QDate&) { return Millis(0); },
-                   [&done](QVector<BarRec> b, QString, int st) {
-                       CHECK(st == 200);
-                       CHECK(b.size() == 1);
+                   [&done, &good](QVector<BarRec> b, QString, int st) {
+                       if (st == 200 && b.size() == 1) ++good;
                        ++done;
                    });
     for (int i = 0; i < 100 && done < 3; ++i) spin(20);
     CHECK(done == 3);
+    CHECK(good == 3);
     CHECK(tp->calls == 1);
     CHECK(s.market->counted_calls(QDateTime::currentDateTimeUtc().date().toString(Qt::ISODate)) == 1);
 }
@@ -1691,7 +1693,7 @@ TEST_CASE("streamed symbols that never deliver while their market is open fall b
     history::QuoteService quotes(hub, hist, cal);
     app::EodhdLiveProvider live(hub, client, quotes, &cal, QString("ws://127.0.0.1:%1/").arg(server.serverPort()));
     live.set_api_key("TESTKEY");
-    live.set_silence_check(600, 100);
+    live.set_silence_check(2500, 100);  // the clock starts at allocation, before connect, auth and subscribe
     live.set_websockets_available(true);
     auto make = [&](const QString& code) {
         Instrument in;
@@ -1703,7 +1705,7 @@ TEST_CASE("streamed symbols that never deliver while their market is open fall b
     const Instrument btc = make("BTC-USD"), eth = make("ETH-USD");
     live.set_demands({{btc, 1}, {eth, 1}}, {});
     CHECK(hub.last(hub::FeedStatusTopic{btc.id})->state == "live");
-    for (int i = 0; i < 100 && live.silent_symbols().isEmpty(); ++i) spin(30);
+    for (int i = 0; i < 400 && live.silent_symbols().isEmpty(); ++i) spin(30);
     CHECK(live.silent_symbols() == QSet<QString>{"crypto:BTC-USD"});
     const auto b = hub.last(hub::FeedStatusTopic{btc.id});
     CHECK(b->state == "delayed");
