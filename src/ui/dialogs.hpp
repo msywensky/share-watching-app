@@ -271,6 +271,10 @@ public:
     QDoubleSpinBox* font_size() const { return font_size_; }
     QLabel* font_preview() const { return font_preview_; }
     QCheckBox* show_outside_hours() const { return show_outside_hours_; }
+    // Charts.
+    QComboBox* default_interval() const { return default_interval_; }
+    QCheckBox* show_name() const { return show_name_; }
+    QCheckBox* toolbar_button(const QString& key) const { return toolbar_buttons_.value(key); }
 
 private:
     void update_font_preview();
@@ -281,6 +285,9 @@ private:
     QDoubleSpinBox* font_size_;
     QLabel* font_preview_;
     QCheckBox* show_outside_hours_;
+    QComboBox* default_interval_;
+    QCheckBox* show_name_;
+    QHash<QString, QCheckBox*> toolbar_buttons_;
     BrokersPage* brokers_{nullptr};
     QLineEdit* cmake_;
     QLineEdit* ninja_;

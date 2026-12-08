@@ -34,6 +34,7 @@
 #include "ui/chart_window.hpp"
 #include "ui/dialogs.hpp"
 #include "ui/link_button.hpp"
+#include "ui/chart_prefs.hpp"
 #include "ui/ui_font.hpp"
 #include "ui/script_editor.hpp"
 
@@ -98,8 +99,8 @@ void MainWindow::apply_display_settings() {
     // (menus, item views, the status bar), which would undo the interface font.
     set_theme(ctx_.user->setting("theme", "dark").toString());
     apply_ui_font(load_ui_font(*ctx_.user));
-    const bool outside = ctx_.user->setting("show_outside_hours_notice", false).toBool();
-    for (auto* w : charts_) w->view()->set_show_outside_hours(outside);
+    const ChartPrefs prefs = load_chart_prefs(*ctx_.user);  // Settings -> Charts
+    for (auto* w : charts_) w->apply_chart_prefs(prefs);
 }
 
 QString MainWindow::broker_status_text(const QString& name, const hub::BrokerStatus& st) {
@@ -429,7 +430,6 @@ ChartWindow* MainWindow::new_chart_window(const QString& symbol, const QString& 
     }
     auto* w = new ChartWindow(ctx_, id);
     w->set_theme(ctx_.user->setting("theme", "dark").toString() == "dark" ? chart::Theme::dark_theme() : chart::Theme::light_theme());
-    w->view()->set_show_outside_hours(ctx_.user->setting("show_outside_hours_notice", false).toBool());
     auto* dock = new ads::CDockWidget("Chart");
     dock->setObjectName(id);
     // No scroll area: a narrow window shrinks its chart (the toolbar wraps) instead of scrolling,

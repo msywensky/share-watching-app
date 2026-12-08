@@ -69,6 +69,7 @@
 #include "ui/panels.hpp"
 #include "ui/main_window.hpp"
 #include "ui/ui_font.hpp"
+#include "ui/chart_prefs.hpp"
 
 namespace swa_test {
 using namespace swa;

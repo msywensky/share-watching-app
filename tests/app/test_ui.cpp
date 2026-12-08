@@ -486,6 +486,7 @@ TEST_CASE("an empty chart says why it is empty", "[ui]") {
     // No data provider connected.
     ctx.demo = false;
     ui::ChartWindow w(ctx, "chart-noprovider");
+    w.set_interval(Interval::D1);  // the failure below is for the daily series
     w.set_instrument(real);
     spin(200);  // reopening the cached series rebuilds it
     auto* v = w.findChild<chart::ChartView*>();
@@ -775,6 +776,7 @@ TEST_CASE("one built indicator module serves instances with different inputs, wi
     }
     s.market->write_bars(hist.series_id(in, SourceInterval::D1), bars);
     ui::ChartWindow w(ctx, "chart-ema");
+    w.set_interval(Interval::D1);  // daily bars (new charts start on Settings -> Charts' default)
     w.set_instrument(in);
     // Three EMAs of one script: lengths 7, 14 and 20, plus a saved value the script never declared.
     w.add_indicator("swa.ma", QJsonObject{{"ma_type", "ema"}, {"length", 7}});
@@ -1119,7 +1121,7 @@ TEST_CASE("Settings -> Display sets the interface font and size, per machine", "
     }
     CHECK(ui::load_ui_font(*s.user).family.isEmpty());
     CHECK(ui::load_ui_font(*s.user).size == 0);
-    // The hidden-bars note: off unless asked for.
+    // The hidden-bars note (Settings -> Charts): off unless asked for.
     {
         ui::SettingsDialog d(ctx);
         CHECK_FALSE(d.show_outside_hours()->isChecked());
@@ -1129,7 +1131,7 @@ TEST_CASE("Settings -> Display sets the interface font and size, per machine", "
     CHECK(s.user->setting("show_outside_hours_notice", false).toBool());
 }
 
-TEST_CASE("the hidden-bars note shows only when Settings -> Display asks for it", "[ui][settings]") {
+TEST_CASE("the hidden-bars note shows only when Settings -> Charts asks for it", "[ui][settings]") {
     chart::ChartView v;
     auto s = std::make_shared<BarSeries>();
     s->bars.push_back(bar(utc(2026, 7, 1, 13, 30), 100, 101, 99, 100));
@@ -1254,4 +1256,98 @@ TEST_CASE("panels send symbols to the charts in their link colour", "[ui][integr
     mw.restore_workspace("old");
     CHECK(mw.watchlist()->link_group() == 0);
     CHECK(mw.portfolio()->link_group() == 0);
+}
+
+TEST_CASE("chart windows follow Settings -> Charts: timeframe, name and toolbar buttons", "[ui][integration][settings]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market);
+    history::HistoryService hist(*s.market, cal, master, hub);
+    history::QuoteService quotes(hub, cal);
+    indicators::IndicatorHost host(hist, master, cal, SWA_TEST_TZDATA);
+    QTemporaryDir tmp;
+    scripting::BuildService builds(tmp.path() + "/sdk", tmp.path() + "/builds");
+    ui::AppContext ctx;
+    ctx.hub = &hub;
+    ctx.market = s.market.get();
+    ctx.user = s.user.get();
+    ctx.calendar = &cal;
+    ctx.master = &master;
+    ctx.history = &hist;
+    ctx.quotes = &quotes;
+    ctx.indicators = &host;
+    ctx.builds = &builds;
+    struct Restore {
+        ~Restore() { ui::apply_ui_font(ui::UiFont{}); }
+    } restore;
+    Instrument in;
+    in.code = "AAA";
+    in.name = "Aaa Holdings Inc";
+    in.exchange = "US";
+    in.currency = "USD";
+    in.synthetic = true;
+    in.id = master.ensure(in);
+
+    // Defaults: 5-minute charts, no company name, every button, no hidden-bars note.
+    const ui::ChartPrefs d0 = ui::load_chart_prefs(*s.user);
+    CHECK(d0.default_interval == Interval::M5);
+    CHECK_FALSE(d0.show_name);
+    CHECK_FALSE(d0.show_outside_hours);
+    CHECK(d0.hidden_buttons.isEmpty());
+
+    struct FlushDeletes {
+        ~FlushDeletes() { QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete); }
+    } flush_after;
+    auto owner = std::make_unique<ui::MainWindow>(ctx);
+    struct FlushFirst {
+        std::unique_ptr<ui::MainWindow>& w;
+        ~FlushFirst() {
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            w.reset();
+        }
+    } flush_first{owner};
+    ui::MainWindow& mw = *owner;
+    mw.restore_workspace("no-such-workspace");
+    REQUIRE(mw.chart_windows().size() == 1);
+    auto* w = mw.chart_windows()[0];
+    CHECK(w->interval() == Interval::M5);
+    REQUIRE(w->set_instrument(in));
+    spin(100);
+    CHECK(w->view()->header_title() == "AAA");  // the symbol only
+    for (const auto& b : ui::chart_toolbar_buttons()) CHECK_FALSE(w->toolbar_button(b.key)->isHidden());
+
+    // Settings -> Charts: 15-minute default, the name on, the type / session / drawing buttons off.
+    {
+        ui::SettingsDialog d(ctx);
+        CHECK(d.default_interval()->currentData().toInt() == int(Interval::M5));
+        CHECK_FALSE(d.show_name()->isChecked());
+        d.default_interval()->setCurrentIndex(d.default_interval()->findData(int(Interval::M15)));
+        d.show_name()->setChecked(true);
+        for (const char* k : {"type", "session", "drawing"}) d.toolbar_button(k)->setChecked(false);
+        d.save();
+    }
+    mw.apply_display_settings();
+    CHECK(w->interval() == Interval::M5);  // an open chart keeps its timeframe
+    CHECK(w->view()->header_title() == "AAA  Aaa Holdings Inc");
+    for (const char* k : {"type", "session", "drawing"}) CHECK(w->toolbar_button(k)->isHidden());
+    for (const char* k : {"search", "live", "indicators", "layers"}) CHECK_FALSE(w->toolbar_button(k)->isHidden());
+    auto* fresh = mw.new_chart_window();
+    REQUIRE(fresh);
+    CHECK(fresh->interval() == Interval::M15);
+    CHECK(fresh->toolbar_button("type")->isHidden());
+
+    // Extended hours with the session button hidden: an ETH badge says so.
+    CHECK_FALSE(w->view()->badges().contains("ETH"));
+    w->toolbar_button("session")->setChecked(true);  // still works when hidden (the chart settings set it)
+    spin(50);
+    w->apply_chart_prefs(ui::load_chart_prefs(*s.user));
+    CHECK(w->view()->badges().contains("ETH"));
+
+    // A saved workspace keeps its own timeframe whatever the default.
+    mw.save_workspace("prefs");
+    mw.restore_workspace("prefs");
+    bool five = false;
+    for (auto* c : mw.chart_windows()) five = five || c->interval() == Interval::M5;
+    CHECK(five);
 }

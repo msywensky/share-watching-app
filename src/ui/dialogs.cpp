@@ -40,6 +40,7 @@
 #include "market/registry.hpp"
 #include "scripting/scripting.hpp"
 #include "ui/ui_font.hpp"
+#include "ui/chart_prefs.hpp"
 
 namespace swa::ui {
 
@@ -1288,11 +1289,6 @@ SettingsDialog::SettingsDialog(AppContext& ctx, QWidget* parent) : QDialog(paren
     font_preview_->setMinimumHeight(40);
     pf->addRow("Preview", font_preview_);
     pf->addRow(new QLabel("Applies to the whole window when you press OK. Saved on this computer only.", disp));
-    show_outside_hours_ = new QCheckBox("Say how many bars outside the chart's session are hidden", disp);
-    show_outside_hours_->setToolTip("A note at the bottom of each chart: the source bars (e.g. 1-minute) in its loaded history "
-                                    "that fall outside the session it shows, such as extended hours when they are off.");
-    show_outside_hours_->setChecked(ctx_.user->setting("show_outside_hours_notice", false).toBool());
-    pf->addRow("Charts", show_outside_hours_);
     connect(system_font_, &QCheckBox::toggled, this, [this](bool on) {
         font_family_->setEnabled(!on);
         update_font_preview();
@@ -1308,6 +1304,37 @@ SettingsDialog::SettingsDialog(AppContext& ctx, QWidget* parent) : QDialog(paren
     });
     update_font_preview();
     tabs->addTab(disp, "Display");
+    // Charts: what every chart window starts with and shows. Each chart's own settings still change it.
+    auto* charts = new QWidget();
+    auto* cf = new QFormLayout(charts);
+    const ChartPrefs cp = load_chart_prefs(*ctx_.user);
+    default_interval_ = new QComboBox(charts);
+    for (auto iv : all_intervals()) default_interval_->addItem(interval_name(iv), int(iv));
+    default_interval_->setCurrentIndex(default_interval_->findData(int(cp.default_interval)));
+    default_interval_->setToolTip("The timeframe of new chart windows. Open charts and saved workspaces keep their own.");
+    cf->addRow("Default timeframe", default_interval_);
+    show_name_ = new QCheckBox("Show the company name beside the symbol", charts);
+    show_name_->setChecked(cp.show_name);
+    cf->addRow(show_name_);
+    show_outside_hours_ = new QCheckBox("Say how many bars outside the chart's session are hidden", charts);
+    show_outside_hours_->setToolTip("A note at the bottom of each chart: the source bars (e.g. 1-minute) in its loaded history "
+                                    "that fall outside the session it shows, such as extended hours when they are off.");
+    show_outside_hours_->setChecked(cp.show_outside_hours);
+    cf->addRow(show_outside_hours_);
+    auto* buttons = new QGroupBox("Toolbar buttons on every chart", charts);
+    auto* bl = new QVBoxLayout(buttons);
+    for (const auto& b : chart_toolbar_buttons()) {
+        auto* c = new QCheckBox(b.label, buttons);
+        c->setChecked(cp.button_shown(b.key));
+        bl->addWidget(c);
+        toolbar_buttons_.insert(b.key, c);
+    }
+    bl->addWidget(new QLabel("The symbol, timeframe, link and chart settings (" + QString::fromUtf8("⚙") +
+                                 ") buttons are always shown. Hidden settings stay in each chart's settings and right-click menu.",
+                             buttons));
+    qobject_cast<QLabel*>(bl->itemAt(bl->count() - 1)->widget())->setWordWrap(true);
+    cf->addRow(buttons);
+    tabs->addTab(charts, "Charts");
     auto* ind = new QWidget();
     auto* inf = new QFormLayout(ind);
     const auto& tc = ctx_.builds->toolchain();
@@ -1365,7 +1392,13 @@ void SettingsDialog::save() {
     // The system's size is stored as "system default", so it follows the system if that changes.
     if (std::fabs(font_size_->value() - system_ui_font().pointSizeF()) > 0.01) f.size = font_size_->value();
     save_ui_font(*u, f);
-    u->set_setting("show_outside_hours_notice", show_outside_hours_->isChecked());
+    ChartPrefs cp;
+    cp.default_interval = Interval(default_interval_->currentData().toInt());
+    cp.show_name = show_name_->isChecked();
+    cp.show_outside_hours = show_outside_hours_->isChecked();
+    for (auto it = toolbar_buttons_.begin(); it != toolbar_buttons_.end(); ++it)
+        if (!it.value()->isChecked()) cp.hidden_buttons << it.key();
+    save_chart_prefs(*u, cp);
     const QString note = brokers_ ? brokers_->save() : QString();
     if (!note.isEmpty()) QMessageBox::information(this, "Brokers", note);
     u->set_setting("theme", theme_->currentText());

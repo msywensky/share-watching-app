@@ -28,6 +28,7 @@ class QJsonArray;
 namespace swa::ui {
 
 class LinkButton;
+struct ChartPrefs;
 
 class ChartWindow;
 
@@ -69,6 +70,9 @@ public:
     Instrument instrument() const { return in_; }
     void set_interval(Interval iv);
     Interval interval() const { return iv_; }
+    // Settings -> Charts: toolbar buttons, the company name and the hidden-bars note.
+    void apply_chart_prefs(const ChartPrefs& p);
+    QToolButton* toolbar_button(const QString& key) const;  // keys from chart_toolbar_buttons()
     int link_group() const { return link_; }
     void set_link_group(int g);
     void set_chart_type(chart::ChartType t);
@@ -203,6 +207,12 @@ private:
     QToolButton* live_btn_;
     void retry_gap(Millis from, Millis to);  // the gap block's right-click menu: fetch the range again
     LinkButton* link_btn_;
+    QToolButton* search_btn_{nullptr};
+    QToolButton* ind_btn_{nullptr};
+    bool show_name_{false};
+    bool session_button_shown_{true};
+    QString header_title() const;  // the symbol, plus the company name when Settings -> Charts shows it
+    void fill_drawing_menu(QMenu* m);
     QToolButton* layers_btn_;
     QToolButton* draw_btn_;
     QLabel* status_;

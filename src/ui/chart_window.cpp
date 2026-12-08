@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ui/chart_window.hpp"
 #include "ui/link_button.hpp"
+#include "ui/chart_prefs.hpp"
 
 #include <QApplication>
 #include <QCheckBox>
@@ -544,6 +545,16 @@ ChartWindow::ChartWindow(AppContext& ctx, const QString& id, QWidget* parent) : 
     view_->set_study_lookup([this](const QString& item) { return study_view(item); });
     factory_setup();
     apply_layers(false);
+    if (ctx_.user) {
+        // Settings -> Charts: a new window's timeframe and toolbar (a restored window then sets its own).
+        const ChartPrefs prefs = load_chart_prefs(*ctx_.user);
+        iv_ = prefs.default_interval;
+        interval_->blockSignals(true);
+        interval_->setCurrentIndex(interval_->findData(int(iv_)));
+        interval_->blockSignals(false);
+        session_btn_->setEnabled(interval_intraday(iv_));
+        apply_chart_prefs(prefs);
+    }
     if (ctx_.hub)
         muted_sub_ = ctx_.hub->subscribe(hub::LiveMutedTopic{}, this, [this](const QStringList& names) {
             muted_names_ = names;
@@ -672,10 +683,10 @@ void ChartWindow::build_toolbar(QWidget* bar) {
     symbol_ = new QLineEdit(bar);
     symbol_->setPlaceholderText("Symbol");
     symbol_->setMaximumWidth(150);
-    symbol_->setToolTip("Type a symbol (e.g. AAPL.US, VWRL.L) and press Enter, or click \U0001F50D to search");
+    symbol_->setToolTip("Type a symbol (e.g. AAPL) and press Enter, or click \U0001F50D to search");
     h->addWidget(symbol_);
-    auto* search = tbtn("\U0001F50D", "Search symbols", bar);
-    h->addWidget(search);
+    search_btn_ = tbtn("\U0001F50D", "Search symbols", bar);
+    h->addWidget(search_btn_);
     interval_ = new QComboBox(bar);
     for (auto iv : all_intervals()) interval_->addItem(interval_name(iv), int(iv));
     interval_->setCurrentIndex(int(Interval::D1));
@@ -696,26 +707,15 @@ void ChartWindow::build_toolbar(QWidget* bar) {
     live_btn_->setChecked(true);
     connect(live_btn_, &QToolButton::toggled, this, [this](bool on) { set_live(on); });
     h->addWidget(live_btn_);
-    auto* ind = tbtn("ƒx Indicators", "Add an indicator to the selected indicator layer", bar);
-    h->addWidget(ind);
+    ind_btn_ = tbtn("ƒx Indicators", "Add an indicator to the selected indicator layer", bar);
+    h->addWidget(ind_btn_);
     draw_btn_ = tbtn("✎", "Drawing tools (new drawings go on the selected drawings layer)", bar);
     auto* dm = new QMenu(draw_btn_);
-    for (int i = 1; i <= int(chart::DrawTool::Measure); ++i) {
-        const auto t = chart::DrawTool(i);
-        dm->addAction(chart::draw_tool_name(t), [this, t] {
-            const QString lid = active_layer(chart::LayerKind::Drawings);
-            if (const auto* l = layer(lid); l && l->locked) {
-                QMessageBox::information(this, "Drawings", "The drawings layer '" + l->name + "' is locked. Unlock it, or click another drawings layer in the layer manager.");
-                return;
-            }
-            view_->set_tool(t);
-        });
-    }
-    dm->addSeparator();
-    auto* magnet = dm->addAction("Magnet (snap to OHLC; Shift toggles)");
-    magnet->setCheckable(true);
-    magnet->setChecked(true);
-    connect(magnet, &QAction::toggled, this, [this](bool on) { view_->set_magnet(on); });
+    // Filled when shown, so the magnet tick follows the chart (the right-click menu has the same entries).
+    connect(dm, &QMenu::aboutToShow, this, [this, dm] {
+        dm->clear();
+        fill_drawing_menu(dm);
+    });
     draw_btn_->setMenu(dm);
     draw_btn_->setPopupMode(QToolButton::InstantPopup);
     h->addWidget(draw_btn_);
@@ -733,7 +733,7 @@ void ChartWindow::build_toolbar(QWidget* bar) {
             choose_symbol();
         }
     });
-    connect(search, &QToolButton::clicked, this, &ChartWindow::choose_symbol);
+    connect(search_btn_, &QToolButton::clicked, this, &ChartWindow::choose_symbol);
     connect(interval_, &QComboBox::currentIndexChanged, this, [this](int i) {
         const Interval iv = Interval(interval_->itemData(i).toInt());
         if (iv == iv_) return;
@@ -749,7 +749,7 @@ void ChartWindow::build_toolbar(QWidget* bar) {
         attach_studies();
         Q_EMIT state_changed();
     });
-    connect(ind, &QToolButton::clicked, this, [this] {
+    connect(ind_btn_, &QToolButton::clicked, this, [this] {
         IndicatorCatalogDialog d(ctx_, this);
         if (d.exec() == QDialog::Accepted && !d.selected().isEmpty()) add_indicator(d.selected());
     });
@@ -758,6 +758,49 @@ void ChartWindow::build_toolbar(QWidget* bar) {
         if (on) layers_panel_->refresh();
     });
     set_link_group(0);
+}
+
+void ChartWindow::fill_drawing_menu(QMenu* dm) {
+    for (int i = 1; i <= int(chart::DrawTool::Measure); ++i) {
+        const auto t = chart::DrawTool(i);
+        dm->addAction(chart::draw_tool_name(t), this, [this, t] {
+            const QString lid = active_layer(chart::LayerKind::Drawings);
+            if (const auto* l = layer(lid); l && l->locked) {
+                QMessageBox::information(this, "Drawings", "The drawings layer '" + l->name + "' is locked. Unlock it, or click another drawings layer in the layer manager.");
+                return;
+            }
+            view_->set_tool(t);
+        });
+    }
+    dm->addSeparator();
+    auto* magnet = dm->addAction("Magnet (snap to OHLC; Shift toggles)");
+    magnet->setCheckable(true);
+    magnet->setChecked(view_->magnet());
+    connect(magnet, &QAction::toggled, this, [this](bool on) { view_->set_magnet(on); });
+}
+
+QToolButton* ChartWindow::toolbar_button(const QString& key) const {
+    const QHash<QString, QToolButton*> buttons = {{"search", search_btn_}, {"type", type_btn_},     {"session", session_btn_},
+                                                  {"live", live_btn_},     {"indicators", ind_btn_}, {"drawing", draw_btn_},
+                                                  {"layers", layers_btn_}};
+    return buttons.value(key, nullptr);
+}
+
+void ChartWindow::apply_chart_prefs(const ChartPrefs& p) {
+    for (const auto& b : chart_toolbar_buttons())
+        if (auto* w = toolbar_button(b.key)) w->setVisible(p.button_shown(b.key));
+    show_name_ = p.show_name;
+    session_button_shown_ = p.button_shown("session");
+    view_->set_show_outside_hours(p.show_outside_hours);
+    if (in_.valid() && series_open_) {
+        auto snap = ctx_.history->snapshot(open_key_);
+        view_->set_header(header_title(), in_.currency, iv_, snap && last_real(snap->bars) ? auto_decimals(last_real(snap->bars)->c) : 2);
+    }
+    update_badges();
+}
+
+QString ChartWindow::header_title() const {
+    return show_name_ && !in_.name.isEmpty() ? in_.display_name() + "  " + in_.name : in_.display_name();
 }
 
 QString ChartWindow::title() const {
@@ -819,7 +862,7 @@ void ChartWindow::open_series() {
     muted_ = muted_names_.contains(in_.symbol());
     auto snap = ctx_.history->open(open_key_);
     view_->set_series(shown(snap), false);
-    view_->set_header(in_.display_name() + "  " + in_.name, in_.currency, iv_,
+    view_->set_header(header_title(), in_.currency, iv_,
                       snap && last_real(snap->bars) ? auto_decimals(last_real(snap->bars)->c) : 2);
     view_->set_drawings_read_only(false, {});
     view_->set_price_converter(nullptr);
@@ -894,8 +937,12 @@ void ChartWindow::update_badges() {
     const auto t = view_->config().type;
     if (t == chart::ChartType::HeikinAshi || t == chart::ChartType::Renko || t == chart::ChartType::Kagi)
         b << chart::chart_type_name(t) + ": synthetic" + (t == chart::ChartType::Renko ? QString(" (box %1)").arg(format_price(view_->renko_box(), -1)) : QString());
+    // Extended hours with the RTH/ETH button hidden: said on the chart, never invisible.
+    if (session_ == SessionMode::Extended && !session_button_shown_ && interval_intraday(iv_)) b << "ETH";
     view_->set_badges(b);
-    status_->setText(in_.valid() ? in_.name : QString());
+    status_->setText(in_.valid() && show_name_ ? in_.name : QString());
+    symbol_->setToolTip((in_.valid() && !in_.name.isEmpty() ? in_.name + "\n" : QString()) +
+                        "Type a symbol (e.g. AAPL) and press Enter, or click \U0001F50D to search");
 }
 
 bool ChartWindow::confirm_discard(const Instrument& next) {
@@ -960,7 +1007,7 @@ void ChartWindow::on_series(const SeriesKey& k, bool revised) {
     auto snap = ctx_.history->snapshot(k);
     view_->set_series(shown(snap), true);
     if (snap && !snap->bars.isEmpty())
-        view_->set_header(in_.display_name() + "  " + in_.name, in_.currency, iv_,
+        view_->set_header(header_title(), in_.currency, iv_,
                           auto_decimals(last_real(snap->bars) ? last_real(snap->bars)->c : 1.0));
     if (revised) status_->setText("revised data received — indicators replayed");
     if (view_->config().type == chart::ChartType::Renko) attach_studies();  // keep the study bricks equal to the chart's
@@ -1876,6 +1923,10 @@ void ChartWindow::context_menu(QPoint pos, const QString& what) {
     });
     m.addAction("Add trigger…", [this] { add_trigger(); });
     m.addAction("Layer manager", [this] { layers_btn_->setChecked(!layers_btn_->isChecked()); });
+    fill_drawing_menu(m.addMenu("Drawing tools"));
+    auto* live = m.addAction("Live updates", [this](bool on) { live_btn_->setChecked(on); });
+    live->setCheckable(true);
+    live->setChecked(live_btn_->isChecked());
     if (in_.valid()) m.addAction("Save setup for " + in_.symbol(), [this] { save_symbol_setup(); });
     m.addSeparator();
     m.addAction("Go to date… (Ctrl+G)", [this] {
