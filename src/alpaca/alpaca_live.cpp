@@ -32,9 +32,11 @@ namespace {
 
 Millis now_ms() { return QDateTime::currentMSecsSinceEpoch(); }
 
+}  // namespace
+
 // JSON frames (Content-Type application/json, or an error before the content type applies) are
 // converted to the same value tree as MessagePack frames.
-Value from_json(const QJsonValue& j) {
+Value json_to_value(const QJsonValue& j) {
     Value v;
     switch (j.type()) {
     case QJsonValue::Bool: v.type = Value::Type::Bool; v.b = j.toBool(); break;
@@ -42,7 +44,7 @@ Value from_json(const QJsonValue& j) {
     case QJsonValue::String: v.type = Value::Type::Str; v.bytes = j.toString().toUtf8(); break;
     case QJsonValue::Array:
         v.type = Value::Type::Array;
-        for (const auto& e : j.toArray()) v.array.push_back(from_json(e));
+        for (const auto& e : j.toArray()) v.array.push_back(json_to_value(e));
         break;
     case QJsonValue::Object: {
         v.type = Value::Type::Map;
@@ -52,7 +54,7 @@ Value from_json(const QJsonValue& j) {
             k.type = Value::Type::Str;
             k.bytes = it.key().toUtf8();
             v.map.push_back(k);
-            v.map.push_back(from_json(it.value()));
+            v.map.push_back(json_to_value(it.value()));
         }
         break;
     }
@@ -60,6 +62,8 @@ Value from_json(const QJsonValue& j) {
     }
     return v;
 }
+
+namespace {
 
 double d(const Value* v) { return v ? v->to_double(kNaN) : kNaN; }
 QString str(const Value* v) { return v ? v->to_string() : QString(); }
@@ -77,11 +81,21 @@ QStringList AlpacaLiveProvider::channel_names(std::uint8_t ch) {
 }
 
 AlpacaLiveProvider::AlpacaLiveProvider(AlpacaRest& rest, hub::DataHub& hub, market::MarketCalendar& cal, QObject* parent)
-    : QObject(parent), rest_(rest), hub_(hub), cal_(cal) {}
+    : QObject(parent), rest_(rest), hub_(hub), cal_(cal) {
+    // Options stream on their own connection; local greeks use the underlying's last price from this
+    // (stock) stream, which the chain keeps live with its ChainUnderlying demand.
+    options_ = std::make_unique<AlpacaOptionStream>(rest_, hub_, cal_, [this](const QString& sym) {
+        std::lock_guard l(m_);
+        return last_price_.value(sym, kNaN);
+    });
+    options_->set_pools_listener([this] { pools_changed(); });
+}
 
 AlpacaLiveProvider::~AlpacaLiveProvider() { stop(); }
 
-QVector<market::ResourcePool> AlpacaLiveProvider::pools() const { return {{"stock_symbols", capacity()}}; }
+QVector<market::ResourcePool> AlpacaLiveProvider::pools() const {
+    return {{"stock_symbols", capacity()}, {"option_quotes", options_->capacity()}};
+}
 
 int AlpacaLiveProvider::capacity() const {
     std::lock_guard l(m_);
@@ -104,6 +118,8 @@ QHash<InstrumentId, market::SubState> AlpacaLiveProvider::states() const {
     std::lock_guard l(m_);
     QHash<InstrumentId, market::SubState> out;
     for (auto it = subs_.begin(); it != subs_.end(); ++it) out.insert(it.key(), it->state);
+    const auto opts = options_->states();
+    for (auto it = opts.begin(); it != opts.end(); ++it) out.insert(it.key(), it.value());
     return out;
 }
 
@@ -113,7 +129,16 @@ InstrumentId AlpacaLiveProvider::id_of(const QString& symbol) const {
 }
 
 // ================================================================ demand (GUI thread)
-void AlpacaLiveProvider::apply(const market::DemandDiff& diff) {
+void AlpacaLiveProvider::apply(const market::DemandDiff& in_diff) {
+    // Options go to the option stream; the rest of the diff is the stock stream's.
+    market::DemandDiff diff;
+    diff.generation = in_diff.generation;
+    QVector<market::LiveDemand> opt_upserts;
+    QVector<InstrumentId> opt_removed;
+    for (const auto& d : in_diff.added) (d.instrument.is_option() ? opt_upserts : diff.added).push_back(d);
+    for (const auto& d : in_diff.changed) (d.instrument.is_option() ? opt_upserts : diff.changed).push_back(d);
+    for (auto id : in_diff.removed) (options_->owns(id) ? opt_removed : diff.removed).push_back(id);
+    if (!opt_upserts.isEmpty() || !opt_removed.isEmpty() || in_diff.generation != 0) options_->apply(opt_upserts, opt_removed, in_diff.generation);
     QHash<QString, QStringList> sub, unsub;
     QStringList need_prev;
     QVector<InstrumentId> gone;
@@ -205,8 +230,22 @@ void AlpacaLiveProvider::fetch_previous_close(const QStringList& symbols) {
     });
 }
 
-void AlpacaLiveProvider::snapshot(const QVector<Instrument>& batch, std::uint8_t missing, Millis,
-                                  std::function<void(QVector<market::SnapshotResult>)> done) {
+void AlpacaLiveProvider::snapshot(const QVector<Instrument>& all, std::uint8_t missing, Millis,
+                                  std::function<void(QVector<market::SnapshotResult>)> all_done) {
+    // Option contracts use the option snapshots endpoint; one `done` for the whole batch.
+    QVector<Instrument> batch, opts;
+    for (const auto& in : all) (in.is_option() ? opts : batch).push_back(in);
+    auto parts = std::make_shared<std::pair<int, QVector<market::SnapshotResult>>>(int(!batch.isEmpty()) + int(!opts.isEmpty()), QVector<market::SnapshotResult>{});
+    auto done = [parts, all_done](QVector<market::SnapshotResult> r) {
+        parts->second += r;
+        if (--parts->first == 0) all_done(parts->second);
+    };
+    if (parts->first == 0) {
+        QMetaObject::invokeMethod(this, [all_done] { all_done({}); }, Qt::QueuedConnection);
+        return;
+    }
+    if (!opts.isEmpty()) options_->snapshot(opts, done);
+    if (batch.isEmpty()) return;
     QStringList symbols;
     for (const auto& in : batch) symbols << in.symbol();
     QPointer<AlpacaLiveProvider> self(this);
@@ -292,6 +331,7 @@ void AlpacaLiveProvider::start() {
         return;
     }
     running_ = true;
+    options_->set_running(true);
     activity_.begin("streaming Alpaca market data");
     feed_.start(
         [this](QObject* ctx) {
@@ -346,6 +386,7 @@ void AlpacaLiveProvider::start() {
 void AlpacaLiveProvider::stop() {
     if (!running_) return;
     running_ = false;
+    options_->set_running(false);
     feed_.stop();
     activity_.end();
     publish_feed("off", {});
@@ -385,7 +426,7 @@ void AlpacaLiveProvider::on_binary(const QByteArray& frame) {
 
 void AlpacaLiveProvider::on_text(const QString& text) {
     const auto doc = QJsonDocument::fromJson(text.toUtf8());
-    const Value v = from_json(doc.isArray() ? QJsonValue(doc.array()) : QJsonValue(doc.object()));
+    const Value v = json_to_value(doc.isArray() ? QJsonValue(doc.array()) : QJsonValue(doc.object()));
     if (v.is_array())
         for (const auto& m : v.array) handle(m);
     else handle(v);

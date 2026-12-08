@@ -304,18 +304,38 @@ public:
     int refuse_code{0};
     QString expect_key{"PKTEST"};
     QWebSocket* client{nullptr};
+    // Each connection by its URL path ("/v2/sip", "/v1beta1/opra"); `target` (a path) sends to that
+    // connection instead of the latest one.
+    QHash<QString, QWebSocket*> clients;
+    QString target;
+    QWebSocket* replying_{nullptr};
     FakeAlpacaStream() {
         server.listen(QHostAddress::LocalHost, 0);
         QObject::connect(&server, &QWebSocketServer::newConnection, this, [this] {
             client = server.nextPendingConnection();
+            clients.insert(client->requestUrl().path(), client);
             ++connections;
-            QObject::connect(client, &QWebSocket::binaryMessageReceived, this, [this](const QByteArray& b) { on_message(mp(b)); });
+            // Replies go back on the connection that sent the message (the stock and option streams
+            // may both be connected).
+            QObject::connect(client, &QWebSocket::binaryMessageReceived, this, [this, c = client](const QByteArray& b) {
+                replying_ = c;
+                on_message(mp(b));
+                replying_ = nullptr;
+            });
             send_control("success", "connected");
         });
     }
     QString host() const { return QString("ws://127.0.0.1:%1").arg(server.serverPort()); }
     void send_raw(const QByteArray& b) {
-        if (client) client->sendBinaryMessage(b);
+        if (auto* c = replying_ ? replying_ : target.isEmpty() ? client : clients.value(target)) c->sendBinaryMessage(b);
+    }
+    // An option quote (q) in the documented MessagePack shape.
+    void send_option_quote(const QString& sym, double bid, double ask, Millis t) {
+        market::msgpack::Writer w;
+        w.array(1).map(9).str("T").str("q").str("S").str(sym).str("bx").str("C").str("bp").number(bid).str("bs").integer(5);
+        w.str("ax").str("C").str("ap").number(ask).str("as").integer(7);
+        w.str("t").timestamp(t / 1000, std::uint32_t((t % 1000) * 1000000));
+        send_raw(w.bytes());
     }
     void send_control(const char* type, const char* msg, int code = 0) {
         market::msgpack::Writer w;

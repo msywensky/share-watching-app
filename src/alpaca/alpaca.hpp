@@ -11,6 +11,9 @@
 //   GET /v2/assets           api / paper-api.alpaca.markets none (one list)                        -
 //   GET /v2/calendar         api / paper-api.alpaca.markets none (start=, end=)                    -
 //   WSS /v2/{sip|iex}        stream.data.alpaca.markets   - (MessagePack frames)                  -
+//   GET /v2/options/contracts api / paper-api.alpaca.markets page_token -> next_page_token         limit 10000
+//   GET /v1beta1/options/snapshots data.alpaca.markets    page_token -> next_page_token           limit 1000 (kOptionSnapshotBatch symbols)
+//   WSS /v1beta1/{opra|indicative} stream.data.alpaca.markets - (MessagePack only)                 -
 // Every REST call goes through market::RequestScheduler (rate from the plan setting, 429 paused
 // until X-RateLimit-Reset, 20% of the rate kept for interactive requests).
 #pragma once
@@ -43,6 +46,7 @@ namespace swa::alpaca {
 inline constexpr const char* kId = "alpaca";
 inline constexpr int kSnapshotBatch = 100;  // symbols per /v2/stocks/snapshots call
 inline constexpr int kBarsBatch = 50;       // symbols per multi-symbol /v2/stocks/bars call
+inline constexpr int kOptionSnapshotBatch = 100;  // contract symbols per /v1beta1/options/snapshots call (the endpoint's limit)
 
 // ---------------------------------------------------------------- configuration
 struct Config {
@@ -59,6 +63,10 @@ struct Config {
     static QStringList feeds_for_plan(const QString& plan);  // basic: {"iex"}; algo_trader_plus: {"sip", "iex"}
     QString effective_feed() const;                          // `feed` if the plan includes it, else the plan's first feed
     int stock_symbol_capacity() const;                       // basic: 30; algo_trader_plus: unlimited (-1)
+    // Options: real-time OPRA on Algo Trader Plus, the indicative feed on Basic (labelled as such).
+    QString option_feed() const { return plan == "algo_trader_plus" ? "opra" : "indicative"; }
+    int option_quote_capacity() const { return plan == "algo_trader_plus" ? 1000 : 200; }
+    QString option_stream_url() const { return stream_host + "/v1beta1/" + option_feed(); }
     bool paper() const;                                      // paper keys start with "PK"
     QString trading_host() const;
     QString stream_url() const { return stream_host + "/v2/" + effective_feed(); }
@@ -76,7 +84,7 @@ market::FetchError map_http(int status, const QByteArray& body, QString* message
 market::FetchError map_stream_error(int code);
 
 // ---------------------------------------------------------------- pager
-enum class Endpoint { Bars, Snapshots, CorporateActions, Assets, Calendar };
+enum class Endpoint { Bars, Snapshots, CorporateActions, Assets, Calendar, OptionContracts, OptionSnapshots };
 struct PageSpec {
     QString path;
     bool trading_host{false};
@@ -137,6 +145,41 @@ struct Asset {
     bool tradable{false};
 };
 QVector<Asset> parse_assets(const QByteArray& body);
+
+// /v2/options/contracts: each contract as a chain contract (OCC symbol, expiry, strike, right,
+// multiplier, root, previous day's open interest), plus what the chain spec and the broker contract
+// cache need.
+struct OptionContractInfo {
+    market::ChainContract contract;
+    QString asset_id, underlying;
+    double size{kNaN};  // shares delivered; 100 for a standard contract
+    bool tradable{false};
+    bool standard() const;  // multiplier and size 100, and the root has no adjustment digit
+};
+struct OptionContractsPage {
+    QVector<OptionContractInfo> contracts;
+    QString next_page;
+    bool ok{false};
+};
+OptionContractsPage parse_option_contracts(const QByteArray& body);
+
+// /v1beta1/options/snapshots: latest quote and trade, the day's volume, and Alpaca's own IV and
+// greeks (used only for the cross-check).
+struct OptionSnapshot {
+    QString symbol;
+    double bid{kNaN}, ask{kNaN}, bid_size{kNaN}, ask_size{kNaN};
+    Millis quote_time{0};
+    double last{kNaN}, last_size{kNaN};
+    Millis last_time{0};
+    double volume{kNaN}, previous_close{kNaN};
+    double iv{kNaN}, delta{kNaN}, gamma{kNaN}, theta{kNaN}, vega{kNaN};
+};
+struct OptionSnapshotsPage {
+    QVector<OptionSnapshot> snapshots;
+    QString next_page;
+    bool ok{false};
+};
+OptionSnapshotsPage parse_option_snapshots(const QByteArray& body);
 
 // Combined price factor (new_rate / old_rate) of the forward and reverse splits on the page.
 struct SplitsPage {

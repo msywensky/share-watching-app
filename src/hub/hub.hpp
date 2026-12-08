@@ -121,6 +121,7 @@ struct OptionField {
 struct OptionTick {
     InstrumentId instrument{0};
     OptionField bid, ask, last, volume, open_interest, iv, delta, gamma, theta, vega, model_price, und_price;
+    OptionField previous_close;  // the contract's previous session close (for Change)
     bool snapshot{false};  // from a snapshot, not the stream
     QString provider;
     quint64 generation{0};
@@ -191,6 +192,18 @@ struct FeedStatusTopic {
     static constexpr const char* kind = "feed";
     QString key() const { return QString::number(instrument); }
 };
+
+// Inputs of the local option model (Settings → Charts → Option chain): the continuously compounded
+// risk-free rate used for local IV and greeks (no dividends). Providers read the last value.
+struct OptionModel {
+    double risk_free_rate{0.04};
+};
+struct OptionModelTopic {
+    using Payload = OptionModel;
+    static constexpr const char* kind = "optionmodel";
+    QString key() const { return {}; }
+};
+inline double risk_free_rate(const std::optional<OptionModel>& m) { return m ? m->risk_free_rate : OptionModel{}.risk_free_rate; }
 
 // The current live generation (LiveCoordinator: bumped on every provider switch or reconnect).
 // Live payloads tagged with an older generation are late and are dropped; 0 = untagged.

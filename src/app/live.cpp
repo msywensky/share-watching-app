@@ -59,6 +59,7 @@ void LiveCoordinator::set_provider(market::ILiveProvider* p) {
     ++generation_;
     hub_.publish(hub::LiveGenerationTopic{}, quint64(generation_));
     granted_.clear();
+    chain_primed_.clear();
     allocator_.clear();
     rotator_.set_provider(p);
     if (p) {
@@ -144,6 +145,17 @@ void LiveCoordinator::apply() {
     granted_ = next;
     if (!diff.empty()) send(diff);
     rotator_.prime(diff.added);
+    // Chain rows beyond the stream capacity are never rotated (owner decision), but each new one is
+    // primed once with the fields it still misses.
+    QVector<market::LiveDemand> chain_prime;
+    QSet<InstrumentId> chain_overflow;
+    for (const auto& d : result.overflow)
+        if (d.priority == hub::ChainDemand) {
+            chain_overflow.insert(d.instrument.id);
+            if (!chain_primed_.contains(d.instrument.id)) chain_prime.push_back(d);
+        }
+    chain_primed_ = chain_overflow;
+    rotator_.prime(chain_prime);
     rotator_.set_overflow(result.overflow);
     // Bars from trades for everything that streams.
     QSet<InstrumentId> now;

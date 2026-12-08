@@ -111,6 +111,9 @@ public:
     // Daily bar time: the trading date's regular-session open in exchange time, as UTC (design §6.2).
     Millis daily_bar_time(const QString& exchange, const QDate& date) const;
     QDate trading_date(const QString& exchange, Millis t) const;
+    // Years from `now` to an option's expiry, taken as 16:00 New York time on the expiry date (for
+    // Black-Scholes); negative once it has passed.
+    double years_to_expiry(const QDate& expiry, Millis now) const;
     trading::data::SymbolInfo symbol_info(const Instrument& in) const;
     const trading::time::TzDatabase& tzdb() const { return tzdb_; }
     void invalidate();
@@ -142,6 +145,14 @@ public:
     std::optional<Instrument> by_id(InstrumentId id);
     // Upserts (an option's underlying first, when `underlying` is 0) and returns the id.
     InstrumentId ensure(const Instrument& in);
+    // Stores one expiry's contracts of one option root (docs/ib-alpaca-trading-plan.md, "Shared
+    // components"): the underlying first, then the contracts (OCC symbol, multiplier, option_root,
+    // chain_fetched_at) and their open interest, in one transaction, recording the fetch under
+    // (provider, feed, underlying, expiry, root). Called by OptionChainService, never by providers.
+    // Returns the contracts with their ids.
+    QVector<Instrument> upsert_chain(const Instrument& underlying, const QDate& expiry, const QString& provider, const QString& feed,
+                                     const QString& root, const QVector<ChainContract>& contracts, Millis fetched_at);
+    store::MarketStore& store() { return store_; }
     // Local search (wildcards, FTS5 prefix). Remote fallback when fewer than 5 local results.
     // `done` runs on the GUI thread; it may be called twice (local, then merged remote results).
     void search(const QString& query, int limit, const QString& kind_filter, std::function<void(QVector<Instrument>, bool final)> done);

@@ -9,6 +9,7 @@
 #include <algorithm>
 
 #include "demo/demo.hpp"
+#include "options/options.hpp"
 #include "test_support.hpp"
 
 TEST_CASE("5000 messages a second reach ordered consumers in order with bounded latency", "[.][perf]") {
@@ -63,4 +64,42 @@ TEST_CASE("5000 messages a second reach ordered consumers in order with bounded 
     CHECK(quotes_seen <= qint64(cfg.symbols) * 11 * seconds);
     CHECK(pct(0.5) < 100);
     CHECK(pct(0.99) < 500);
+}
+
+TEST_CASE("a 200-row option chain keeps up with the load while the stocks stay ordered", "[.][perf]") {
+    const int seconds = std::max(1, qEnvironmentVariableIntValue("SWA_PERF_SECONDS") > 0 ? qEnvironmentVariableIntValue("SWA_PERF_SECONDS") : 10);
+    hub::DataHub hub;
+    QObject ctx;
+    demo::LoadGenerator::Config cfg;
+    cfg.chain_rows = 200;  // e.g. 100 strikes, calls and puts
+    demo::LoadGenerator gen(hub, cfg);
+    std::vector<hub::Subscription> subs;
+    qint64 trades = 0, ticks_seen = 0;
+    for (int i = 0; i < cfg.symbols; ++i)
+        subs.push_back(hub.subscribe(hub::TradeTopic{cfg.first_id + i}, &ctx, [&](const hub::TradeEvent&) { ++trades; }, hub::Throttle::ordered()));
+    // The chain's rows merge each tick field by field, as OptionChainService does, at 10 updates a second.
+    QVector<hub::OptionTick> rows(cfg.chain_rows);
+    for (int i = 0; i < cfg.chain_rows; ++i)
+        subs.push_back(hub.subscribe(hub::OptionTickTopic{cfg.first_id + cfg.symbols + i}, &ctx, [&, i](const hub::OptionTick& t) {
+            ++ticks_seen;
+            options::merge_tick(rows[i], t);
+        }, hub::Throttle::latest(100)));
+    gen.start();
+    qint64 max_backlog = 0;
+    QElapsedTimer clock;
+    clock.start();
+    while (clock.elapsed() < seconds * 1000LL) {
+        spin(50);
+        max_backlog = std::max(max_backlog, gen.trades() - trades);
+    }
+    gen.stop();
+    wait_until([&] { return trades == gen.trades(); }, 10000);
+    int filled = 0;
+    for (const auto& r : rows) filled += r.bid.valid() || r.last.valid();
+    WARN("perf (200-row chain): " << gen.option_ticks() << " option ticks, " << ticks_seen << " delivered to rows, " << filled
+                                  << " rows filled; trades " << gen.trades() << " delivered " << trades << "; max ordered backlog " << max_backlog);
+    CHECK(trades == gen.trades());
+    CHECK(max_backlog < 20000);
+    CHECK(filled == cfg.chain_rows);                                // every row got values
+    CHECK(ticks_seen <= qint64(cfg.chain_rows) * 11 * seconds);     // coalesced to 10 a second per row
 }

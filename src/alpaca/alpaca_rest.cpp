@@ -149,12 +149,16 @@ const PageSpec& page_spec(Endpoint e) {
     static const PageSpec ca{"/v1/corporate-actions", false, "page_token", "next_page_token", "limit", 1000};
     static const PageSpec assets{"/v2/assets", true, {}, {}, {}, 0};
     static const PageSpec cal{"/v2/calendar", true, {}, {}, {}, 0};
+    static const PageSpec contracts{"/v2/options/contracts", true, "page_token", "next_page_token", "limit", 10000};
+    static const PageSpec osnaps{"/v1beta1/options/snapshots", false, "page_token", "next_page_token", "limit", 1000};
     switch (e) {
     case Endpoint::Bars: return bars;
     case Endpoint::Snapshots: return snaps;
     case Endpoint::CorporateActions: return ca;
     case Endpoint::Assets: return assets;
     case Endpoint::Calendar: return cal;
+    case Endpoint::OptionContracts: return contracts;
+    case Endpoint::OptionSnapshots: return osnaps;
     }
     return bars;
 }
@@ -306,6 +310,86 @@ QVector<Snapshot> parse_snapshots(const QByteArray& body) {
         out.push_back(x);
     }
     return out;
+}
+
+bool OptionContractInfo::standard() const {
+    const auto& in = contract.instrument;
+    const bool digit = !in.option_root.isEmpty() && in.option_root.back().isDigit();
+    return !digit && std::abs(in.multiplier - 100) < 1e-9 && (!std::isfinite(size) || std::abs(size - 100) < 1e-9);
+}
+
+OptionContractsPage parse_option_contracts(const QByteArray& body) {
+    OptionContractsPage p;
+    const auto doc = QJsonDocument::fromJson(body);
+    if (!doc.isObject()) return p;
+    const auto o = doc.object();
+    p.ok = o.value("option_contracts").isArray();
+    for (const auto& v : o.value("option_contracts").toArray()) {
+        const auto c = v.toObject();
+        OptionContractInfo x;
+        auto& in = x.contract.instrument;
+        in.code = c.value("symbol").toString().trimmed().toUpper();
+        in.kind = InstrumentKind::Option;
+        in.exchange = "USOPT";
+        in.name = c.value("name").toString();
+        in.expiry = QDate::fromString(c.value("expiration_date").toString(), Qt::ISODate);
+        in.strike = num(c.value("strike_price"));
+        const QString type = c.value("type").toString();
+        in.right = type == "call" ? QChar('C') : type == "put" ? QChar('P') : QChar();
+        in.multiplier = num(c.value("multiplier"));
+        if (!std::isfinite(in.multiplier) || in.multiplier <= 0) in.multiplier = 100;
+        in.option_root = c.value("root_symbol").toString().trimmed().toUpper();
+        x.size = num(c.value("size"));
+        x.asset_id = c.value("id").toString();
+        x.underlying = c.value("underlying_symbol").toString();
+        x.tradable = c.value("tradable").toBool();
+        if (in.option_root.isEmpty())  // the root is the OCC symbol before its 15-character tail
+            in.option_root = in.code.size() > 15 ? in.code.left(in.code.size() - 15) : QString();
+        x.contract.open_interest = num(c.value("open_interest"));
+        x.contract.oi_date = QDate::fromString(c.value("open_interest_date").toString(), Qt::ISODate);
+        if (in.code.isEmpty() || !in.expiry.isValid() || !std::isfinite(in.strike) || in.right.isNull()) continue;
+        p.contracts.push_back(x);
+    }
+    p.next_page = o.value("next_page_token").toString();
+    return p;
+}
+
+OptionSnapshotsPage parse_option_snapshots(const QByteArray& body) {
+    OptionSnapshotsPage p;
+    const auto doc = QJsonDocument::fromJson(body);
+    if (!doc.isObject()) return p;
+    const auto root = doc.object();
+    p.ok = root.value("snapshots").isObject();
+    const auto o = root.value("snapshots").toObject();
+    for (auto it = o.begin(); it != o.end(); ++it) {
+        if (!it.value().isObject()) continue;
+        const auto s = it.value().toObject();
+        OptionSnapshot x;
+        x.symbol = it.key();
+        const auto q = s.value("latestQuote").toObject();
+        x.bid = num(q.value("bp"));
+        x.ask = num(q.value("ap"));
+        x.bid_size = num(q.value("bs"));
+        x.ask_size = num(q.value("as"));
+        x.quote_time = when(q.value("t"));
+        if (x.bid == 0) x.bid = kNaN;  // 0 = no bid
+        if (x.ask == 0) x.ask = kNaN;
+        const auto t = s.value("latestTrade").toObject();
+        x.last = num(t.value("p"));
+        x.last_size = num(t.value("s"));
+        x.last_time = when(t.value("t"));
+        x.volume = num(s.value("dailyBar").toObject().value("v"));
+        x.previous_close = num(s.value("prevDailyBar").toObject().value("c"));
+        x.iv = num(s.value("impliedVolatility"));
+        const auto g = s.value("greeks").toObject();
+        x.delta = num(g.value("delta"));
+        x.gamma = num(g.value("gamma"));
+        x.theta = num(g.value("theta"));
+        x.vega = num(g.value("vega"));
+        p.snapshots.push_back(x);
+    }
+    p.next_page = root.value("next_page_token").toString();
+    return p;
 }
 
 QVector<store::CalendarDay> parse_calendar(const QByteArray& body, const QDate& from, const QDate& to) {

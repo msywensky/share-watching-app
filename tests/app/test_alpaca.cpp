@@ -493,8 +493,11 @@ TEST_CASE("a connection limit refusal moves the watchlist to snapshots", "[alpac
     REQUIRE(wait_until([&] { return rig.live->refused(); }, 5000));
     CHECK(rig.live->state() == "refused");
     CHECK(rig.live->capacity() == 0);
-    REQUIRE(rig.live->pools().size() == 1);
-    CHECK(rig.live->pools()[0].capacity == 0);
+    // The stock stream's pool is empty (the option stream has a pool of its own since Phase 3).
+    const auto pools = rig.live->pools();
+    const auto stock = std::find_if(pools.begin(), pools.end(), [](const market::ResourcePool& p) { return p.id == "stock_symbols"; });
+    REQUIRE(stock != pools.end());
+    CHECK(stock->capacity == 0);
     spin(400);  // the coordinator re-allocates: nothing streams
     rig.http_log->requests.clear();
     coord.rotator().tick();
@@ -994,4 +997,68 @@ TEST_CASE("a snapshot whose latest trade is an odd lot shows the latest minute b
     CHECK(a.last_updates == hub::TradeUpdatesVolume);
     CHECK(b.last == 20.5);
     CHECK(b.last_size == 100);
+}
+
+TEST_CASE("the option stream subscribes contracts explicitly, publishes quotes and learns a symbol limit", "[alpaca][options][stream]") {
+    StreamRig rig;
+    auto opt = rig.master.resolve("SYNA261218C00010000");  // synthetic OCC symbol; the underlying is created first
+    REQUIRE(opt);
+    REQUIRE(opt->is_option());
+    auto opt2 = rig.master.resolve("SYNA261218P00010000");
+    REQUIRE(opt2);
+    // The option stream has its own pool: 1,000 quote symbols on the OPRA plan.
+    bool has_pool = false;
+    for (const auto& p : rig.live->pools())
+        if (p.id == "option_quotes") has_pool = p.capacity == 1000;
+    CHECK(has_pool);
+    QVector<hub::OptionTick> ticks;
+    auto sub = rig.hub.subscribe(hub::OptionTickTopic{opt->id}, &rig.ctx, [&ticks](const hub::OptionTick& t) { ticks << t; });
+    rig.live->start();
+    market::DemandDiff d;
+    d.added.push_back(market::LiveDemand{*opt, hub::ChainDemand, hub::QuotesChannel, true});
+    d.generation = 1;
+    rig.live->apply(d);
+    REQUIRE(wait_until([&] { return rig.server.subs.value("quotes").contains(opt->code); }, 5000));
+    REQUIRE(rig.server.clients.contains("/v1beta1/opra"));
+    // Explicit symbols only: never the `*` wildcard for quotes.
+    CHECK_FALSE(rig.server.subs.value("quotes").contains("*"));
+    for (const auto& m : rig.server.actions("auth")) CHECK(m.find("key")->to_string() == "PKTEST");
+    rig.server.target = "/v1beta1/opra";
+    const Millis t = QDateTime::currentMSecsSinceEpoch();
+    rig.server.send_option_quote(opt->code, 1.10, 1.20, t);
+    REQUIRE(wait_until([&] {
+        for (const auto& x : ticks)
+            if (x.bid.valid() && x.bid.origin == hub::FieldOrigin::Stream) return true;
+        return false;
+    }, 5000));
+    const auto last = std::find_if(ticks.rbegin(), ticks.rend(), [](const hub::OptionTick& x) { return x.bid.valid(); });
+    CHECK(last->bid.value == Catch::Approx(1.10));
+    CHECK(last->ask.value == Catch::Approx(1.20));
+    // The greeks cross-check is diagnostics traffic: skipped while the REST scheduler has other work.
+    auto& sch = rig.rest->scheduler();
+    sch.hold(true);
+    rig.live->options().cross_check();  // runs (and queues its one request)
+    CHECK(rig.live->options().cross_checks() == 1);
+    spin(20);  // the request reaches the scheduler's queue
+    rig.live->options().cross_check();  // the scheduler has queued work: skipped
+    CHECK(rig.live->options().cross_checks() == 1);
+    CHECK(rig.live->options().cross_checks_skipped() == 1);
+    sch.hold(false);
+    REQUIRE(wait_until([&] { return rig.http_log->count_path("/v1beta1/options/snapshots") == 1 && sch.queued() == 0 && sch.in_flight() == 0; }));
+    // A symbol limit (405) lowers the capacity to what is subscribed.
+    market::DemandDiff d2;
+    d2.added.push_back(market::LiveDemand{*opt2, hub::ChainDemand, hub::QuotesChannel, true});
+    d2.generation = 1;
+    rig.live->apply(d2);
+    REQUIRE(wait_until([&] { return rig.server.subs.value("quotes").contains(opt2->code); }, 5000));
+    rig.server.send_control("error", "symbol limit exceeded", 405);
+    REQUIRE(wait_until([&] {
+        for (const auto& p : rig.live->pools())
+            if (p.id == "option_quotes" && p.capacity < 1000) return true;
+        return false;
+    }, 5000));
+    for (const auto& p : rig.live->pools())
+        if (p.id == "option_quotes") CHECK(p.capacity == 2);
+    // Stock and option streams are separate connections.
+    CHECK(rig.live->options().owns(opt->id));
 }

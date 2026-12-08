@@ -107,20 +107,38 @@ struct OptionRoot {
 struct ChainSpec {
     QString provider, feed;
     quint64 generation{0};
+    FetchError error{FetchError::None};
+    QString message;
     QVector<QDate> expiries;
     QVector<double> strikes;
     QVector<OptionRoot> roots;
+};
+
+// One contract of a chain: the instrument (compact OCC code, expiry, strike, right, multiplier,
+// option_root; no id) and the previous day's open interest when the provider reports it.
+struct ChainContract {
+    Instrument instrument;
+    double open_interest{kNaN};
+    QDate oi_date;
+};
+struct ChainContracts {
+    QVector<ChainContract> contracts;
+    FetchError error{FetchError::None};
+    QString message;
+    quint64 generation{0};
 };
 
 class IOptionChainProvider {
 public:
     virtual ~IOptionChainProvider() = default;
     virtual QString id() const = 0;
+    virtual QString feed() const = 0;  // e.g. "opra", "indicative", "demo"; part of the chain cache key
     // Expiries, strikes and option roots. Providers return data only; OptionChainService stores it,
-    // picks the default class and drops results whose generation is no longer current.
+    // picks the default class and drops results whose generation is no longer current. `done` may run
+    // on any thread; an empty spec with no expiries means nothing was found (or the request failed).
     virtual void expiries(const Instrument& underlying, quint64 generation, std::function<void(ChainSpec)> done) = 0;
     virtual void contracts(const Instrument& underlying, const QDate& expiry, const QString& root, quint64 generation,
-                           std::function<void(QVector<Instrument>, quint64 generation)> done) = 0;
+                           std::function<void(ChainContracts)> done) = 0;
 };
 
 }  // namespace swa::market
