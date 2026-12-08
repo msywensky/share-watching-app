@@ -1288,6 +1288,11 @@ SettingsDialog::SettingsDialog(AppContext& ctx, QWidget* parent) : QDialog(paren
     font_preview_->setMinimumHeight(40);
     pf->addRow("Preview", font_preview_);
     pf->addRow(new QLabel("Applies to the whole window when you press OK. Saved on this computer only.", disp));
+    show_outside_hours_ = new QCheckBox("Say how many bars outside the chart's session are hidden", disp);
+    show_outside_hours_->setToolTip("A note at the bottom of each chart: the source bars (e.g. 1-minute) in its loaded history "
+                                    "that fall outside the session it shows, such as extended hours when they are off.");
+    show_outside_hours_->setChecked(ctx_.user->setting("show_outside_hours_notice", false).toBool());
+    pf->addRow("Charts", show_outside_hours_);
     connect(system_font_, &QCheckBox::toggled, this, [this](bool on) {
         font_family_->setEnabled(!on);
         update_font_preview();
@@ -1360,6 +1365,7 @@ void SettingsDialog::save() {
     // The system's size is stored as "system default", so it follows the system if that changes.
     if (std::fabs(font_size_->value() - system_ui_font().pointSizeF()) > 0.01) f.size = font_size_->value();
     save_ui_font(*u, f);
+    u->set_setting("show_outside_hours_notice", show_outside_hours_->isChecked());
     const QString note = brokers_ ? brokers_->save() : QString();
     if (!note.isEmpty()) QMessageBox::information(this, "Brokers", note);
     u->set_setting("theme", theme_->currentText());

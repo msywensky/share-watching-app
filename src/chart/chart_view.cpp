@@ -119,6 +119,29 @@ void ChartView::changeEvent(QEvent* e) {
     QWidget::changeEvent(e);
 }
 
+void ChartView::set_show_outside_hours(bool on) {
+    if (show_outside_hours_ == on) return;
+    show_outside_hours_ = on;
+    invalidate();
+}
+
+QString ChartView::notice_text() const {
+    if (!series_) return {};
+    QString n = series_->notice;
+    if (show_outside_hours_ && series_->outside_hours > 0) {
+        // Counted in the source bars behind the chart (1-minute for intraday charts) over the whole
+        // loaded history, which is why it is the same on every timeframe built from that source.
+        const QString& src = series_->source;
+        const QString res = src == "1m" ? "1-minute" : src == "5m" ? "5-minute" : src == "1h" ? "hourly" : src == "1d" ? "daily" : src;
+        const QString h = QString("%1 %2 source bar%3 outside the chart's session hidden")
+                              .arg(series_->outside_hours)
+                              .arg(res)
+                              .arg(series_->outside_hours == 1 ? "" : "s");
+        n = n.isEmpty() ? h : n + "; " + h;
+    }
+    return n;
+}
+
 void ChartView::set_theme(const Theme& t) {
     theme_ = t;
     invalidate();
@@ -602,7 +625,7 @@ void ChartView::render(QPainter& p) {
     p.setRenderHint(QPainter::Antialiasing, true);
     if (bars_.isEmpty()) {
         p.setPen(theme_.text);
-        QString msg = series_ ? (series_->notice.isEmpty() ? QString("No data in the store yet") : series_->notice) : QString("Loading…");
+        QString msg = series_ ? (notice_text().isEmpty() ? QString("No data in the store yet") : notice_text()) : QString("Loading…");
         if (series_ && !series_->pending.isEmpty()) msg = "Fetching history…";
         else if (series_ && !empty_hint_.isEmpty()) msg = empty_hint_;  // why there is no data
         p.drawText(rect().adjusted(40, 0, -40 - axis_w_, -xaxis_h_), Qt::AlignCenter | Qt::TextWordWrap, msg);
@@ -1778,9 +1801,9 @@ void ChartView::render_overlay(QPainter& p) {
         p.setPen(QColor(255, 152, 0));
         p.drawText(QPointF(8, height() - xaxis_h_ - 8), "Drawings are read-only in base-currency mode");
     }
-    if (series_ && !series_->notice.isEmpty() && !bars_.isEmpty()) {
+    if (const QString n = notice_text(); !n.isEmpty() && !bars_.isEmpty()) {
         p.setPen(QColor(255, 152, 0));
-        p.drawText(QPointF(8, height() - xaxis_h_ - 8 - line_h_), series_->notice);
+        p.drawText(QPointF(8, height() - xaxis_h_ - 8 - line_h_), n);
     }
     if (series_ && !series_->pending.isEmpty() && !bars_.isEmpty()) {
         p.setPen(theme_.accent);

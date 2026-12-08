@@ -1119,4 +1119,30 @@ TEST_CASE("Settings -> Display sets the interface font and size, per machine", "
     }
     CHECK(ui::load_ui_font(*s.user).family.isEmpty());
     CHECK(ui::load_ui_font(*s.user).size == 0);
+    // The hidden-bars note: off unless asked for.
+    {
+        ui::SettingsDialog d(ctx);
+        CHECK_FALSE(d.show_outside_hours()->isChecked());
+        d.show_outside_hours()->setChecked(true);
+        d.save();
+    }
+    CHECK(s.user->setting("show_outside_hours_notice", false).toBool());
+}
+
+TEST_CASE("the hidden-bars note shows only when Settings -> Display asks for it", "[ui][settings]") {
+    chart::ChartView v;
+    auto s = std::make_shared<BarSeries>();
+    s->bars.push_back(bar(utc(2026, 7, 1, 13, 30), 100, 101, 99, 100));
+    s->interval = Interval::M5;
+    s->source = "1m";
+    s->outside_hours = 763;
+    v.set_series(s, false);
+    CHECK(v.notice_text().isEmpty());  // off by default
+    v.set_show_outside_hours(true);
+    CHECK(v.notice_text() == "763 1-minute source bars outside the chart's session hidden");
+    // Other notices are always shown, with the note after them when it is on.
+    s->notice = "showing 5-minute bars";
+    CHECK(v.notice_text() == "showing 5-minute bars; 763 1-minute source bars outside the chart's session hidden");
+    v.set_show_outside_hours(false);
+    CHECK(v.notice_text() == "showing 5-minute bars");
 }

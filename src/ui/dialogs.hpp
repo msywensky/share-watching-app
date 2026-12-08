@@ -270,6 +270,7 @@ public:
     QCheckBox* system_font() const { return system_font_; }
     QDoubleSpinBox* font_size() const { return font_size_; }
     QLabel* font_preview() const { return font_preview_; }
+    QCheckBox* show_outside_hours() const { return show_outside_hours_; }
 
 private:
     void update_font_preview();
@@ -279,6 +280,7 @@ private:
     QCheckBox* system_font_;
     QDoubleSpinBox* font_size_;
     QLabel* font_preview_;
+    QCheckBox* show_outside_hours_;
     BrokersPage* brokers_{nullptr};
     QLineEdit* cmake_;
     QLineEdit* ninja_;

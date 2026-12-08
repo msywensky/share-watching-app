@@ -395,7 +395,7 @@ TEST_CASE("a hole inside final coverage is marked missing; a quiet minute is not
     CHECK(m1->missing_slots == 30);
     CHECK(bar_at(m1, utc_ms(2026, 11, 16, 17, 2)) == nullptr);  // quiet: compressed
     CHECK(m1->outside_hours == 1);
-    CHECK(m1->notice.contains("outside trading hours"));
+    CHECK_FALSE(m1->notice.contains("outside"));  // the chart reports it, only when Settings -> Display asks
     // Placeholders go to indicators as missing bars.
     CHECK(history::HistoryService::to_ntf(*bar_at(m1, utc_ms(2026, 11, 16, 16)), true).missing);
     CHECK_FALSE(history::HistoryService::to_ntf(*bar_at(m1, utc_ms(2026, 11, 16, 14, 30)), true).missing);
