@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SWA tests: chart view, chart window and UI. Synthetic fixtures only (P21).
 #include "test_support.hpp"
+#include <DockAreaTitleBar.h>
+#include <DockAreaWidget.h>
+#include <DockWidget.h>
 
 
 TEST_CASE("Heikin Ashi, Renko and Kagi transforms", "[chart]") {
@@ -1315,7 +1318,8 @@ TEST_CASE("chart windows follow Settings -> Charts: timeframe, name and toolbar 
     REQUIRE(w->set_instrument(in));
     spin(100);
     CHECK(w->view()->header_title() == "AAA");  // the symbol only
-    for (const auto& b : ui::chart_toolbar_buttons()) CHECK_FALSE(w->toolbar_button(b.key)->isHidden());
+    for (const auto& b : ui::chart_toolbar_buttons())
+        if (auto* tb = w->toolbar_button(b.key)) CHECK_FALSE(tb->isHidden());  // the + is the dock area's
 
     // Settings -> Charts: 15-minute default, the name on, the type / session / drawing buttons off.
     {
@@ -1350,4 +1354,127 @@ TEST_CASE("chart windows follow Settings -> Charts: timeframe, name and toolbar 
     bool five = false;
     for (auto* c : mw.chart_windows()) five = five || c->interval() == Interval::M5;
     CHECK(five);
+}
+
+TEST_CASE("a chart's New chart opens its symbol in its link colour, as a tab or split beside it", "[ui][integration][link]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market);
+    history::HistoryService hist(*s.market, cal, master, hub);
+    history::QuoteService quotes(hub, cal);
+    indicators::IndicatorHost host(hist, master, cal, SWA_TEST_TZDATA);
+    QTemporaryDir tmp;
+    scripting::BuildService builds(tmp.path() + "/sdk", tmp.path() + "/builds");
+    ui::AppContext ctx;
+    ctx.hub = &hub;
+    ctx.market = s.market.get();
+    ctx.user = s.user.get();
+    ctx.calendar = &cal;
+    ctx.master = &master;
+    ctx.history = &hist;
+    ctx.quotes = &quotes;
+    ctx.indicators = &host;
+    ctx.builds = &builds;
+    struct Restore {
+        ~Restore() { ui::apply_ui_font(ui::UiFont{}); }
+    } restore;
+    Instrument in;
+    in.code = "AAA";
+    in.exchange = "US";
+    in.currency = "USD";
+    in.synthetic = true;
+    in.id = master.ensure(in);
+    struct FlushDeletes {
+        ~FlushDeletes() { QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete); }
+    } flush_after;
+    auto owner = std::make_unique<ui::MainWindow>(ctx);
+    struct FlushFirst {
+        std::unique_ptr<ui::MainWindow>& w;
+        ~FlushFirst() {
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            w.reset();
+        }
+    } flush_first{owner};
+    ui::MainWindow& mw = *owner;
+    mw.restore_workspace("no-such-workspace");
+    REQUIRE(mw.chart_windows().size() == 1);
+    auto* first = mw.chart_windows()[0];
+    first->set_interval(Interval::H1);
+    REQUIRE(first->set_instrument(in));
+    first->set_link_group(3);
+    // A hidden tab leaves its area's widget tree: ask the dock window. Panels are found by parent.
+    auto area_of = [&](QWidget* w) -> ads::CDockAreaWidget* {
+        if (auto* c = qobject_cast<ui::ChartWindow*>(w)) return mw.chart_dock(c) ? mw.chart_dock(c)->dockAreaWidget() : nullptr;
+        for (QObject* o = w; o; o = o->parent())
+            if (auto* a = qobject_cast<ads::CDockAreaWidget*>(o)) return a;
+        return nullptr;
+    };
+    auto plus_of = [](ads::CDockAreaWidget* a) { return a ? a->titleBar()->findChild<QToolButton*>("newChartButton") : nullptr; };
+
+    // The + shows beside chart tabs only, not the panels'.
+    auto* plus = plus_of(area_of(first));
+    REQUIRE(plus);
+    CHECK_FALSE(plus->isHidden());
+    CHECK(plus_of(area_of(mw.watchlist()))->isHidden());
+
+    // Default: a tab in the same area, same symbol and colour, the default timeframe.
+    plus->click();
+    REQUIRE(mw.chart_windows().size() == 2);
+    ui::ChartWindow* tab = nullptr;
+    for (auto* w : mw.chart_windows())
+        if (w != first) tab = w;
+    REQUIRE(tab);
+    CHECK(tab->instrument().id == in.id);
+    CHECK(tab->link_group() == 3);
+    CHECK(tab->interval() == Interval::M5);
+    CHECK(area_of(tab) == area_of(first));
+
+    // Settings -> Charts "Split beside it": a new area; the right-click entry does the same.
+    {
+        ui::SettingsDialog d(ctx);
+        CHECK(d.new_chart_split()->currentIndex() == 0);
+        d.new_chart_split()->setCurrentIndex(1);
+        d.toolbar_button("new_chart")->setChecked(false);
+        d.save();
+    }
+    mw.apply_display_settings();
+    CHECK(plus->isHidden());  // the + follows its toolbar checkbox
+    Q_EMIT first->new_chart_requested(first);
+    REQUIRE(mw.chart_windows().size() == 3);
+    ui::ChartWindow* split = nullptr;
+    for (auto* w : mw.chart_windows())
+        if (w != first && w != tab) split = w;
+    REQUIRE(split);
+    CHECK(split->instrument().id == in.id);
+    CHECK(split->link_group() == 3);
+    CHECK(area_of(split) != area_of(first));
+
+    // Ctrl+N with a chart focused: a chart in its colour, no symbol search.
+    QAction* ctrl_n = nullptr;
+    for (auto* a : mw.findChildren<QAction*>())
+        if (a->shortcut() == QKeySequence(QKeySequence::New)) ctrl_n = a;
+    REQUIRE(ctrl_n);
+    mw.show();
+    mw.chart_dock(first)->setAsCurrentTab();
+    mw.activateWindow();
+    auto* box = first->findChild<QLineEdit*>();
+    REQUIRE(box);
+    box->setFocus();
+    spin(50);
+    if (QApplication::focusWidget() == box) {
+        ctrl_n->trigger();
+        REQUIRE(mw.chart_windows().size() == 4);
+        int linked = 0;
+        for (auto* w : mw.chart_windows()) linked += w->link_group() == 3 && w->instrument().id == in.id;
+        CHECK(linked == 4);
+    } else {
+        WARN("no keyboard focus on this platform: Ctrl+N from a chart not checked");
+    }
+
+    // At the window limit the action is refused, and nothing else opens.
+    while (mw.chart_windows().size() < ui::MainWindow::kMaxWindows) REQUIRE(mw.new_chart_beside(first));
+    CHECK_FALSE(mw.new_chart_beside(first));
+    CHECK(mw.chart_windows().size() == ui::MainWindow::kMaxWindows);
+    mw.hide();
 }

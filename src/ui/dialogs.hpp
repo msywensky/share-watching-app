@@ -274,6 +274,7 @@ public:
     // Charts.
     QComboBox* default_interval() const { return default_interval_; }
     QCheckBox* show_name() const { return show_name_; }
+    QComboBox* new_chart_split() const { return new_chart_split_; }
     QCheckBox* toolbar_button(const QString& key) const { return toolbar_buttons_.value(key); }
 
 private:
@@ -287,6 +288,7 @@ private:
     QCheckBox* show_outside_hours_;
     QComboBox* default_interval_;
     QCheckBox* show_name_;
+    QComboBox* new_chart_split_;
     QHash<QString, QCheckBox*> toolbar_buttons_;
     BrokersPage* brokers_{nullptr};
     QLineEdit* cmake_;

@@ -20,13 +20,16 @@ namespace swa::ui {
 struct ChartToolbarButton {
     QString key, label;
 };
-const QVector<ChartToolbarButton>& chart_toolbar_buttons();  // search, type, session, live, indicators, drawing, layers
+// search, type, session, live, indicators, drawing, layers, and new_chart (the + beside the chart's tab,
+// which belongs to the dock area rather than the chart's toolbar).
+const QVector<ChartToolbarButton>& chart_toolbar_buttons();
 
 struct ChartPrefs {
     Interval default_interval{Interval::M5};  // new chart windows
     bool show_name{false};                    // the company name beside the symbol
     bool show_outside_hours{false};           // the "source bars outside the session hidden" note
     QVector<QString> hidden_buttons;          // keys from chart_toolbar_buttons()
+    bool new_chart_split{false};              // a chart's "new chart": split beside it (else a tab in its area)
     bool button_shown(const QString& key) const { return !hidden_buttons.contains(key); }
 };
 

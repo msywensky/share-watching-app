@@ -1321,6 +1321,13 @@ SettingsDialog::SettingsDialog(AppContext& ctx, QWidget* parent) : QDialog(paren
                                     "that fall outside the session it shows, such as extended hours when they are off.");
     show_outside_hours_->setChecked(cp.show_outside_hours);
     cf->addRow(show_outside_hours_);
+    new_chart_split_ = new QComboBox(charts);
+    new_chart_split_->addItem("As a tab in the same area", false);
+    new_chart_split_->addItem("Split beside it", true);
+    new_chart_split_->setCurrentIndex(cp.new_chart_split ? 1 : 0);
+    new_chart_split_->setToolTip("Where a chart's \"New chart\" (right-click, the + beside its tab, or Ctrl+N) opens the "
+                                 "new chart: same symbol and link colour, the default timeframe.");
+    cf->addRow("New chart from a chart opens", new_chart_split_);
     auto* buttons = new QGroupBox("Toolbar buttons on every chart", charts);
     auto* bl = new QVBoxLayout(buttons);
     for (const auto& b : chart_toolbar_buttons()) {
@@ -1396,6 +1403,7 @@ void SettingsDialog::save() {
     cp.default_interval = Interval(default_interval_->currentData().toInt());
     cp.show_name = show_name_->isChecked();
     cp.show_outside_hours = show_outside_hours_->isChecked();
+    cp.new_chart_split = new_chart_split_->currentData().toBool();
     for (auto it = toolbar_buttons_.begin(); it != toolbar_buttons_.end(); ++it)
         if (!it.value()->isChecked()) cp.hidden_buttons << it.key();
     save_chart_prefs(*u, cp);

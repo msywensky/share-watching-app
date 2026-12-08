@@ -1901,6 +1901,10 @@ void ChartWindow::context_menu(QPoint pos, const QString& what) {
     }
     // Latest bar, zoom 1, bars in the centre 75% of the price axis (End does the same).
     m.addAction("Reset Axis\tEnd", [this] { view_->reset_axes(); });
+    // Same symbol and colour, the default timeframe (Settings -> Charts says tab or split).
+    auto* nc = m.addAction(link_ > 0 ? "New chart in " + link_name(link_) + "\tCtrl+N" : QString("New chart, same symbol\tCtrl+N"),
+                           [this] { Q_EMIT new_chart_requested(this); });
+    nc->setEnabled(can_add_chart_);
     m.addSeparator();
     if (what.startsWith("drawing:")) {
         const QString uid = what.mid(8);

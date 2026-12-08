@@ -16,10 +16,12 @@
 namespace ads {
 class CDockManager;
 class CDockWidget;
+class CDockAreaWidget;
 }  // namespace ads
 
 class QLabel;
 class QAction;
+class QToolButton;
 
 namespace swa::ui {
 
@@ -35,7 +37,13 @@ public:
     explicit MainWindow(AppContext& ctx, QWidget* parent = nullptr);
     ~MainWindow() override;
 
-    ChartWindow* new_chart_window(const QString& symbol = {}, const QString& id = {});
+    // `beside`: the dock area to open in, as a tab or (`split`) split to its right; else the first chart area.
+    ChartWindow* new_chart_window(const QString& symbol = {}, const QString& id = {}, ads::CDockAreaWidget* beside = nullptr,
+                                  bool split = false);
+    // A chart's "New chart" (right-click, the + beside its tab, Ctrl+N): same symbol and link colour, the
+    // default timeframe, as a tab in its area or split beside it (Settings -> Charts).
+    ChartWindow* new_chart_beside(ChartWindow* from);
+    ads::CDockWidget* chart_dock(const ChartWindow* w) const;  // the dock window holding a chart
     void apply_layout_preset(const QString& preset);
     // Gives the chart windows that share a splitter equal sizes (layout presets call it).
     void equalise_chart_splitters();
@@ -74,6 +82,8 @@ private:
     // Puts the given panel windows in their default places: a column on the right, stacked.
     void dock_panels_default(const QVector<ads::CDockWidget*>& panels);
     void update_new_action();
+    void add_new_chart_button(ads::CDockAreaWidget* area);  // the + beside a chart area's tabs
+    void update_new_chart_buttons();
     void schedule_save();
     void remove_chart_window(ChartWindow* w);
     void link_symbol(ChartWindow* from, int group, const Instrument& in);
@@ -94,6 +104,11 @@ private:
     PortfolioPanel* portfolio_{nullptr};
     TriggerEventsPanel* triggers_{nullptr};
     QAction* new_action_{nullptr};
+    struct NewChartButton {
+        QPointer<QToolButton> button;
+        QPointer<ads::CDockAreaWidget> area;
+    };
+    QVector<NewChartButton> new_chart_buttons_;
     QLabel* feed_label_{nullptr};
     QLabel* source_label_{nullptr};
     QLabel* broker_label_{nullptr};
