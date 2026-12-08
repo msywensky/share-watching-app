@@ -3,6 +3,8 @@
 #pragma once
 
 #include <QHash>
+#include <QMap>
+#include <vector>
 #include <QMainWindow>
 #include <QPointer>
 #include <QTimer>
@@ -27,6 +29,8 @@ class ScriptEditor;
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
+    // "Alpaca: connected · sip · 12/30" (account numbers masked).
+    static QString broker_status_text(const QString& name, const hub::BrokerStatus& st);
     static constexpr int kMaxWindows = 8;
     explicit MainWindow(AppContext& ctx, QWidget* parent = nullptr);
     ~MainWindow() override;
@@ -81,6 +85,9 @@ private:
     QAction* new_action_{nullptr};
     QLabel* feed_label_{nullptr};
     QLabel* source_label_{nullptr};
+    QLabel* broker_label_{nullptr};
+    std::vector<hub::Subscription> broker_subs_;
+    QMap<QString, QString> broker_text_;
     QLabel* build_label_{nullptr};
     hub::Subscription feed_sub_;
     QTimer save_timer_;

@@ -19,6 +19,12 @@ QByteArray HttpRequest::header(const QByteArray& name) const {
     return {};
 }
 
+QByteArray HttpResponse::header(const QByteArray& name) const {
+    for (const auto& [k, v] : headers)
+        if (k.compare(name, Qt::CaseInsensitive) == 0) return v;
+    return {};
+}
+
 // ================================================================ transport
 QtHttpTransport::QtHttpTransport(QObject* owner, QByteArray user_agent)
     : nam_(new QNetworkAccessManager(owner)), user_agent_(std::move(user_agent)) {}
@@ -40,6 +46,8 @@ void QtHttpTransport::get(const HttpRequest& request, std::function<void(HttpRes
         r.body = reply->readAll();
         if (reply->error() != QNetworkReply::NoError && r.status == 0) r.error = reply->errorString();
         if (reply->hasRawHeader("Retry-After")) r.retry_after_s = reply->rawHeader("Retry-After").toInt();
+        if (reply->hasRawHeader("X-RateLimit-Reset")) r.rate_limit_reset_s = reply->rawHeader("X-RateLimit-Reset").toLongLong();
+        for (const auto& [k, v] : reply->rawHeaderPairs()) r.headers.push_back({k.toLower(), v});
         reply->deleteLater();
         done(std::move(r));
     });
@@ -117,12 +125,19 @@ void RequestScheduler::process() {
         Q_EMIT queue_changed();
         return;
     }
+    const double reserve = std::clamp(rules_.interactive_reserve, 0.0, 0.9) * rules_.burst;
+    bool reserved_wait = false;
     while (active_ < rules_.max_in_flight && tokens_ >= 1.0) {
         Request r;
         {
             std::lock_guard lock(m_);
             auto it = std::find_if(queue_.begin(), queue_.end(), [](const auto& kv) { return !kv.second.empty(); });
             if (it == queue_.end()) break;
+            // Background work leaves the reserve for interactive requests.
+            if (it->first > Interactive && tokens_ < 1.0 + reserve) {
+                reserved_wait = true;
+                break;
+            }
             r = std::move(it->second.front());
             it->second.pop_front();
         }
@@ -130,7 +145,8 @@ void RequestScheduler::process() {
         dispatch(std::move(r));
     }
     if (queued() > 0 && !timer_.isActive() && active_ < rules_.max_in_flight) {
-        const int wait = tokens_ >= 1.0 || per_ms <= 0 ? 50 : static_cast<int>((1.0 - tokens_) / per_ms) + 1;
+        const double need = reserved_wait ? 1.0 + reserve : 1.0;
+        const int wait = tokens_ >= need || per_ms <= 0 ? 50 : static_cast<int>((need - tokens_) / per_ms) + 1;
         timer_.start(std::max(10, wait));
     }
     Q_EMIT queue_changed();
@@ -154,7 +170,12 @@ void RequestScheduler::dispatch(Request r) {
         } else if (resp.status >= 200 && resp.status < 300) {
             finish(r.dedupe, resp);
         } else if (resp.status == 429) {
-            paused_until_ = now() + 1000LL * (resp.retry_after_s > 0 ? resp.retry_after_s : rules_.default_pause_s);
+            // Pause until the quota refills: Retry-After, else the rate-limit reset time, else the default.
+            qint64 pause_ms = 1000LL * rules_.default_pause_s;
+            if (resp.retry_after_s > 0) pause_ms = 1000LL * resp.retry_after_s;
+            else if (resp.rate_limit_reset_s > 0)
+                pause_ms = std::clamp<qint64>(resp.rate_limit_reset_s * 1000 - now(), 1000, 1000LL * rules_.max_pause_s);
+            paused_until_ = now() + pause_ms;
             requeue_front(std::move(r));
         } else if ((resp.status == 0 || resp.status >= 500) && r.attempts < rules_.max_retries) {
             const int delay = rules_.retry_base_ms << r.attempts;

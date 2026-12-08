@@ -49,7 +49,8 @@ public:
                                                        std::function<void(const trading::data::DataEvent&)> sink) override;
     void unsubscribe(trading::SubscriptionId id) override;
     // Bars as fed to studies (after the transform), for the chart when "use chart data" is on.
-    QVector<BarRec> series_for(const StudyContext& c);
+    // `forming_left_out` (optional) is set when the live bar still forming was left out.
+    QVector<BarRec> series_for(const StudyContext& c, bool* forming_left_out = nullptr);
 
 private:
     history::HistoryService& history_;

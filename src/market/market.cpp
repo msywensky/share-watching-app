@@ -370,7 +370,7 @@ void InstrumentMaster::refresh_master() {
     provider_->refresh_master([self, store](QVector<Instrument> list) {
         if (!list.isEmpty()) {
             store->upsert_instruments(list);  // one transaction
-            store->negative_put("master_fresh", QDateTime::currentMSecsSinceEpoch() + 7LL * 86400000);
+            store->negative_put("master_fresh", QDateTime::currentMSecsSinceEpoch() + 20LL * 3600000);  // daily
         }
         QMetaObject::invokeMethod(qApp, [self] {
             if (!self) return;

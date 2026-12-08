@@ -795,14 +795,24 @@ std::optional<BrokerContractRow> UserStore::broker_contract(const QString& broke
     return BrokerContractRow{s.text(0), s.text(1), s.text(2), s.i64(3) != 0, json_obj(s.text(4)), s.i64(5)};
 }
 
-void UserStore::put_broker_contract(const BrokerContractRow& r) {
-    const QString detail = json_text(r.detail);
-    writer_->run([&](Db& db) {
+void UserStore::put_broker_contract(const BrokerContractRow& r) { put_broker_contracts({r}); }
+
+void UserStore::put_broker_contracts(const QVector<BrokerContractRow>& rows) {
+    if (rows.isEmpty()) return;
+    writer_->run([&](Db& db) {  // one transaction for a burst
         auto s = db.prepare("INSERT OR REPLACE INTO broker_contract (broker, symbol, ref, tradable, detail_json, fetched_at) "
                             "VALUES (?1, ?2, ?3, ?4, ?5, ?6)");
-        s.bind(1, r.broker).bind(2, r.symbol).bind(3, r.ref).bind(4, qint64(r.tradable ? 1 : 0)).bind(5, detail);
-        s.bind(6, r.fetched_at ? r.fetched_at : now_ms()).run();
+        const Millis now = now_ms();
+        for (const auto& r : rows) {
+            s.reset();
+            s.bind(1, r.broker).bind(2, r.symbol).bind(3, r.ref).bind(4, qint64(r.tradable ? 1 : 0)).bind(5, json_text(r.detail));
+            s.bind(6, r.fetched_at ? r.fetched_at : now).run();
+        }
     });
+}
+
+void UserStore::clear_broker_contracts(const QString& broker) {
+    writer_->run([&](Db& db) { db.prepare("DELETE FROM broker_contract WHERE broker = ?1").bind(1, broker).run(); });
 }
 
 }  // namespace swa::store

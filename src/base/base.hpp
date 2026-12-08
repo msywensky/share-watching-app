@@ -40,14 +40,24 @@ public:
 };
 
 // ---------------------------------------------------------------- secrets (P18)
-// Provider credentials live only in the OS keychain (Windows Credential Manager). Without a
-// keychain backend they are kept in memory for the session only and never written to disk.
+// Provider credentials live only in the OS keychain: Windows Credential Manager, or through
+// QtKeychain the macOS Keychain and the Secret Service (libsecret) on Linux. Without a usable
+// keychain they are kept in memory for the session only and never written to disk. A secret that
+// isn't stored falls back to the provider's standard environment variable (Alpaca:
+// APCA_API_KEY_ID and APCA_API_SECRET_KEY).
 class SecretStore {
 public:
-    static bool available();
+    static bool available();  // an OS keychain is in use (false: session memory only)
+    static QString backend(); // e.g. "macOS Keychain", for the settings page
     static bool write(const QString& name, const QString& secret);
-    static QString read(const QString& name);
+    // `source` (optional): "keychain", "session", "environment" or empty when not found.
+    static QString read(const QString& name, QString* source = nullptr);
+    static QString read_stored(const QString& name);  // keychain or session only, no environment
     static bool remove(const QString& name);
+    static void set_environment_name(const QString& name, const QString& env);
+    // Keep every secret in session memory and never touch the OS keychain (the test suite, so
+    // headless CI never waits for a keychain prompt and the developer's keychain stays clean).
+    static void set_session_only(bool on);
 };
 
 QString sha256_file(const QString& path);

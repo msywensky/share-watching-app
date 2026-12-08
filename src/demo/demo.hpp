@@ -8,6 +8,7 @@
 #include <QTimer>
 #include <QVector>
 
+#include <atomic>
 #include <map>
 #include <optional>
 #include <mutex>
@@ -16,6 +17,7 @@
 #include "hub/hub.hpp"
 #include "market/live_alloc.hpp"
 #include "market/market.hpp"
+#include "market/registry.hpp"
 
 namespace swa::demo {
 
@@ -63,6 +65,7 @@ public:
     QHash<InstrumentId, market::SubState> states() const override;
     void set_capacity(int lines) { capacity_ = lines; }
     void stop_feed();
+    hub::DataHub& hub() { return hub_; }
     int streaming() const;
 
     // Deterministic generation (exposed for tests).
@@ -109,5 +112,41 @@ private:
     QHash<QString, QVector<BarRec>> today_cache_;  // guarded by mu_
     QHash<QString, std::int64_t> today_day_;       // guarded by mu_
 };
+
+// The [perf] load generator (docs/ib-alpaca-trading-plan.md, "Streams first and performance"): from
+// its own FeedThread it publishes `rate` messages per second, every 10 ms, over `symbols` stocks
+// (trades and quotes) and a `chain_rows`-row option chain (option ticks). Each trade carries its
+// publish time, so consumers can measure end-to-end latency.
+class LoadGenerator : public QObject {
+    Q_OBJECT
+public:
+    struct Config {
+        int symbols{200};
+        int chain_rows{80};
+        int rate{5000};  // messages per second
+        InstrumentId first_id{1};  // stocks first_id.., chain rows after them
+    };
+    LoadGenerator(hub::DataHub& hub, Config cfg, QObject* parent = nullptr);
+    ~LoadGenerator() override;
+    void start();
+    void stop();
+    qint64 trades() const { return trades_; }
+    qint64 quotes() const { return quotes_; }
+    qint64 option_ticks() const { return ticks_; }
+    qint64 max_lateness_ms() const { return lateness_; }  // how late the 10 ms timer ran at worst
+
+private:
+    void tick();
+    hub::DataHub& hub_;
+    Config cfg_;
+    market::FeedThread feed_{"perf-load"};
+    std::atomic<qint64> trades_{0}, quotes_{0}, ticks_{0}, lateness_{0};
+    qint64 next_due_{0};
+    qint64 seq_{0};
+    double carry_{0};
+};
+
+// The Demo registry entry: always configured, lowest default rank (used when nothing else is).
+market::BrokerEntry registry_entry();
 
 }  // namespace swa::demo

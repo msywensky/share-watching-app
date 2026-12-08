@@ -534,3 +534,252 @@ TEST_CASE("streamed final minutes are stored only in a series of the same provid
     send("test", minute + 60000, 7);
     CHECK(rig.s.market->bar_count(sid) == before + 2);
 }
+
+
+namespace {
+// 1-minute bars up to and including the minute in progress, as Alpaca answers (its t_end is ahead).
+struct InProgressHistory final : market::IHistoryProvider {
+    QString id() const override { return "test"; }
+    bool available() const override { return true; }
+    bool supports(SourceInterval) const override { return true; }
+    int max_range_days(SourceInterval) const override { return 100000; }
+    QString feed(const Instrument&) const override { return "test"; }
+    void fetch(const Instrument&, SourceInterval iv, Millis from, Millis to, int, std::function<void(market::FetchResult)> done) override {
+        market::FetchResult r;
+        const Millis now = QDateTime::currentMSecsSinceEpoch();
+        if (iv == SourceInterval::M1)
+            for (Millis t = std::max(from, now - 3 * 3600000LL) / 60000 * 60000; t < std::min(to, now); t += 60000)
+                r.bars.push_back(bar(t, 20, 21, 19, 20, 100));
+        if (r.bars.isEmpty()) r.error = market::FetchError::NoData;
+        done(std::move(r));
+    }
+};
+}  // namespace
+
+TEST_CASE("live minutes move the bar still forming on charts above 1 minute", "[history][live]") {
+    const QDate today = QDateTime::currentDateTimeUtc().date();
+    if (today.dayOfWeek() > 5) SKIP("the test exchange trades on weekdays");
+    const int minute_of_day = QDateTime::currentDateTimeUtc().time().hour() * 60 + QDateTime::currentDateTimeUtc().time().minute();
+    if (minute_of_day < 5 || minute_of_day > 1430) SKIP("too close to the test exchange's day boundary");
+    TempStores ts;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*ts.market);
+    Instrument in;
+    in.code = "LIVE5";
+    in.exchange = "TEST";  // trades all day (UTC), so the test runs at any hour
+    in.id = master.ensure(in);
+    InProgressHistory src;
+    history::HistoryService hist(*ts.market, cal, master, hub);
+    hist.set_provider(&src);
+    for (Interval iv : {Interval::M5, Interval::M1}) {
+        CAPTURE(int(iv));
+        const SeriesKey key{in.id, iv, SessionMode::Regular};
+        hist.open(key);
+        for (int i = 0; i < 200 && !(hist.snapshot(key) && !hist.snapshot(key)->bars.isEmpty()); ++i) spin(20);
+        REQUIRE(hist.snapshot(key));
+        REQUIRE_FALSE(hist.snapshot(key)->bars.isEmpty());
+        const Millis now = QDateTime::currentMSecsSinceEpoch();
+        auto send = [&](Millis t, double h, double c) {
+            hub::LiveBar lb;
+            lb.instrument = in.id;
+            lb.bar = bar(t, 20, h, 19, c, 7);
+            lb.bar.status = kBarProvisional;
+            lb.provider = "test";
+            hub.publish(hub::LiveBarTopic{in.id}, lb);
+            spin(50);
+        };
+        const Millis minute = now / 60000 * 60000;
+        send(minute - 10 * 60000, 500, 400);  // long since in history: ignored
+        auto s = hist.snapshot(key);
+        CHECK(s->at(s->count() - 1).h < 100);
+        send(minute, 30, 25);  // the minute in progress (the history ends inside it)
+        s = hist.snapshot(key);
+        const BarRec& last = s->at(s->count() - 1);
+        CHECK(last.h == 30);
+        CHECK(last.c == 25);
+        CHECK(last.t <= minute);
+        CHECK(last.t_end > minute);
+        // Its volume is partly in the history bar already: not added again.
+        const BarRec& hist_last = s->bars.back();
+        CHECK(last.v == hist_last.v);
+        hist.close(key);
+    }
+}
+
+TEST_CASE("a late final bar corrects its own minute instead of appending another bar", "[history][live]") {
+    const QDate today = QDateTime::currentDateTimeUtc().date();
+    if (today.dayOfWeek() > 5) SKIP("the test exchange trades on weekdays");
+    const int minute_of_day = QDateTime::currentDateTimeUtc().time().hour() * 60 + QDateTime::currentDateTimeUtc().time().minute();
+    if (minute_of_day < 5 || minute_of_day > 1420) SKIP("too close to the test exchange's day boundary");
+    TempStores ts;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*ts.market);
+    Instrument in;
+    in.code = "LATE1";
+    in.exchange = "TEST";
+    in.id = master.ensure(in);
+    InProgressHistory src;
+    history::HistoryService hist(*ts.market, cal, master, hub);
+    hist.set_provider(&src);
+    for (Interval iv : {Interval::M1, Interval::M5}) {
+        CAPTURE(int(iv));
+        const SeriesKey key{in.id, iv, SessionMode::Regular};
+        hist.open(key);
+        for (int i = 0; i < 200 && !(hist.snapshot(key) && !hist.snapshot(key)->bars.isEmpty()); ++i) spin(20);
+        REQUIRE(hist.snapshot(key));
+        const Millis next = (QDateTime::currentMSecsSinceEpoch() / 60000 + 1) * 60000;  // after the history
+        auto send = [&](Millis t, double c, bool final) {
+            hub::LiveBar lb;
+            lb.instrument = in.id;
+            lb.bar = bar(t, 20, std::max(20.0, c), std::min(20.0, c), c, 10);
+            lb.bar.status = final ? 0 : kBarProvisional;
+            lb.final = final;
+            lb.closed = final;
+            lb.provider = "test";
+            hub.publish(hub::LiveBarTopic{in.id}, lb);
+            spin(30);
+        };
+        send(next, 21, false);           // minute k from the trades
+        send(next + 60000, 22, false);   // minute k+1 opens
+        send(next, 23, true);            // minute k's final bar arrives late
+        send(next + 60000, 24, false);   // minute k+1 goes on
+        const auto s = hist.snapshot(key);
+        // The tail is ascending with one bar per bucket.
+        for (int i = 1; i < s->tail.size(); ++i) CHECK(s->tail[i].t > s->tail[i - 1].t);
+        if (iv == Interval::M1) {
+            REQUIRE(s->tail.size() == 2);
+            CHECK(s->tail[0].t == next);
+            CHECK(s->tail[0].c == 23);  // corrected by the final bar
+            CHECK(s->tail[1].c == 24);
+        } else {
+            CHECK(s->at(s->count() - 1).c == 24);
+            for (int i = 0; i < s->count(); ++i)
+                if (i + 1 < s->count()) CHECK(s->at(i + 1).t > s->at(i).t);
+        }
+        hist.close(key);
+    }
+}
+
+TEST_CASE("indicators line up with the chart's bars, with the forming bar left to the live feed", "[history][live][indicators]") {
+    const QDate today = QDateTime::currentDateTimeUtc().date();
+    if (today.dayOfWeek() > 5) SKIP("the test exchange trades on weekdays");
+    const QTime now_t = QDateTime::currentDateTimeUtc().time();
+    const int minute_of_day = now_t.hour() * 60 + now_t.minute();
+    if (minute_of_day < 65 || minute_of_day > 1420) SKIP("too close to the test exchange's day boundary");
+    if (now_t.second() > 50) spin((61 - now_t.second()) * 1000);  // keep the test inside one minute
+    TempStores ts;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*ts.market);
+    Instrument in;
+    in.code = "IND1";
+    in.exchange = "TEST";
+    in.id = master.ensure(in);
+    InProgressHistory src;
+    history::HistoryService hist(*ts.market, cal, master, hub);
+    hist.set_provider(&src);
+    indicators::StoreMarketDataProvider provider(hist, master, cal);
+    const Millis minute = QDateTime::currentMSecsSinceEpoch() / 60000 * 60000;
+    for (Interval iv : {Interval::M1, Interval::M2, Interval::M5, Interval::H1}) {
+        for (const bool live_first : {false, true}) {
+            CAPTURE(int(iv), live_first);
+            const SeriesKey key{in.id, iv, SessionMode::Regular};
+            hist.open(key);
+            for (int i = 0; i < 200 && !(hist.snapshot(key) && !hist.snapshot(key)->bars.isEmpty()); ++i) spin(20);
+            REQUIRE(hist.snapshot(key));
+            auto live = [&](double c) {
+                hub::LiveBar lb;
+                lb.instrument = in.id;
+                lb.bar = bar(minute, 20, std::max(20.0, c), 19, c, 50);
+                lb.bar.status = kBarProvisional;
+                lb.provider = "test";
+                hub.publish(hub::LiveBarTopic{in.id}, lb);
+                spin(100);
+            };
+            if (live_first) live(21);  // the study loads after the live feed has started
+            indicators::StudyContext c;
+            c.instrument = master.by_id(in.id).value();
+            c.interval = iv;
+            auto loaded = provider.load_bars(indicators::to_ntf_context(c), {});
+            REQUIRE(loaded);
+            std::vector<trading::data::DataEvent> evs;
+            auto sid = provider.subscribe(indicators::to_ntf_context(c), [&](const trading::data::DataEvent& e) { evs.push_back(e); });
+            REQUIRE(sid);
+            live(22);
+            const auto s = hist.snapshot(key);
+            REQUIRE(s);
+            // History holds every bar but the forming one, which the live feed opens: the study then
+            // has exactly the chart's bars, so its values sit under the right ones.
+            const BarRec forming = s->at(s->count() - 1);
+            CHECK(forming.t <= minute);
+            CHECK(forming.t_end > minute);
+            REQUIRE(int(loaded.value().size()) == s->count() - 1);
+            CHECK(loaded.value().back().time_open == s->at(s->count() - 2).t);
+            REQUIRE_FALSE(evs.empty());
+            CHECK(evs.back().bar.time_open == forming.t);
+            provider.unsubscribe(sid.value());
+            hist.close(key);
+            spin(50);
+        }
+    }
+}
+
+TEST_CASE("a chart reopened from the cache keeps every bar when the next bucket's live minutes arrive", "[history][live]") {
+    const QDate today = QDateTime::currentDateTimeUtc().date();
+    if (today.dayOfWeek() > 5) SKIP("the test exchange trades on weekdays");
+    const QTime now_t = QDateTime::currentDateTimeUtc().time();
+    const int minute_of_day = now_t.hour() * 60 + now_t.minute();
+    if (minute_of_day < 65 || minute_of_day > 1410) SKIP("too close to the test exchange's day boundary");
+    if (now_t.second() > 50) spin((61 - now_t.second()) * 1000);
+    TempStores ts;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*ts.market);
+    Instrument in;
+    in.code = "REOPEN1";
+    in.exchange = "TEST";
+    in.id = master.ensure(in);
+    InProgressHistory src;
+    history::HistoryService hist(*ts.market, cal, master, hub);
+    hist.set_provider(&src);
+    const SeriesKey key{in.id, Interval::M5, SessionMode::Regular};
+    auto wait_loaded = [&] {
+        for (int i = 0; i < 200 && !(hist.snapshot(key) && !hist.snapshot(key)->bars.isEmpty() && hist.snapshot(key)->pending.isEmpty()); ++i) spin(20);
+    };
+    auto send = [&](Millis t, double c) {
+        hub::LiveBar lb;
+        lb.instrument = in.id;
+        lb.bar = bar(t, c, c + 1, c - 1, c, 10);
+        lb.bar.status = kBarProvisional;
+        lb.provider = "test";
+        hub.publish(hub::LiveBarTopic{in.id}, lb);
+        spin(50);
+    };
+    const Millis minute = QDateTime::currentMSecsSinceEpoch() / 60000 * 60000;
+    const Millis bucket = minute / 300000 * 300000;  // the test exchange's 5m buckets are clock-aligned (UTC)
+    hist.open(key);
+    wait_loaded();
+    REQUIRE(hist.snapshot(key));
+    send(minute, 30);  // merges into the history's newest bucket
+    const int before = hist.snapshot(key)->count();
+    CHECK(hist.snapshot(key)->at(before - 1).t == bucket);
+    hist.close(key);
+    // Reopened (e.g. from the watchlist), then the next bucket's first live minute arrives.
+    {
+        QObject quiet;
+        Millis last = QDateTime::currentMSecsSinceEpoch();
+        QObject::connect(&hist, &history::HistoryService::series_updated, &quiet, [&] { last = QDateTime::currentMSecsSinceEpoch(); });
+        hist.open(key);
+        for (int i = 0; i < 100 && QDateTime::currentMSecsSinceEpoch() - last < 500; ++i) spin(20);
+    }
+    send(bucket + 300000, 40);
+    const auto s = hist.snapshot(key);
+    REQUIRE(s);
+    const int n = s->count();
+    CHECK(s->at(n - 1).t == bucket + 300000);
+    CHECK(s->at(n - 2).t == bucket);  // the bucket before it is still there
+    for (int i = 1; i < n; ++i) CHECK(s->at(i).t > s->at(i - 1).t);
+    hist.close(key);
+}

@@ -111,6 +111,10 @@ struct BarSeries {
     bool start_of_history{false};
     bool synthetic{false};
     QString source;                          // "1m", "5m", "1h", "1d"
+    // Where the source data behind `bars` ends: the newest source bar's end, but never later than
+    // the build time (a provider's in-progress bar covers only up to when it was fetched). Live
+    // minutes after this point are merged into the chart; earlier ones are already in `bars`.
+    Millis source_end{0};
     QString notice;                          // e.g. "not available at this resolution for this range"
     int outside_hours{0};                    // source bars outside trading hours, not shown
     int missing_slots{0};                    // placeholders among `bars`

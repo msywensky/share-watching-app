@@ -7,9 +7,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Share Watching App (SWA) is a Qt 6 / C++20 desktop charting app being rebuilt around **Alpaca** and
 **Interactive Brokers** (option chains, a broker-only portfolio, single-leg trading):
 `docs/ib-alpaca-trading-plan.md` is the phased plan and the source of truth for that work, recorded in
-`docs/decisions/0009-…` (accepted). **Phase 1 is done**: EODHD, the free-source gap filler and FX are
-removed, the stores have fresh v1 schemas, and the app runs in demo mode only until Phase 2 adds the
-Alpaca providers. Follow the plan's phase order and decisions.
+`docs/decisions/0009-…` (accepted). **Phases 1 and 2 are done**: EODHD, the gap filler and FX are gone;
+Alpaca provides stock history, live streams, symbols (with the Nasdaq Trader files) and the calendar;
+providers are chosen through `market::BrokerRegistry` (Demo, Alpaca; IB from Phase 4). Without Alpaca
+keys the app runs in demo mode. Follow the plan's phase order and decisions.
 
 Design decisions and deviations from the original design live in `docs/decisions/` (0002 lists the
 implementation choices: GUI-thread networking, one SQLite connection per database, `QT_NO_KEYWORDS`, …).
@@ -32,7 +33,9 @@ scripts\build-msvc.bat test       # build and run both test suites
 scripts\build-msvc.bat clean      # rebuild from scratch
 ```
 
-- macOS: `buildmac.sh` (Homebrew Qt). Linux: same CMake project, Qt 6.8 with Qt WebSockets.
+- macOS: `buildmac.sh` (Homebrew Qt). Linux: `buildlinux.sh [test]` (Qt 6.8 with Qt WebSockets,
+  `libsecret-1-dev`). QtKeychain (non-Windows secrets) comes from the system or is fetched at
+  configure time (`-DSWA_QTKEYCHAIN=AUTO|FETCH|OFF`).
 - Presets: `cmake --preset default` (Ninja Release into `build/`), `cmake --preset framework-only`
   (NTF framework and its tests only, no Qt; same as `-DSWA_BUILD_APP=OFF`).
 - CI (`.github/workflows/ci.yml`) builds and runs `ctest` on Linux GCC, macOS AppleClang and Windows MSVC,
@@ -45,7 +48,8 @@ Catch2 (amalgamated, in `third_party`). Two executables:
 ```powershell
 build\bin\ntf_tests.exe                       # framework: TA golden vectors, runtime/rollback, time zones, built-in plugins
 $env:QT_QPA_PLATFORM = "offscreen"; build\bin\swa_tests.exe   # app: everything in tests/app/test_app.cpp
-ctest --test-dir build --output-on-failure    # both (ctest sets offscreen for swa_tests)
+ctest --test-dir build --output-on-failure -LE perf   # both (ctest sets offscreen for swa_tests)
+ctest --test-dir build -L perf                # the [perf] load test: 5,000 msg/s for 60 s (hidden tag)
 
 build\bin\swa_tests.exe "[history]"                                     # one tag
 build\bin\swa_tests.exe "coverage subtraction and range splitting"      # one test case by name
@@ -53,11 +57,12 @@ build\bin\swa_tests.exe --list-tests
 ```
 
 - App tests are split by area: `tests/app/test_<area>.cpp` (`base`, `market`, `history`, `live`,
-  `portfolio`, `scripting`, `ui`), with `test_main.cpp` (entry point, offscreen `QApplication`).
+  `portfolio`, `scripting`, `ui`, `alpaca`, `perf`), with `test_main.cpp` (entry point, offscreen `QApplication`).
   Sentence-style names and `[tag]`s. Shared fixtures are in `tests/app/test_support.hpp` (namespace
   `swa_test`, inline): `TempStores` (temp SQLite stores), `spin(ms)` (pump the Qt event loop), scripted
-  history providers (`ScriptedHistory`, `NoMinuteHistory`, ...) and `FakeLive` (an `ILiveProvider` that
-  records diffs and snapshot calls). New files go in `tests/app/CMakeLists.txt`. UI tests run widgets
+  history providers (`ScriptedHistory`, `NoMinuteHistory`, ...), `FakeLive` (an `ILiveProvider` that
+  records diffs and snapshot calls), `FakeHttp` (a scripted `HttpTransport`) and `FakeAlpacaStream`
+  (a local `QWebSocketServer` speaking Alpaca's MessagePack stream protocol). New files go in `tests/app/CMakeLists.txt`. UI tests run widgets
   under the offscreen platform.
 - `ntf_tests` loads plugins built from `indicators/swa_*/plugin.cpp` into `build/test-plugins`.
 - **Fixtures must be synthetic.** The repo never contains market data, API keys or recorded vendor
@@ -67,6 +72,7 @@ build\bin\swa_tests.exe --list-tests
 
 ```powershell
 build\bin\ShareWatchingApp.exe --demo                      # synthetic offline data, separate cache
+build\bin\ShareWatchingApp.exe --alpaca                    # Alpaca (keys: Settings → Brokers or APCA_API_KEY_ID/APCA_API_SECRET_KEY)
 build\bin\ShareWatchingApp.exe --demo --symbol DEMO1 --interval 5m --indicators swa.vwap,swa.rsi --screenshot out.png --exit-after 10000
 build\bin\ShareWatchingApp.exe --build-indicators --demo   # build and load every indicator script, then exit
 ```
@@ -92,15 +98,17 @@ Two halves:
    | L0 | `swa_base` (types, `Instrument`, `BarRec`, paths, logging/redaction, `SecretStore`) |
    | L1 | `swa_hub` (`hub::DataHub`: typed pub/sub topics and live-demand priorities) |
    | L2 | `swa_store` (SQLite: market cache db and user db, `PRAGMA user_version` migrations) |
-   | L3 / L3.5 | `swa_market` (provider interfaces, US calendars, instrument master, symbology, `RequestScheduler`, `ResourceAllocator`, `SnapshotRotator`, `FeedThread`), `swa_demo` (synthetic provider); provider modules (`swa_alpaca`, `swa_ib`) from Phase 2 |
+   | L3 / L3.5 | `swa_market` (provider interfaces, US calendars, instrument master, symbology, `RequestScheduler`, `ResourceAllocator`, `SnapshotRotator`, `FeedThread`, `BrokerRegistry`, `msgpack`, Nasdaq symbol files), `swa_demo` (synthetic provider, load generator), `swa_alpaca` (REST + MessagePack stream); `swa_ib` from Phase 4 |
    | L4 | `swa_history` (`HistoryService`, `LiveBarBuilder`, `QuoteService`, transforms) |
    | L5–L6 | `swa_indicators`, `swa_scripting`, `swa_portfolio`, `swa_chart` |
    | L7 | `swa_ui` (main window, ADS docks, panels, dialogs, chart windows, script editor) |
    | L8 | `swa_app_lib` (`app/live.*`) + `app/main.cpp`: the composition root |
 
 **Data flow.** Provider code implements the `swa_market` interfaces (`IHistoryProvider`, `ISymbolProvider`,
-`ILiveProvider`, later `IOptionChainProvider`, `IBrokerAccount`, `IOrderRouter`); one instance of each is
-chosen and wired in `main.cpp`. `HistoryService` is a read-through cache: it checks stored, typed
+`ILiveProvider`, later `IOptionChainProvider`, `IBrokerAccount`, `IOrderRouter`). Each provider module
+registers a `market::BrokerEntry` (settings fields, factory, Test connection); `main.cpp` builds the
+`BrokerRegistry` and picks one entry per feature (`--demo`/`--alpaca`, the "Use for" setting, or the
+default: IB, then Alpaca when configured, then Demo). Settings → Brokers is generated from the entries. `HistoryService` is a read-through cache: it checks stored, typed
 **coverage** per series (instrument, interval, feed, price basis, session scope), fetches only missing
 ranges, stores bars through `StoreWriter`, and derives coarser intervals locally (session-anchored), so
 reopening a chart costs zero requests. Live data goes `DataHub` demand (priority + channel flags, only

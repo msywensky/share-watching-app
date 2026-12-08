@@ -118,9 +118,100 @@ a generation; payloads from an older one are dropped.
   because the new schema and the removal of EODHD touched the same code and could not be tested
   apart.
 
+## Phase 2 as built
+
+### Alpaca endpoint matrix
+
+All REST calls go through one `market::RequestScheduler` per Alpaca account (the plan's published
+limit, a registry setting defaulting to 200 per minute; 20% of the token bucket kept for
+interactive requests; a 429 pauses until `Retry-After`, else `X-RateLimit-Reset`, capped at
+120 s). Paging is one `alpaca::Pager`, configured per endpoint:
+
+| Use | Host | Path | Paging | Limit |
+|---|---|---|---|---|
+| Stock bars (multi-symbol, `adjustment=split`, `sort=asc`, extended hours) | `data.alpaca.markets` | `/v2/stocks/bars` | `page_token` / `next_page_token` | `limit` ≤ 10,000; 50 symbols per request |
+| Stock snapshots (priming, overflow, previous close) | `data.alpaca.markets` | `/v2/stocks/snapshots` | none | 100 symbols per request |
+| Corporate actions (split evidence) | `data.alpaca.markets` | `/v1/corporate-actions` | `page_token` / `next_page_token` | `limit` ≤ 1,000 |
+| Assets (symbol fallback, tradability) | `api.alpaca.markets` / `paper-api.alpaca.markets` | `/v2/assets?status=active&asset_class=us_equity` | none (one list) | — |
+| Calendar (observed hours, daily) | Trading API host | `/v2/calendar` | none | — |
+| Stock stream (MessagePack) | `stream.data.alpaca.markets` | `/v2/sip` or `/v2/iex` | — | 1 connection; 30 symbols on Basic |
+| Test connection | `stream.data.alpaca.markets` | `/v2/test` | — | separate endpoint, doesn't take the stock connection |
+
+The Trading API host follows the key prefix (`PK…` paper) unless Settings → Brokers → Alpaca →
+Account forces paper or live. Option endpoints come in Phase 3.
+
+### Choices and deviations
+
+- **Default provider.** The registry default is IB when configured, otherwise Alpaca **when its keys
+  are set**, otherwise Demo. Without keys the app starts in demo mode with a note instead of failing
+  (the plan says "default Alpaca"). `--alpaca` forces Alpaca and falls back to the demo, with a
+  status-bar note, when there is no key. A live-provider change in Settings → Brokers applies at once
+  (new generation); a history-provider change applies after a restart, because each history
+  provider has its own market cache (`market-alpaca.db`).
+- **Empty bars answer → `NoData`, not `UnknownSymbol`.** Weekends, holidays and dates before a
+  listing return no bars; treating them as an unknown symbol would hide real charts. An
+  unknown-symbol *message* (400/404 naming the symbol) still maps to `UnknownSymbol`; a multi-symbol
+  request that fails that way is retried per symbol.
+- **Stream authentication by message** (`{"action":"auth",…}`), not by headers, so the key never sits
+  in a reusable request object on the feed thread. Client messages are MessagePack too.
+- **Corrections and cancels** publish a `LiveBar` with `refetch`: `HistoryService` clears that
+  minute's coverage and reconciles it, whether or not the bar was stored yet (simpler than patching
+  the forming bar, same result once the minute closes).
+- **Trade conditions (SIP rules).** Each streamed trade's conditions (`c`) and tape (`z`) are mapped
+  by `market::sip_trade_flags` to what it may update, using Alpaca's published matrix (Market Data
+  FAQ, "How are bars aggregated?", from the CTS, UTP and TDDS specifications; the strictest rule of
+  all conditions wins). Live 1-minute bars follow Alpaca's update rules, so they match Alpaca's own
+  bars: odd lots, average-price, cash, contingent and similar prints add volume but move no price;
+  official opens and closes move nothing; a minute with only volume-only trades makes no bar. The
+  watchlist's last price and session range move only on qualifying trades (each trade carries the
+  last qualifying price), and a snapshot whose latest trade doesn't qualify shows the latest minute
+  bar's close.
+- **Previous close** is cached from one multi-symbol snapshot when symbols are first subscribed with
+  the SessionBar channel, and added to each `dailyBars` session event.
+- **Refusals.** 402 (key rejected) and 409 (feed not entitled) stop reconnecting until the settings
+  change; 406 (connection limit) reports capacity 0 and retries every 60 s, so `SnapshotRotator`
+  keeps the watchlist fresh; 405 lowers the capacity to the acknowledged count; 407 reconnects and
+  the gap is reconciled. Pings every 20 s; three missed pongs (e.g. after sleep) abort and reconnect.
+- **Split check** reads the two newest final daily bars and re-fetches them once per instrument per
+  day, two seconds after a chart opens. A ratio beyond 1% is acted on only when both bars agree or
+  Alpaca's corporate actions confirm it within 2%; then the instrument's bars are purged and
+  reloaded.
+- **Secrets.** Windows keeps Credential Manager; Linux and macOS use QtKeychain 0.15 (libsecret,
+  Keychain), from the system when CMake finds it, else fetched and built
+  (`-DSWA_QTKEYCHAIN=AUTO|FETCH|OFF`). If the keychain fails, secrets stay in session memory only,
+  with a note in Settings → Brokers; `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY` are read when nothing
+  is stored. Nothing is written to a plain file. On macOS an unsigned rebuild has a new code
+  identity, so Keychain may ask again after a rebuild: choose **Always Allow**.
+- **Symbols** come from the Nasdaq Trader files (refreshed daily, not weekly), with `/v2/assets` as
+  the fallback; asset ids and the tradable flag are cached in `broker_contract`.
+- **macOS.** While a stream runs the app holds an `NSProcessInfo` activity assertion
+  (`base::ActivityAssertion`), so App Nap doesn't throttle heartbeats. A Finder-launched app gets a
+  minimal `PATH`, so the toolchain search and the indicator builds also look in `/opt/homebrew/bin`,
+  `/usr/local/bin`, `/opt/local/bin` and the Command Line Tools.
+- **Load test.** `demo::LoadGenerator` publishes 5,000 messages a second (trades, quotes and option
+  ticks over 200 stocks and an 80-row chain) from a feed thread; the hidden `[perf]` test (ctest
+  `swa_perf`, 60 s, a separate CI step) checks zero dropped ordered events, in order, a bounded
+  backlog, coalesced display updates and the latency percentiles.
+
+### Still to confirm on the owner's machines
+
+These exit criteria need hardware or accounts CI doesn't have and are not yet verified:
+
+- AAPL 1m/5m/1h/1d charts from Alpaca with real keys, on Windows, Linux and the M4 Mac mini.
+- The connection limit for the owner's plan (two instances streaming at once → 406 on the second).
+- Running on the Linux desktop (`--demo`, `--build-indicators`), and the key surviving a restart
+  (libsecret).
+- On macOS: the Qt version used (Homebrew moves ahead of 6.8.3; code stays within 6.8 APIs),
+  `buildmac.sh` natively, Finder launches with `--build-indicators` / `--prebuilt-indicators`,
+  Keychain surviving a rebuild, streams with the window hidden for 10 minutes, and reconnection
+  after sleep.
+- The Nasdaq Trader symbol files' terms of use (public files, downloaded once a day for the user's
+  own symbol list, never redistributed).
+
 ## Limitations
 
 - IB has no history for expired option contracts; Alpaca option bars start in February 2024.
 - IB symbol search by prefix is limited, so the full list comes from public Nasdaq Trader files,
-  refreshed at most weekly.
-- Until Phase 2 the app runs in demo mode only. Don't publish a release between Phase 1 and Phase 2.
+  refreshed daily.
+- Alpaca Basic streams at most 30 symbols (IEX); the rest of the watchlist is refreshed by
+  snapshots.

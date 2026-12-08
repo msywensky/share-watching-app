@@ -260,6 +260,17 @@ QHash<QString, QString> msvc_environment(const QString& cl) {
 }  // namespace
 #endif
 
+QStringList ToolchainLocator::extra_tool_dirs() {
+#if defined(__APPLE__)
+    return {"/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/bin",
+            "/Library/Developer/CommandLineTools/usr/bin", "/Applications/Xcode.app/Contents/Developer/usr/bin"};
+#elif defined(_WIN32)
+    return {};
+#else
+    return {"/usr/local/bin", "/usr/bin", "/snap/bin", QDir::homePath() + "/.local/bin"};
+#endif
+}
+
 Toolchain ToolchainLocator::detect(const QString& cmake_o, const QString& ninja_o, const QString& cxx_o) {
     Toolchain t;
     auto pick = [](const QString& override_path, const QString& recorded, const QStringList& names) -> QString {
@@ -267,6 +278,13 @@ Toolchain ToolchainLocator::detect(const QString& cmake_o, const QString& ninja_
         if (!recorded.isEmpty() && QFileInfo::exists(recorded)) return recorded;
         for (const auto& n : names) {
             const QString p = QStandardPaths::findExecutable(n);
+            if (!p.isEmpty()) return p;
+        }
+        // An app started from Finder (or a desktop launcher) doesn't get the shell's PATH: look where
+        // Homebrew, MacPorts and the system install the tools too.
+        const QStringList extra = extra_tool_dirs();
+        for (const auto& n : names) {
+            const QString p = QStandardPaths::findExecutable(n, extra);
             if (!p.isEmpty()) return p;
         }
         return {};
@@ -450,7 +468,12 @@ void BuildService::run(const ScriptInfo& s, bool force) {
     timer->start();
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     for (auto it = tc_.env.cbegin(); it != tc_.env.cend(); ++it) env.insert(it.key(), it.value());
-    env.insert("PATH", QDir::toNativeSeparators(tc_.bin_dir) + QDir::listSeparator() + env.value("PATH"));
+    QString path = QDir::toNativeSeparators(tc_.bin_dir) + QDir::listSeparator() + env.value("PATH");
+    // Finder-launched apps get a minimal PATH; the tools CMake runs (ninja, the compiler, xcrun) live
+    // in these directories.
+    for (const auto& d : ToolchainLocator::extra_tool_dirs())
+        if (!path.split(QDir::listSeparator()).contains(d)) path += QDir::listSeparator() + d;
+    env.insert("PATH", path);
     QStringList configure = {"-S", s.dir, "-B", dir, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
                              "-DCMAKE_PREFIX_PATH=" + sdk_, "-DCMAKE_CXX_COMPILER=" + tc_.cxx, "-DCMAKE_MAKE_PROGRAM=" + tc_.ninja,
                              "-DSWA_PLUGIN_TARGET=" + s.target};

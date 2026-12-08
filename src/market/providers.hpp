@@ -93,6 +93,9 @@ public:
     virtual void snapshot(const QVector<Instrument>& batch, std::uint8_t missing_channels, Millis deadline,
                           std::function<void(QVector<SnapshotResult>)> done) = 0;
     virtual QHash<InstrumentId, SubState> states() const = 0;
+    // Called (on any thread) when pools() changed: a refused connection (capacity 0) or a learned
+    // lower capacity after a "too many subscriptions" refusal. LiveCoordinator re-allocates.
+    virtual void set_pools_listener(std::function<void()> fn) {}
 };
 
 // ---------------------------------------------------------------- option chains

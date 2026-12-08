@@ -40,7 +40,10 @@ struct HttpResponse {
     QByteArray body;
     QString error;
     int retry_after_s{0};
+    qint64 rate_limit_reset_s{0};  // X-RateLimit-Reset: epoch seconds when the quota refills (0 = absent)
+    QList<QPair<QByteArray, QByteArray>> headers;  // response headers (lower-case names)
     qint64 elapsed_ms{0};  // filled by RequestScheduler
+    QByteArray header(const QByteArray& lower_name) const;
 };
 
 class HttpTransport {
@@ -70,7 +73,11 @@ struct SchedulerRules {
     int max_in_flight{6};
     int max_retries{3};        // network errors and 5xx
     int retry_base_ms{1000};   // back-off: base, 2 x base, 4 x base, ...
-    int default_pause_s{60};   // 429 without Retry-After
+    int default_pause_s{60};   // 429 without Retry-After or X-RateLimit-Reset
+    int max_pause_s{120};      // a reset time further ahead than this is treated as this
+    // Share of the token bucket kept for Interactive requests (opening a chart or chain): other
+    // priorities are sent only while more than this share of the burst remains (default 20%).
+    double interactive_reserve{0.0};
 };
 
 class RequestScheduler : public QObject {

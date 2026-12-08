@@ -28,6 +28,7 @@
 
 #include "base/base.hpp"
 #include "market/market.hpp"
+#include "market/registry.hpp"
 #include "scripting/scripting.hpp"
 #include "store/stores.hpp"
 #include "ui/chart_window.hpp"
@@ -55,11 +56,29 @@ MainWindow::MainWindow(AppContext& ctx, QWidget* parent) : QMainWindow(parent), 
     build_panels();
     build_menus();
     feed_label_ = new QLabel(this);
-    source_label_ = new QLabel(ctx_.demo ? "Demo data (synthetic, offline)" : "Market data: " + ctx_.data_source, this);
+    QString source = ctx_.demo ? QString("Demo data (synthetic, offline)") : "History: " + ctx_.data_source;
+    if (ctx_.brokers && !ctx_.live_provider.isEmpty() && ctx_.live_provider != ctx_.history_provider)
+        if (const auto* e = ctx_.brokers->entry(ctx_.live_provider)) source += " · Live: " + e->name;
+    source_label_ = new QLabel(source, this);
+    broker_label_ = new QLabel(this);
+    broker_label_->setObjectName("broker_status");
     build_label_ = new QLabel(this);
     statusBar()->addWidget(feed_label_);
     statusBar()->addPermanentWidget(build_label_);
+    statusBar()->addPermanentWidget(broker_label_);
     statusBar()->addPermanentWidget(source_label_);
+    // One segment per broker or data provider (BrokerStatusTopic), account numbers masked.
+    if (ctx_.brokers)
+        for (const auto& e : ctx_.brokers->entries()) {
+            const QString id = e.id, name = e.name;
+            broker_subs_.push_back(ctx_.hub->subscribe(hub::BrokerStatusTopic{id}, this, [this, id, name](const hub::BrokerStatus& st) {
+                broker_text_[id] = broker_status_text(name, st);
+                QStringList parts;
+                for (auto it = broker_text_.begin(); it != broker_text_.end(); ++it) parts << it.value();
+                broker_label_->setText(parts.join("  |  "));
+                broker_label_->setToolTip(st.message);
+            }, hub::Throttle::latest(250)));
+        }
     feed_sub_ = ctx_.hub->subscribe(hub::FeedStatusTopic{0}, this, [this](const hub::FeedStatus& f) {
         feed_label_->setText("Feed: " + f.state + (f.message.isEmpty() ? QString() : " (" + f.message + ")"));
     });
@@ -71,6 +90,15 @@ MainWindow::MainWindow(AppContext& ctx, QWidget* parent) : QMainWindow(parent), 
 }
 
 MainWindow::~MainWindow() = default;
+
+QString MainWindow::broker_status_text(const QString& name, const hub::BrokerStatus& st) {
+    QString t = name + ": " + (st.state.isEmpty() ? QString("off") : st.state);
+    if (!st.feed.isEmpty()) t += " · " + st.feed;
+    if (st.lines_capacity > 0) t += QString(" · %1/%2").arg(st.lines_used).arg(st.lines_capacity);
+    else if (st.lines_used > 0) t += QString(" · %1 streaming").arg(st.lines_used);
+    for (const auto& a : st.accounts) t += " · " + base::mask_account(a.account);
+    return t;
+}
 
 void MainWindow::set_theme(const QString& theme) {
     // Follow the app's theme, not Windows' colour scheme (otherwise the light theme's standard

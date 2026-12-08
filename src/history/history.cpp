@@ -369,7 +369,7 @@ QSet<InstrumentId> HistoryService::open_instruments() const {
 }
 
 BarSeriesPtr HistoryService::open(const SeriesKey& key) {
-    bool start = false;
+    bool start = false, refresh = false;
     BarSeriesPtr snap;
     {
         std::lock_guard lock(m_);
@@ -378,6 +378,10 @@ BarSeriesPtr HistoryService::open(const SeriesKey& key) {
             e.key = key;
             e.from = now_ms() - default_lookback_days(key.interval) * kDay;
             start = true;
+        } else if (e.refs == 0) {
+            // A cached snapshot stopped at the moment its last window closed; the minutes since are
+            // in the store. It is shown at once and rebuilt (from the store, plus the usual top-up).
+            refresh = true;
         }
         ++e.refs;
         snap = e.snap;
@@ -387,8 +391,85 @@ BarSeriesPtr HistoryService::open(const SeriesKey& key) {
         instruments_[key.instrument] = *in;
     }
     ensure_live_sub(key.instrument);
-    if (start) schedule_load(key, 1);
+    if (start || refresh) schedule_load(key, 1);
+    if (start) {
+        QPointer<HistoryService> self(this);
+        const InstrumentId id = key.instrument;
+        QTimer::singleShot(2000, this, [self, id] {  // after the chart's own load
+            if (self) self->check_splits(id);
+        });
+    }
     return snap;
+}
+
+void HistoryService::check_splits(InstrumentId id, std::function<void(bool)> done) {
+    auto finish = [done](bool v) {
+        if (done) done(v);
+    };
+    auto inopt = master_.by_id(id);
+    if (!inopt || inopt->synthetic || inopt->is_option() || !provider_ || !provider_->available()) return finish(false);
+    const Instrument in = *inopt;
+    const QDate today = QDateTime::currentDateTimeUtc().date();
+    {
+        std::lock_guard lock(m_);
+        if (split_checked_.value(id) == today) return finish(false);  // at most once per instrument per day
+        split_checked_[id] = today;
+    }
+    const qint64 sid = series_id(in, SourceInterval::D1, false);
+    if (!sid) return finish(false);
+    QVector<BarRec> finals;
+    // read_bars(newest_first) picks the newest rows but returns them in ascending order.
+    const auto recent = store_.read_bars(sid, 0, now_ms(), 10, true);
+    for (auto it = recent.rbegin(); it != recent.rend() && finals.size() < 2; ++it)
+        if (it->status == 0) finals.push_back(*it);  // newest first
+    if (finals.isEmpty()) return finish(false);
+    ++split_probes_;
+    const BarRec newest = finals.front();
+    const std::optional<BarRec> second = finals.size() > 1 ? std::optional<BarRec>(finals[1]) : std::nullopt;
+    const Millis from = second ? second->t : newest.t;
+    const Millis to = newest.t + kDay;
+    QPointer<HistoryService> self(this);
+    provider_->fetch(in, SourceInterval::D1, from, to, 5, [self, in, id, sid, newest, second, finish](market::FetchResult r) {
+        if (!self) return;
+        auto close_at = [&](Millis t) -> double {
+            for (const auto& b : r.bars)
+                if (std::llabs(b.t - t) < 12 * 3600000LL) return b.c;
+            return kNaN;
+        };
+        const double fresh = close_at(newest.t);
+        if (!r.ok() || !std::isfinite(fresh) || fresh <= 0) return finish(false);
+        const double ratio = newest.c / fresh;
+        if (std::fabs(ratio - 1.0) <= 0.01) return finish(false);
+        auto invalidate = [self, in, id](const QString& why, double ratio) {
+            if (!self) return;
+            qWarning().noquote() << "Split detected for" << in.symbol() << QString("(price factor %1, %2)").arg(ratio, 0, 'f', 4).arg(why)
+                                 << "- clearing its stored bars and loading them again";
+            self->store_.purge_instrument(id);
+            QMetaObject::invokeMethod(self.data(), [self, id] {
+                if (self) self->reload_instrument(id);
+            }, Qt::QueuedConnection);
+        };
+        // Evidence 1: two stored bars show the same ratio.
+        if (second) {
+            const double fresh2 = close_at(second->t);
+            if (std::isfinite(fresh2) && fresh2 > 0 && std::fabs(second->c / fresh2 - ratio) / ratio <= 0.01) {
+                invalidate("two stored bars agree", ratio);
+                return finish(true);
+            }
+        }
+        // Evidence 2: the provider's corporate actions.
+        const QDate since = QDateTime::fromMSecsSinceEpoch(newest.t, QTimeZone::UTC).date();
+        self->provider_->split_factor(in, since, QDateTime::currentDateTimeUtc().date(),
+                                      [self, ratio, invalidate, finish, in](std::optional<double> factor) {
+            if (factor && std::fabs(*factor - ratio) / ratio <= 0.02) {
+                invalidate("confirmed by corporate actions", ratio);
+                return finish(true);
+            }
+            qInfo().noquote() << "Split check for" << in.symbol() << QString("- closes differ by a factor of %1").arg(ratio, 0, 'f', 4)
+                              << "without corporate-action evidence: stored bars kept";
+            finish(false);
+        });
+    });
 }
 
 void HistoryService::close(const SeriesKey& key) {
@@ -397,8 +478,16 @@ void HistoryService::close(const SeriesKey& key) {
     if (it == entries_.end()) return;
     if (--it->refs <= 0) {
         it->refs = 0;
-        // Keep the snapshot cached (shared between windows, P12) but drop live state.
-        it->live_bars.clear();
+        // Keep the snapshot cached (shared between windows, P12) but drop all live state, the
+        // snapshot's live tail included: live updates stop while nobody has it open, and stale
+        // merge state would make the next live minute replace the wrong bar on reopening.
+        it->reset_live();
+        if (it->snap && (!it->snap->tail.isEmpty() || it->snap->replace_last)) {
+            auto s = std::make_shared<BarSeries>(*it->snap);
+            s->tail.clear();
+            s->replace_last = false;
+            it->snap = s;
+        }
     }
 }
 
@@ -538,12 +627,12 @@ void HistoryService::publish_snapshot(const SeriesKey& key, BarSeriesPtr s, bool
         if (it == entries_.end()) return;
         it->snap = s;
         // Live state restarts after a rebuild; minutes after the new cutoff re-merge on the next update.
-        it->live_bars.clear();
-        it->live_merge_last = false;
-        it->bucket_minutes.clear();
-        it->bucket_base_valid = false;
+        it->reset_live();
+        // The cutoff is where the source data ends, not where the last bar's bucket ends: on a 5m
+        // chart the newest bar is the bucket still forming, and the minutes after the source data
+        // must be merged into it, not skipped until the next bucket opens.
         const BarRec* lr = s ? last_real(s->bars) : nullptr;
-        it->history_cutoff = lr ? lr->t_end : 0;
+        it->history_cutoff = lr ? (s->source_end > 0 ? std::min(lr->t_end, s->source_end) : lr->t_end) : 0;
     }
     QPointer<HistoryService> self(this);
     QMetaObject::invokeMethod(this, [self, key, revised] {
@@ -593,6 +682,8 @@ BarSeriesPtr HistoryService::build(const SeriesKey& key, Millis from, const Inst
     const qint64 sid = series_id(in, src, false);
     // Read a little earlier than `from` so the first aggregated bucket is complete.
     QVector<BarRec> bars = sid ? store_.read_bars(sid, from - kDay, std::numeric_limits<Millis>::max()) : QVector<BarRec>{};
+    for (const auto& b : bars) s->source_end = std::max(s->source_end, b.t_end);
+    s->source_end = std::min(s->source_end, now);
     const auto sess = cal_.sessions(in.exchange);
     const auto zone = cal_.zone(sess.timezone);
     // Trading hours (design §6.4): `grid` places the chart's buckets; `open` is when the market
@@ -944,9 +1035,17 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
         in = *it;
     }
     if (hub::stale_generation(lb.generation, live_generation_)) return;  // late, from a previous generation
-    // A finished minute from the stream is stored when it belongs to this provider's series;
-    // otherwise it is a live overlay, shown but never stored.
-    if (lb.final && !lb.session && provider_ && lb.provider == provider_->id()) {
+    if (lb.refetch) {
+        // A trade in this minute was corrected or cancelled: the stored minute is fetched again.
+        const Millis end = lb.bar.t_end > lb.bar.t ? lb.bar.t_end : lb.bar.t + 60000;
+        if (const auto sid = series_id(in, SourceInterval::M1, false)) store_.clear_coverage(sid, lb.bar.t, end);
+        reconcile(lb.instrument, lb.bar.t, end);
+        return;
+    }
+    // A finished minute from the stream is stored when it belongs to this provider's series (same
+    // provider and feed); otherwise it is a live overlay, shown but never stored.
+    if (lb.final && !lb.session && provider_ && lb.provider == provider_->id() &&
+        (lb.feed.isEmpty() || lb.feed == provider_->feed(in))) {
         BarRec b = lb.bar;
         b.status = 0;
         if (const auto sid = series_id(in, SourceInterval::M1)) store_.post_bars(sid, {b});
@@ -961,7 +1060,8 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
         if (lb.session && intraday) continue;  // a session summary only sets daily-and-above bars
         Millis start, end;
         if (intraday) {
-            if (m.t < e.history_cutoff) continue;  // already part of history
+            const Millis m_end = m.t_end > m.t ? m.t_end : m.t + 60000;
+            if (m_end <= e.history_cutoff) continue;  // already part of history
             const qint64 len = qint64(interval_minutes(e.key.interval)) * 60000;
             if (e.snap->clock_aligned) {
                 const auto z = cal_.zone(cal_.sessions(in.exchange).timezone);
@@ -990,8 +1090,15 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
         const BarRec* hist_last = last_real(e.snap->bars);
         std::vector<trading::data::DataEvent> evs;
         auto& lbs = e.live_bars;
+        // The bucket this minute belongs to. Usually the newest, but a provider's final bar for a
+        // minute (Alpaca "b", or a corrected "u") arrives seconds after the next minute's trades
+        // have opened a new bucket: it corrects its own bucket in place, never appends a second one.
+        auto pos = std::lower_bound(lbs.begin(), lbs.end(), start, [](const BarRec& b, Millis t) { return b.t < t; });
+        int idx = -1;
         bool is_new = false;
-        if (lbs.isEmpty() || lbs.back().t != start) {
+        if (pos != lbs.end() && pos->t == start) {
+            idx = int(pos - lbs.begin());
+        } else if (pos == lbs.end()) {  // a new newest bucket
             if (!lbs.isEmpty()) {
                 lbs.back().status = kBarProvisional;
                 evs.push_back({trading::data::DataEventType::BarClose, to_ntf(lbs.back(), true)});
@@ -1000,15 +1107,24 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
             nb.t = start;
             nb.t_end = end;
             nb.status = kBarProvisional;
-            e.bucket_minutes.clear();
-            e.bucket_base_valid = false;
             if (lbs.isEmpty() && hist_last && hist_last->t == start) {
                 e.live_merge_last = true;
                 e.bucket_base = *hist_last;
+                e.bucket_base.t = start;
                 e.bucket_base_valid = true;
             }
             lbs.push_back(nb);
+            idx = int(lbs.size()) - 1;
             is_new = true;
+        } else if (pos == lbs.begin()) {
+            continue;  // a late minute for a bucket before the live bars: that bucket is history
+        } else {       // a bucket between live bars that had no trades until now
+            BarRec nb;
+            nb.t = start;
+            nb.t_end = end;
+            nb.status = kBarProvisional;
+            idx = int(pos - lbs.begin());
+            lbs.insert(idx, nb);
         }
         if (lb.session) {
             // The session so far, exactly: today's daily bar (minutes that follow only extend it).
@@ -1017,15 +1133,16 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
             day.t_end = end;
             e.bucket_base = day;
             e.bucket_base_valid = true;
-            for (auto it = e.bucket_minutes.begin(); it != e.bucket_minutes.end();)
-                it = it.key() < m.t ? e.bucket_minutes.erase(it) : std::next(it);
+            for (auto it = e.bucket_minutes.lowerBound(start); it != e.bucket_minutes.end() && it.key() < m.t;)
+                it = e.bucket_minutes.erase(it);
             e.live_merge_last = hist_last && hist_last->t == start;
         } else {
             e.bucket_minutes[mm.t] = mm;  // the latest version of each minute (a final bar corrects it)
         }
-        BarRec& cur = lbs.back();
+        BarRec& cur = lbs[idx];
+        const bool has_base = e.bucket_base_valid && e.bucket_base.t == start;
         bool first = true;
-        if (e.bucket_base_valid) {
+        if (has_base) {
             cur.o = e.bucket_base.o;
             cur.h = e.bucket_base.h;
             cur.l = e.bucket_base.l;
@@ -1033,8 +1150,9 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
             cur.v = e.bucket_base.v;
             first = false;
         }
-        const bool add_volume = intraday || !e.bucket_base_valid;  // daily history volume already covers today so far
-        for (const auto& x : e.bucket_minutes) {
+        const bool add_volume = intraday || !has_base;  // daily history volume already covers today so far
+        for (auto it = e.bucket_minutes.lowerBound(start); it != e.bucket_minutes.end() && it.key() < end; ++it) {
+            const BarRec& x = it.value();
             if (first) {
                 cur.o = x.o;
                 cur.h = x.h;
@@ -1044,11 +1162,17 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
             } else {
                 cur.h = std::max(cur.h, x.h);
                 cur.l = std::min(cur.l, x.l);
-                if (add_volume && std::isfinite(x.v)) cur.v = (std::isfinite(cur.v) ? cur.v : 0) + x.v;
+                // The minute the history ends in is partly in the base bar already: its prices
+                // count, its volume doesn't (it would be counted twice).
+                const bool in_history = intraday && x.t < e.history_cutoff;
+                if (add_volume && !in_history && std::isfinite(x.v)) cur.v = (std::isfinite(cur.v) ? cur.v : 0) + x.v;
             }
             cur.c = x.c;
         }
-        evs.push_back({is_new ? trading::data::DataEventType::BarOpen : trading::data::DataEventType::BarUpdate, to_ntf(cur, false)});
+        // Indicators follow the newest bar; a correction of an older live bar shows on the chart and
+        // reaches them with the next rebuild.
+        if (is_new) evs.push_back({trading::data::DataEventType::BarOpen, to_ntf(cur, false)});
+        else if (idx == int(lbs.size()) - 1) evs.push_back({trading::data::DataEventType::BarUpdate, to_ntf(cur, false)});
         auto s = std::make_shared<BarSeries>(*e.snap);
         // Placeholders the live feed has overtaken give way to the live bars.
         while (!s->bars.isEmpty() && is_placeholder(s->bars.back()) && !lbs.isEmpty() && s->bars.back().t >= lbs.front().t) {
@@ -1097,43 +1221,53 @@ void LiveBarBuilder::on_trade(const hub::TradeEvent& e) {
     if (!std::isfinite(e.price) || e.price <= 0 || !subs_.count(e.instrument)) return;
     if (e.origin == hub::FieldOrigin::Snapshot) return;  // a snapshot's last price isn't a trade
     if (hub::stale_generation(e.generation, generation_)) return;  // late, from a previous generation
+    // The SIP rules (market::sip_trade_flags), as Alpaca builds its bars: an odd lot adds volume but
+    // doesn't move the prices; an official close moves nothing.
+    const bool oc = e.updates & hub::TradeUpdatesLast, hl = e.updates & hub::TradeUpdatesHighLow,
+               vol = (e.updates & hub::TradeUpdatesVolume) && std::isfinite(e.size);
+    if (!oc && !hl && !vol) return;
+    auto priced = [](const BarRec& b) { return std::isfinite(b.o) && std::isfinite(b.h) && std::isfinite(b.l) && std::isfinite(b.c); };
     const Millis minute = (e.time / 60000) * 60000;
     hub::LiveBar closed;
     bool have_closed = false;
     auto& b = current_[e.instrument];
     if (b.t != minute) {
         if (b.t != 0 && minute > b.t) {
-            closed.instrument = e.instrument;
-            closed.bar = b;
-            closed.closed = true;
-            closed.provider = e.provider;
-            closed.generation = e.generation;
-            have_closed = true;
+            if (priced(b)) {  // a minute with only volume-only trades makes no bar
+                closed.instrument = e.instrument;
+                closed.bar = b;
+                closed.closed = true;
+                closed.provider = e.provider;
+                closed.generation = e.generation;
+                have_closed = true;
+            }
         } else if (b.t != 0 && minute < b.t) {
             return;  // out of order trade for a closed minute
         }
         b = BarRec{};
         b.t = minute;
         b.t_end = minute + 60000;
-        b.o = b.h = b.l = b.c = e.price;
-        b.v = std::isfinite(e.size) ? e.size : kNaN;
+        b.o = b.h = b.l = b.c = b.v = kNaN;
         b.status = kBarProvisional;
-    } else {
-        b.h = std::max(b.h, e.price);
-        b.l = std::min(b.l, e.price);
-        b.c = e.price;
-        if (std::isfinite(e.size)) b.v = (std::isfinite(b.v) ? b.v : 0) + e.size;
     }
-    hub::LiveBar cur;
-    cur.instrument = e.instrument;
-    cur.bar = b;
-    cur.provider = e.provider;
-    cur.generation = e.generation;
+    if (oc && !std::isfinite(b.o)) b.o = e.price;
+    if (hl) {
+        b.h = std::isfinite(b.h) ? std::max(b.h, e.price) : e.price;
+        b.l = std::isfinite(b.l) ? std::min(b.l, e.price) : e.price;
+    }
+    if (oc) b.c = e.price;
+    if (vol) b.v = (std::isfinite(b.v) ? b.v : 0) + e.size;
     if (have_closed) {
         if (series_)
             if (const auto sid = series_(e.instrument)) store_.post_bars(sid, {closed.bar});
         hub_.publish(hub::LiveBarTopic{e.instrument}, closed);
     }
+    if (!priced(b)) return;  // not shown until a trade sets its prices
+    hub::LiveBar cur;
+    cur.instrument = e.instrument;
+    cur.bar = b;
+    cur.provider = e.provider;
+    cur.generation = e.generation;
     hub_.publish(hub::LiveBarTopic{e.instrument}, cur);
 }
 
@@ -1155,11 +1289,17 @@ void QuoteService::watch(const Instrument& in) {
         auto& s = it->second.snap;
         // A snapshot older than the stream value never overwrites it.
         if (e.origin == hub::FieldOrigin::Snapshot && s.last_origin == hub::FieldOrigin::Stream && e.time <= s.time) return;
-        s.last = e.price;
+        // Only trades that count under the SIP rules move the last price and the session range
+        // (an odd lot or an average-price print doesn't). `last` carries the qualifying price.
+        const double last = std::isfinite(e.last) ? e.last : (e.updates & hub::TradeUpdatesLast) ? e.price : kNaN;
+        if (!std::isfinite(last)) return;
+        s.last = last;
         s.time = e.time;
         s.last_origin = e.origin;
-        if (std::isfinite(s.high) && e.price > s.high) s.high = e.price;
-        if (std::isfinite(s.low) && e.price < s.low) s.low = e.price;
+        if (e.updates & hub::TradeUpdatesSessionHighLow) {
+            if (std::isfinite(s.high) && e.price > s.high) s.high = e.price;
+            if (std::isfinite(s.low) && e.price < s.low) s.low = e.price;
+        }
         s.live = e.origin == hub::FieldOrigin::Stream;
         s.stale = false;
         s.source = e.synthetic ? "demo" : e.origin == hub::FieldOrigin::Stream ? "stream" : "snapshot";

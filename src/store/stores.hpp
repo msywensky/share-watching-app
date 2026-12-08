@@ -240,6 +240,8 @@ public:
 
     std::optional<BrokerContractRow> broker_contract(const QString& broker, const QString& symbol);
     void put_broker_contract(const BrokerContractRow& row);
+    void put_broker_contracts(const QVector<BrokerContractRow>& rows);  // one transaction
+    void clear_broker_contracts(const QString& broker);
 
     // The order journal's tables (order_op, order_event, order_current, order_preview) are created
     // here; trading::OrderJournal (Phase 8) reads and appends through this connection.

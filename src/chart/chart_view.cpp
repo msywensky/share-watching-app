@@ -327,6 +327,17 @@ QVector<int> ChartView::pane_ids() const {
     return out;
 }
 
+void ChartView::auto_scale_all() {
+    bool changed = false;
+    for (auto& p : panes_) {
+        changed = changed || !p.auto_scale;
+        p.auto_scale = true;  // panes with a fixed scale (e.g. RSI 0-100) keep it
+    }
+    if (!changed) return;
+    invalidate();
+    Q_EMIT view_changed();
+}
+
 bool ChartView::y_auto(int id) const {
     const auto* p = pane(id);
     return p ? p->auto_scale : true;

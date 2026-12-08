@@ -12,6 +12,14 @@
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QTextStream>
+#include <QEventLoop>
+#include <memory>
+#include <QTimer>
+#include <QDebug>
+
+#ifdef SWA_HAVE_QTKEYCHAIN
+#include <qtkeychain/keychain.h>
+#endif
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -177,18 +185,87 @@ QString Paths::templates_dir() {
 // ---------------------------------------------------------------- secrets
 namespace {
 QHash<QString, QString> g_session_secrets;
+QHash<QString, QString> g_env_names = {{"broker_alpaca_key_id", "APCA_API_KEY_ID"},
+                                       {"broker_alpaca_secret", "APCA_API_SECRET_KEY"}};
+bool g_keychain_failed = false;  // QtKeychain found no running backend (e.g. no Secret Service)
+bool g_session_only = false;     // tests: never touch the OS keychain
 QString target(const QString& name) { return "ShareWatchingApp/" + name; }
+
+#ifdef SWA_HAVE_QTKEYCHAIN
+// QtKeychain jobs are asynchronous; secrets are read rarely (start-up, settings), so each call
+// waits for its job in a local event loop, at most kKeychainWaitMs (a keychain that waits for an
+// approval nobody can give, e.g. on a headless machine, must not hang the app). The job deletes
+// itself when it finishes, even after a time-out.
+constexpr int kKeychainWaitMs = 15000;
+struct JobResult {
+    bool done{false};
+    QKeychain::Error error{QKeychain::OtherError};
+    QString text, message;
+};
+JobResult run_job(QKeychain::Job* job) {
+    auto res = std::make_shared<JobResult>();
+    QEventLoop loop;
+    QObject::connect(job, &QKeychain::Job::finished, &loop, [res, &loop](QKeychain::Job* j) {
+        res->done = true;
+        res->error = j->error();
+        res->message = j->errorString();
+        if (auto* r = qobject_cast<QKeychain::ReadPasswordJob*>(j)) res->text = r->textData();
+        loop.quit();
+    });
+    QTimer::singleShot(kKeychainWaitMs, &loop, &QEventLoop::quit);
+    job->setAutoDelete(true);
+    job->start();
+    if (!res->done) loop.exec();
+    if (!res->done) {
+        qWarning().noquote() << "OS keychain did not answer within" << kKeychainWaitMs / 1000 << "s: secrets are kept for this session only";
+        g_keychain_failed = true;
+        return *res;
+    }
+    if (res->error == QKeychain::NoBackendAvailable || res->error == QKeychain::AccessDeniedByUser ||
+        res->error == QKeychain::OtherError) {
+        if (!g_keychain_failed)
+            qWarning().noquote() << "OS keychain not usable (" << res->message << "): secrets are kept for this session only";
+        g_keychain_failed = true;
+    }
+    return *res;
+}
+#endif
 }  // namespace
 
 bool SecretStore::available() {
 #ifdef _WIN32
     return true;
+#elif defined(SWA_HAVE_QTKEYCHAIN)
+    return !g_keychain_failed;
 #else
     return false;
 #endif
 }
 
+QString SecretStore::backend() {
+#ifdef _WIN32
+    return "Windows Credential Manager";
+#elif defined(SWA_HAVE_QTKEYCHAIN)
+    if (g_keychain_failed) return "session memory (no OS keychain running)";
+#ifdef __APPLE__
+    return "macOS Keychain";
+#else
+    return "Secret Service (libsecret)";
+#endif
+#else
+    return "session memory (built without an OS keychain)";
+#endif
+}
+
+void SecretStore::set_session_only(bool on) { g_session_only = on; }
+
+void SecretStore::set_environment_name(const QString& name, const QString& env) { g_env_names.insert(name, env); }
+
 bool SecretStore::write(const QString& name, const QString& secret) {
+    if (g_session_only) {
+        g_session_secrets[name] = secret;
+        return true;
+    }
 #ifdef _WIN32
     const std::wstring t = target(name).toStdWString();
     const QByteArray blob = secret.toUtf8();
@@ -202,12 +279,24 @@ bool SecretStore::write(const QString& name, const QString& secret) {
     cred.UserName = const_cast<LPWSTR>(user.c_str());
     return CredWriteW(&cred, 0) == TRUE;
 #else
-    g_session_secrets[name] = secret;
+#ifdef SWA_HAVE_QTKEYCHAIN
+    if (!g_keychain_failed) {
+        auto* job = new QKeychain::WritePasswordJob("ShareWatchingApp");
+        job->setKey(name);
+        job->setTextData(secret);
+        if (run_job(job).error == QKeychain::NoError) {
+            g_session_secrets.remove(name);
+            return true;
+        }
+    }
+#endif
+    g_session_secrets[name] = secret;  // never written to a plain file
     return true;
 #endif
 }
 
-QString SecretStore::read(const QString& name) {
+QString SecretStore::read_stored(const QString& name) {
+    if (g_session_only) return g_session_secrets.value(name);
 #ifdef _WIN32
     const std::wstring t = target(name).toStdWString();
     PCREDENTIALW cred = nullptr;
@@ -217,16 +306,53 @@ QString SecretStore::read(const QString& name) {
     CredFree(cred);
     return out;
 #else
-    return g_session_secrets.value(name);
+    if (g_session_secrets.contains(name)) return g_session_secrets.value(name);
+#ifdef SWA_HAVE_QTKEYCHAIN
+    if (!g_keychain_failed) {
+        auto* job = new QKeychain::ReadPasswordJob("ShareWatchingApp");
+        job->setKey(name);
+        const auto r = run_job(job);
+        if (r.error == QKeychain::NoError) return r.text;
+    }
+#endif
+    return {};
 #endif
 }
 
+QString SecretStore::read(const QString& name, QString* source) {
+    QString v = read_stored(name);
+    if (!v.isEmpty()) {
+        if (source) *source = g_session_only || g_session_secrets.contains(name) ? "session" : "keychain";
+        return v;
+    }
+    // Fallback: the provider's standard environment variable (e.g. APCA_API_KEY_ID).
+    const QString env = g_env_names.value(name);
+    if (!env.isEmpty() && qEnvironmentVariableIsSet(env.toUtf8().constData())) {
+        v = qEnvironmentVariable(env.toUtf8().constData()).trimmed();
+        if (!v.isEmpty()) {
+            if (source) *source = "environment";
+            return v;
+        }
+    }
+    if (source) source->clear();
+    return {};
+}
+
 bool SecretStore::remove(const QString& name) {
+    if (g_session_only) return g_session_secrets.remove(name) > 0;
 #ifdef _WIN32
     const std::wstring t = target(name).toStdWString();
     return CredDeleteW(t.c_str(), CRED_TYPE_GENERIC, 0) == TRUE;
 #else
-    return g_session_secrets.remove(name) > 0;
+    bool removed = g_session_secrets.remove(name) > 0;
+#ifdef SWA_HAVE_QTKEYCHAIN
+    if (!g_keychain_failed) {
+        auto* job = new QKeychain::DeletePasswordJob("ShareWatchingApp");
+        job->setKey(name);
+        removed = run_job(job).error == QKeychain::NoError || removed;
+    }
+#endif
+    return removed;
 #endif
 }
 

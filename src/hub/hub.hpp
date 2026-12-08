@@ -28,10 +28,25 @@ namespace swa::hub {
 // to; consumers drop payloads of an older generation (a provider switch or reconnect bumps it).
 enum class FieldOrigin : std::uint8_t { None, Stream, Snapshot, BrokerModel, LocalModel };
 
+// What a trade may update, from its sale conditions (the SIP rules: market::sip_trade_flags).
+// Minute rules apply to 1-minute bars and the last price; session rules to the day's figures.
+enum TradeUpdate : std::uint8_t {
+    TradeUpdatesLast = 1,           // minute bars: open/close; the displayed last price
+    TradeUpdatesHighLow = 2,        // minute bars: high/low
+    TradeUpdatesVolume = 4,         // volume (minute and session)
+    TradeUpdatesSessionLast = 8,    // session open/close
+    TradeUpdatesSessionHighLow = 16,
+    TradeUpdatesSessionFirst = 32,  // session open/close only if it is the session's first trade
+    TradeUpdatesAll = 31,           // a trade without conditions (demo, other providers)
+};
 struct TradeEvent {
     InstrumentId instrument{0};
     double price{kNaN};
     double size{kNaN};
+    std::uint8_t updates{TradeUpdatesAll};  // TradeUpdate flags
+    // The last price that counts as of this trade (equals `price` when the trade updates the
+    // last; the previous qualifying price when it doesn't, e.g. an odd lot). NaN: use `price`.
+    double last{kNaN};
     QString market_status;  // open | closed | extended-hours
     Millis time{0};
     bool synthetic{false};
@@ -57,6 +72,10 @@ struct LiveBar {
     // A session summary from the SessionBar channel instead of a minute: bar holds the session's
     // open, high, low, last price and volume so far (it sets today's daily bar).
     bool session{false};
+    // A correction or cancel of a trade inside a minute that may already be stored: the minute
+    // [bar.t, bar.t_end) is fetched again (reconciliation) instead of being patched.
+    bool refetch{false};
+    QString feed;  // e.g. "sip": final bars are stored only in the series of the same feed
     QString provider;
     quint64 generation{0};
 };

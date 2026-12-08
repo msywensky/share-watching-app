@@ -930,6 +930,9 @@ bool ChartWindow::set_instrument(const Instrument& in, bool load_setup) {
     }
     close_series();
     if (load_setup) detach_studies();
+    // A price range set by hand belongs to the old symbol: the new one is scaled to its own prices.
+    // (A restored window sets its saved view first and starts from no symbol, so it keeps it.)
+    if (in_.valid()) view_->auto_scale_all();
     in_ = in;
     symbol_->setText(in.symbol());
     trigger_seen_.clear();

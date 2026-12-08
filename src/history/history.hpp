@@ -105,6 +105,15 @@ public:
     static trading::data::Bar to_ntf(const BarRec& b, bool confirmed);
     void refresh_tick();  // public for tests: session-end reconciliation
 
+    // Split check (provider-neutral; docs/ib-alpaca-trading-plan.md, Phase 2 item 5): at most once per
+    // instrument per day, the newest stored final daily bars are fetched again for their exact dates
+    // and the closes compared. A ratio beyond 1% invalidates the instrument's stored bars only when
+    // confirmed by the provider's corporate actions or by two stored bars showing the same ratio;
+    // then every series of the instrument is cleared and loaded again. Runs when a series opens;
+    // public for tests. `done` (optional) gets whether the bars were invalidated.
+    void check_splits(InstrumentId id, std::function<void(bool invalidated)> done = nullptr);
+    int split_probes() const { return split_probes_; }
+
 Q_SIGNALS:
     void series_updated(swa::SeriesKey key, bool revised);  // queued to the GUI thread
     void series_live(swa::SeriesKey key);
@@ -125,9 +134,17 @@ private:
         Millis history_cutoff{0};
         QVector<BarRec> live_bars;  // chart-interval live bars (provisional), ascending
         bool live_merge_last{false};
-        QMap<Millis, BarRec> bucket_minutes;  // live 1-minute bars of the current bucket
-        BarRec bucket_base;                   // history part of the current bucket
+        QMap<Millis, BarRec> bucket_minutes;  // live 1-minute bars after the history (latest version of each)
+        BarRec bucket_base;                   // history part of the bucket starting at bucket_base.t
         bool bucket_base_valid{false};
+        // Forgets the live merge (and the snapshot's live tail): after a rebuild, or when the last
+        // window closes, since live updates stop reaching an entry nobody has open.
+        void reset_live() {
+            live_bars.clear();
+            live_merge_last = false;
+            bucket_minutes.clear();
+            bucket_base_valid = false;
+        }
     };
     void schedule_load(const SeriesKey& key, int priority);
     void load(const SeriesKey& key, int priority);
@@ -169,6 +186,8 @@ private:
     QHash<InstrumentId, Instrument> instruments_;
     QTimer refresh_;
     std::atomic<quint64> revision_{1};
+    QHash<InstrumentId, QDate> split_checked_;  // guarded by m_: the day each instrument was last checked
+    std::atomic<int> split_probes_{0};
 };
 
 // ---------------------------------------------------------------- live bar builder (design §5.6)
