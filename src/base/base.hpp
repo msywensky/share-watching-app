@@ -13,6 +13,10 @@ namespace swa::base {
 void init_logging(const QString& directory);
 void add_secret(const QString& secret);
 QString redact(const QString& text);
+// Account numbers in logs and on screen: the first two characters, a mask and the last three,
+// e.g. "DU1234123" -> "DU•••123". Shorter values keep only the last character. add_secret() doesn't
+// fit account numbers (it ignores short strings and hides the whole value).
+QString mask_account(const QString& account);
 QString log_file_path();
 
 // ---------------------------------------------------------------- paths
@@ -36,8 +40,8 @@ public:
 };
 
 // ---------------------------------------------------------------- secrets (P18)
-// The EODHD API key lives only in the OS keychain (Windows Credential Manager). Without a
-// keychain backend the key is kept in memory for the session only and never written to disk.
+// Provider credentials live only in the OS keychain (Windows Credential Manager). Without a
+// keychain backend they are kept in memory for the session only and never written to disk.
 class SecretStore {
 public:
     static bool available();

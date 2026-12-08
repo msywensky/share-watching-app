@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "market/net.hpp"
+
+#include <QDateTime>
+#include <QElapsedTimer>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QSslError>
+#include <QDebug>
+
+#include <algorithm>
+
+namespace swa::market {
+
+QByteArray HttpRequest::header(const QByteArray& name) const {
+    for (const auto& [k, v] : headers)
+        if (k.compare(name, Qt::CaseInsensitive) == 0) return v;
+    return {};
+}
+
+// ================================================================ transport
+QtHttpTransport::QtHttpTransport(QObject* owner, QByteArray user_agent)
+    : nam_(new QNetworkAccessManager(owner)), user_agent_(std::move(user_agent)) {}
+
+void QtHttpTransport::get(const HttpRequest& request, std::function<void(HttpResponse)> done) {
+    QNetworkRequest req(request.url);
+    req.setRawHeader("Accept", "application/json");
+    req.setHeader(QNetworkRequest::UserAgentHeader, user_agent_);
+    for (const auto& [k, v] : request.headers) req.setRawHeader(k, v);
+    req.setTransferTimeout(60000);
+    QNetworkReply* reply = nam_->get(req);
+    const QString host = request.url.host();
+    QObject::connect(reply, &QNetworkReply::sslErrors, reply, [host](const QList<QSslError>& errors) {
+        for (const QSslError& e : errors) qWarning().noquote() << "TLS problem talking to" << host << ":" << e.errorString();
+    });
+    QObject::connect(reply, &QNetworkReply::finished, reply, [reply, done = std::move(done)] {
+        HttpResponse r;
+        r.status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        r.body = reply->readAll();
+        if (reply->error() != QNetworkReply::NoError && r.status == 0) r.error = reply->errorString();
+        if (reply->hasRawHeader("Retry-After")) r.retry_after_s = reply->rawHeader("Retry-After").toInt();
+        reply->deleteLater();
+        done(std::move(r));
+    });
+}
+
+// ================================================================ scheduler
+RequestScheduler::RequestScheduler(std::unique_ptr<HttpTransport> transport, SchedulerRules rules,
+                                   std::function<qint64()> clock, QObject* parent)
+    : QObject(parent), transport_(std::move(transport)), rules_(rules), clock_(std::move(clock)) {
+    timer_.setSingleShot(true);
+    connect(&timer_, &QTimer::timeout, this, &RequestScheduler::process);
+    tokens_ = rules_.burst;
+    last_refill_ = now();
+}
+
+RequestScheduler::~RequestScheduler() = default;
+
+qint64 RequestScheduler::now() const { return clock_ ? clock_() : QDateTime::currentMSecsSinceEpoch(); }
+
+void RequestScheduler::set_rules(const SchedulerRules& r) {
+    rules_ = r;
+    tokens_ = std::min(tokens_, rules_.burst);
+}
+SchedulerRules RequestScheduler::rules() const { return rules_; }
+void RequestScheduler::set_rate_per_minute(int r) { rules_.rate_per_minute = r; }
+
+void RequestScheduler::hold(bool on) {
+    held_ = on;
+    if (!on) QMetaObject::invokeMethod(this, &RequestScheduler::process, Qt::QueuedConnection);
+}
+
+bool RequestScheduler::pending(const QString& dedupe) const { return waiting_.contains(dedupe); }
+
+int RequestScheduler::queued() const {
+    std::lock_guard lock(m_);
+    int n = 0;
+    for (const auto& [p, q] : queue_) n += static_cast<int>(q.size());
+    return n;
+}
+
+void RequestScheduler::submit(Request r, Done done) {
+    QMetaObject::invokeMethod(
+        this, [this, r = std::move(r), done = std::move(done)]() mutable { enqueue(std::move(r), std::move(done)); },
+        Qt::QueuedConnection);
+}
+
+void RequestScheduler::enqueue(Request r, Done done) {
+    if (r.dedupe.isEmpty()) r.dedupe = QStringLiteral("#anon-%1").arg(++seq_);  // never shared
+    auto it = waiting_.find(r.dedupe);
+    if (it != waiting_.end()) {
+        it->push_back(std::move(done));
+        return;
+    }
+    waiting_[r.dedupe].push_back(std::move(done));
+    {
+        std::lock_guard lock(m_);
+        queue_[r.priority].push_back(std::move(r));
+    }
+    process();
+}
+
+void RequestScheduler::requeue_front(Request r) {
+    std::lock_guard lock(m_);
+    queue_[r.priority].push_front(std::move(r));
+}
+
+void RequestScheduler::process() {
+    if (held_) return;
+    const qint64 t = now();
+    const double per_ms = rules_.rate_per_minute / 60000.0;
+    tokens_ = std::min(rules_.burst, tokens_ + std::max<qint64>(0, t - last_refill_) * per_ms);
+    last_refill_ = t;
+    if (t < paused_until_) {
+        timer_.start(static_cast<int>(std::min<qint64>(paused_until_ - t, 24 * 3600 * 1000)));
+        Q_EMIT queue_changed();
+        return;
+    }
+    while (active_ < rules_.max_in_flight && tokens_ >= 1.0) {
+        Request r;
+        {
+            std::lock_guard lock(m_);
+            auto it = std::find_if(queue_.begin(), queue_.end(), [](const auto& kv) { return !kv.second.empty(); });
+            if (it == queue_.end()) break;
+            r = std::move(it->second.front());
+            it->second.pop_front();
+        }
+        tokens_ -= 1.0;
+        dispatch(std::move(r));
+    }
+    if (queued() > 0 && !timer_.isActive() && active_ < rules_.max_in_flight) {
+        const int wait = tokens_ >= 1.0 || per_ms <= 0 ? 50 : static_cast<int>((1.0 - tokens_) / per_ms) + 1;
+        timer_.start(std::max(10, wait));
+    }
+    Q_EMIT queue_changed();
+}
+
+void RequestScheduler::dispatch(Request r) {
+    ++active_;
+    ++sent_;
+    if (before_send_) before_send_(r);
+    const HttpRequest http = r.build ? r.build(r) : HttpRequest{};
+    QElapsedTimer took;
+    took.start();
+    transport_->get(http, [this, r = std::move(r), took](HttpResponse resp) mutable {
+        --active_;
+        resp.elapsed_ms = took.elapsed();
+        const Outcome o = hook_ ? hook_(r, resp) : Outcome::Default;
+        if (o == Outcome::Finish) {
+            finish(r.dedupe, resp);
+        } else if (o == Outcome::RetryNow) {
+            requeue_front(std::move(r));
+        } else if (resp.status >= 200 && resp.status < 300) {
+            finish(r.dedupe, resp);
+        } else if (resp.status == 429) {
+            paused_until_ = now() + 1000LL * (resp.retry_after_s > 0 ? resp.retry_after_s : rules_.default_pause_s);
+            requeue_front(std::move(r));
+        } else if ((resp.status == 0 || resp.status >= 500) && r.attempts < rules_.max_retries) {
+            const int delay = rules_.retry_base_ms << r.attempts;
+            ++r.attempts;
+            QTimer::singleShot(delay, this, [this, r = std::move(r)]() mutable {
+                requeue_front(std::move(r));
+                process();
+            });
+        } else {
+            finish(r.dedupe, resp);
+        }
+        process();
+    });
+}
+
+void RequestScheduler::finish(const QString& key, const HttpResponse& resp) {
+    auto cbs = waiting_.take(key);
+    for (auto& cb : cbs)
+        if (cb) cb(resp);
+}
+
+}  // namespace swa::market

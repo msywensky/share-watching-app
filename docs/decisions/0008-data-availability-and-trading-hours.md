@@ -1,5 +1,18 @@
 # 0008 — Show where data is missing; never let a hole pass for data
 
+**Status:** partly superseded by 0009 (Phase 1, 7 Dec 2026).
+
+- **Superseded:** the publication-lag handling ("not yet published" slots, `kBarPending`), the
+  `no_trade` table and quiet-slot rows, closing-auction labels, the per-exchange calendars fetched
+  from EODHD (`v2/exchange-details`), lunch breaks and the forex and crypto hours. Calendars are now
+  the built-in NYSE rules for `US` and `USOPT`, overridden by observed hours from a provider
+  (`calendar_day`). Without publication lag, every past slot inside final (or unavailable) coverage
+  is a bar or missing; a range the provider answered as empty is compressed like a closure, and a
+  short run of empty 1-minute slots is a quiet market.
+- **Still in force:** every slot of trading time keeps its place, holes are drawn as bands,
+  bars built from part of their data are flagged incomplete, out-of-hours bars are counted in a
+  notice, and indicators see missing bars.
+
 ## Context
 
 The time axis is a logical index: closures (nights, weekends, holidays) take no space. That hid

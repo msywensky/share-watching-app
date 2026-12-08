@@ -29,11 +29,9 @@ struct StudyContext {
     Instrument instrument;
     Interval interval{Interval::D1};
     SessionMode session{SessionMode::Regular};
-    AdjustMode adjust{AdjustMode::Raw};
-    QString fx;  // base-currency target or empty
     Transform transform{Transform::Standard};
     double transform_param{0};  // Renko box or Kagi reversal (0 = default rule)
-    SeriesKey key() const { return SeriesKey{instrument.id, interval, session, adjust, fx}; }
+    SeriesKey key() const { return SeriesKey{instrument.id, interval, session}; }
 };
 
 trading::data::DataContext to_ntf_context(const StudyContext& c);

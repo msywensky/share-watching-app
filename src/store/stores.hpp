@@ -1,105 +1,155 @@
 // SPDX-License-Identifier: Apache-2.0
-// swa_store: market.db (cache, rebuildable) and user.db (user data) (design §6.1, §6.2).
+// swa_store: the market cache (one file per history provider: market-ib.db, market-alpaca.db,
+// market-demo2.db) and the user database (user2.db), fresh v1 schemas
+// (docs/ib-alpaca-trading-plan.md, "Fresh schema"). The legacy files (market.db, market-demo.db,
+// user.db) are never opened or changed.
 #pragma once
 
+#include <QDate>
+#include <QHash>
+#include <QStringList>
 #include <QJsonObject>
 #include <QString>
 #include <QVariant>
 #include <QVector>
 
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <thread>
 
 #include "base/types.hpp"
 #include "store/db.hpp"
 
 namespace swa::store {
 
+// File names (in the data directory).
+inline constexpr const char* kUserDbFile = "user2.db";
+inline constexpr const char* kDemoMarketDbFile = "market-demo2.db";
+inline constexpr const char* kAlpacaMarketDbFile = "market-alpaca.db";
+inline constexpr const char* kIbMarketDbFile = "market-ib.db";
+// The legacy (pre-Phase 1) files: left untouched (a test asserts they are unchanged byte for byte).
+inline const QStringList kLegacyDbFiles = {"market.db", "market-demo.db", "user.db"};
+
+// ---------------------------------------------------------------- StoreWriter
+// One writer per database connection: it owns the write transactions and serialises writes from
+// any thread (queue in, batched transactions out). Jobs that arrive while a batch runs go into the
+// next transaction together. `run` waits for its job; `post` doesn't (e.g. live bars).
+class StoreWriter {
+public:
+    using Job = std::function<void(Db&)>;
+    StoreWriter(Db& db, std::recursive_mutex& db_mutex);
+    ~StoreWriter();  // finishes the queued jobs
+    void run(Job job);
+    void post(Job job);
+    void flush();  // waits until everything posted so far is committed
+    qint64 batches() const { return batches_; }
+    qint64 jobs() const { return jobs_; }
+
+private:
+    struct Item {
+        Job job;
+        std::shared_ptr<std::promise<void>> done;
+    };
+    void loop();
+    Db& db_;
+    std::recursive_mutex& db_m_;
+    std::mutex q_m_;
+    std::condition_variable cv_;
+    std::deque<Item> queue_;
+    bool stop_{false};
+    std::atomic<qint64> batches_{0}, jobs_{0};
+    std::thread thread_;
+};
+
+// ---------------------------------------------------------------- market cache
+// The stored identity of a series: bars, coverage and availability bounds all key on it, so TRADES
+// and MIDPOINT, or SIP and IEX bars of one instrument and interval never overwrite each other
+// (the plan's "market::SeriesKey namespace"; distinct from the chart's swa::SeriesKey).
+struct SeriesSpec {
+    InstrumentId instrument{0};
+    SourceInterval interval{SourceInterval::D1};
+    QString feed{"demo"};             // 'sip' | 'iex' | 'opra' | 'indicative' | 'ib' | 'demo'
+    QString price_basis{"trades"};    // 'trades' | 'midpoint'
+    QString session_scope{"extended"};  // 'extended' | 'regular'
+    QString adjustment{"split"};      // 'split'
+    friend bool operator==(const SeriesSpec&, const SeriesSpec&) = default;
+    QString str() const;
+};
+using SeriesId = qint64;
+
+// Typed coverage: a fetch result is covered (final or provisional), empty or unavailable. An error
+// is never written as coverage.
+enum class CoverageStatus : int { Final = 0, Provisional = 1, Empty = 2, Unavailable = 3 };
 struct Coverage {
     Millis from{0}, to{0};  // [from, to)
-    int status{0};          // 0 final, 1 provisional
+    CoverageStatus status{CoverageStatus::Final};
     Millis fetched_at{0};
-};
-
-struct Split {
-    QString date;  // YYYY-MM-DD
-    double numerator{1}, denominator{1};
-    double ratio() const { return denominator != 0 ? numerator / denominator : 1.0; }
-};
-
-struct Dividend {
-    QString ex_date;
-    double value{0}, unadjusted{0};
-    QString currency, payment_date;
-};
-
-struct ExchangeRow {
-    QString code, name, mic, country, currency, timezone;
-    QJsonObject details;
-    Millis details_fetched_at{0};
+    bool covered() const { return status == CoverageStatus::Final || status == CoverageStatus::Provisional; }
 };
 
 struct SearchFilter {
-    QString exchange;  // empty = any
-    QString type;      // empty = any
+    QString kind;  // empty = any; "stock" | "etf" | "option"
+};
+
+// Observed trading hours overriding the calendar rules (Alpaca /v2/calendar, IB liquidHours).
+struct CalendarDay {
+    QDate date;
+    int open_min{-1}, close_min{-1};  // minutes after midnight, exchange time; -1 = closed
+    QString source;                   // 'alpaca' | 'ib'
+    bool closed() const { return open_min < 0 || close_min <= open_min; }
+    friend bool operator==(const CalendarDay&, const CalendarDay&) = default;
 };
 
 class MarketStore {
 public:
     static std::unique_ptr<MarketStore> open(const QString& path, QString* error = nullptr);
+    ~MarketStore();
     const QString& path() const { return path_; }
+    StoreWriter& writer() { return *writer_; }
 
     // Instruments ---------------------------------------------------------
+    // Options: the underlying must already exist (InstrumentMaster upserts it first);
+    // underlying 0 is stored as NULL.
     InstrumentId upsert_instrument(const Instrument& in);
-    void upsert_instruments(const QVector<Instrument>& list);
+    void upsert_instruments(const QVector<Instrument>& list);  // one transaction
     std::optional<Instrument> instrument(InstrumentId id);
-    std::optional<Instrument> find(const QString& code, const QString& exchange);
-    std::optional<Instrument> find_by_isin(const QString& isin);
-    // Wildcard (* ?) on code and name, or FTS5 prefix match on words. Case-insensitive.
+    std::optional<Instrument> find(const QString& symbol);  // ticker or compact OCC, case-insensitive
+    // Wildcard (* ?) on symbol and name, or FTS5 prefix match on words. Case-insensitive.
     QVector<Instrument> search(const QString& query, int limit, const SearchFilter& filter = {});
-    int instrument_count(const QString& exchange = {});
-    Millis master_fetched_at(const QString& exchange);
-    void set_master_fetched_at(const QString& exchange, Millis t);
+    QVector<Instrument> options_of(InstrumentId underlying, const QDate& expiry = {});
+    int instrument_count();
 
-    // Exchanges -----------------------------------------------------------
-    void upsert_exchange(const ExchangeRow& e);
-    std::optional<ExchangeRow> exchange(const QString& code);
-    QVector<ExchangeRow> exchanges();
-
-    // Bars ----------------------------------------------------------------
+    // Series, bars and coverage ---------------------------------------------
+    SeriesId series(const SeriesSpec& spec, bool create = true);  // 0 when absent and !create
+    QVector<QPair<SeriesId, SeriesSpec>> series_of(InstrumentId instrument);
     // Final rows replace provisional ones; provisional rows never replace final ones.
-    void write_bars(InstrumentId id, SourceInterval iv, const QVector<BarRec>& bars);
-    QVector<BarRec> read_bars(InstrumentId id, SourceInterval iv, Millis from, Millis to, int limit = -1,
-                              bool newest_first = false);
-    std::optional<BarRec> last_bar(InstrumentId id, SourceInterval iv);
-    std::optional<BarRec> first_bar(InstrumentId id, SourceInterval iv);
-    // Bars from other free sources (kBarAltSource) in [from, to): first and last bar time, if any.
-    std::optional<QPair<Millis, Millis>> alt_bar_span(InstrumentId id, SourceInterval iv, Millis from, Millis to);
-    // Removes them (EODHD's own data has replaced that time); returns how many.
-    int delete_alt_bars(InstrumentId id, SourceInterval iv, Millis from, Millis to);
-    qint64 bar_count(InstrumentId id, SourceInterval iv);
+    void write_bars(SeriesId series, const QVector<BarRec>& bars);
+    void post_bars(SeriesId series, const QVector<BarRec>& bars);  // queued, doesn't wait (live minutes)
+    // Several series in one transaction (e.g. each minute's final bars for all symbols).
+    void write_bars_batch(const QVector<QPair<SeriesId, QVector<BarRec>>>& batch);
+    QVector<BarRec> read_bars(SeriesId series, Millis from, Millis to, int limit = -1, bool newest_first = false);
+    std::optional<BarRec> last_bar(SeriesId series);
+    std::optional<BarRec> first_bar(SeriesId series);
+    qint64 bar_count(SeriesId series);
+    void add_coverage(SeriesId series, Millis from, Millis to, CoverageStatus status);
+    QVector<Coverage> coverage(SeriesId series);  // merged per status, ascending
+    void clear_coverage(SeriesId series, Millis from, Millis to);
+    void set_earliest(SeriesId series, Millis t);  // availability bound (IB head timestamp, ...)
+    std::optional<Millis> earliest(SeriesId series);
 
-    // Coverage ------------------------------------------------------------
-    void add_coverage(InstrumentId id, SourceInterval iv, Millis from, Millis to, int status);
-    QVector<Coverage> coverage(InstrumentId id, SourceInterval iv);  // merged, ascending
-    void clear_coverage(InstrumentId id, SourceInterval iv, Millis from, Millis to);
-    // EODHD's empty intraday rows: slots in which the market was open but nothing traded (design §6.4).
-    void write_no_trade(InstrumentId id, SourceInterval iv, const QVector<Millis>& times);
-    QVector<Millis> read_no_trade(InstrumentId id, SourceInterval iv, Millis from, Millis to);  // ascending
+    // Calendar overrides ----------------------------------------------------
+    void write_calendar_days(const QVector<CalendarDay>& days);
+    QVector<CalendarDay> calendar_days(const QDate& from = {}, const QDate& to = {});
 
-    // Corporate actions -----------------------------------------------------
-    void write_splits(InstrumentId id, const QVector<Split>& s);
-    QVector<Split> splits(InstrumentId id);
-    void write_dividends(InstrumentId id, const QVector<Dividend>& d);
-    QVector<Dividend> dividends(InstrumentId id);
-
-    // Negative cache and API usage ----------------------------------------
+    // Negative cache ----------------------------------------------------------
     void negative_put(const QString& key, Millis expires_at);
     bool negative_has(const QString& key);
-    void add_calls(const QString& day, qint64 calls);
-    qint64 counted_calls(const QString& day);
-    void set_user_sync(const QString& day, const QJsonObject& user);
 
     // Maintenance -----------------------------------------------------------
     struct UsageRow {
@@ -116,18 +166,24 @@ public:
 
 private:
     MarketStore() = default;
+    Instrument row_to_instrument(Stmt& s);
+    InstrumentId upsert_locked(Db& db, const Instrument& in);
+    void write_bars_locked(Db& db, SeriesId series, const QVector<BarRec>& bars);
     std::unique_ptr<Db> db_;
     std::recursive_mutex m_;
+    std::unique_ptr<StoreWriter> writer_;
     QString path_;
-    Instrument row_to_instrument(Stmt& s);
+    std::mutex series_m_;
+    QHash<QString, SeriesId> series_cache_;
+    QHash<SeriesId, SourceInterval> series_interval_;
 };
 
-// ---------------------------------------------------------------- user.db
+// ---------------------------------------------------------------- user2.db
 struct WatchItem {
     qint64 id{0};
     qint64 list_id{0};
     InstrumentId instrument{0};
-    QString symbol;        // CODE.EXCH
+    QString symbol;        // ticker or OCC symbol
     QString display_name;  // override
     int decimals{-1};
     int position{0};
@@ -140,38 +196,20 @@ struct Watchlist {
     int position{0};
 };
 
-struct PortfolioRow {
-    qint64 id{0};
-    QString name;
-    QString base_currency{"GBP"};
-    QString method{"fifo"};  // fifo | average
-    bool include_fees{true};
-    bool show_closed{false};
-    bool allow_short{false};
-};
-
-struct TxnRow {
-    qint64 id{0};
-    qint64 portfolio_id{0};
-    QString type;      // buy sell income expense deposit withdraw split
-    QString subtype;   // dividend interest fee tax other
-    InstrumentId instrument{0};
-    QString symbol, description, ticker, isin, security_id, security_id_type, currency, exchange;
-    Millis date{0};
-    double units{0}, price{0}, total{0}, fee{0};
-    QString fee_currency;  // legacy: the fee's currency when txn_currency is empty
-    // The currency the price, total and fee are in (what was paid or received); empty = the
-    // instrument currency (rows saved before this field existed).
-    QString txn_currency;
-    double fx_rate{kNaN};  // transaction (or cash) currency -> portfolio base, per major unit
-    double amount{0};      // income/expense/deposit/withdraw (in `currency`)
-    double split_ratio{kNaN};
-    QString notes;
+// A broker's own contract data, keyed by broker and symbol (ticker or OCC), so it works whichever
+// history provider is active. A cache: rows can be dropped at any time.
+struct BrokerContractRow {
+    QString broker, symbol, ref;
+    bool tradable{false};
+    QJsonObject detail;  // e.g. IB: conId, minTick, marketRuleId, tradingClass, liquidHours, timeZoneId
+    Millis fetched_at{0};
 };
 
 class UserStore {
 public:
     static std::unique_ptr<UserStore> open(const QString& path, QString* error = nullptr);
+    ~UserStore();
+    StoreWriter& writer() { return *writer_; }
 
     QVariant setting(const QString& key, const QVariant& fallback = {});
     void set_setting(const QString& key, const QVariant& value);
@@ -183,12 +221,6 @@ public:
     void update_watch_item(const WatchItem& item);
     void remove_watch_item(qint64 id);
     void reorder_watch_items(qint64 list_id, const QVector<qint64>& ids);
-
-    QVector<PortfolioRow> portfolios();
-    qint64 save_portfolio(const PortfolioRow& p);
-    QVector<TxnRow> transactions(qint64 portfolio_id);
-    qint64 save_transaction(const TxnRow& t);  // the id, or 0 when it could not be saved
-    void delete_transaction(qint64 id);
 
     // A chart window's saved setup (chart settings and layers) per symbol; symbol "" is the default.
     std::optional<QJsonObject> layout_template(const QString& symbol);
@@ -206,10 +238,19 @@ public:
     QVector<QPair<QString, QString>> scripts();
     void unregister_script(const QString& id);
 
+    std::optional<BrokerContractRow> broker_contract(const QString& broker, const QString& symbol);
+    void put_broker_contract(const BrokerContractRow& row);
+
+    // The order journal's tables (order_op, order_event, order_current, order_preview) are created
+    // here; trading::OrderJournal (Phase 8) reads and appends through this connection.
+    Db& db() { return *db_; }
+    std::recursive_mutex& mutex() { return m_; }
+
 private:
     UserStore() = default;
     std::unique_ptr<Db> db_;
     std::recursive_mutex m_;
+    std::unique_ptr<StoreWriter> writer_;
 };
 
 QString iso_day(Millis utc_ms);  // YYYY-MM-DD (UTC)

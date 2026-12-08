@@ -1,5 +1,8 @@
 # 0007 — Learn what the EODHD plan allows; lock out the rest
 
+**Status:** superseded by 0009 (Phase 1, 7 Dec 2026). EODHD, its plan probe, `PlanTopic` and every
+plan lock-out were removed. Kept for history only.
+
 ## Decision
 
 - SWA learns, per API key and without spending API calls, whether the plan includes real-time

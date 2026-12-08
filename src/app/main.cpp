@@ -3,16 +3,13 @@
 // constructor (no singletons, P11).
 #include <QApplication>
 #include <QCommandLineParser>
-#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QMessageBox>
 #include <QPointer>
-#include <QProcessEnvironment>
 #include <QScreen>
-#include <QSslSocket>
 #include <QSysInfo>
 #include <QThread>
 #include <QTimer>
@@ -22,26 +19,17 @@
 #include "app/live.hpp"
 #include "base/base.hpp"
 #include "demo/demo.hpp"
-#include "eodhd/eodhd.hpp"
-#include "sources/sources.hpp"
-#include "fx/fx.hpp"
 #include "history/history.hpp"
 #include "hub/hub.hpp"
 #include "indicators/indicators.hpp"
 #include "market/market.hpp"
-#include "portfolio/portfolio.hpp"
 #include "scripting/scripting.hpp"
 #include "store/stores.hpp"
 #include "ui/app_context.hpp"
 #include "ui/chart_window.hpp"
-#include "ui/dialogs.hpp"
 #include "ui/main_window.hpp"
 
 using namespace swa;
-
-namespace {
-const char* kKeyName = "eodhd_api_key";
-}
 
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
@@ -54,9 +42,10 @@ int main(int argc, char** argv) {
     cli.addHelpOption();
     cli.addVersionOption();
     QCommandLineOption demo_opt("demo", "Run in demo mode (synthetic offline data, no key).");
-    QCommandLineOption live_opt("eodhd", "Use EODHD (needs an API key).");
+    // Placeholders: Phase 2 adds the Alpaca data providers, Phase 4 the IB client.
+    QCommandLineOption alpaca_opt("alpaca", "Use Alpaca for market data (not available yet).");
+    QCommandLineOption ib_opt("ib", "Use Interactive Brokers (not available yet).");
     QCommandLineOption data_opt("data-dir", "Data directory (default: the per-user app data folder).", "dir");
-    QCommandLineOption key_env_opt("api-key-env", "Read the EODHD key from this environment variable for this session only.", "var");
     QCommandLineOption shot_opt("screenshot", "Save a screenshot of the main window to this PNG after --screenshot-delay ms.", "file");
     QCommandLineOption delay_opt("screenshot-delay", "Delay before the screenshot (ms).", "ms", "8000");
     QCommandLineOption exit_opt("exit-after", "Quit after this many ms.", "ms");
@@ -65,17 +54,13 @@ int main(int argc, char** argv) {
     QCommandLineOption interval_opt("interval", "Interval for --symbol.", "interval");
     QCommandLineOption layout_opt("layout", "Apply a layout preset (1, 2x2, 2x4, ...).", "preset");
     QCommandLineOption ind_opt("indicators", "Comma-separated indicator ids to add to the active window.", "ids");
-    QCommandLineOption base_opt("base", "Show the active window in the base currency.");
     QCommandLineOption fresh_opt("fresh-workspace", "Ignore the saved workspace.");
-    QCommandLineOption check_plan_opt("check-plan",
-                                      "Report what the EODHD key's plan allows (real-time streaming, intraday, ...) and exit. "
-                                      "Spends no API calls.");
     QCommandLineOption prebuilt_opt("prebuilt-indicators",
                                     "Do not use a C++ toolchain: built-in indicators load the modules shipped with the app "
                                     "(as on a PC without a compiler); user scripts are not built.");
     QCommandLineOption type_opt("chart-type", "Chart type key for the active window (candles, heikin_ashi, renko, ...).", "type");
-    cli.addOptions({demo_opt, live_opt, data_opt, key_env_opt, shot_opt, delay_opt, exit_opt, build_opt, symbol_opt, interval_opt,
-                    layout_opt, ind_opt, fresh_opt, type_opt, base_opt, prebuilt_opt, check_plan_opt});
+    cli.addOptions({demo_opt, alpaca_opt, ib_opt, data_opt, shot_opt, delay_opt, exit_opt, build_opt, symbol_opt, interval_opt,
+                    layout_opt, ind_opt, fresh_opt, type_opt, prebuilt_opt});
     cli.process(app);
 
     base::Paths::init(cli.value(data_opt));
@@ -84,11 +69,6 @@ int main(int argc, char** argv) {
     qInfo().noquote() << "Log file" << base::log_file_path() << "| program" << QCoreApplication::applicationFilePath();
     qInfo().noquote() << "System:" << QSysInfo::prettyProductName() << QSysInfo::currentCpuArchitecture() << "| Qt" << qVersion()
                       << "| arguments" << QCoreApplication::arguments().mid(1).join(' ');
-    // HTTPS to EODHD needs a TLS backend (Windows' schannel plugin in <bin>/tls); without one
-    // every request fails with no connection.
-    qInfo().noquote() << "TLS:" << (QSslSocket::supportsSsl() ? "supported" : "NOT SUPPORTED - requests to EODHD will fail")
-                      << "| backend" << QSslSocket::activeBackend() << "| available" << QSslSocket::availableBackends().join(", ")
-                      << "|" << QSslSocket::sslLibraryVersionString();
     if (!QFileInfo::exists(base::Paths::tzdata_dir() + "/America/New_York")) {
         const QString msg = "The app's resources are missing. Expected the time-zone database at\n" + base::Paths::tzdata_dir() +
                             "\n\nCopy the whole bin folder, including its share and sdk subfolders.";
@@ -98,44 +78,20 @@ int main(int argc, char** argv) {
     }
 
     QString err;
-    auto user = store::UserStore::open(base::Paths::data_dir() + "/user.db", &err);
+    auto user = store::UserStore::open(base::Paths::data_dir() + "/" + store::kUserDbFile, &err);
     if (!user) {
-        QMessageBox::critical(nullptr, "Share Watching App", "Cannot open user.db: " + err);
+        QMessageBox::critical(nullptr, "Share Watching App", QString("Cannot open %1: ").arg(store::kUserDbFile) + err);
         return 2;
     }
-    QString api_key = cli.isSet(key_env_opt) ? QProcessEnvironment::systemEnvironment().value(cli.value(key_env_opt)) : base::SecretStore::read(kKeyName);
-    base::add_secret(api_key);  // never written to the log, wherever it might appear
-    // A fingerprint (not the key) lets two PCs' logs show whether they use the same key.
-    const auto key_fingerprint = [](const QString& k) {
-        return QString::fromLatin1(QCryptographicHash::hash(k.trimmed().toUtf8(), QCryptographicHash::Sha256).toHex().left(8));
-    };
-    const bool demo_saved = user->setting("demo_mode").isValid();
-    bool demo = user->setting("demo_mode", api_key.isEmpty()).toBool();
-    if (cli.isSet(demo_opt)) demo = true;
-    if (cli.isSet(live_opt)) demo = false;
-    qInfo().noquote() << "EODHD API key:"
-                      << (api_key.isEmpty() ? QString("none found ") + (cli.isSet(key_env_opt) ? "in the environment variable"
-                                                                                           : "in Windows Credential Manager on this PC")
-                                            : "present (fingerprint " + key_fingerprint(api_key) + ", from " +
-                                                  (cli.isSet(key_env_opt) ? "an environment variable" : "Windows Credential Manager") + ")");
-    qInfo().noquote() << "Mode:" << (demo ? "DEMO (synthetic data; real symbols have no data)" : "live (EODHD)") << "-"
-                      << (cli.isSet(demo_opt) ? "--demo given"
-                          : cli.isSet(live_opt) ? "--live given"
-                          : demo_saved      ? "saved setting"
-                                            : (api_key.isEmpty() ? "default because no key was found" : "default because a key was found"));
-    if (!demo && api_key.isEmpty() && !cli.isSet(build_opt) && !cli.isSet(check_plan_opt)) {
-        ui::ApiKeyDialog d;
-        if (d.exec() == QDialog::Accepted && !d.key().isEmpty()) {
-            api_key = d.key();
-            base::add_secret(api_key);
-            base::SecretStore::write(kKeyName, api_key);
-            qInfo().noquote() << "API key entered at start-up (fingerprint" << key_fingerprint(api_key) + ")";
-        } else {
-            demo = true;
-        }
-    }
-    // Demo data lives in its own cache so synthetic bars can never mix with vendor data (P5).
-    auto market_db = store::MarketStore::open(base::Paths::data_dir() + (demo ? "/market-demo.db" : "/market.db"), &err);
+    // Until Phase 2 (Alpaca) and Phase 4 (IB) there is no market-data provider: the app runs on the
+    // synthetic demo market (docs/ib-alpaca-trading-plan.md, Phase 1).
+    const bool demo = true;
+    if (cli.isSet(alpaca_opt) || cli.isSet(ib_opt))
+        qWarning().noquote() << "Alpaca and Interactive Brokers are not available yet; starting in demo mode";
+    qInfo().noquote() << "Mode: DEMO (synthetic data)";
+    // Demo data lives in its own cache so synthetic bars can never mix with provider data (P5). The
+    // legacy files (user.db, market.db, market-demo.db) are left untouched: fresh v1 schemas.
+    auto market_db = store::MarketStore::open(base::Paths::data_dir() + "/" + store::kDemoMarketDbFile, &err);
     if (!market_db) {
         QMessageBox::critical(nullptr, "Share Watching App", "Cannot open the market cache: " + err);
         return 2;
@@ -143,117 +99,29 @@ int main(int argc, char** argv) {
 
     hub::DataHub hub;
     market::MarketCalendar calendar(*market_db, base::Paths::tzdata_dir());
-    market::InstrumentMaster master(*market_db, base::Paths::resources_dir() + "/aliases.json");
+    market::InstrumentMaster master(*market_db);
     history::HistoryService history(*market_db, calendar, master, hub);
     history::LiveBarBuilder live_bars(hub, *market_db);
-    history::QuoteService quotes(hub, history, calendar);
+    history::QuoteService quotes(hub, calendar);
+    live_bars.set_series([&history](InstrumentId id) { return history.live_series(id); });
     history::LocalApi local_api(*market_db, calendar, master);
-    fx::FxService fx(hub, history, master, *market_db);
-    fx.set_base_currency(user->setting("base_currency", fx.base_currency()).toString());
-    fx.set_stale_after(user->setting("fx_stale_seconds", 120).toInt());
-    history.set_converter(fx.converter(), fx.live_rate_fn());
-    // Other free sources fill the intraday gap EODHD has not published yet (Tools > Data sources).
-    sources::SourceManager data_sources(*market_db, user.get());
-    QObject::connect(&data_sources, &sources::SourceManager::filled, &history,
-                     [&history](InstrumentId id, int, const QString&) { history.rebuild_instrument(id); });
-    // No free source answered: load again, from EODHD this time.
-    QObject::connect(&data_sources, &sources::SourceManager::fill_failed, &history, [&history](InstrumentId id) { history.reload_instrument(id); });
-
     // Providers --------------------------------------------------------------------------
     std::unique_ptr<demo::DemoMarket> demo_market;
-    std::unique_ptr<eodhd::RequestPlanner> planner;
-    std::unique_ptr<eodhd::EodhdClient> client;
-    std::unique_ptr<app::EodhdHistoryProvider> eod_history;
-    std::unique_ptr<app::EodhdSymbolProvider> eod_symbols;
-    std::unique_ptr<app::EodhdLiveProvider> eod_live;
-    std::unique_ptr<app::PlanMonitor> plan;
-    std::unique_ptr<app::ExchangeDetailsLoader> exchange_details;
-    std::unique_ptr<history::DelayedBarBuilder> delayed_bars;
     market::ILiveProvider* live_provider = nullptr;
-    if (demo) {
+    {
         demo_market = std::make_unique<demo::DemoMarket>(hub, calendar);
         for (const auto& in : demo_market->instruments()) master.ensure(in);
         history.set_provider(demo_market.get());
         master.set_symbol_provider(demo_market.get());
         live_provider = demo_market.get();
-        QTimer::singleShot(0, [&hub] { hub.publish(hub::BudgetTopic{}, hub::ApiBudget{0, 0, 0, 0, 0, 0, false, true, "demo"}); });
-        hub::PlanFeatures all;  // the synthetic market offers everything
-        all.demo = true;
-        hub.publish(hub::PlanTopic{}, all);
-    } else {
-        auto* transport_owner = new QObject(&app);
-        planner = std::make_unique<eodhd::RequestPlanner>(hub, *market_db, std::make_unique<eodhd::QtHttpTransport>(transport_owner));
-        planner->set_api_key(api_key);
-        planner->set_reserve_percent(user->setting("budget_reserve_pct", 5.0).toDouble());
-        planner->set_confirm_hook([](int cost, const QString& what, std::function<void(bool)> answer) {
-            const auto r = QMessageBox::question(nullptr, "Expensive request",
-                                                 QString("This request (%1) costs %2 API calls. Continue?").arg(what).arg(cost));
-            answer(r == QMessageBox::Yes);
-        });
-        if (cli.isSet(check_plan_opt)) planner->hold(true);  // the check spends no API calls
-        client = std::make_unique<eodhd::EodhdClient>(*planner);
-        eod_history = std::make_unique<app::EodhdHistoryProvider>(*client, calendar);
-        eod_symbols = std::make_unique<app::EodhdSymbolProvider>(*client);
-        eod_live = std::make_unique<app::EodhdLiveProvider>(hub, *client, quotes, &calendar);
-        delayed_bars = std::make_unique<history::DelayedBarBuilder>(hub, *market_db, calendar);
-        eod_live->set_delayed_builder(delayed_bars.get());
-        eod_live->set_api_key(api_key);
-        eod_live->set_slots(user->setting("ws_slots", 50).toInt());
-        eod_live->set_poll_seconds(user->setting("poll_seconds", 60).toInt());
-        history.set_provider(eod_history.get());
-        // Trading calendars (hours, extended hours, holidays, early closes) from EODHD (design §6.4).
-        exchange_details = std::make_unique<app::ExchangeDetailsLoader>(*client, *market_db, calendar, history);
-        master.set_symbol_provider(eod_symbols.get());
-        live_provider = eod_live.get();
-        // What the plan allows (real-time streams, intraday, delayed quotes, end-of-day): learnt at
-        // no API cost, applied to the providers and published for the UI (design §5.1).
-        plan = std::make_unique<app::PlanMonitor>(hub, *user, *planner, *eod_live, history);
-        plan->start(api_key);
-        planner->sync_user();
-        auto* hourly = new QTimer(&app);
-        hourly->setInterval(3600 * 1000);
-        QObject::connect(hourly, &QTimer::timeout, planner.get(), &eodhd::RequestPlanner::sync_user);
-        hourly->start();
-        // FX and crypto master lists are fetched on first use like any exchange.
-        master.ensure_exchange_master("FOREX");
     }
     app::LiveCoordinator live(hub, master, live_bars, live_provider);
-    fx.setProperty("swaLiveUser", "Currency conversion");  // named in the Live symbols panel
+    live.set_quotes(&quotes);
     // Symbols switched off in the Live symbols panel are remembered between sessions.
     hub.publish(hub::LiveMutedTopic{}, user->setting("live_muted", QStringList()).toStringList());
     auto muted_saver = hub.subscribe(hub::LiveMutedTopic{}, &app, [&user](const QStringList& names) {
         user->set_setting("live_muted", names);
     });
-
-    if (cli.isSet(check_plan_opt)) {
-        // Reports what the key's EODHD plan allows (no API calls are spent) and exits.
-        if (!plan) {
-            std::cout << "Demo mode: no EODHD key is in use (start with --eodhd, or --eodhd --api-key-env VAR)." << std::endl;
-            return 0;
-        }
-        auto reported = std::make_shared<bool>(false);
-        auto report = [&plan, &app, reported] {
-            if (*reported) return;
-            *reported = true;
-            const auto& f = plan->features();
-            auto line = [](const char* what, hub::Availability a, const QString& note, const char* unknown) {
-                std::cout << what << ": "
-                          << (a == hub::Availability::Yes ? "yes" : a == hub::Availability::No ? "no" : unknown)
-                          << (a == hub::Availability::No && !note.isEmpty() ? " (" + note.toStdString() + ")" : std::string()) << std::endl;
-            };
-            std::cout << "EODHD plan: " << (f.plan.isEmpty() ? std::string("not reported") : f.plan.toStdString()) << std::endl;
-            line("Real-time streaming (WebSocket)", f.realtime, f.realtime_note, "unknown (the stream could not be tested)");
-            line("Intraday prices", f.intraday, f.intraday_note, "unknown (learnt on first use)");
-            line("Delayed quotes", f.delayed_quotes, f.delayed_note, "unknown (learnt on first use)");
-            line("End-of-day prices", f.eod, f.eod_note, "unknown (learnt on first use)");
-            QTimer::singleShot(0, &app, [&app] { app.exit(0); });
-        };
-        QObject::connect(plan.get(), &app::PlanMonitor::changed, &app, [&plan, report] {
-            if (plan->settled()) report();
-        });
-        QTimer::singleShot(20000, &app, report);
-        return app.exec();
-    }
 
     // Indicators: built-ins and user scripts share one pipeline (design decision 0001) -----
     indicators::IndicatorHost host(history, master, calendar, base::Paths::tzdata_dir());
@@ -269,10 +137,6 @@ int main(int argc, char** argv) {
     plugins.set_app_modules_dir(base::Paths::prebuilt_plugins_dir());
     host.set_module_lookup([&plugins](const QString& id) { return plugins.module(id); });
     qInfo().noquote() << "Indicator toolchain:" << builds.toolchain().describe() << "SDK:" << base::Paths::sdk_dir();
-
-    portfolio::PortfolioService portfolio(*user, *market_db, master, fx, quotes, hub);
-    portfolio.setProperty("swaLiveUser", "Portfolio");
-    portfolio.load();  // the saved portfolio (a default "My portfolio" the first time) and its transactions
 
     // Cache retention (design §6.3): 1-minute bars are kept 400 days and 5-minute bars 3 years
     // (settings retention_1m_days / retention_5m_days); hourly and daily bars are kept. Pruned ranges
@@ -302,24 +166,12 @@ int main(int argc, char** argv) {
     ctx.history = &history;
     ctx.quotes = &quotes;
     ctx.local_api = &local_api;
-    ctx.fx = &fx;
     ctx.indicators = &host;
     ctx.scripts = &scripts;
     ctx.builds = &builds;
     ctx.plugins = &plugins;
-    ctx.portfolio = &portfolio;
-    ctx.planner = planner.get();
-    ctx.sources = &data_sources;
-    if (!demo)
-        history.set_gap_filler([ds = QPointer<sources::SourceManager>(&data_sources)](const Instrument& in, Millis from, Millis to) {
-            if (ds) ds->request_fill(in, from, to);  // gone at shutdown
-        });
-    if (!demo)
-        history.set_free_window([ds = QPointer<sources::SourceManager>(&data_sources)](const Instrument& in, Millis now) -> Millis {
-            return ds ? ds->free_from(in, now) : 0;
-        });
     ctx.demo = demo;
-    ctx.data_source = demo ? "Demo (synthetic)" : "EODHD";
+    ctx.data_source = "Demo (synthetic)";
     ctx.rebuild_script = [&scripts, &builds](const QString& id) {
         if (auto s = scripts.find(id)) builds.build(*s);
     };
@@ -381,30 +233,6 @@ int main(int argc, char** argv) {
 
     win = std::make_unique<ui::MainWindow>(ctx);
     ctx.open_script = [&win](const QString& id) { win->open_script(id); };
-    ctx.request_api_key = [&]() {
-        ui::ApiKeyDialog d(win.get());
-        if (d.exec() != QDialog::Accepted || d.key().isEmpty()) return;
-        base::add_secret(d.key());
-        qInfo().noquote() << "API key entered (fingerprint" << key_fingerprint(d.key()) + ")" << (planner ? "" : "- restart needed to leave demo mode");
-        base::SecretStore::write(kKeyName, d.key());
-        user->set_setting("demo_mode", false);
-        if (planner) {
-            planner->set_api_key(d.key());
-            eod_live->set_api_key(d.key());
-            if (plan) plan->start(d.key());  // a new key may be on another plan
-            planner->sync_user();
-        } else {
-            QMessageBox::information(win.get(), "EODHD", "The key is saved in the OS keychain. Restart SWA to leave demo mode.");
-        }
-    };
-    if (planner) {
-        QObject::connect(planner.get(), &eodhd::RequestPlanner::unauthorized, win.get(), [&ctx] {
-            static bool asked = false;
-            if (asked) return;
-            asked = true;
-            if (ctx.request_api_key) ctx.request_api_key();
-        });
-    }
     win->set_build_status(builds.pending() ? "Building indicators…" : "Indicators ready");
     if (cli.isSet(fresh_opt)) win->restore_workspace("__none__");
     else win->restore_workspace();
@@ -423,8 +251,6 @@ int main(int argc, char** argv) {
             if (auto t = chart::chart_type_from(cli.value(type_opt))) w->set_chart_type(*t);
         }
     }
-    if (cli.isSet(base_opt))
-        if (auto* w = win->active_window()) w->set_base_mode(true);
     if (cli.isSet(ind_opt)) {
         // Indicators are added once their modules are loaded through the pipeline.
         const QStringList ids = cli.value(ind_opt).split(',', Qt::SkipEmptyParts);
@@ -452,7 +278,6 @@ int main(int argc, char** argv) {
     }
     if (cli.isSet(exit_opt)) QTimer::singleShot(cli.value(exit_opt).toInt(), &app, &QApplication::quit);
     const int rc = app.exec();
-    if (eod_live) eod_live->shutdown();
     win.reset();
     return rc;
 }

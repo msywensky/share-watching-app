@@ -1,37 +1,29 @@
 # Share Watching App
 
-An open-source (Apache-2.0) native desktop application for watching and analysing shares, ETFs,
-forex and crypto, using **EODHD** as its data source.
+An open-source (Apache-2.0) native desktop application for watching and analysing US shares, ETFs
+and options, with **Interactive Brokers** and **Alpaca** as its data sources and brokers.
 
-## Background and Future Development (if any)
+## Status
 
-**This was primarilly a tinkering excercise to see what can be done in a weekend with a Claude Code Pro 
-account and an "EOD-IntraDay All World" subscription.**
-
-**After this weekend I'm not planning on keeping up its development becuase it's burning through my Claude
-Code limits (up to 52% of my weekly at 9pm on Sat) and the EODHD subscription is too much for a
-tinkering exercise.**
-
-**That said, if it's useful enough for people to actually sign up to EODHD to use it, please use this
-affiliate link:**
-   eodhd.com?via=ChillinItsRainy
-
-**If I get enough credits to add more EODHD months, I'll donate another week's worth of Claude Code limits
-(and my time) to fixing any bugs or adding new features**
+The app is being rebuilt around Interactive Brokers and Alpaca, with option chains, a broker-only
+portfolio and single-leg trading (`docs/ib-alpaca-trading-plan.md`, decision 0009). **Phase 1 is
+done:** the previous data vendor, the gap filler and FX are gone, the stores have a fresh schema, and
+the app runs in **demo mode** (synthetic data) until the Alpaca providers arrive in Phase 2.
 
 - Requirements trace: `docs/requirements-traceability.md`. Decisions: `docs/decisions/`.
 
 ## Features
 
-- **EODHD interface**: REST client behind a request planner (daily budget from `/user`, 900 req/min
-  token bucket, priorities, de-duplication, retry and back-off, 401/402/403/404/429 handling, the key
-  in the `Authorization` header and redacted from logs), WebSocket streams with a 50-slot priority
-  allocator, delayed `/real-time` polling for everything else, and symbol discovery.
-- **Local historical store** (SQLite, WAL, FTS5) with coverage-based read-through. Re-opening a chart
-  costs zero requests. Intervals 1m–1M are derived locally (session-anchored), and **Tools → Data
-  Browser** queries the store like the API.
-- **Base currency** everywhere: live forex mid rates, USD triangulation, minor units (GBX/GBp, ZAc,
-  ILA, USX). A missing rate is shown as missing and never assumed to be 1.0.
+- **Provider-neutral data layer**: history, symbol, live, option-chain, account and order
+  interfaces that the IB and Alpaca providers implement; a shared request scheduler (priorities,
+  de-duplication, rate limits, retries) and reconnect policy. **Streams first**: live values come
+  from streams, granted within each provider's stream capacity by priority (charts, then the
+  watchlist); the rest is refreshed by snapshots. Only what is visible asks for live data, and
+  streaming connections decode on their own threads.
+- **Local historical store** (SQLite, WAL, FTS5) per provider, with typed coverage-based
+  read-through. Re-opening a chart costs zero requests. Intervals 1m–1M are derived locally
+  (session-anchored) on the NYSE calendar (holidays, early closes), and **Tools → Data Browser**
+  queries the store like the API.
 - **Up to eight chart windows** (dock, tab, split, float) with layout presets and symbol-link groups.
 - **Layers** are containers: indicator layers hold indicators, trigger layers hold triggers and
   drawings layers hold drawings, beside the chart layer (Bars, Candles, Hollow, Volume Candles, Line,
@@ -46,8 +38,7 @@ affiliate link:**
 - **Shared scales**: one time axis per window; layers in a pane share its right-hand price axis.
   Drawings use only those axes, so they also show on Renko and Kagi charts (mapped through brick times).
   Zoom and pan both axes (dragging moves the bars with the pointer: right shows earlier bars, down
-  shows higher prices), use auto or manual scaling, and switch the price axis between actual and
-  base currency. Layout presets give every window the same size.
+  shows higher prices), and use auto or manual scaling. Layout presets give every window the same size.
 - **Indicators**: Indicators are written in **C++** against the Native C++ Trading Framework (NTF),
   a scripting environment like other commercial scripting interfaces, and every built-in indicator
   is itself an editable script built by the same pipeline as yours.
@@ -63,11 +54,12 @@ affiliate link:**
   each indicator's inputs and values. A `</>` button opens the C++ source.
 - **Script editor**: syntax highlighting, Ctrl+B to build, a problems list and **hot reload**.
 - **Triggers** (rule builder or indicator alert conditions), **drawings** anchored to time and price,
-  a **watchlist** and a transaction-based **portfolio** (FIFO or average cost, cash ledgers, splits,
-  CSV import and export). The Watchlist, Portfolio and Trigger events are windows of their own that
-  can be moved, tabbed, floated and closed independently (View menu to reopen them).
-- **Demo mode**: synthetic instruments and a synthetic live feed, offline, with no key. Demo data is
-  always labelled synthetic and is kept in a separate cache.
+  and a **watchlist**. The **portfolio** comes from the broker (Phase 7); until then it asks you to
+  connect one. The Watchlist, Portfolio and Trigger events are windows of their own that can be
+  moved, tabbed, floated and closed independently (View menu to reopen them).
+- **Demo mode**: synthetic US instruments (DEMO1, DEMO2, DEMOETF) and a synthetic live feed with
+  bid/ask, offline, with no account. Demo data is always labelled synthetic and is kept in a separate
+  cache.
 
 ## Building (Windows, MinGW — the verified configuration)
 
@@ -93,7 +85,7 @@ The build produces a **self-contained `build/bin` folder**: copy it to another W
 | In `bin` | Contents |
 |---|---|
 | `ShareWatchingApp.exe`, Qt and MinGW runtime DLLs, Qt plugin folders | the app (Qt deployed by `windeployqt`) |
-| `share/swa/tzdata`, `share/swa/aliases.json` | time-zone database and symbol aliases |
+| `share/swa/tzdata` | time-zone database |
 | `share/swa/indicators` | built-in indicator sources (read-only in the script editor) |
 | `share/swa/plugins` | the built-in indicators, already built, for PCs without a C++ compiler |
 | `share/swa/templates` | templates for new indicator scripts |
@@ -138,20 +130,13 @@ been built and run so far.
 ## Running
 
 ```powershell
-build\bin\ShareWatchingApp.exe --demo          # synthetic offline data, no key
-build\bin\ShareWatchingApp.exe --eodhd         # asks for your EODHD key (stored in the OS keychain)
+build\bin\ShareWatchingApp.exe --demo          # synthetic offline data, no account
 build\bin\ShareWatchingApp.exe --build-indicators --demo   # build and load every indicator, then exit
-build\bin\ShareWatchingApp.exe --eodhd --check-plan        # what your EODHD plan allows; spends no API calls
 ```
 
-**EODHD plans differ.** The Free/Sandbox and EOD Historical plans have no real-time WebSocket
-stream and no intraday prices. SWA tests the stream at start-up and learns the rest from the
-account and from refused requests, all without spending API calls, and locks out what the plan
-lacks: without a stream, quotes are delayed and polled; without intraday prices, intraday
-intervals, extended hours and intraday-only indicators are greyed out and charts show daily bars.
-The status bar shows *Real-time* and *Intraday* (hover for details).
+`--alpaca` and `--ib` are placeholders until Phases 2 and 4; the app starts in demo mode either way.
 
-Other options: `--symbol AAPL.US --interval 5m --indicators swa.vwap,swa.rsi --layout 2x2
+Other options: `--symbol DEMO1 --interval 5m --indicators swa.vwap,swa.rsi --layout 2x2
 --chart-type heikin_ashi --data-dir <dir> --screenshot out.png`, and `--prebuilt-indicators` (use
 the shipped built-in modules and no compiler, as on a PC without one).
 
@@ -189,16 +174,17 @@ and read source before you build it.
 
 ```powershell
 build\bin\ntf_tests.exe     # NTF: golden vectors, rollback, time zones, built-ins, plugin ABI
-build\bin\swa_tests.exe     # SWA: data layer, FX, portfolio, search, transforms, planner
+build\bin\swa_tests.exe     # SWA: store, history, live pipeline, calendar, search, transforms, UI
 ```
 
 ## Licence
 
-Apache-2.0 (`LICENSE`, `NOTICE`). Third-party components: `THIRD_PARTY_NOTICES.md`. Market data:
-EODHD. SWA is an independent client, not affiliated with EODHD.
+Apache-2.0 (`LICENSE`, `NOTICE`). Third-party components: `THIRD_PARTY_NOTICES.md`. Market data and
+trading: Interactive Brokers and Alpaca, under your own accounts. SWA is an independent client and is
+not affiliated with, endorsed by or sponsored by Interactive Brokers LLC or AlpacaDB, Inc.
 
 ## Diagnostic log
 
 The app writes `bin\logs\swa.log` (older logs rotate to `swa.log.1` … `swa.log.4`); Help ▸ Open log folder opens
-it. API keys never appear in it: the key is replaced by `<redacted>`, and only a short fingerprint is logged so two
-PCs' logs show whether they use the same key. The log is safe to share when reporting a problem.
+it. API keys and secrets never appear in it (they are replaced by `<redacted>`), and account numbers are masked to
+their last three characters. The log is safe to share when reporting a problem.

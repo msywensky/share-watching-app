@@ -4,189 +4,222 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDebug>
-#include <QFile>
-#include <QJsonArray>
-#include <QJsonDocument>
 #include <QMetaObject>
 #include <QPointer>
 #include <QtConcurrent/QtConcurrentRun>
 
 #include <algorithm>
+#include <map>
+#include <set>
 
+#include "market/symbology.hpp"
 #include "store/stores.hpp"
 
 namespace swa::market {
 
 namespace {
 
-trading::time::SessionSpec spec(const QString& zone, std::initializer_list<std::pair<int, int>> segs, std::uint8_t days = 0x1F) {
+constexpr const char* kNewYork = "America/New_York";
+constexpr int kFirstYear = 2000;
+
+trading::time::SessionSpec spec(const QString& zone, int open, int close, std::uint8_t days = 0x1F) {
     trading::time::SessionSpec s;
     s.zone = zone.toStdString();
-    for (auto [a, b] : segs) s.segments.push_back({a, b});
+    s.segments.push_back({open, close});
     s.day_mask = days;
     return s;
 }
 
-int hm(int h, int m) { return h * 60 + m; }
+std::int64_t civil(const QDate& d) { return trading::time::days_from_civil(d.year(), unsigned(d.month()), unsigned(d.day())); }
 
-int parse_hms(const QString& s) {  // "09:30:00" -> minutes
-    const auto p = s.split(':');
-    if (p.size() < 2) return -1;
-    bool a = false, b = false;
-    const int h = p[0].toInt(&a), m = p[1].toInt(&b);
-    if (!a || !b) return -1;
-    return h * 60 + m;
+QDate nth_weekday(int year, int month, int weekday, int n) {  // weekday: 1 = Monday; n = 1..4
+    QDate d(year, month, 1);
+    while (d.dayOfWeek() != weekday) d = d.addDays(1);
+    return d.addDays(7 * (n - 1));
+}
+
+QDate last_weekday(int year, int month, int weekday) {
+    QDate d(year, month, QDate(year, month, 1).daysInMonth());
+    while (d.dayOfWeek() != weekday) d = d.addDays(-1);
+    return d;
+}
+
+// Saturday -> Friday, Sunday -> Monday.
+QDate observed(const QDate& d) {
+    if (d.dayOfWeek() == 6) return d.addDays(-1);
+    if (d.dayOfWeek() == 7) return d.addDays(1);
+    return d;
+}
+
+// Unscheduled closures (public record of NYSE closings).
+const QVector<QPair<QDate, QString>>& special_closures() {
+    static const QVector<QPair<QDate, QString>> v = {
+        {QDate(2001, 9, 11), "September 11"}, {QDate(2001, 9, 12), "September 11"}, {QDate(2001, 9, 13), "September 11"},
+        {QDate(2001, 9, 14), "September 11"}, {QDate(2004, 6, 11), "National Day of Mourning (Reagan)"},
+        {QDate(2007, 1, 2), "National Day of Mourning (Ford)"}, {QDate(2012, 10, 29), "Hurricane Sandy"},
+        {QDate(2012, 10, 30), "Hurricane Sandy"}, {QDate(2018, 12, 5), "National Day of Mourning (G. H. W. Bush)"},
+        {QDate(2025, 1, 9), "National Day of Mourning (Carter)"},
+    };
+    return v;
 }
 
 }  // namespace
 
+// ================================================================ UsCalendar
+QDate UsCalendar::easter(int y) {
+    const int a = y % 19, b = y / 100, c = y % 100, d = b / 4, e = b % 4, f = (b + 8) / 25, g = (b - f + 1) / 3;
+    const int h = (19 * a + b - d - g + 15) % 30, i = c / 4, k = c % 4, l = (32 + 2 * e + 2 * i - h - k) % 7;
+    const int m = (a + 11 * h + 22 * l) / 451;
+    const int month = (h + l - 7 * m + 114) / 31, day = (h + l - 7 * m + 114) % 31 + 1;
+    return QDate(y, month, day);
+}
+
+std::optional<QString> UsCalendar::holiday(const QDate& d) {
+    if (!d.isValid()) return std::nullopt;
+    for (const auto& [day, name] : special_closures())
+        if (day == d) return name;
+    const int y = d.year();
+    // New Year's Day: on a Sunday it moves to Monday; on a Saturday it isn't observed (the Friday
+    // before is in the previous trading year).
+    const QDate ny(y, 1, 1);
+    if (ny.dayOfWeek() != 6 && observed(ny) == d) return QString("New Year's Day");
+    if (d == nth_weekday(y, 1, 1, 3)) return QString("Martin Luther King Jr. Day");
+    if (d == nth_weekday(y, 2, 1, 3)) return QString("Washington's Birthday");
+    if (d == easter(y).addDays(-2)) return QString("Good Friday");
+    if (d == last_weekday(y, 5, 1)) return QString("Memorial Day");
+    if (y >= 2022 && d == observed(QDate(y, 6, 19))) return QString("Juneteenth");
+    if (d == observed(QDate(y, 7, 4))) return QString("Independence Day");
+    if (d == nth_weekday(y, 9, 1, 1)) return QString("Labor Day");
+    if (d == nth_weekday(y, 11, 4, 4)) return QString("Thanksgiving Day");
+    if (d == observed(QDate(y, 12, 25))) return QString("Christmas Day");
+    return std::nullopt;
+}
+
+std::optional<int> UsCalendar::early_close(const QDate& d) {
+    if (!d.isValid() || holiday(d)) return std::nullopt;
+    const int wd = d.dayOfWeek();
+    // 3 July and 24 December when they fall Monday to Thursday (on a Friday they're the observed holiday).
+    if (d.month() == 7 && d.day() == 3 && wd <= 4) return kEarlyClose;
+    if (d.month() == 12 && d.day() == 24 && wd <= 4) return kEarlyClose;
+    if (d == nth_weekday(d.year(), 11, 4, 4).addDays(1)) return kEarlyClose;  // the day after Thanksgiving
+    return std::nullopt;
+}
+
+QVector<QDate> UsCalendar::holidays(int year) {
+    QVector<QDate> out;
+    for (QDate d(year, 1, 1); d.year() == year; d = d.addDays(1))
+        if (d.dayOfWeek() <= 5 && holiday(d)) out.push_back(d);
+    return out;
+}
+
+QVector<QDate> UsCalendar::early_closes(int year) {
+    QVector<QDate> out;
+    for (QDate d(year, 1, 1); d.year() == year; d = d.addDays(1))
+        if (d.dayOfWeek() <= 5 && early_close(d)) out.push_back(d);
+    return out;
+}
+
+// ================================================================ sessions
 ExchangeSessions builtin_sessions(const QString& exch) {
     ExchangeSessions s;
     const QString e = exch.toUpper();
-    auto set = [&](const QString& tz, int o, int c, int po = -1, int pc = -1) {
-        s.timezone = tz;
-        s.regular = spec(tz, {{o, c}});
-        s.extended = po >= 0 ? spec(tz, {{po, pc}}) : s.regular;
-    };
-    if (e == "US" || e == "NASDAQ" || e == "NYSE" || e == "BATS" || e == "AMEX" || e == "NYSE ARCA") set("America/New_York", hm(9, 30), hm(16, 0), hm(4, 0), hm(20, 0));
-    else if (e == "LSE" || e == "IL") set("Europe/London", hm(8, 0), hm(16, 30));
-    else if (e == "XETRA" || e == "F" || e == "BE" || e == "DU" || e == "HM" || e == "MU" || e == "STU") set("Europe/Berlin", hm(9, 0), hm(17, 30));
-    else if (e == "PA") set("Europe/Paris", hm(9, 0), hm(17, 30));
-    else if (e == "AS") set("Europe/Amsterdam", hm(9, 0), hm(17, 30));
-    else if (e == "BR") set("Europe/Brussels", hm(9, 0), hm(17, 30));
-    else if (e == "MC") set("Europe/Madrid", hm(9, 0), hm(17, 30));
-    else if (e == "MI") set("Europe/Rome", hm(9, 0), hm(17, 30));
-    else if (e == "SW") set("Europe/Zurich", hm(9, 0), hm(17, 30));
-    else if (e == "VI") set("Europe/Vienna", hm(9, 0), hm(17, 30));
-    else if (e == "LS") set("Europe/Lisbon", hm(8, 0), hm(16, 30));
-    else if (e == "IR") set("Europe/Dublin", hm(8, 0), hm(16, 30));
-    else if (e == "CO") set("Europe/Copenhagen", hm(9, 0), hm(17, 0));
-    else if (e == "ST") set("Europe/Stockholm", hm(9, 0), hm(17, 30));
-    else if (e == "HE") set("Europe/Helsinki", hm(10, 0), hm(18, 30));
-    else if (e == "OL") set("Europe/Oslo", hm(9, 0), hm(16, 20));
-    else if (e == "TO" || e == "V" || e == "NEO") set("America/Toronto", hm(9, 30), hm(16, 0));
-    else if (e == "AU") set("Australia/Sydney", hm(10, 0), hm(16, 0));
-    else if (e == "NZ") set("Pacific/Auckland", hm(10, 0), hm(16, 45));
-    else if (e == "HK") {
-        s.timezone = "Asia/Hong_Kong";
-        s.regular = spec(s.timezone, {{hm(9, 30), hm(12, 0)}, {hm(13, 0), hm(16, 0)}});
-        s.extended = s.regular;
-    } else if (e == "TSE" || e == "JP") {
-        s.timezone = "Asia/Tokyo";
-        s.regular = spec(s.timezone, {{hm(9, 0), hm(11, 30)}, {hm(12, 30), hm(15, 30)}});
-        s.extended = s.regular;
-    } else if (e == "KO" || e == "KQ") set("Asia/Seoul", hm(9, 0), hm(15, 30));
-    else if (e == "SHG" || e == "SHE") {
-        s.timezone = "Asia/Shanghai";
-        s.regular = spec(s.timezone, {{hm(9, 30), hm(11, 30)}, {hm(13, 0), hm(15, 0)}});
-        s.extended = s.regular;
-    } else if (e == "NSE" || e == "BSE") set("Asia/Kolkata", hm(9, 15), hm(15, 30));
-    else if (e == "JSE") set("Africa/Johannesburg", hm(9, 0), hm(17, 0));
-    else if (e == "SA") set("America/Sao_Paulo", hm(10, 0), hm(17, 0));
-    else if (e == "FOREX" || e == "CC" || e == "MONEY" || e == "INDX" || e == "COMM") {
+    if (e != "US" && e != "USOPT") {
         s.timezone = "UTC";
-        s.all_day = true;
-        s.regular = spec("UTC", {{0, 1440}}, 0x7F);
-        s.extended = s.regular;
-        s.hours_known = e == "CC" || e == "FOREX";  // crypto trades around the clock; FOREX: open_calendar()
-    } else {
-        // Unknown exchange: assume a UTC business day until exchange details arrive.
-        s.timezone = "UTC";
-        s.regular = spec("UTC", {{0, 1440}}, 0x1F);
+        s.regular = spec("UTC", 0, 1440);
         s.extended = s.regular;
         s.hours_known = false;
+        return s;
     }
+    s.timezone = kNewYork;
+    s.regular = spec(kNewYork, UsCalendar::kOpen, UsCalendar::kClose);
+    s.extended = e == "US" ? spec(kNewYork, UsCalendar::kPreOpen, UsCalendar::kPostClose) : s.regular;
+    std::vector<std::int64_t> closed;
+    std::vector<std::pair<std::int64_t, int>> early, early_ext;
+    const int last = QDate::currentDate().year() + 2;
+    for (int y = kFirstYear; y <= last; ++y) {
+        for (const QDate& d : UsCalendar::holidays(y)) closed.push_back(civil(d));
+        for (const QDate& d : UsCalendar::early_closes(y)) {
+            early.push_back({civil(d), UsCalendar::kEarlyClose});
+            // After-hours keep their usual length after an early close (13:00 -> 17:00).
+            early_ext.push_back({civil(d), UsCalendar::kEarlyClose + (UsCalendar::kPostClose - UsCalendar::kClose)});
+        }
+    }
+    s.regular.closed_days = closed;
+    s.regular.early_closes = early;
+    s.extended.closed_days = closed;
+    s.extended.early_closes = e == "US" ? early_ext : early;
     return s;
 }
 
 MarketCalendar::MarketCalendar(store::MarketStore& store, QString tzdata_dir) : store_(store), tzdb_(tzdata_dir.toStdString()) {}
 
-bool MarketCalendar::builtin_only(const QString& exchange) {
-    const QString e = exchange.toUpper();
-    return e == "FOREX" || e == "CC" || e == "MONEY" || e == "INDX" || e == "COMM";
-}
-
-ExchangeSessions MarketCalendar::from_details(const QString& exchange, const QJsonObject& in) {
+ExchangeSessions MarketCalendar::build(const QString& exchange) const {
     ExchangeSessions s = builtin_sessions(exchange);
-    // The normalised form keeps the hours at the top level; a raw v1 answer has them in TradingHours.
-    const QJsonObject th = in.contains("TradingHours") ? in["TradingHours"].toObject() : in;
-    const QString tz = in["Timezone"].toString();
-    const int open = parse_hms(th["Open"].toString());
-    const int close = parse_hms(th["Close"].toString());
-    if (tz.isEmpty() || open < 0 || close <= open) return s;
-    const QString e = exchange.toUpper();
-    s.hours_known = !(e == "INDX" || e == "MONEY" || e == "COMM");
-    s.timezone = tz;
-    std::uint8_t days = 0;
-    static const char* names[] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
-    for (const auto& w : th["WorkingDays"].toString().split(',', Qt::SkipEmptyParts))
-        for (int k = 0; k < 7; ++k)
-            if (w.trimmed().startsWith(names[k], Qt::CaseInsensitive)) days |= std::uint8_t(1u << k);
-    if (!days) days = 0x1F;
-    // Regular session, split by a lunch break when there is one.
-    const int lunch_a = parse_hms(th["LunchBreakStart"].toString()), lunch_b = parse_hms(th["LunchBreakEnd"].toString());
-    if (lunch_a > open && lunch_b > lunch_a && lunch_b < close) s.regular = spec(tz, {{open, lunch_a}, {lunch_b, close}}, days);
-    else s.regular = spec(tz, {{open, close}}, days);
-    // Extended session: pre-market to the end of after-hours (v2 details).
-    const int pre = parse_hms(th["PreMarketOpen"].toString());
-    const int post = std::max(parse_hms(th["AfterHoursClose"].toString()), parse_hms(th["PostMarketClose"].toString()));
-    if (pre >= 0 && pre <= open && post >= close && post > pre) s.extended = spec(tz, {{pre, post}}, days);
-    else if (e != "US") s.extended = s.regular;
-    // Holidays and early closes. On an early-close day the extended session ends after the usual
-    // after-hours length (US: 13:00 close, after-hours to 17:00).
-    std::vector<std::int64_t> closed;
-    for (const auto& v : in["Holidays"].toArray()) {
-        const QDate d = QDate::fromString(v.toString(), Qt::ISODate);
-        if (d.isValid()) closed.push_back(trading::time::days_from_civil(d.year(), unsigned(d.month()), unsigned(d.day())));
-    }
-    std::vector<std::pair<std::int64_t, int>> early, early_ext;
-    const auto ec = in["EarlyCloses"].toObject();
-    for (auto it = ec.begin(); it != ec.end(); ++it) {
-        const QDate d = QDate::fromString(it.key(), Qt::ISODate);
-        const int m = parse_hms(it.value().toString());
-        if (!d.isValid() || m <= 0) continue;
-        const std::int64_t day = trading::time::days_from_civil(d.year(), unsigned(d.month()), unsigned(d.day()));
-        early.push_back({day, m});
-        early_ext.push_back({day, std::min(1440, m + std::max(0, post - close))});
-    }
-    std::sort(closed.begin(), closed.end());
-    closed.erase(std::unique(closed.begin(), closed.end()), closed.end());
-    std::sort(early.begin(), early.end());
-    std::sort(early_ext.begin(), early_ext.end());
-    s.regular.closed_days = closed;
-    s.regular.early_closes = early;
-    s.extended.closed_days = closed;
-    s.extended.early_closes = s.extended.segments == s.regular.segments ? early : early_ext;
+    if (!s.hours_known) return s;
+    // calendar_day rows (observed hours) override the rules: a closed day, or a different close.
+    const auto days = store_.calendar_days();
+    if (days.isEmpty()) return s;
+    auto apply = [&](trading::time::SessionSpec& sp, bool extended) {
+        std::map<std::int64_t, int> early(sp.early_closes.begin(), sp.early_closes.end());
+        std::set<std::int64_t> closed(sp.closed_days.begin(), sp.closed_days.end());
+        for (const auto& d : days) {
+            const auto k = civil(d.date);
+            early.erase(k);
+            closed.erase(k);
+            if (d.closed()) {
+                closed.insert(k);
+            } else if (d.close_min != UsCalendar::kClose) {
+                early[k] = extended ? std::min(1440, d.close_min + (UsCalendar::kPostClose - UsCalendar::kClose)) : d.close_min;
+            }
+        }
+        sp.closed_days.assign(closed.begin(), closed.end());
+        sp.early_closes.assign(early.begin(), early.end());
+    };
+    const bool has_ext = !(s.extended.segments == s.regular.segments);
+    apply(s.regular, false);
+    apply(s.extended, has_ext);
     return s;
 }
 
 ExchangeSessions MarketCalendar::sessions(const QString& exchange) const {
+    const QString key = exchange.isEmpty() ? QString("US") : exchange.toUpper();
     {
         std::lock_guard lock(m_);
-        auto it = cache_.find(exchange.toUpper());
+        auto it = cache_.find(key);
         if (it != cache_.end()) return *it;
     }
-    ExchangeSessions s = builtin_sessions(exchange);
-    const auto row = store_.exchange(exchange);
-    if (row && !row->details.isEmpty()) s = from_details(exchange, row->details);
-    // Ask for details that are missing or over 30 days old (holidays move on), once per session.
-    const bool stale = !row || row->details.isEmpty() || QDateTime::currentMSecsSinceEpoch() - row->details_fetched_at > 30LL * 86400000;
-    bool ask = false;
-    {
-        std::lock_guard lock(m_);
-        cache_[exchange.toUpper()] = s;
-        if (stale && !builtin_only(exchange) && !exchange.isEmpty() && !asked_.contains(exchange.toUpper())) {
-            asked_.insert(exchange.toUpper());
-            ask = true;
-        }
-    }
-    if (ask && details_wanted_) details_wanted_(exchange.toUpper());
+    ExchangeSessions s = build(key);
+    std::lock_guard lock(m_);
+    cache_[key] = s;
     return s;
 }
 
-void MarketCalendar::invalidate(const QString& exchange) {
+void MarketCalendar::invalidate() {
     std::lock_guard lock(m_);
-    cache_.remove(exchange.toUpper());
+    cache_.clear();
+}
+
+int MarketCalendar::apply_overrides(const QString& source, const QVector<store::CalendarDay>& days) {
+    QVector<store::CalendarDay> write;
+    for (auto d : days) {
+        if (!d.date.isValid()) continue;
+        const bool rule_closed = d.date.dayOfWeek() > 5 || UsCalendar::holiday(d.date).has_value();
+        const int rule_close = UsCalendar::early_close(d.date).value_or(UsCalendar::kClose);
+        const bool agrees = d.closed() ? rule_closed : (!rule_closed && d.open_min == UsCalendar::kOpen && d.close_min == rule_close);
+        if (agrees) continue;
+        d.source = source;
+        write.push_back(d);
+        qInfo().noquote() << "Calendar:" << source << "says" << d.date.toString(Qt::ISODate)
+                          << (d.closed() ? QString("is closed")
+                                         : QString("trades %1:%2-%3:%4").arg(d.open_min / 60, 2, 10, QChar('0')).arg(d.open_min % 60, 2, 10, QChar('0'))
+                                               .arg(d.close_min / 60, 2, 10, QChar('0')).arg(d.close_min % 60, 2, 10, QChar('0')))
+                          << "- the rules say" << (rule_closed ? QString("closed") : QString("closes at %1").arg(rule_close / 60.0)) << "; using" << source;
+    }
+    if (!write.isEmpty()) {
+        store_.write_calendar_days(write);
+        invalidate();
+    }
+    return int(write.size());
 }
 
 std::shared_ptr<const trading::time::TimeZone> MarketCalendar::zone(const QString& name) const {
@@ -200,10 +233,6 @@ trading::time::SessionCalendar MarketCalendar::calendar(const QString& exchange,
 }
 
 trading::time::SessionCalendar MarketCalendar::open_calendar(const QString& exchange, SessionMode mode) const {
-    if (exchange.toUpper() == "FOREX") {
-        // Sunday 22:00 to Friday 22:00 UTC is Monday to Friday, all day, at UTC+2 ("Etc/GMT-2").
-        return trading::time::SessionCalendar(zone("Etc/GMT-2"), spec("Etc/GMT-2", {{0, 1440}}, 0x1F));
-    }
     if (!sessions(exchange).hours_known) return {};
     return calendar(exchange, mode);
 }
@@ -218,9 +247,7 @@ Millis MarketCalendar::daily_bar_time(const QString& exchange, const QDate& date
     const auto s = sessions(exchange);
     const auto z = zone(s.timezone);
     const int open_min = s.regular.segments.empty() ? 0 : s.regular.segments.front().start_minute;
-    const std::int64_t day = trading::time::days_from_civil(date.year(), static_cast<unsigned>(date.month()),
-                                                            static_cast<unsigned>(date.day()));
-    return z->local_to_utc(day * 86400000LL + std::int64_t(open_min) * 60000);
+    return z->local_to_utc(civil(date) * 86400000LL + std::int64_t(open_min) * 60000);
 }
 
 QDate MarketCalendar::trading_date(const QString& exchange, Millis t) const {
@@ -240,7 +267,7 @@ trading::data::SymbolInfo MarketCalendar::symbol_info(const Instrument& in) cons
     si.ticker = in.code.toStdString();
     si.exchange = in.exchange.toStdString();
     si.description = in.name.toStdString();
-    si.type = in.type.toStdString();
+    si.type = kind_name(in.kind).toStdString();
     si.currency = in.currency.toStdString();
     const auto s = sessions(in.exchange);
     si.timezone = s.timezone.toStdString();
@@ -248,75 +275,82 @@ trading::data::SymbolInfo MarketCalendar::symbol_info(const Instrument& in) cons
     si.session_extended = s.extended;
     si.min_tick = 0.0001;
     si.price_precision = 2;
-    if (in.exchange == "FOREX") si.price_precision = 5;
     return si;
 }
 
 // ================================================================ InstrumentMaster
-InstrumentMaster::InstrumentMaster(store::MarketStore& store, QString aliases_json_path, QObject* parent)
-    : QObject(parent), store_(store) {
-    QFile f(aliases_json_path);
-    if (f.open(QIODevice::ReadOnly)) {
-        const auto o = QJsonDocument::fromJson(f.readAll()).object()["aliases"].toObject();
-        for (auto it = o.begin(); it != o.end(); ++it) aliases_[it.key().toUpper()] = it.value().toString().toUpper();
-    }
-    if (aliases_.isEmpty()) aliases_ = {{".L", "LSE"}, {".DE", "XETRA"}, {".PA", "PA"}, {".AS", "AS"}, {".TO", "TO"}};
-}
+InstrumentMaster::InstrumentMaster(store::MarketStore& store, QObject* parent) : QObject(parent), store_(store) {}
 
-QString InstrumentMaster::normalise(const QString& user_symbol) const {
-    QString s = user_symbol.trimmed().toUpper();
-    const int dot = s.lastIndexOf('.');
-    if (dot <= 0) return s;
-    const QString suffix = s.mid(dot);
-    auto it = aliases_.find(suffix);
-    if (it != aliases_.end()) return s.left(dot) + "." + *it;
-    return s;
-}
-
-std::optional<Instrument> InstrumentMaster::resolve(const QString& user_symbol) {
-    const QString s = normalise(user_symbol);
-    const int dot = s.lastIndexOf('.');
-    if (dot > 0) {
-        if (auto i = store_.find(s.left(dot), s.mid(dot + 1))) return i;
+std::optional<Instrument> InstrumentMaster::resolve(const QString& raw) {
+    const QString s = raw.trimmed();
+    if (s.isEmpty()) return std::nullopt;
+    if (auto occ = symbology::parse_occ(s)) {
+        const QString compact = symbology::occ_compact(*occ);
+        if (auto i = store_.find(compact)) return i;
+        Instrument o;
+        o.code = compact;
+        o.kind = InstrumentKind::Option;
+        o.exchange = "USOPT";
+        o.expiry = occ->expiry;
+        o.strike = occ->strike;
+        o.right = occ->right;
+        o.multiplier = 100;
+        o.option_root = occ->root;
+        o.id = ensure(o);
+        return o.id ? store_.instrument(o.id) : std::nullopt;
     }
-    if (auto i = store_.find_by_isin(s)) return i;
-    auto hits = store_.search(s, 1);
-    if (!hits.isEmpty() && (hits.front().code.compare(dot > 0 ? s.left(dot) : s, Qt::CaseInsensitive) == 0)) return hits.front();
+    if (auto i = store_.find(s)) return i;
+    if (auto i = store_.find(s.toUpper())) return i;
     return std::nullopt;
 }
 
 std::optional<Instrument> InstrumentMaster::by_id(InstrumentId id) { return store_.instrument(id); }
 
-InstrumentId InstrumentMaster::ensure(const Instrument& in) { return store_.upsert_instrument(in); }
+InstrumentId InstrumentMaster::ensure(const Instrument& in) {
+    Instrument x = in;
+    if (x.is_option()) {
+        x.exchange = "USOPT";
+        if (x.underlying == 0) {
+            // The underlying stock first (also for positions arriving before the stock is known).
+            QString root = x.option_root;
+            if (root.isEmpty())
+                if (auto occ = symbology::parse_occ(x.code)) root = occ->root;
+            // Adjusted roots end in a digit (e.g. AAPL1): the underlying is the root without it.
+            QString und = root;
+            while (!und.isEmpty() && und.back().isDigit()) und.chop(1);
+            if (!und.isEmpty()) {
+                if (auto u = store_.find(und)) {
+                    x.underlying = u->id;
+                } else {
+                    Instrument st;
+                    st.code = und;
+                    st.synthetic = x.synthetic;
+                    x.underlying = store_.upsert_instrument(st);
+                }
+            }
+        }
+    }
+    return store_.upsert_instrument(x);
+}
 
-void InstrumentMaster::search(const QString& query, int limit, const QString& exchange_filter, const QString& type_filter,
+void InstrumentMaster::search(const QString& query, int limit, const QString& kind_filter,
                               std::function<void(QVector<Instrument>, bool)> done) {
     QPointer<InstrumentMaster> self(this);
-    const QString q = normalise(query);
-    store::SearchFilter f{exchange_filter, type_filter};
+    store::SearchFilter f{kind_filter};
     auto* store = &store_;
     auto* provider = provider_;
-    (void)QtConcurrent::run([self, q, query, limit, f, store, provider, done] {
-        auto local = store->search(q, limit, f);
-        if (q != query.trimmed().toUpper()) {
-            for (const auto& i : store->search(query, limit, f))
-                if (std::none_of(local.begin(), local.end(), [&](const Instrument& x) { return x.id == i.id; })) local.push_back(i);
-        }
+    (void)QtConcurrent::run([self, query, limit, f, store, provider, done] {
+        auto local = store->search(query, limit, f);
         const bool want_remote = provider && provider->available() && local.size() < 5 && query.trimmed().size() >= 2 &&
                                  !query.contains('*') && !query.contains('?');
         QMetaObject::invokeMethod(qApp, [self, local, done, want_remote] {
             if (self) done(local, !want_remote);
         });
         if (!want_remote) return;
-        QString remote_q = query.trimmed();
-        const int dot = remote_q.lastIndexOf('.');
-        if (dot > 0) remote_q = remote_q.left(dot);
-        provider->search(remote_q, limit, [self, local, done, store, f, limit](QVector<Instrument> remote) {
+        provider->search(query.trimmed(), limit, [self, local, done, store, f, limit](QVector<Instrument> remote) {
             QVector<Instrument> merged = local;
-            QVector<Instrument> fresh;
             for (auto r : remote) {
-                if (!f.exchange.isEmpty() && r.exchange.compare(f.exchange, Qt::CaseInsensitive) != 0) continue;
-                if (!f.type.isEmpty() && r.type.compare(f.type, Qt::CaseInsensitive) != 0) continue;
+                if (!f.kind.isEmpty() && kind_name(r.kind) != f.kind.toLower()) continue;
                 r.id = store->upsert_instrument(r);
                 if (std::none_of(merged.begin(), merged.end(), [&](const Instrument& x) { return x.id == r.id; })) merged.push_back(r);
                 if (merged.size() >= limit) break;
@@ -328,84 +362,22 @@ void InstrumentMaster::search(const QString& query, int limit, const QString& ex
     });
 }
 
-void InstrumentMaster::ensure_exchange_master(const QString& exchange) {
-    if (!provider_ || !provider_->available() || fetching_.contains(exchange)) return;
-    const Millis week = 7LL * 86400000;
-    if (QDateTime::currentMSecsSinceEpoch() - store_.master_fetched_at(exchange) < week && store_.instrument_count(exchange) > 0) return;
-    fetching_.insert(exchange);
+void InstrumentMaster::refresh_master() {
+    if (!provider_ || !provider_->available() || fetching_ || store_.negative_has("master_fresh")) return;
+    fetching_ = true;
     QPointer<InstrumentMaster> self(this);
     auto* store = &store_;
-    provider_->exchange_symbols(exchange, [self, store, exchange](QVector<Instrument> list) {
+    provider_->refresh_master([self, store](QVector<Instrument> list) {
         if (!list.isEmpty()) {
-            store->upsert_instruments(list);
-            store->set_master_fetched_at(exchange, QDateTime::currentMSecsSinceEpoch());
+            store->upsert_instruments(list);  // one transaction
+            store->negative_put("master_fresh", QDateTime::currentMSecsSinceEpoch() + 7LL * 86400000);
         }
-        QMetaObject::invokeMethod(qApp, [self, exchange] {
+        QMetaObject::invokeMethod(qApp, [self] {
             if (!self) return;
-            self->fetching_.remove(exchange);
-            Q_EMIT self->master_updated(exchange);
+            self->fetching_ = false;
+            Q_EMIT self->master_updated();
         });
     });
-}
-
-// ================================================================ identifier validation
-bool valid_isin(const QString& raw) {
-    const QString isin = raw.trimmed().toUpper();
-    if (isin.size() != 12 || !isin[0].isLetter() || !isin[1].isLetter() || !isin[11].isDigit()) return false;
-    QString digits;
-    for (int i = 0; i < 11; ++i) {
-        const QChar c = isin[i];
-        if (c.isDigit()) digits += c;
-        else if (c >= 'A' && c <= 'Z') digits += QString::number(c.unicode() - 'A' + 10);
-        else return false;
-    }
-    int sum = 0;
-    bool dbl = true;  // from the rightmost digit of the expanded string
-    for (int i = digits.size() - 1; i >= 0; --i) {
-        int d = digits[i].digitValue();
-        if (dbl) {
-            d *= 2;
-            if (d > 9) d -= 9;
-        }
-        sum += d;
-        dbl = !dbl;
-    }
-    return (10 - sum % 10) % 10 == isin[11].digitValue();
-}
-
-bool valid_sedol(const QString& raw) {
-    const QString s = raw.trimmed().toUpper();
-    if (s.size() != 7) return false;
-    static const int w[] = {1, 3, 1, 7, 3, 9};
-    int sum = 0;
-    for (int i = 0; i < 6; ++i) {
-        const QChar c = s[i];
-        int v;
-        if (c.isDigit()) v = c.digitValue();
-        else if (c >= 'B' && c <= 'Z' && QString("AEIOU").indexOf(c) < 0) v = c.unicode() - 'A' + 10;
-        else return false;
-        sum += v * w[i];
-    }
-    return s[6].isDigit() && (10 - sum % 10) % 10 == s[6].digitValue();
-}
-
-bool valid_cusip(const QString& raw) {
-    const QString s = raw.trimmed().toUpper();
-    if (s.size() != 9 || !s[8].isDigit()) return false;
-    int sum = 0;
-    for (int i = 0; i < 8; ++i) {
-        const QChar c = s[i];
-        int v;
-        if (c.isDigit()) v = c.digitValue();
-        else if (c >= 'A' && c <= 'Z') v = c.unicode() - 'A' + 10;
-        else if (c == '*') v = 36;
-        else if (c == '@') v = 37;
-        else if (c == '#') v = 38;
-        else return false;
-        if (i % 2 == 1) v *= 2;
-        sum += v / 10 + v % 10;
-    }
-    return (10 - sum % 10) % 10 == s[8].digitValue();
 }
 
 }  // namespace swa::market

@@ -5,5 +5,6 @@ This product includes software developed by the Share Watching App contributors
 and is licensed under the Apache License, Version 2.0 (see LICENSE).
 
 Third-party components and their licences are listed in THIRD_PARTY_NOTICES.md.
-Market data is provided by EODHD under the user's own subscription; Share Watching App
-is an independent client and is not affiliated with EODHD.
+Market data and brokerage services come from Interactive Brokers and Alpaca under the user's
+own accounts. Share Watching App is an independent client and is not affiliated with,
+endorsed by or sponsored by Interactive Brokers LLC or AlpacaDB, Inc.

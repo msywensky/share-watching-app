@@ -169,13 +169,13 @@ QVector<ChartView::DataGap> ChartView::data_gaps() const {
     QVector<DataGap> out;
     for (int i = 0; i < bars_.size(); ++i) {
         if (!is_placeholder(bars_[i])) continue;
-        const bool pending = bars_[i].status & kBarPending;
-        if (!out.isEmpty() && out.back().last == i - 1 && out.back().pending == pending) {
+        // Every placeholder is missing data: the provider answered for the slot.
+        if (!out.isEmpty() && out.back().last == i - 1) {
             out.back().last = i;
             out.back().to = bars_[i].t_end;
             out.back().trading += bars_[i].t_end - bars_[i].t;
         } else {
-            out.push_back({i, i, bars_[i].t, bars_[i].t_end, bars_[i].t_end - bars_[i].t, pending});
+            out.push_back({i, i, bars_[i].t, bars_[i].t_end, bars_[i].t_end - bars_[i].t});
         }
     }
     return out;
@@ -202,17 +202,10 @@ void ChartView::render_gaps(QPainter& p) {
     const QFontMetrics fm(f);
     const QRect plot_area(panes_.front().plot.left(), top, panes_.front().plot.width(), bottom - top);
     p.setClipRect(plot_area);
-    // The session summary goes on the widest unpublished gap that it describes (one starting before
-    // the snapshot), where its label has room.
-    const auto& so = series_ ? series_->session_so_far : BarSeries::SessionSoFar{};
-    const DataGap* summary_gap = nullptr;
-    if (so.valid)
-        for (const auto& g : gaps)
-            if (g.pending && g.from <= so.time && (!summary_gap || g.last - g.first > summary_gap->last - summary_gap->first)) summary_gap = &g;
     for (const auto& g : gaps) {
         if (g.last < first || g.first > last) continue;
-        // Missing data: grey hatching; not yet published: amber hatching.
-        const QColor c = g.pending ? QColor(255, 152, 0) : QColor(150, 150, 160);
+        // Missing data: grey hatching.
+        const QColor c(150, 150, 160);
         const double x0 = x_of(g.first) - spacing_ / 2, x1 = x_of(g.last) + spacing_ / 2;
         const QRectF band(x0, top, std::max(2.0, x1 - x0), bottom - top);
         QColor fill = c;
@@ -228,12 +221,7 @@ void ChartView::render_gaps(QPainter& p) {
         const QString span = mins >= 2880 ? QString("%1 trading days").arg(mins / 1440)
                              : mins >= 60 ? QString("%1 h %2 m").arg(mins / 60).arg(mins % 60, 2, 10, QChar('0'))
                                           : QString("%1 min").arg(mins);
-        QString text = (g.pending ? "Not yet published by EODHD: " : "No data from EODHD: ") + span;
-        // What the delayed feed says about the session so far.
-        if (&g == summary_gap)
-            text += QString("  ·  session so far (delayed): O %1  H %2  L %3  last %4 at %5")
-                        .arg(format_price(so.open, decimals_), format_price(so.high, decimals_), format_price(so.low, decimals_),
-                             format_price(so.last, decimals_), QDateTime::fromMSecsSinceEpoch(so.time).toString("HH:mm"));
+        const QString text = "No data from the provider: " + span;
         // The label goes in the middle of the band's visible part, below the legends; a band too
         // narrow for it has none (the header explains the slot under the crosshair).
         const double vis0 = std::max(x0, double(plot_area.left())), vis1 = std::min(x1, double(plot_area.right()));
@@ -245,7 +233,7 @@ void ChartView::render_gaps(QPainter& p) {
             p.setPen(c);
             p.drawText(r, Qt::AlignCenter, text);
         }
-        push_log(QString("gap %1..%2 %3 minutes=%4").arg(g.first).arg(g.last).arg(g.pending ? "pending" : "missing").arg(mins));
+        push_log(QString("gap %1..%2 missing minutes=%3").arg(g.first).arg(g.last).arg(mins));
     }
     p.restore();
 }
@@ -1616,10 +1604,9 @@ void ChartView::render_overlay(QPainter& p) {
     p.setFont(font());
     if (idx >= 0 && idx < bars_.size() && is_placeholder(bars_[idx])) {
         const auto& b = bars_[idx];
-        p.setPen(b.status & kBarPending ? QColor(255, 152, 0) : QColor(150, 150, 160));
-        p.drawText(QPointF(hx, y), b.status & kBarPending
-                                       ? "No data yet: EODHD publishes intraday history 2-3 hours after the close"
-                                       : "No data from EODHD for this slot, though the market was open");
+        (void)b;
+        p.setPen(QColor(150, 150, 160));
+        p.drawText(QPointF(hx, y), "No data from the provider for this slot, though the market was open");
     } else if (idx >= 0 && idx < bars_.size()) {
         const auto& b = bars_[idx];
         const QColor c = b.c >= b.o ? cfg_.up : cfg_.down;
@@ -1628,14 +1615,10 @@ void ChartView::render_overlay(QPainter& p) {
                                                                format_price(b.l, decimals_), format_price(b.c, decimals_));
         if (std::isfinite(b.v)) ohlc += QString("  V %1").arg(QLocale::c().toString(b.v, 'f', 0));
         // Bars built from the live feed: the stream carries only part of the market's trades, so
-        // their volume is not comparable with EODHD's history bars.
+        // their volume may differ from the provider's history bars.
         const bool live_bar = series_ && time_axis_ && !series_->tail.isEmpty() && idx >= series_->count() - series_->tail.size();
-        if (b.status & kBarDelayed) ohlc += "  (delayed: EODHD Live (Delayed) quotes)";
-        else if (const int alt = alt_source_index(b.status); alt > 0)
-            ohlc += "  (gap filled from " + alt_source_name(alt) + " 1-minute bars until EODHD publishes)";
-        else if (live_bar) ohlc += "  (live: stream volume)";
+        if (live_bar) ohlc += "  (live: stream volume)";
         else if (is_provisional(b)) ohlc += "  (provisional)";
-        if (b.status & kBarAuction) ohlc += "  (closing auction)";
         if (b.status & kBarExtended) ohlc += "  (extended hours)";
         if (b.status & kBarIncomplete) ohlc += "  (incomplete: part of its data is missing)";
         p.drawText(QPointF(hx, y), ohlc);
@@ -1647,7 +1630,7 @@ void ChartView::render_overlay(QPainter& p) {
         QRectF br(bx, main->plot.top() + 4, w, 18);
         p.setPen(Qt::NoPen);
         p.setBrush(badge.contains("synthetic", Qt::CaseInsensitive) || badge.contains("DEMO") ? QColor(156, 39, 176, 200)
-                   : badge.contains("delayed", Qt::CaseInsensitive)                          ? QColor(255, 152, 0, 200)
+                   : badge.contains("Live off") || badge.contains("Snapshots")              ? QColor(255, 152, 0, 200)
                                                                                              : QColor(41, 98, 255, 200));
         p.drawRoundedRect(br, 4, 4);
         p.setPen(Qt::white);

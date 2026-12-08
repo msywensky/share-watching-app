@@ -27,8 +27,6 @@
 #include <QVBoxLayout>
 
 #include "base/base.hpp"
-#include "eodhd/eodhd.hpp"
-#include "fx/fx.hpp"
 #include "market/market.hpp"
 #include "scripting/scripting.hpp"
 #include "store/stores.hpp"
@@ -57,30 +55,14 @@ MainWindow::MainWindow(AppContext& ctx, QWidget* parent) : QMainWindow(parent), 
     build_panels();
     build_menus();
     feed_label_ = new QLabel(this);
-    budget_label_ = new QLabel(this);
-    source_label_ = new QLabel(ctx_.demo ? "Demo data (synthetic, offline)" : "Market data: EODHD", this);
+    source_label_ = new QLabel(ctx_.demo ? "Demo data (synthetic, offline)" : "Market data: " + ctx_.data_source, this);
     build_label_ = new QLabel(this);
     statusBar()->addWidget(feed_label_);
-    statusBar()->addWidget(budget_label_);
     statusBar()->addPermanentWidget(build_label_);
     statusBar()->addPermanentWidget(source_label_);
-    budget_sub_ = ctx_.hub->subscribe(hub::BudgetTopic{}, this, [this](const hub::ApiBudget& b) {
-        if (b.demo) {
-            budget_label_->setText("API budget: not used in demo mode");
-            return;
-        }
-        budget_label_->setText(QString("API budget: %1 / %2 calls left%3%4")
-                                   .arg(QLocale::system().toString(b.remaining))
-                                   .arg(QLocale::system().toString(b.daily_limit + b.extra))
-                                   .arg(b.queued ? QString(", %1 queued").arg(b.queued) : QString())
-                                   .arg(b.exhausted ? "  — daily limit reached, serving from the local store" : ""));
-    }, hub::Throttle::latest(500));
     feed_sub_ = ctx_.hub->subscribe(hub::FeedStatusTopic{0}, this, [this](const hub::FeedStatus& f) {
         feed_label_->setText("Feed: " + f.state + (f.message.isEmpty() ? QString() : " (" + f.message + ")"));
     });
-    plan_label_ = new QLabel(this);
-    statusBar()->addPermanentWidget(plan_label_);
-    plan_sub_ = ctx_.hub->subscribe(hub::PlanTopic{}, this, [this](const hub::PlanFeatures& f) { show_plan(f); });
     if (ctx_.demo) feed_label_->setText("Feed: demo (synthetic live ticks)");
     save_timer_.setSingleShot(true);
     save_timer_.setInterval(2000);  // workspaces auto-save with a 2 s debounce (design §18)
@@ -89,38 +71,6 @@ MainWindow::MainWindow(AppContext& ctx, QWidget* parent) : QMainWindow(parent), 
 }
 
 MainWindow::~MainWindow() = default;
-
-void MainWindow::show_plan(const hub::PlanFeatures& f) {
-    // Status bar: what the market-data plan allows; features it lacks are locked out elsewhere.
-    if (f.demo) {
-        plan_label_->hide();
-        return;
-    }
-    using A = hub::Availability;
-    auto word = [](A a) { return a == A::Yes ? QString("yes") : a == A::No ? QString("no") : QString("checking…"); };
-    plan_label_->setText(QString("Real-time: %1 · Intraday: %2").arg(word(f.realtime), word(f.intraday)));
-    const bool lacking = f.realtime == A::No || f.intraday == A::No || f.delayed_quotes == A::No || f.eod == A::No;
-    plan_label_->setStyleSheet(lacking ? "color: #ff9800;" : QString());
-    auto line = [&](const QString& what, A a, const QString& note) {
-        return "<b>" + what + ":</b> " + word(a).toHtmlEscaped() + (a == A::No && !note.isEmpty() ? " — " + note.toHtmlEscaped() : QString());
-    };
-    plan_label_->setToolTip("<p>EODHD plan" + (f.plan.isEmpty() ? QString() : " (" + f.plan.toHtmlEscaped() + ")") + "</p>" +
-                            line("Real-time stream", f.realtime, f.realtime_note) + "<br>" +
-                            line("Intraday prices", f.intraday, f.intraday_note) + "<br>" +
-                            line("Delayed quotes", f.delayed_quotes, f.delayed_note) + "<br>" +
-                            line("End-of-day prices", f.eod, f.eod_note) +
-                            "<p>Features the plan lacks are greyed out. Without a real-time stream, quotes are delayed and "
-                            "refreshed every " + QString::number(f.poll_seconds) + " s.</p>");
-    plan_label_->show();
-    // Say so once when a feature turns out to be missing.
-    QStringList now_missing;
-    if (f.realtime == A::No && last_plan_.realtime != A::No) now_missing << "a real-time stream (quotes are delayed)";
-    if (f.intraday == A::No && last_plan_.intraday != A::No) now_missing << "intraday prices (daily charts only)";
-    if (f.delayed_quotes == A::No && last_plan_.delayed_quotes != A::No) now_missing << "delayed quotes";
-    if (f.eod == A::No && last_plan_.eod != A::No) now_missing << "end-of-day prices";
-    if (!now_missing.isEmpty()) statusBar()->showMessage("Your EODHD plan does not include " + now_missing.join(", ") + ".", 20000);
-    last_plan_ = f;
-}
 
 void MainWindow::set_theme(const QString& theme) {
     // Follow the app's theme, not Windows' colour scheme (otherwise the light theme's standard
@@ -364,14 +314,6 @@ void MainWindow::build_menus() {
         SettingsDialog d(ctx_, this);
         if (d.exec() == QDialog::Accepted) set_theme(ctx_.user->setting("theme", "dark").toString());
     });
-    tools->addAction("EODHD API key…", this, [this] {
-        if (ctx_.request_api_key) ctx_.request_api_key();
-    });
-    ctx_.open_data_sources = [this](const QString& id) {
-        DataSourcesDialog d(ctx_, id, this);
-        d.exec();
-    };
-    tools->addAction("Data sources (fill intraday gaps)…", this, [this] { ctx_.open_data_sources({}); });
     auto* help = menuBar()->addMenu("&Help");
     // The diagnostic log (API keys are always masked) for reporting problems.
     help->addAction("Open log folder", this, [] {
@@ -382,17 +324,13 @@ void MainWindow::build_menus() {
     help->addSeparator();
     help->addAction("About", this, [this] {
         QMessageBox::about(this, "About Share Watching App",
-                           "<b>Share Watching App</b> 0.1<br>Open-source desktop application for watching shares, ETFs, forex and crypto.<br><br>"
+                           "<b>Share Watching App</b> 0.1<br>Open-source desktop application for watching US shares, ETFs and options.<br><br>"
                            "Licensed under the Apache License 2.0. Third-party components are listed in THIRD_PARTY_NOTICES.md "
                            "(Qt and Qt Advanced Docking System are used under the LGPL, dynamically linked).<br><br>"
-                           "Market data: EODHD. SWA is an independent client and is not affiliated with EODHD. "
-                           "Data is cached only for the key holder's personal use.<br><br>"
+                           "Market data and trading: Interactive Brokers and Alpaca (in development). SWA is an independent "
+                           "client and is not affiliated with, endorsed by or sponsored by Interactive Brokers LLC or "
+                           "AlpacaDB, Inc. Data is cached only for the account holder's personal use.<br><br>"
                            "Demo mode uses synthetic data, clearly labelled, never real market prices.");
-    });
-    // Where to get an EODHD account and API key.
-    auto* get_eodhd = menuBar()->addMenu("Get &EODHD");
-    get_eodhd->addAction("Open eodhd.com…", this, [] {
-        QDesktopServices::openUrl(QUrl("https://eodhd.com?via=ChillinItsRainy"));
     });
 }
 

@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-// swa_history: read-through history service over the store (coverage, interval derivation,
-// adjustments, live merging), the live 1-minute bar builder, quote snapshots and the
-// EODHD-shaped LocalApi (design §5.6, §6.3–6.6, §16).
+// swa_history: read-through history service over the store (typed coverage per stored series,
+// interval derivation, live merging), the live 1-minute bar builder, quote snapshots for panels and
+// the read-only LocalApi (design §5.6, §6.3–6.6; docs/ib-alpaca-trading-plan.md, Phase 1 item 5).
 #pragma once
 
-#include <atomic>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -13,6 +12,7 @@
 #include <QSet>
 #include <QTimer>
 
+#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
@@ -28,7 +28,7 @@
 
 namespace swa::store {
 class MarketStore;
-struct Coverage;
+struct SeriesSpec;
 }  // namespace swa::store
 
 namespace swa::history {
@@ -50,27 +50,17 @@ QVector<BarRec> aggregate_calendar(const QVector<BarRec>& daily, bool weekly, co
 QVector<BarRec> filter_session(const QVector<BarRec>& src, const trading::time::SessionCalendar& cal);
 // Trading time (ms) in [from, to) by the session calendar (0 while the market is closed).
 Millis trading_time_between(const trading::time::SessionCalendar& cal, Millis from, Millis to);
-void apply_splits(QVector<BarRec>& bars, const QVector<QPair<Millis, double>>& splits);  // (effective time, ratio)
-void apply_dividend_adjustment(QVector<BarRec>& bars);
 
-enum class SourceChoice { M1, M5, H1, D1, None };
 // Design §6.4 source selection for an interval and lookback.
-// `unavailable`: bit (1 << SourceInterval) set for each resolution EODHD has no data for on this symbol
-// (e.g. Euronext Brussels shares have no 1-minute data). The choice then falls back along
-// 1m -> 5m -> 1h -> 1d; when the chart must show coarser bars than its interval, `notice` says so.
-SourceInterval choose_source(Interval iv, qint64 range_days, bool intraday_available, bool& clock_aligned, QString& notice,
-                             int unavailable = 0);
+// `unavailable`: bit (1 << SourceInterval) set for each resolution the provider has no data for on
+// this symbol. The choice then falls back along 1m -> 5m -> 1h -> 1d; when the chart must show
+// coarser bars than its interval, `notice` says so.
+SourceInterval choose_source(Interval iv, qint64 range_days, bool& clock_aligned, QString& notice, int unavailable = 0);
 inline int source_bit(SourceInterval s) { return 1 << int(s); }
 qint64 default_lookback_days(Interval iv);
 
-// ---------------------------------------------------------------- conversion hook
-// Converts bars in place from the instrument's quoted currency to `target`; returns false and
-// sets `notice` when rates are missing (affected bars are removed, never assumed 1.0).
-using Converter = std::function<bool(const Instrument& in, const QString& target, bool intraday, QVector<BarRec>& bars,
-                                     QString& notice)>;
-using LiveRate = std::function<double(const QString& from_ccy, const QString& to_ccy)>;
-
 // ---------------------------------------------------------------- HistoryService
+// Owner: GUI thread (loads and rebuilds run on the thread pool; store writes go through StoreWriter).
 class HistoryService : public QObject {
     Q_OBJECT
 public:
@@ -80,25 +70,19 @@ public:
 
     void set_provider(market::IHistoryProvider* p);
     market::IHistoryProvider* provider() const { return provider_; }
-    void set_intraday_available(bool on) { intraday_available_ = on; }
-    bool intraday_available() const { return intraday_available_; }
-    void set_converter(Converter c, LiveRate r);
-    // Called (from a worker thread) when an open intraday series has a gap in its recent past that
-    // EODHD has not published yet: another source may fill [from, to) with 1-minute bars.
-    using GapFiller = std::function<void(const Instrument& in, Millis from, Millis to)>;
-    void set_gap_filler(GapFiller f) { gap_filler_ = std::move(f); }
-    // Free sources come before EODHD calls: from this time on (0 = none) an intraday 1-minute range is
-    // asked of the gap filler instead of EODHD. Called from worker threads.
-    using FreeWindow = std::function<Millis(const Instrument& in, Millis now)>;
-    void set_free_window(FreeWindow f) { free_window_ = std::move(f); }
+    // The stored series a provider's bars of this instrument and resolution go to.
+    store::SeriesSpec series_spec(const Instrument& in, SourceInterval src) const;
+    qint64 series_id(const Instrument& in, SourceInterval src, bool create = true);
+    // The 1-minute series live minutes are written to (LiveBarBuilder); 0 when unknown.
+    qint64 live_series(InstrumentId id);
+
     // Rebuilds the open series of an instrument from the store (new bars arrived), without fetching.
     void rebuild_instrument(InstrumentId id);
     // Loads the open series of an instrument again (fetching what is missing).
     void reload_instrument(InstrumentId id);
-    // EODHD publishes a day's intraday bars hours after it ends (crypto: the previous UTC day is complete
-    // by the morning; shares: 2-3 hours after the close). Before the returned time its 1-minute data is
-    // taken as published: the start of the UTC day, from 02:00 UTC.
-    static Millis eodhd_published_until(Millis now);
+    // A gap or a correction in the stream: the recent range of the instrument's open series is
+    // fetched again once (reconciliation), whatever its coverage says.
+    void reconcile(InstrumentId id, Millis from, Millis to);
 
     // Opens (or keeps open) a series: returns the current snapshot (possibly empty) and loads
     // the default lookback in the background. Thread-safe.
@@ -107,19 +91,19 @@ public:
     void close(const SeriesKey& key);
     void extend_back(const SeriesKey& key);
     void reload(const SeriesKey& key);
-    BarSeries::SessionSoFar session_so_far(InstrumentId id) const;
-    // Rebuilds every open series of an exchange (its trading calendar changed).
-    void reload_exchange(const QString& exchange);
+    // Rebuilds every open series (the trading calendar changed).
+    void reload_all();
     // Synchronous read of a fully-built series from the store only (no network); worker threads.
     BarSeriesPtr build_now(const SeriesKey& key, Millis from);
 
-    // Chart-interval live events for the NTF provider. Sink runs on the hub publisher's thread.
+    // Chart-interval live events for the NTF provider. The sink runs on the GUI thread.
     using LiveSink = std::function<void(const trading::data::DataEvent&)>;
     int subscribe_live(const SeriesKey& key, LiveSink sink);
     void unsubscribe_live(int id);
     QSet<InstrumentId> open_instruments() const;
 
     static trading::data::Bar to_ntf(const BarRec& b, bool confirmed);
+    void refresh_tick();  // public for tests: session-end reconciliation
 
 Q_SIGNALS:
     void series_updated(swa::SeriesKey key, bool revised);  // queued to the GUI thread
@@ -135,6 +119,8 @@ private:
         bool loading{false};
         bool reload_pending{false};
         Millis last_refresh{0};
+        Millis reconcile_from{0}, reconcile_to{0};  // a range to fetch again regardless of coverage
+        QDate reconciled_day;                       // session-end reconciliation done for this trading day
         // Live merging state.
         Millis history_cutoff{0};
         QVector<BarRec> live_bars;  // chart-interval live bars (provisional), ascending
@@ -145,56 +131,56 @@ private:
     };
     void schedule_load(const SeriesKey& key, int priority);
     void load(const SeriesKey& key, int priority);
-    // Where the series' recent gap starts (0 = none worth asking the free sources about).
-    Millis recent_gap_start(const Instrument& in, const BarSeriesPtr& s);
-    GapFiller gap_filler_;
-    FreeWindow free_window_;
-    // Free sources' bars on days EODHD has published are replaced by EODHD's own (sources differ slightly).
-    // Returns the time up to which EODHD was asked (0 = no request).
-    Millis backfill_from_eodhd(const SeriesKey& key, const Instrument& in, int priority);
-    // Up to here (a UTC day boundary) EODHD's data has replaced the free sources' bars; 0 = not yet.
-    Millis eodhd_backfilled_until(const Instrument& in, Millis now);
-    QHash<InstrumentId, Millis> backfill_tried_;  // last attempt per instrument (guarded by m_)
     // Background loads and rebuilds still running: the destructor waits for them (they use `this`).
     std::atomic<int> active_{0};
     template <class F>
     void run_async(F f);
     BarSeriesPtr build(const SeriesKey& key, Millis from, const Instrument& in, QString* notice_out);
-    // Resolutions EODHD returned nothing for on this symbol (source_bit mask, remembered 30 days).
+    // Resolutions the provider has no data for on this symbol (source_bit mask).
     int unavailable_sources(const Instrument& in);
     void on_live_bar(const hub::LiveBar& lb);
+    void on_feed_status(const hub::FeedStatus& f);
     void publish_snapshot(const SeriesKey& key, BarSeriesPtr s, bool revised);
-    void refresh_tick();
     void ensure_live_sub(InstrumentId id);
+    void fail(const SeriesKey& key, const QString& message);
 
     store::MarketStore& store_;
     market::MarketCalendar& cal_;
     market::InstrumentMaster& master_;
     hub::DataHub& hub_;
     market::IHistoryProvider* provider_{nullptr};
-    bool intraday_available_{true};
-    Converter converter_;
-    LiveRate live_rate_;
     mutable std::recursive_mutex m_;
     QHash<QString, Entry> entries_;  // by key.str()
     std::map<int, std::pair<SeriesKey, LiveSink>> live_sinks_;
     int next_sink_{1};
-    std::map<InstrumentId, hub::Subscription> live_subs_;
+    struct LiveSubs {
+        hub::Subscription bars, session, feed;
+    };
+    std::map<InstrumentId, LiveSubs> live_subs_;
+    // Stream gaps (design: "a stream gap triggers one authoritative re-fetch"): when an instrument's
+    // stream stopped, by instrument; reconciled when it streams again.
+    struct StreamState {
+        bool streaming{false};
+        Millis lost_at{0};
+    };
+    std::map<InstrumentId, StreamState> stream_;
+    hub::Subscription generation_sub_;
+    std::atomic<quint64> live_generation_{0};
     QHash<InstrumentId, Instrument> instruments_;
-    QHash<InstrumentId, QSet<QString>> splits_fetched_;
-    mutable std::mutex session_m_;
-    QHash<InstrumentId, BarSeries::SessionSoFar> session_;
     QTimer refresh_;
     std::atomic<quint64> revision_{1};
 };
 
 // ---------------------------------------------------------------- live bar builder (design §5.6)
-// Builds provisional 1-minute bars from trades, publishes LiveBarTopic and writes completed
-// minutes to the store as provisional rows ("distribution to the historical store").
+// Owner: GUI thread (ordered, queued delivery of trades). Builds provisional 1-minute bars from
+// trades, publishes LiveBarTopic and posts completed minutes to the store as provisional rows of the
+// series `set_series` names.
 class LiveBarBuilder : public QObject {
     Q_OBJECT
 public:
     LiveBarBuilder(hub::DataHub& hub, store::MarketStore& store, QObject* parent = nullptr);
+    quint64 generation() const { return generation_; }
+    void set_series(std::function<qint64(InstrumentId)> fn) { series_ = std::move(fn); }
     void track(InstrumentId id);
     void untrack(InstrumentId id);
 
@@ -202,85 +188,56 @@ private:
     void on_trade(const hub::TradeEvent& e);
     hub::DataHub& hub_;
     store::MarketStore& store_;
-    std::mutex m_;
+    std::function<qint64(InstrumentId)> series_;
     std::map<InstrumentId, hub::Subscription> subs_;
     QHash<InstrumentId, BarRec> current_;
-};
-
-// Builds 1-minute bars from EODHD's Live (Delayed) snapshots (design §5.4). A snapshot holds the
-// session's open, high, low and volume so far and the latest delayed price with its time, refreshed
-// about once a minute. Between two snapshots of a session: open = the earlier price, close = the
-// later one, high / low take any new session extreme, volume = the change in session volume
-// (none for crypto, whose volume is a rolling 24 hours). The first snapshot of a session gives a
-// full bar only within 2 minutes of the open (else a single price). Bars are provisional and
-// delayed, written to the store (EODHD's history replaces them) and published like live minutes,
-// with the session snapshot itself (today's daily bar, and what a gap can still say).
-class DelayedBarBuilder : public QObject {
-    Q_OBJECT
-public:
-    struct Snapshot {
-        Millis time{0};
-        double open{kNaN}, high{kNaN}, low{kNaN}, close{kNaN}, volume{kNaN};
-    };
-    DelayedBarBuilder(hub::DataHub& hub, store::MarketStore& store, market::MarketCalendar& calendar, QObject* parent = nullptr);
-    // The minute bar made from this snapshot, if any (also stored and published). With make_bars
-    // false only the session snapshot is published (a streamed symbol's gap: the stream makes bars).
-    std::optional<BarRec> add(InstrumentId id, const QString& exchange, const Snapshot& s, bool make_bars = true);
-
-private:
-    hub::DataHub& hub_;
-    store::MarketStore& store_;
-    market::MarketCalendar& cal_;
-    std::mutex m_;
-    QHash<InstrumentId, Snapshot> prev_;
-    QHash<InstrumentId, BarRec> cur_;
+    hub::Subscription generation_sub_;
+    quint64 generation_{0};
 };
 
 // ---------------------------------------------------------------- quotes for panels
+// Owner: GUI thread. Keeps a SnapshotTopic value per watched instrument from the stream (TradeTopic,
+// QuoteTopic) and the SessionBar channel (SessionTopic). Opens no history. A snapshot value older
+// than a stream value never overwrites it.
 class QuoteService : public QObject {
     Q_OBJECT
 public:
-    QuoteService(hub::DataHub& hub, HistoryService& history, market::MarketCalendar& cal, QObject* parent = nullptr);
-    // Starts maintaining snapshots for an instrument (refcounted). Snapshots are published on SnapshotTopic.
-    void watch(const Instrument& in);
+    QuoteService(hub::DataHub& hub, market::MarketCalendar& cal, QObject* parent = nullptr);
+    void watch(const Instrument& in);  // refcounted
     void unwatch(InstrumentId id);
-    // Delayed REST quote (EODHD /real-time) for an instrument outside the live allocation.
-    void apply_delayed(InstrumentId id, double open, double high, double low, double last, double volume,
-                       double previous_close, Millis time, int delay_minutes);
     std::optional<hub::QuoteSnapshot> snapshot(InstrumentId id) const;
+    // The channels a demand still lacks for this instrument (for SnapshotRotator priming).
+    std::uint8_t missing_channels(InstrumentId id, std::uint8_t wanted) const;
 
 private:
     struct W {
         Instrument in;
         int refs{0};
         hub::QuoteSnapshot snap;
-        hub::Subscription trade;
-        SeriesKey daily;
+        hub::Subscription trade, quote, session;
     };
-    void refresh_from_daily(InstrumentId id);
     void publish(InstrumentId id);
     hub::DataHub& hub_;
-    HistoryService& history_;
     market::MarketCalendar& cal_;
     std::map<InstrumentId, W> w_;
+    hub::Subscription generation_sub_;
+    quint64 generation_{0};
 };
 
 // ---------------------------------------------------------------- LocalApi (design §6.6)
+// Read-only JSON views of the cache, for scripts and diagnostics.
 class LocalApi {
 public:
     LocalApi(store::MarketStore& store, market::MarketCalendar& cal, market::InstrumentMaster& master)
         : store_(store), cal_(cal), master_(master) {}
     QJsonArray eod(const QString& symbol, const QDate& from, const QDate& to, QChar period = 'd') const;
     QJsonArray intraday(const QString& symbol, const QString& interval, qint64 from_s, qint64 to_s) const;
-    QJsonObject real_time(const QString& symbol) const;
-    QJsonArray exchange_symbol_list(const QString& exchange) const;
     QJsonArray search(const QString& query, int limit = 15) const;
-    QJsonArray splits(const QString& symbol, const QDate& from, const QDate& to) const;
-    QJsonArray div(const QString& symbol, const QDate& from, const QDate& to) const;
     QJsonObject coverage(const QString& symbol) const;
 
 private:
     std::optional<Instrument> find(const QString& symbol) const;
+    qint64 series_for(const Instrument& in, SourceInterval iv) const;
     store::MarketStore& store_;
     market::MarketCalendar& cal_;
     market::InstrumentMaster& master_;

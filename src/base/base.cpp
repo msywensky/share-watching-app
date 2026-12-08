@@ -92,9 +92,23 @@ QString redact(const QString& text) {
     QString s = text;
     s.replace(token, "\\1<redacted>");
     s.replace(bearer, "\\1<redacted>");
+    // Alpaca credentials travel as headers, and as JSON keys in the stream auth message.
+    static const QRegularExpression apca(R"re((APCA-API-(?:KEY-ID|SECRET-KEY)\s*[:=]\s*)[^\s,;&"']+)re",
+                                         QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression apca_json(R"re(("(?:key|secret)"\s*:\s*")[^"]*)re");
+    s.replace(apca, "\\1<redacted>");
+    s.replace(apca_json, "\\1<redacted>");
     QMutexLocker lock(&g_secret_mutex);
     for (const QString& secret : g_secrets) s.replace(secret, "<redacted>");
     return s;
+}
+
+QString mask_account(const QString& account) {
+    const QString a = account.trimmed();
+    if (a.isEmpty()) return {};
+    const QString dots = QString::fromUtf8("\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2");  // •••
+    if (a.size() <= 5) return dots + a.right(1);
+    return a.left(2) + dots + a.right(3);
 }
 
 void init_logging(const QString& directory) {

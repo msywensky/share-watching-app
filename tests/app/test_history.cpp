@@ -17,17 +17,18 @@ TEST_CASE("coverage subtraction and range splitting", "[history]") {
 }
 
 
-TEST_CASE("source selection follows design 6.4", "[history]") {
+TEST_CASE("source selection: 1-minute bars up to 45 minutes and 400 days, then hourly", "[history]") {
     bool clock = false;
     QString notice;
-    CHECK(history::choose_source(Interval::M2, 30, true, clock, notice) == SourceInterval::M1);
-    CHECK(history::choose_source(Interval::M15, 60, true, clock, notice) == SourceInterval::M1);
-    CHECK(history::choose_source(Interval::M15, 300, true, clock, notice) == SourceInterval::M5);
-    CHECK(history::choose_source(Interval::H4, 365, true, clock, notice) == SourceInterval::M5);
+    CHECK(history::choose_source(Interval::M2, 30, clock, notice) == SourceInterval::M1);
+    CHECK(history::choose_source(Interval::M15, 300, clock, notice) == SourceInterval::M1);
+    CHECK(history::choose_source(Interval::M45, 2000, clock, notice) == SourceInterval::M1);
+    CHECK(history::choose_source(Interval::H4, 365, clock, notice) == SourceInterval::M1);
     CHECK_FALSE(clock);
-    CHECK(history::choose_source(Interval::H4, 2000, true, clock, notice) == SourceInterval::H1);
+    CHECK(history::choose_source(Interval::H4, 2000, clock, notice) == SourceInterval::H1);
     CHECK(clock);
-    CHECK(history::choose_source(Interval::W1, 9000, true, clock, notice) == SourceInterval::D1);
+    CHECK(history::choose_source(Interval::W1, 9000, clock, notice) == SourceInterval::D1);
+    CHECK(notice.isEmpty());
 }
 
 
@@ -63,12 +64,113 @@ TEST_CASE("weekly and monthly aggregation", "[history]") {
 }
 
 
-TEST_CASE("split adjustment divides prices and multiplies volume", "[history]") {
-    QVector<BarRec> b = {bar(0, 100, 100, 100, 100, 10), bar(10, 50, 50, 50, 50, 20)};
-    history::apply_splits(b, {{5, 2.0}});
-    CHECK(b[0].c == 50);
-    CHECK(b[0].v == 20);
-    CHECK(b[1].c == 50);
+namespace {
+struct HistRig {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal{*s.market, SWA_TEST_TZDATA};
+    market::InstrumentMaster master{*s.market};
+    Instrument in;
+    explicit HistRig(const QString& code = "SYNTH") {
+        in.code = code;
+        in.id = master.ensure(in);
+    }
+};
+template <class F>
+void wait_for(F done, int ms = 4000) {
+    for (int i = 0; i < ms / 20 && !done(); ++i) spin(20);
+}
+}  // namespace
+
+
+TEST_CASE("store schemas start at version 1 and leave the legacy files untouched", "[store]") {
+    QTemporaryDir dir;
+    // Stand-ins for the old databases (any bytes: they must never be opened or changed).
+    QHash<QString, QByteArray> before;
+    for (const QString& name : store::kLegacyDbFiles) {
+        QFile f(dir.path() + "/" + name);
+        REQUIRE(f.open(QIODevice::WriteOnly));
+        const QByteArray bytes = QByteArray("legacy ") + name.toUtf8() + QByteArray(1000, '\x5a');
+        f.write(bytes);
+        before[name] = bytes;
+    }
+    {
+        auto user = store::UserStore::open(dir.path() + "/" + store::kUserDbFile);
+        auto market = store::MarketStore::open(dir.path() + "/" + store::kDemoMarketDbFile);
+        REQUIRE(user);
+        REQUIRE(market);
+        user->set_setting("x", 1);
+        Instrument in;
+        in.code = "AAA";
+        market->upsert_instrument(in);
+    }
+    for (const QString& name : store::kLegacyDbFiles) {
+        QFile f(dir.path() + "/" + name);
+        REQUIRE(f.open(QIODevice::ReadOnly));
+        CHECK(f.readAll() == before[name]);
+    }
+    for (const QString& file : {QString(store::kUserDbFile), QString(store::kDemoMarketDbFile)}) {
+        auto db = store::Db::open(dir.path() + "/" + file, true);
+        REQUIRE(db);
+        CHECK(db->user_version() == 1);
+    }
+    auto db = store::Db::open(dir.path() + "/" + store::kDemoMarketDbFile, true);
+    for (const char* table : {"instrument", "series", "bar", "coverage", "negative_cache", "calendar_day"}) {
+        auto st = db->prepare("SELECT count(*) FROM sqlite_master WHERE name = ?");
+        st.bind(1, QString(table));
+        REQUIRE(st.step());
+        CHECK(st.i64(0) == 1);
+    }
+    auto udb = store::Db::open(dir.path() + "/" + store::kUserDbFile, true);
+    for (const char* table : {"setting", "watchlist", "watch_item", "broker_contract", "order_op", "order_event", "order_current", "order_preview"}) {
+        auto st = udb->prepare("SELECT count(*) FROM sqlite_master WHERE name = ?");
+        st.bind(1, QString(table));
+        REQUIRE(st.step());
+        CHECK(st.i64(0) == 1);
+    }
+}
+
+
+TEST_CASE("each series has its own identity: feeds and price bases never mix", "[store]") {
+    TempStores s;
+    Instrument in;
+    in.code = "T";
+    in.id = s.market->upsert_instrument(in);
+    store::SeriesSpec sip{in.id, SourceInterval::M1, "sip", "trades", "extended", "split"};
+    store::SeriesSpec iex = sip;
+    iex.feed = "iex";
+    const auto a = s.market->series(sip), b = s.market->series(iex);
+    CHECK(a > 0);
+    CHECK(b > 0);
+    CHECK(a != b);
+    CHECK(s.market->series(sip) == a);
+    store::SeriesSpec absent = sip;
+    absent.price_basis = "midpoint";
+    CHECK(s.market->series(absent, false) == 0);
+    s.market->write_bars(a, {bar(60000, 1, 1, 1, 1)});
+    s.market->write_bars(b, {bar(60000, 2, 2, 2, 2)});
+    CHECK(s.market->read_bars(a, 0, 1'000'000)[0].c == 1);
+    CHECK(s.market->read_bars(b, 0, 1'000'000)[0].c == 2);
+    CHECK(s.market->series_of(in.id).size() == 2);
+}
+
+
+TEST_CASE("the store writer batches queued writes into few transactions", "[store]") {
+    TempStores s;
+    Instrument in;
+    in.code = "W";
+    in.id = s.market->upsert_instrument(in);
+    const auto sid = s.market->series({in.id, SourceInterval::M1, "test", "trades", "extended", "split"});
+    auto& w = s.market->writer();
+    const auto b0 = w.batches(), j0 = w.jobs();
+    for (int k = 0; k < 500; ++k) s.market->post_bars(sid, {bar(Millis(k) * 60000, k, k, k, k)});
+    w.flush();
+    CHECK(w.jobs() - j0 >= 500);
+    CHECK(w.batches() - b0 < 500);  // later jobs join the running batch's successor
+    CHECK(s.market->bar_count(sid) == 500);
+    // run() waits for its job.
+    s.market->write_bars(sid, {bar(500 * 60000LL, 1, 1, 1, 1)});
+    CHECK(s.market->bar_count(sid) == 501);
 }
 
 
@@ -76,376 +178,359 @@ TEST_CASE("store replaces provisional bars with final ones and never the reverse
     TempStores s;
     Instrument in;
     in.code = "T";
-    in.exchange = "US";
-    const auto id = s.market->upsert_instrument(in);
+    in.id = s.market->upsert_instrument(in);
+    const auto sid = s.market->series({in.id, SourceInterval::M1, "test", "trades", "extended", "split"});
     BarRec p = bar(1000, 1, 2, 0.5, 1.5);
-    p.status = 1;
-    s.market->write_bars(id, SourceInterval::M1, {p});
+    p.status = kBarProvisional;
+    s.market->write_bars(sid, {p});
     BarRec f = bar(1000, 1, 3, 0.5, 2.5);
     f.status = 0;
-    s.market->write_bars(id, SourceInterval::M1, {f});
+    s.market->write_bars(sid, {f});
     BarRec p2 = bar(1000, 9, 9, 9, 9);
-    p2.status = 1;
-    s.market->write_bars(id, SourceInterval::M1, {p2});
-    auto bars = s.market->read_bars(id, SourceInterval::M1, 0, 10000);
+    p2.status = kBarProvisional;
+    s.market->write_bars(sid, {p2});
+    auto bars = s.market->read_bars(sid, 0, 10000);
     REQUIRE(bars.size() == 1);
     CHECK(bars[0].c == 2.5);
     CHECK(bars[0].status == 0);
-    s.market->add_coverage(id, SourceInterval::M1, 0, 100, 0);
-    s.market->add_coverage(id, SourceInterval::M1, 100, 200, 0);
-    auto cov = s.market->coverage(id, SourceInterval::M1);
+}
+
+
+TEST_CASE("coverage is typed: same statuses merge, a different status splits a range", "[store]") {
+    TempStores s;
+    Instrument in;
+    in.code = "C";
+    in.id = s.market->upsert_instrument(in);
+    const auto sid = s.market->series({in.id, SourceInterval::M1, "test", "trades", "extended", "split"});
+    using CS = store::CoverageStatus;
+    s.market->add_coverage(sid, 0, 100, CS::Final);
+    s.market->add_coverage(sid, 100, 200, CS::Final);
+    auto cov = s.market->coverage(sid);
     REQUIRE(cov.size() == 1);
     CHECK(cov[0].to == 200);
+    s.market->add_coverage(sid, 50, 80, CS::Empty);
+    cov = s.market->coverage(sid);
+    REQUIRE(cov.size() == 3);
+    CHECK((cov[0].from == 0 && cov[0].to == 50 && cov[0].status == CS::Final));
+    CHECK((cov[1].from == 50 && cov[1].to == 80 && cov[1].status == CS::Empty));
+    CHECK((cov[2].from == 80 && cov[2].to == 200 && cov[2].status == CS::Final));
+    CHECK_FALSE(cov[1].covered());
+    s.market->add_coverage(sid, 200, 300, CS::Unavailable);
+    s.market->add_coverage(sid, 150, 250, CS::Provisional);
+    cov = s.market->coverage(sid);
+    REQUIRE(cov.size() == 5);
+    CHECK(cov[3].status == CS::Provisional);
+    CHECK(cov[3].covered());
+    CHECK((cov[4].from == 250 && cov[4].status == CS::Unavailable));
+    s.market->clear_coverage(sid, 0, 1000);
+    CHECK(s.market->coverage(sid).isEmpty());
+    s.market->set_earliest(sid, 42);
+    CHECK(s.market->earliest(sid) == 42);
 }
 
 
 TEST_CASE("reopening a chart is served from the store with zero requests", "[integration]") {
-    TempStores s;
-    hub::DataHub hub;
-    struct FakeEod final : eodhd::HttpTransport {
-        int calls = 0;
-        void get(const QUrl& url, const QByteArray&, std::function<void(eodhd::HttpResponse)> done) override {
-            ++calls;
-            QUrlQuery q(url);
-            const QDate from = QDate::fromString(q.queryItemValue("from"), Qt::ISODate);
-            const QDate to = QDate::fromString(q.queryItemValue("to"), Qt::ISODate);
-            QJsonArray arr;
-            for (QDate d = from; d <= to; d = d.addDays(1)) {
-                if (d.dayOfWeek() > 5) continue;
-                arr.append(QJsonObject{{"date", d.toString(Qt::ISODate)}, {"open", 10}, {"high", 11}, {"low", 9}, {"close", 10.5},
-                                       {"adjusted_close", 10.5}, {"volume", 1000}});
-            }
-            eodhd::HttpResponse r;
-            r.status = 200;
-            r.body = QJsonDocument(arr).toJson();
-            QTimer::singleShot(1, [done, r] { done(r); });
-        }
-    };
-    auto t = std::make_unique<FakeEod>();
-    auto* tp = t.get();
-    eodhd::RequestPlanner planner(hub, *s.market, std::move(t), "https://fake.invalid/api/");
-    planner.set_api_key("TESTKEY");
-    eodhd::EodhdClient client(planner);
-    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
-    market::InstrumentMaster master(*s.market, "");
-    app::EodhdHistoryProvider provider(client, cal);
-    Instrument in;
-    in.code = "SYNTH";
-    in.exchange = "US";
-    in.currency = "USD";
-    in.id = master.ensure(in);
-    const SeriesKey key{in.id, Interval::D1, SessionMode::Regular, AdjustMode::Raw, {}};
+    ScriptedHistory src;
+    src.error = market::FetchError::None;
+    HistRig rig;
+    const SeriesKey key{rig.in.id, Interval::D1, SessionMode::Regular};
     {
-        history::HistoryService hist(*s.market, cal, master, hub);
-        hist.set_provider(&provider);
+        history::HistoryService hist(*rig.s.market, rig.cal, rig.master, rig.hub);
+        hist.set_provider(&src);
         hist.open(key);
-        for (int i = 0; i < 200 && tp->calls == 0; ++i) spin(20);
-        spin(500);
-        auto snap = hist.snapshot(key);
-        REQUIRE(snap);
-        CHECK(snap->bars.size() > 2000);  // ten years of weekdays
-        CHECK(tp->calls == 1);            // one /eod request (1 call) covers the whole range
+        wait_for([&] { return hist.snapshot(key) && !hist.snapshot(key)->bars.isEmpty(); });
+        spin(300);
+        REQUIRE(hist.snapshot(key));
+        CHECK_FALSE(hist.snapshot(key)->bars.isEmpty());
     }
-    const int before = tp->calls;
+    const int before = src.calls;
+    CHECK(before >= 1);
     {
-        history::HistoryService hist(*s.market, cal, master, hub);
-        hist.set_provider(&provider);
+        history::HistoryService hist(*rig.s.market, rig.cal, rig.master, rig.hub);
+        hist.set_provider(&src);
         hist.open(key);
-        spin(800);
-        auto snap = hist.snapshot(key);
-        REQUIRE(snap);
-        CHECK(snap->bars.size() > 2000);
+        spin(600);
+        REQUIRE(hist.snapshot(key));
+        CHECK_FALSE(hist.snapshot(key)->bars.isEmpty());
     }
-    CHECK(tp->calls == before);  // served from the store: zero requests
+    CHECK(src.calls == before);  // served from the store: zero requests
 }
 
 
 TEST_CASE("a failed request leaves the range unfetched, so it is asked for again", "[history]") {
-    TempStores s;
-    hub::DataHub hub;
-    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
-    market::InstrumentMaster master(*s.market, "");
-    Instrument in;
-    in.code = "SYNTH";
-    in.exchange = "US";
-    in.currency = "USD";
-    in.id = master.ensure(in);
-    const SeriesKey key{in.id, Interval::D1, SessionMode::Regular, AdjustMode::Raw, {}};
-    ScriptedHistory src;
+    HistRig rig;
+    const SeriesKey key{rig.in.id, Interval::D1, SessionMode::Regular};
+    ScriptedHistory src;  // no connection
     QStringList failures;
+    qint64 sid = 0;
     {
-        history::HistoryService hist(*s.market, cal, master, hub);
+        history::HistoryService hist(*rig.s.market, rig.cal, rig.master, rig.hub);
         hist.set_provider(&src);
         QObject::connect(&hist, &history::HistoryService::fetch_failed, [&](SeriesKey, QString m) { failures << m; });
         hist.open(key);
-        for (int i = 0; i < 100 && failures.isEmpty(); ++i) spin(20);
+        wait_for([&] { return !failures.isEmpty(); });
         CHECK(src.calls == 1);
         REQUIRE(failures.size() == 1);
-        CHECK(failures[0].contains("no connection to EODHD"));
-        CHECK(s.market->coverage(in.id, SourceInterval::D1).isEmpty());  // nothing recorded as fetched
+        CHECK(failures[0] == market::fetch_error_text(market::FetchError::Disconnected));
+        sid = hist.series_id(rig.in, SourceInterval::D1, false);
+        if (sid) CHECK(rig.s.market->coverage(sid).isEmpty());  // an error is never written as coverage
     }
-    src.status = 200;  // the connection works again
+    src.error = market::FetchError::None;  // the connection works again
     {
-        history::HistoryService hist(*s.market, cal, master, hub);
+        history::HistoryService hist(*rig.s.market, rig.cal, rig.master, rig.hub);
         hist.set_provider(&src);
         hist.open(key);
-        for (int i = 0; i < 100 && (!hist.snapshot(key) || hist.snapshot(key)->bars.isEmpty()); ++i) spin(20);
+        wait_for([&] { return hist.snapshot(key) && !hist.snapshot(key)->bars.isEmpty(); });
         CHECK(src.calls == 2);
         REQUIRE(hist.snapshot(key));
         CHECK_FALSE(hist.snapshot(key)->bars.isEmpty());
+        sid = hist.series_id(rig.in, SourceInterval::D1, false);
+        REQUIRE(sid);
+        bool covered = false;
+        for (const auto& c : rig.s.market->coverage(sid)) covered = covered || c.covered();
+        CHECK(covered);
     }
 }
 
 
-TEST_CASE("a symbol without 1-minute data is charted from 5-minute data", "[history]") {
-    TempStores s;
-    hub::DataHub hub;
-    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
-    market::InstrumentMaster master(*s.market, "");
-    Instrument in;
-    in.code = "SYNTH";
-    in.exchange = "US";
-    in.currency = "USD";
-    in.id = master.ensure(in);
+TEST_CASE("nothing in a range is stored as empty coverage and not asked for again", "[history]") {
+    HistRig rig;
+    ScriptedHistory src;
+    src.error = market::FetchError::NoData;
+    QStringList failures;
+    const SeriesKey key{rig.in.id, Interval::D1, SessionMode::Regular};
+    {
+        history::HistoryService hist(*rig.s.market, rig.cal, rig.master, rig.hub);
+        hist.set_provider(&src);
+        QObject::connect(&hist, &history::HistoryService::fetch_failed, [&](SeriesKey, QString m) { failures << m; });
+        hist.open(key);
+        wait_for([&] { return src.calls > 0; });
+        spin(300);
+        CHECK(failures.isEmpty());  // no data is an answer, not an error
+        const auto sid = hist.series_id(rig.in, SourceInterval::D1, false);
+        REQUIRE(sid);
+        bool empty = false;
+        for (const auto& c : rig.s.market->coverage(sid)) empty = empty || c.status == store::CoverageStatus::Empty;
+        CHECK(empty);
+    }
+    const int before = src.calls;
+    {
+        history::HistoryService hist(*rig.s.market, rig.cal, rig.master, rig.hub);
+        hist.set_provider(&src);
+        hist.open(key);
+        spin(500);
+    }
+    CHECK(src.calls == before);
+}
+
+
+TEST_CASE("an unavailable resolution falls back to a coarser one and is remembered", "[history]") {
+    HistRig rig;
     NoMinuteHistory src;
-    history::HistoryService hist(*s.market, cal, master, hub);
+    history::HistoryService hist(*rig.s.market, rig.cal, rig.master, rig.hub);
     hist.set_provider(&src);
-    const SeriesKey m5{in.id, Interval::M5, SessionMode::Regular, AdjustMode::Raw, {}};
+    const SeriesKey m5{rig.in.id, Interval::M5, SessionMode::Regular};
     hist.open(m5);
-    for (int i = 0; i < 200 && (!hist.snapshot(m5) || hist.snapshot(m5)->bars.isEmpty()); ++i) spin(20);
+    wait_for([&] { return hist.snapshot(m5) && !hist.snapshot(m5)->bars.isEmpty(); });
     REQUIRE(src.asked.size() >= 2);
-    CHECK(src.asked.front() == "1m");  // first try: 1-minute data, which comes back empty
-    CHECK(src.asked.contains("5m"));    // then the 5-minute data
+    CHECK(src.asked.front() == "1m");  // first try: 1-minute bars, Unavailable
+    CHECK(src.asked.contains("5m"));
     REQUIRE(hist.snapshot(m5));
-    CHECK_FALSE(hist.snapshot(m5)->bars.isEmpty());
     CHECK(hist.snapshot(m5)->source == "5m");
-    CHECK(s.market->negative_has("no1m:" + in.symbol()));
-    // 5-minute bars are what a 5-minute chart shows. (This fake source also sends bars at night and at
-    // weekends, which are hidden as outside trading hours and counted in the notice.)
-    CHECK_FALSE(hist.snapshot(m5)->notice.contains("showing"));
-    CHECK(hist.snapshot(m5)->outside_hours > 0);
-    // Remembered: a 15-minute chart goes straight to 5-minute data, and a 1-minute chart shows
-    // the 5-minute bars as they are and says so.
+    CHECK_FALSE(hist.snapshot(m5)->notice.contains("showing"));  // 5-minute bars are what a 5-minute chart shows
+    const auto sid1 = hist.series_id(rig.in, SourceInterval::M1, false);
+    REQUIRE(sid1);
+    CHECK(rig.s.market->negative_has(QString("unavailable:%1").arg(sid1)));
+    // Remembered: a 15-minute chart goes straight to 5-minute data; a 1-minute chart shows the
+    // 5-minute bars as they are and says so.
     src.asked.clear();
-    const SeriesKey m15{in.id, Interval::M15, SessionMode::Regular, AdjustMode::Raw, {}};
-    hist.open(m15);
-    for (int i = 0; i < 200 && (!hist.snapshot(m15) || hist.snapshot(m15)->bars.isEmpty()); ++i) spin(20);
-    CHECK_FALSE(src.asked.contains("1m"));
-    CHECK_FALSE(hist.snapshot(m15)->bars.isEmpty());
-    const SeriesKey m1{in.id, Interval::M1, SessionMode::Regular, AdjustMode::Raw, {}};
+    const SeriesKey m1{rig.in.id, Interval::M1, SessionMode::Regular};
     hist.open(m1);
-    for (int i = 0; i < 200 && (!hist.snapshot(m1) || hist.snapshot(m1)->bars.isEmpty()); ++i) spin(20);
+    wait_for([&] { return hist.snapshot(m1) && !hist.snapshot(m1)->bars.isEmpty(); });
     CHECK_FALSE(src.asked.contains("1m"));
     REQUIRE(hist.snapshot(m1));
     CHECK(hist.snapshot(m1)->source == "5m");
     REQUIRE_FALSE(hist.snapshot(m1)->bars.isEmpty());
     const auto& b = hist.snapshot(m1)->bars.front();
-    CHECK(b.t_end - b.t == 5 * 60000);  // whole 5-minute bars, never split into 1-minute ones
+    CHECK(b.t_end - b.t == 5 * 60000);  // whole 5-minute bars, never split
     CHECK(hist.snapshot(m1)->notice.contains("showing 5-minute bars"));
-}
 
-
-TEST_CASE("missing resolutions fall back along 1m, 5m, 1h and daily", "[history]") {
-    TempStores s;
-    hub::DataHub hub;
-    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
-    market::InstrumentMaster master(*s.market, "");
-    Instrument in;
-    in.code = "SYNTH";
-    in.exchange = "US";
-    in.currency = "USD";
-    in.id = master.ensure(in);
-    // The source selection itself.
+    // The selection itself, along 1m -> 5m -> 1h -> 1d.
     bool clock = false;
     QString notice;
     using SI = SourceInterval;
-    CHECK(history::choose_source(Interval::M5, 60, true, clock, notice) == SI::M1);
-    CHECK(history::choose_source(Interval::M5, 60, true, clock, notice, history::source_bit(SI::M1)) == SI::M5);
-    CHECK(history::choose_source(Interval::M5, 60, true, clock, notice, history::source_bit(SI::M1) | history::source_bit(SI::M5)) == SI::H1);
+    CHECK(history::choose_source(Interval::M5, 60, clock, notice, history::source_bit(SI::M1) | history::source_bit(SI::M5)) == SI::H1);
     CHECK(notice.contains("showing hourly bars"));
     notice.clear();
-    CHECK(history::choose_source(Interval::H4, 365, true, clock, notice, history::source_bit(SI::M5)) == SI::H1);
-    CHECK(notice.isEmpty());  // a 4-hour chart is still built from hourly bars
-    CHECK(history::choose_source(Interval::H1, 365, true, clock, notice,
+    CHECK(history::choose_source(Interval::H1, 60, clock, notice,
                                  history::source_bit(SI::M1) | history::source_bit(SI::M5) | history::source_bit(SI::H1)) == SI::D1);
     CHECK(notice.contains("showing daily bars"));
-    // End to end: only hourly data, then only daily data.
-    for (const bool hourly : {true, false}) {
-        TempStores s2;
-        market::MarketCalendar cal2(*s2.market, SWA_TEST_TZDATA);
-        market::InstrumentMaster master2(*s2.market, "");
-        Instrument in2 = in;
-        in2.id = master2.ensure(in2);
-        NoMinuteHistory src;
-        src.none = hourly ? QStringList{"1m", "5m"} : QStringList{"1m", "5m", "1h"};
-        history::HistoryService hist(*s2.market, cal2, master2, hub);
-        hist.set_provider(&src);
-        const SeriesKey m5{in2.id, Interval::M5, SessionMode::Regular, AdjustMode::Raw, {}};
-        hist.open(m5);
-        for (int i = 0; i < 300 && (!hist.snapshot(m5) || hist.snapshot(m5)->bars.isEmpty()); ++i) spin(20);
-        REQUIRE(hist.snapshot(m5));
-        CHECK(hist.snapshot(m5)->source == (hourly ? "1h" : "1d"));
-        CHECK_FALSE(hist.snapshot(m5)->bars.isEmpty());
-        CHECK(hist.snapshot(m5)->notice.contains(hourly ? "showing hourly bars" : "showing daily bars"));
-        CHECK(src.asked.mid(0, hourly ? 3 : 4) == (hourly ? QStringList{"1m", "5m", "1h"} : QStringList{"1m", "5m", "1h", "1d"}));
-    }
 }
 
 
-TEST_CASE("coverage with no bars at all (left by a failed request) is fetched again", "[history]") {
-    TempStores s;
-    hub::DataHub hub;
-    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
-    market::InstrumentMaster master(*s.market, "");
-    Instrument in;
-    in.code = "SYNTH";
-    in.exchange = "US";
-    in.currency = "USD";
-    in.id = master.ensure(in);
-    const Millis now = QDateTime::currentMSecsSinceEpoch();
-    s.market->add_coverage(in.id, SourceInterval::D1, now - 4000LL * 86400000LL, now - 2 * 86400000LL, 0);
-    ScriptedHistory src;
-    src.status = 200;
-    history::HistoryService hist(*s.market, cal, master, hub);
-    hist.set_provider(&src);
-    const SeriesKey key{in.id, Interval::D1, SessionMode::Regular, AdjustMode::Raw, {}};
-    hist.open(key);
-    for (int i = 0; i < 100 && (!hist.snapshot(key) || hist.snapshot(key)->bars.isEmpty()); ++i) spin(20);
-    CHECK(src.calls >= 1);
-    REQUIRE(hist.snapshot(key));
-    CHECK_FALSE(hist.snapshot(key)->bars.isEmpty());
-}
-
-
-TEST_CASE("a series keeps a slot for every period of trading time: missing, not yet published, or quiet", "[history][gaps]") {
-    TempStores s;
-    hub::DataHub hub;
-    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
-    market::InstrumentMaster master(*s.market, "");
-    Instrument in;
-    in.code = "SYNTH";
-    in.exchange = "US";
-    in.currency = "USD";
-    in.id = master.ensure(in);
-    s.market->negative_put("no1m:SYNTH.US", QDateTime::currentMSecsSinceEpoch() + 86400000LL);  // a 5-minute source
+TEST_CASE("a hole inside final coverage is marked missing; a quiet minute is not", "[history][gaps]") {
+    HistRig rig;
+    history::HistoryService hist(*rig.s.market, rig.cal, rig.master, rig.hub);
+    const auto sid = hist.series_id(rig.in, SourceInterval::M1);
     // Monday 16 Nov 2026, regular hours 09:30-16:00 New York = 14:30-21:00 UTC.
     QVector<BarRec> bars;
-    QVector<Millis> quiet;
-    for (Millis t = utc_ms(2026, 11, 16, 14, 30); t < utc_ms(2026, 11, 16, 21); t += 300000) {
-        if (t >= utc_ms(2026, 11, 16, 16) && t < utc_ms(2026, 11, 16, 16, 30)) continue;  // 11:00-11:30: no data
-        if (t == utc_ms(2026, 11, 16, 17)) {
-            quiet << t;  // 12:00: EODHD's empty row, nothing traded
-            continue;
-        }
-        bars << bar(t, 10, 11, 9, 10.5, 100, 300000);
+    for (Millis t = utc_ms(2026, 11, 16, 14, 30); t < utc_ms(2026, 11, 16, 21); t += 60000) {
+        if (t >= utc_ms(2026, 11, 16, 16) && t < utc_ms(2026, 11, 16, 16, 30)) continue;  // 30 minutes: no data
+        if (t >= utc_ms(2026, 11, 16, 17) && t < utc_ms(2026, 11, 16, 17, 5)) continue;   // 5 quiet minutes
+        bars << bar(t, 10, 11, 9, 10.5);
     }
-    bars << bar(utc_ms(2026, 11, 16, 21), 10.5, 10.6, 10.4, 10.55, 5000, 300000);  // 16:00 closing auction
-    bars << bar(utc_ms(2026, 11, 16, 11), 10, 10, 10, 10, 10, 300000);             // 06:00 pre-market
-    bars << bar(utc_ms(2026, 11, 21, 15), 10, 10, 10, 10, 10, 300000);             // a Saturday: outside hours
-    for (Millis t = utc_ms(2026, 11, 17, 14, 30); t < utc_ms(2026, 11, 17, 15); t += 300000) bars << bar(t, 11, 12, 10, 11.5, 100, 300000);
+    bars << bar(utc_ms(2026, 11, 21, 15), 10, 10, 10, 10);  // a Saturday: outside trading hours
     std::sort(bars.begin(), bars.end(), [](const BarRec& a, const BarRec& b) { return a.t < b.t; });
-    s.market->write_bars(in.id, SourceInterval::M5, bars);
-    s.market->write_no_trade(in.id, SourceInterval::M5, quiet);
-    // EODHD's data is final up to Tuesday 00:00; after that it may still arrive.
-    s.market->add_coverage(in.id, SourceInterval::M5, utc_ms(2026, 11, 16, 0), utc_ms(2026, 11, 17, 0), 0);
-    s.market->add_coverage(in.id, SourceInterval::M5, utc_ms(2026, 11, 17, 0), QDateTime::currentMSecsSinceEpoch(), 1);
-    history::HistoryService hist(*s.market, cal, master, hub);
-    const SeriesKey key{in.id, Interval::M5, SessionMode::Regular, AdjustMode::Raw, {}};
-    const auto series = hist.build_now(key, utc_ms(2026, 11, 16, 0));
-    REQUIRE(series);
-    CHECK(series->source == "5m");
-    // 11:00-11:30 keeps its six slots, marked missing.
-    for (Millis t = utc_ms(2026, 11, 16, 16); t < utc_ms(2026, 11, 16, 16, 30); t += 300000) {
-        const BarRec* h = bar_at(series, t);
-        REQUIRE(h);
-        CHECK(is_placeholder(*h));
-        CHECK((h->status & kBarMissing));
-        CHECK(std::isnan(h->c));
-    }
-    CHECK(series->missing_slots == 6);
-    // The quiet slot is compressed like a closure: no bar and no placeholder.
-    CHECK(bar_at(series, utc_ms(2026, 11, 16, 17)) == nullptr);
-    // The closing auction is kept and labelled; pre-market is left out of a regular-hours chart; the
-    // Saturday bar is outside trading hours and counted.
-    REQUIRE(bar_at(series, utc_ms(2026, 11, 16, 21)));
-    CHECK((bar_at(series, utc_ms(2026, 11, 16, 21))->status & kBarAuction));
-    CHECK(bar_at(series, utc_ms(2026, 11, 16, 11)) == nullptr);
-    CHECK(series->outside_hours == 1);
-    CHECK(series->notice.contains("outside trading hours"));
-    // Tuesday after 10:00: not yet published (EODHD's data there is not final).
-    const BarRec* p = bar_at(series, utc_ms(2026, 11, 17, 15));
-    REQUIRE(p);
-    CHECK((p->status & kBarPending));
-    CHECK(series->pending_slots > 0);
-    // Placeholders go to indicators as missing bars.
-    CHECK(history::HistoryService::to_ntf(*p, true).missing);
-    CHECK_FALSE(history::HistoryService::to_ntf(*bar_at(series, utc_ms(2026, 11, 16, 14, 30)), true).missing);
-}
-
-
-TEST_CASE("1-minute data: a short quiet spell is compressed, a long hole is marked; partial bars are incomplete", "[history][gaps]") {
-    TempStores s;
-    hub::DataHub hub;
-    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
-    market::InstrumentMaster master(*s.market, "");
-    Instrument coin;
-    coin.code = "QUIET-USD";
-    coin.exchange = "CC";
-    coin.currency = "USD";
-    coin.id = master.ensure(coin);
-    QVector<BarRec> bars;
-    for (Millis t = utc_ms(2026, 11, 16, 0); t < utc_ms(2026, 11, 16, 2); t += 60000) {
-        if (t >= utc_ms(2026, 11, 16, 0, 30) && t < utc_ms(2026, 11, 16, 0, 40)) continue;  // 10 minutes: quiet
-        if (t >= utc_ms(2026, 11, 16, 1, 0) && t < utc_ms(2026, 11, 16, 1, 20)) continue;   // 20 minutes: missing
-        bars << bar(t, 100, 101, 99, 100.5);
-    }
-    s.market->write_bars(coin.id, SourceInterval::M1, bars);
-    s.market->add_coverage(coin.id, SourceInterval::M1, utc_ms(2026, 11, 16, 0), utc_ms(2026, 11, 16, 2), 0);
-    history::HistoryService hist(*s.market, cal, master, hub);
-    const auto m1 = hist.build_now(SeriesKey{coin.id, Interval::M1, SessionMode::Regular, AdjustMode::Raw, {}}, utc_ms(2026, 11, 16, 0));
+    rig.s.market->write_bars(sid, bars);
+    rig.s.market->add_coverage(sid, utc_ms(2026, 11, 16, 0), utc_ms(2026, 11, 17, 0), store::CoverageStatus::Final);
+    const auto m1 = hist.build_now(SeriesKey{rig.in.id, Interval::M1, SessionMode::Regular}, utc_ms(2026, 11, 16, 0));
     REQUIRE(m1);
-    CHECK(bar_at(m1, utc_ms(2026, 11, 16, 0, 35)) == nullptr);  // compressed
-    for (Millis t = utc_ms(2026, 11, 16, 1, 0); t < utc_ms(2026, 11, 16, 1, 20); t += 60000) {
+    CHECK(m1->source == "1m");
+    for (Millis t = utc_ms(2026, 11, 16, 16); t < utc_ms(2026, 11, 16, 16, 30); t += 60000) {
         const BarRec* h = bar_at(m1, t);
         REQUIRE(h);
-        CHECK((h->status & kBarMissing));
+        CHECK(is_placeholder(*h));
+        CHECK(std::isnan(h->c));
     }
-    // 15-minute bars from 5-minute data: a missing 5-minute slot makes its bar incomplete; a slot
-    // in which nothing traded does not.
-    Instrument st;
-    st.code = "PART";
-    st.exchange = "US";
-    st.currency = "USD";
-    st.id = master.ensure(st);
-    s.market->negative_put("no1m:PART.US", QDateTime::currentMSecsSinceEpoch() + 86400000LL);
-    QVector<BarRec> b5;
-    for (Millis t = utc_ms(2026, 11, 16, 14, 30); t < utc_ms(2026, 11, 16, 21); t += 300000) {
-        if (t == utc_ms(2026, 11, 16, 15, 5) || t == utc_ms(2026, 11, 16, 15, 20)) continue;
-        b5 << bar(t, 10, 11, 9, 10.5, 100, 300000);
-    }
-    s.market->write_bars(st.id, SourceInterval::M5, b5);
-    s.market->write_no_trade(st.id, SourceInterval::M5, {utc_ms(2026, 11, 16, 15, 20)});
-    s.market->add_coverage(st.id, SourceInterval::M5, utc_ms(2026, 11, 16, 0), utc_ms(2026, 11, 17, 0), 0);
-    const auto m15 = hist.build_now(SeriesKey{st.id, Interval::M15, SessionMode::Regular, AdjustMode::Raw, {}}, utc_ms(2026, 11, 16, 0));
-    REQUIRE(m15);
-    REQUIRE(bar_at(m15, utc_ms(2026, 11, 16, 15, 0)));
-    CHECK((bar_at(m15, utc_ms(2026, 11, 16, 15, 0))->status & kBarIncomplete));        // 10:05 New York missing
-    REQUIRE(bar_at(m15, utc_ms(2026, 11, 16, 15, 15)));
-    CHECK_FALSE((bar_at(m15, utc_ms(2026, 11, 16, 15, 15))->status & kBarIncomplete));  // 10:20 had no trades
-    CHECK_FALSE((bar_at(m15, utc_ms(2026, 11, 16, 14, 30))->status & kBarIncomplete));
+    CHECK(m1->missing_slots == 30);
+    CHECK(bar_at(m1, utc_ms(2026, 11, 16, 17, 2)) == nullptr);  // quiet: compressed
+    CHECK(m1->outside_hours == 1);
+    CHECK(m1->notice.contains("outside trading hours"));
+    // Placeholders go to indicators as missing bars.
+    CHECK(history::HistoryService::to_ntf(*bar_at(m1, utc_ms(2026, 11, 16, 16)), true).missing);
+    CHECK_FALSE(history::HistoryService::to_ntf(*bar_at(m1, utc_ms(2026, 11, 16, 14, 30)), true).missing);
+
+    // The same hole inside empty coverage (the provider said nothing traded) is compressed.
+    HistRig rig2("EMPTY");
+    history::HistoryService hist2(*rig2.s.market, rig2.cal, rig2.master, rig2.hub);
+    const auto sid2 = hist2.series_id(rig2.in, SourceInterval::M1);
+    rig2.s.market->write_bars(sid2, bars);
+    rig2.s.market->add_coverage(sid2, utc_ms(2026, 11, 16, 0), utc_ms(2026, 11, 17, 0), store::CoverageStatus::Final);
+    rig2.s.market->add_coverage(sid2, utc_ms(2026, 11, 16, 16), utc_ms(2026, 11, 16, 16, 30), store::CoverageStatus::Empty);
+    const auto e1 = hist2.build_now(SeriesKey{rig2.in.id, Interval::M1, SessionMode::Regular}, utc_ms(2026, 11, 16, 0));
+    REQUIRE(e1);
+    CHECK(e1->missing_slots == 0);
+    CHECK(bar_at(e1, utc_ms(2026, 11, 16, 16, 10)) == nullptr);
 }
 
 
-TEST_CASE("cache retention removes old intraday bars, their coverage and no-trade rows", "[store]") {
+TEST_CASE("15-minute bars are built from the stored 1-minute bars, session-anchored", "[history]") {
+    HistRig rig;
+    history::HistoryService hist(*rig.s.market, rig.cal, rig.master, rig.hub);
+    const auto sid = hist.series_id(rig.in, SourceInterval::M1);
+    QVector<BarRec> bars;
+    for (Millis t = utc_ms(2026, 11, 16, 14, 30); t < utc_ms(2026, 11, 16, 21); t += 60000) bars << bar(t, 10, 11, 9, 10.5);
+    rig.s.market->write_bars(sid, bars);
+    rig.s.market->add_coverage(sid, utc_ms(2026, 11, 16, 0), utc_ms(2026, 11, 17, 0), store::CoverageStatus::Final);
+    const auto m15 = hist.build_now(SeriesKey{rig.in.id, Interval::M15, SessionMode::Regular}, utc_ms(2026, 11, 16, 0));
+    REQUIRE(m15);
+    REQUIRE(bar_at(m15, utc_ms(2026, 11, 16, 14, 30)));
+    CHECK(bar_at(m15, utc_ms(2026, 11, 16, 14, 30))->v == Approx(1500));
+    CHECK(m15->bars.size() == 26);  // 6.5 hours
+}
+
+
+TEST_CASE("cache retention removes old intraday bars and their coverage", "[store]") {
     TempStores s;
+    Instrument in;
+    in.code = "R";
+    in.id = s.market->upsert_instrument(in);
+    const auto sid = s.market->series({in.id, SourceInterval::M1, "test", "trades", "extended", "split"});
     const Millis now = QDateTime::currentMSecsSinceEpoch(), day = 86400000LL;
-    s.market->write_bars(9, SourceInterval::M1, {bar(now - 500 * day, 1, 1, 1, 1), bar(now - 10 * day, 2, 2, 2, 2)});
-    s.market->add_coverage(9, SourceInterval::M1, now - 501 * day, now - 499 * day, 0);
-    s.market->write_no_trade(9, SourceInterval::M1, {now - 500 * day + 60000, now - 10 * day + 60000});
+    s.market->write_bars(sid, {bar(now - 500 * day, 1, 1, 1, 1), bar(now - 10 * day, 2, 2, 2, 2)});
+    s.market->add_coverage(sid, now - 501 * day, now - 499 * day, store::CoverageStatus::Final);
     s.market->prune(SourceInterval::M1, now - 400 * day);
-    const auto left = s.market->read_bars(9, SourceInterval::M1, 0, std::numeric_limits<Millis>::max());
+    const auto left = s.market->read_bars(sid, 0, std::numeric_limits<Millis>::max());
     REQUIRE(left.size() == 1);
     CHECK(left[0].c == 2);
-    CHECK(s.market->coverage(9, SourceInterval::M1).isEmpty());  // fetched again if needed
-    CHECK(s.market->read_no_trade(9, SourceInterval::M1, 0, std::numeric_limits<Millis>::max()).size() == 1);
+    CHECK(s.market->coverage(sid).isEmpty());  // fetched again if needed
+}
+
+
+TEST_CASE("a stream gap is fetched again once; an unbroken stream costs nothing", "[history][live]") {
+    HistRig rig;
+    RecordingHistory src;
+    history::HistoryService hist(*rig.s.market, rig.cal, rig.master, rig.hub);
+    hist.set_provider(&src);
+    const SeriesKey key{rig.in.id, Interval::M1, SessionMode::Regular};
+    hist.open(key);
+    wait_for([&] {
+        std::lock_guard l(src.mu);
+        return !src.asked.isEmpty();
+    });
+    spin(300);
+    auto asked = [&] {
+        std::lock_guard l(src.mu);
+        return src.asked.size();
+    };
+    const auto n = asked();
+    auto feed = [&](const QString& state) {
+        rig.hub.publish(hub::FeedStatusTopic{rig.in.id}, hub::FeedStatus{rig.in.id, state, {}});
+        spin(100);
+    };
+    feed("live");
+    feed("live");
+    spin(200);
+    CHECK(asked() == n);  // streaming: nothing to fetch
+    feed("connecting");   // the stream dropped...
+    spin(50);
+    const Millis lost = QDateTime::currentMSecsSinceEpoch();
+    feed("live");         // ... and came back: one fetch of the gap
+    wait_for([&] { return asked() > n; });
+    spin(200);
+    REQUIRE(asked() == n + 1);
+    {
+        std::lock_guard l(src.mu);
+        const auto r = src.asked.last();
+        CHECK(r.first <= lost - 60000 + 1000);
+        CHECK(r.first >= lost - 5 * 60000);
+    }
+    feed("live");
+    spin(200);
+    CHECK(asked() == n + 1);
+}
+
+
+TEST_CASE("streamed final minutes are stored only in a series of the same provider", "[history][live]") {
+    HistRig rig;
+    RecordingHistory src;  // id "test"
+    history::HistoryService hist(*rig.s.market, rig.cal, rig.master, rig.hub);
+    hist.set_provider(&src);
+    const SeriesKey key{rig.in.id, Interval::M1, SessionMode::Regular};
+    hist.open(key);
+    wait_for([&] {
+        std::lock_guard l(src.mu);
+        return !src.asked.isEmpty();
+    });
+    spin(300);
+    const auto sid = hist.series_id(rig.in, SourceInterval::M1, false);
+    REQUIRE(sid);
+    const auto before = rig.s.market->bar_count(sid);
+    const Millis minute = (QDateTime::currentMSecsSinceEpoch() / 60000 - 3) * 60000;
+    auto send = [&](const QString& provider, Millis t, quint64 generation = 0) {
+        hub::LiveBar lb;
+        lb.instrument = rig.in.id;
+        lb.bar = bar(t, 5, 6, 4, 5.5);
+        lb.final = true;
+        lb.closed = true;
+        lb.provider = provider;
+        lb.generation = generation;
+        rig.hub.publish(hub::LiveBarTopic{rig.in.id}, lb);
+        spin(100);
+        rig.s.market->writer().flush();
+    };
+    send("other", minute);  // e.g. Alpaca live bars over IB history: an overlay only
+    CHECK(rig.s.market->bar_count(sid) == before);
+    send("test", minute);
+    CHECK(rig.s.market->bar_count(sid) == before + 1);
+    const auto stored = rig.s.market->last_bar(sid);
+    REQUIRE(stored);
+    CHECK(stored->status == 0);  // final
+    // A late bar from a previous generation is dropped.
+    rig.hub.publish(hub::LiveGenerationTopic{}, quint64(7));
+    spin(20);
+    send("test", minute + 60000, 6);
+    CHECK(rig.s.market->bar_count(sid) == before + 1);
+    send("test", minute + 60000, 7);
+    CHECK(rig.s.market->bar_count(sid) == before + 2);
 }

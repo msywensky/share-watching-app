@@ -6,6 +6,8 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QRegularExpression>
+#include <QSet>
+#include <QTimeZone>
 
 #include <algorithm>
 
@@ -15,37 +17,33 @@ QString iso_day(Millis utc_ms) { return QDateTime::fromMSecsSinceEpoch(utc_ms, Q
 
 namespace {
 
+// Fresh v1 schemas (docs/ib-alpaca-trading-plan.md). Later versions append migrations here.
 const std::vector<QString> kMarketMigrations = {
     R"SQL(
-CREATE TABLE exchange (code TEXT PRIMARY KEY, name TEXT, operating_mic TEXT, country TEXT,
-  currency TEXT, timezone TEXT, details_json TEXT, details_fetched_at INTEGER, master_fetched_at INTEGER);
-CREATE TABLE instrument (id INTEGER PRIMARY KEY, code TEXT NOT NULL, exchange TEXT NOT NULL,
-  name TEXT, type TEXT, country TEXT, quote_currency TEXT, isin TEXT, figi TEXT, cusip TEXT,
-  delisted INTEGER DEFAULT 0, synthetic INTEGER DEFAULT 0, master_fetched_at INTEGER, UNIQUE(code, exchange));
-CREATE INDEX instrument_isin ON instrument(isin);
-CREATE VIRTUAL TABLE instrument_fts USING fts5(code, name, isin, content='instrument', content_rowid='id');
+CREATE TABLE instrument (id INTEGER PRIMARY KEY, symbol TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  kind TEXT NOT NULL, name TEXT, primary_exchange TEXT, currency TEXT DEFAULT 'USD',
+  underlying_id INTEGER REFERENCES instrument(id), expiry TEXT, strike REAL, opt_right TEXT,
+  multiplier REAL NOT NULL DEFAULT 1, option_root TEXT, chain_fetched_at INTEGER, session_regular TEXT,
+  earliest_t INTEGER, listing_source TEXT, delisted INTEGER DEFAULT 0, synthetic INTEGER DEFAULT 0, fetched_at INTEGER);
+CREATE INDEX instrument_chain ON instrument(underlying_id, expiry);
+CREATE VIRTUAL TABLE instrument_fts USING fts5(symbol, name, content='instrument', content_rowid='id');
 CREATE TRIGGER instrument_ai AFTER INSERT ON instrument BEGIN
-  INSERT INTO instrument_fts(rowid, code, name, isin) VALUES (new.id, new.code, new.name, new.isin); END;
+  INSERT INTO instrument_fts(rowid, symbol, name) VALUES (new.id, new.symbol, new.name); END;
 CREATE TRIGGER instrument_ad AFTER DELETE ON instrument BEGIN
-  INSERT INTO instrument_fts(instrument_fts, rowid, code, name, isin) VALUES ('delete', old.id, old.code, old.name, old.isin); END;
+  INSERT INTO instrument_fts(instrument_fts, rowid, symbol, name) VALUES ('delete', old.id, old.symbol, old.name); END;
 CREATE TRIGGER instrument_au AFTER UPDATE ON instrument BEGIN
-  INSERT INTO instrument_fts(instrument_fts, rowid, code, name, isin) VALUES ('delete', old.id, old.code, old.name, old.isin);
-  INSERT INTO instrument_fts(rowid, code, name, isin) VALUES (new.id, new.code, new.name, new.isin); END;
-CREATE TABLE bar (instrument_id INTEGER NOT NULL, interval TEXT NOT NULL, t INTEGER NOT NULL,
-  o REAL NOT NULL, h REAL NOT NULL, l REAL NOT NULL, c REAL NOT NULL, v REAL, adj_c REAL,
-  status INTEGER NOT NULL, PRIMARY KEY (instrument_id, interval, t)) WITHOUT ROWID;
-CREATE TABLE coverage (instrument_id INTEGER, interval TEXT, from_t INTEGER, to_t INTEGER,
-  status INTEGER, fetched_at INTEGER, PRIMARY KEY (instrument_id, interval, from_t, status));
-CREATE TABLE split (instrument_id INTEGER, date TEXT, numerator REAL, denominator REAL,
-  PRIMARY KEY (instrument_id, date));
-CREATE TABLE dividend (instrument_id INTEGER, ex_date TEXT, value REAL, unadjusted_value REAL,
-  currency TEXT, payment_date TEXT, PRIMARY KEY (instrument_id, ex_date));
+  INSERT INTO instrument_fts(instrument_fts, rowid, symbol, name) VALUES ('delete', old.id, old.symbol, old.name);
+  INSERT INTO instrument_fts(rowid, symbol, name) VALUES (new.id, new.symbol, new.name); END;
+CREATE TABLE series (id INTEGER PRIMARY KEY, instrument_id INTEGER NOT NULL REFERENCES instrument(id),
+  interval TEXT NOT NULL, feed TEXT NOT NULL, price_basis TEXT NOT NULL, session_scope TEXT NOT NULL,
+  adjustment TEXT NOT NULL, earliest_t INTEGER,
+  UNIQUE (instrument_id, interval, feed, price_basis, session_scope, adjustment));
+CREATE TABLE bar (series_id INTEGER NOT NULL, t INTEGER NOT NULL, o REAL NOT NULL, h REAL NOT NULL, l REAL NOT NULL,
+  c REAL NOT NULL, v REAL, status INTEGER NOT NULL, PRIMARY KEY (series_id, t)) WITHOUT ROWID;
+CREATE TABLE coverage (series_id INTEGER NOT NULL, from_t INTEGER NOT NULL, to_t INTEGER NOT NULL,
+  status INTEGER NOT NULL, fetched_at INTEGER, PRIMARY KEY (series_id, from_t, status));
 CREATE TABLE negative_cache (key TEXT PRIMARY KEY, expires_at INTEGER);
-CREATE TABLE api_usage (day TEXT PRIMARY KEY, counted_calls INTEGER, last_user_sync INTEGER, user_json TEXT);
-)SQL",
-    R"SQL(
-CREATE TABLE no_trade (instrument_id INTEGER NOT NULL, interval TEXT NOT NULL, t INTEGER NOT NULL,
-  PRIMARY KEY (instrument_id, interval, t)) WITHOUT ROWID;
+CREATE TABLE calendar_day (date TEXT PRIMARY KEY, open_min INTEGER, close_min INTEGER, source TEXT);
 )SQL"};
 
 const std::vector<QString> kUserMigrations = {
@@ -55,27 +53,32 @@ CREATE TABLE watchlist (id INTEGER PRIMARY KEY, name TEXT NOT NULL, position INT
 CREATE TABLE watch_item (id INTEGER PRIMARY KEY, list_id INTEGER NOT NULL REFERENCES watchlist(id) ON DELETE CASCADE,
   instrument_id INTEGER, symbol TEXT NOT NULL, display_name TEXT, decimals INTEGER DEFAULT -1,
   position INTEGER DEFAULT 0, config TEXT);
-CREATE TABLE portfolio (id INTEGER PRIMARY KEY, name TEXT, base_currency TEXT, method TEXT,
-  include_fees INTEGER, show_closed INTEGER, allow_short INTEGER);
-CREATE TABLE txn (id INTEGER PRIMARY KEY, portfolio_id INTEGER NOT NULL REFERENCES portfolio(id) ON DELETE CASCADE,
-  type TEXT, subtype TEXT, instrument_id INTEGER, symbol TEXT, description TEXT, ticker TEXT, isin TEXT,
-  security_id TEXT, security_id_type TEXT, currency TEXT, exchange TEXT, date INTEGER, units REAL, price REAL,
-  total REAL, fee REAL, fee_currency TEXT, fx_rate REAL, amount REAL, split_ratio REAL, notes TEXT);
-CREATE TABLE drawing (id INTEGER PRIMARY KEY, symbol TEXT, layer TEXT, data TEXT);
-CREATE INDEX drawing_symbol ON drawing(symbol);
 CREATE TABLE trusted_plugin (path TEXT, sha256 TEXT, trusted_at INTEGER, PRIMARY KEY (path, sha256));
 CREATE TABLE workspace (name TEXT PRIMARY KEY, data TEXT, saved_at INTEGER);
 CREATE TABLE script (id TEXT PRIMARY KEY, dir TEXT, created_at INTEGER);
-)SQL",
-    // v2: drawings belong to the layers of a window (saved in workspaces and setups), and each
-    // symbol can have a saved setup ('' = the default setup).
-    R"SQL(
-DROP TABLE drawing;
 CREATE TABLE layout_template (symbol TEXT PRIMARY KEY, data TEXT, saved_at INTEGER);
-)SQL",
-    // v3: the currency a trade's price and fees are in.
-    R"SQL(
-ALTER TABLE txn ADD COLUMN txn_currency TEXT;
+CREATE TABLE broker_contract (broker TEXT NOT NULL, symbol TEXT NOT NULL COLLATE NOCASE, ref TEXT, tradable INTEGER,
+  detail_json TEXT, fetched_at INTEGER, PRIMARY KEY (broker, symbol));
+CREATE TABLE order_op (op_id TEXT PRIMARY KEY, kind TEXT NOT NULL, order_ref TEXT NOT NULL, replaces_ref TEXT,
+  profile TEXT, broker TEXT, account TEXT, paper TEXT, client_id INTEGER, broker_order_id TEXT, perm_id TEXT,
+  connection_generation INTEGER, payload_json TEXT, payload_hash TEXT, acks_json TEXT,
+  created_at INTEGER NOT NULL, dispatched_at INTEGER);
+CREATE INDEX order_op_ref ON order_op(order_ref);
+CREATE TABLE order_event (id INTEGER PRIMARY KEY, op_id TEXT, order_ref TEXT, source TEXT NOT NULL,
+  state TEXT, broker_status TEXT, filled REAL, remaining REAL, avg_fill REAL,
+  exec_id TEXT, qty REAL, price REAL, commission REAL, at INTEGER, raw_json TEXT,
+  UNIQUE (source, exec_id));
+CREATE INDEX order_event_ref ON order_event(order_ref, id);
+CREATE VIEW order_current AS
+  SELECT o.order_ref,
+         (SELECT e.state FROM order_event e WHERE e.order_ref = o.order_ref AND e.state IS NOT NULL ORDER BY e.id DESC LIMIT 1) AS state,
+         (SELECT e.broker_status FROM order_event e WHERE e.order_ref = o.order_ref AND e.broker_status IS NOT NULL ORDER BY e.id DESC LIMIT 1) AS broker_status,
+         (SELECT COALESCE(SUM(x.qty), 0) FROM order_event x WHERE x.order_ref = o.order_ref AND x.source = 'execution') AS filled,
+         (SELECT CASE WHEN SUM(x.qty) > 0 THEN SUM(x.qty * x.price) / SUM(x.qty) END FROM order_event x
+            WHERE x.order_ref = o.order_ref AND x.source = 'execution') AS avg_fill,
+         MIN(o.created_at) AS created_at, MAX(o.created_at) AS updated_at
+  FROM order_op o GROUP BY o.order_ref;
+CREATE TABLE order_preview (id INTEGER PRIMARY KEY, payload_json TEXT, result_json TEXT, at INTEGER);
 )SQL"};
 
 Millis now_ms() { return QDateTime::currentMSecsSinceEpoch(); }
@@ -83,59 +86,147 @@ Millis now_ms() { return QDateTime::currentMSecsSinceEpoch(); }
 QString json_text(const QJsonObject& o) { return QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)); }
 QJsonObject json_obj(const QString& s) { return QJsonDocument::fromJson(s.toUtf8()).object(); }
 
+qint64 interval_ms(SourceInterval iv) { return iv == SourceInterval::D1 ? 86400000LL : qint64(source_minutes(iv)) * 60000; }
+
+std::optional<SourceInterval> source_from(const QString& s) {
+    for (auto iv : {SourceInterval::M1, SourceInterval::M5, SourceInterval::H1, SourceInterval::D1})
+        if (source_name(iv) == s) return iv;
+    return std::nullopt;
+}
+
 }  // namespace
 
+// ================================================================ StoreWriter
+StoreWriter::StoreWriter(Db& db, std::recursive_mutex& db_mutex) : db_(db), db_m_(db_mutex), thread_([this] { loop(); }) {}
+
+StoreWriter::~StoreWriter() {
+    {
+        std::lock_guard lock(q_m_);
+        stop_ = true;
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) thread_.join();
+}
+
+void StoreWriter::run(Job job) {
+    auto done = std::make_shared<std::promise<void>>();
+    auto f = done->get_future();
+    {
+        std::lock_guard lock(q_m_);
+        queue_.push_back({std::move(job), done});
+    }
+    cv_.notify_one();
+    f.wait();
+}
+
+void StoreWriter::post(Job job) {
+    {
+        std::lock_guard lock(q_m_);
+        queue_.push_back({std::move(job), nullptr});
+    }
+    cv_.notify_one();
+}
+
+void StoreWriter::flush() { run([](Db&) {}); }
+
+void StoreWriter::loop() {
+    for (;;) {
+        std::deque<Item> batch;
+        {
+            std::unique_lock lock(q_m_);
+            cv_.wait(lock, [this] { return stop_ || !queue_.empty(); });
+            if (queue_.empty() && stop_) return;
+            batch.swap(queue_);
+        }
+        {
+            std::lock_guard lock(db_m_);
+            Transaction tx(db_);
+            for (auto& it : batch) it.job(db_);
+            tx.commit();
+        }
+        ++batches_;
+        jobs_ += qint64(batch.size());
+        for (auto& it : batch)
+            if (it.done) it.done->set_value();
+    }
+}
+
 // ================================================================ MarketStore
+QString SeriesSpec::str() const {
+    return QString("%1/%2/%3/%4/%5/%6").arg(instrument).arg(source_name(interval), feed, price_basis, session_scope, adjustment);
+}
+
 std::unique_ptr<MarketStore> MarketStore::open(const QString& path, QString* error) {
     std::unique_ptr<MarketStore> s(new MarketStore());
     s->path_ = path;
     s->db_ = Db::open(path, false, error);
     if (!s->db_) return nullptr;
     if (!migrate(*s->db_, kMarketMigrations, error)) return nullptr;
+    s->writer_ = std::make_unique<StoreWriter>(*s->db_, s->m_);
     return s;
 }
+
+MarketStore::~MarketStore() { writer_.reset(); }
+
+static const char* kInstrumentCols =
+    "id, symbol, kind, name, primary_exchange, currency, underlying_id, expiry, strike, opt_right, multiplier, option_root, synthetic";
 
 Instrument MarketStore::row_to_instrument(Stmt& s) {
     Instrument i;
     i.id = s.i64(0);
     i.code = s.text(1);
-    i.exchange = s.text(2);
+    i.kind = kind_from(s.text(2));
+    i.exchange = i.kind == InstrumentKind::Option ? "USOPT" : "US";
     i.name = s.text(3);
-    i.type = s.text(4);
-    i.country = s.text(5);
-    i.currency = s.text(6);
-    i.isin = s.text(7);
-    i.figi = s.text(8);
-    i.cusip = s.text(9);
-    i.synthetic = s.i64(10) != 0;
+    i.primary_exchange = s.text(4);
+    i.currency = s.text(5).isEmpty() ? QString("USD") : s.text(5);
+    i.underlying = s.is_null(6) ? 0 : s.i64(6);
+    i.expiry = QDate::fromString(s.text(7), Qt::ISODate);
+    i.strike = s.f64(8);
+    const QString r = s.text(9);
+    i.right = r.isEmpty() ? QChar() : r.at(0);
+    i.multiplier = std::isfinite(s.f64(10)) ? s.f64(10) : 1.0;
+    i.option_root = s.text(11);
+    i.synthetic = s.i64(12) != 0;
     return i;
 }
 
-static const char* kInstrumentCols = "id, code, exchange, name, type, country, quote_currency, isin, figi, cusip, synthetic";
-
-InstrumentId MarketStore::upsert_instrument(const Instrument& in) {
-    std::lock_guard lock(m_);
-    auto s = db_->prepare(
-        "INSERT INTO instrument (code, exchange, name, type, country, quote_currency, isin, figi, cusip, synthetic, master_fetched_at) "
-        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT(code, exchange) DO UPDATE SET "
-        "name = COALESCE(NULLIF(excluded.name, ''), name), type = COALESCE(NULLIF(excluded.type, ''), type), "
-        "country = COALESCE(NULLIF(excluded.country, ''), country), "
-        "quote_currency = COALESCE(NULLIF(excluded.quote_currency, ''), quote_currency), "
-        "isin = COALESCE(NULLIF(excluded.isin, ''), isin), figi = COALESCE(NULLIF(excluded.figi, ''), figi), "
-        "cusip = COALESCE(NULLIF(excluded.cusip, ''), cusip), synthetic = excluded.synthetic");
-    s.bind(1, in.code).bind(2, in.exchange).bind(3, in.name).bind(4, in.type).bind(5, in.country).bind(6, in.currency);
-    s.bind(7, in.isin).bind(8, in.figi).bind(9, in.cusip).bind(10, qint64(in.synthetic ? 1 : 0)).bind(11, now_ms());
-    s.run();
-    auto q = db_->prepare("SELECT id FROM instrument WHERE code = ?1 AND exchange = ?2");
-    q.bind(1, in.code).bind(2, in.exchange);
+InstrumentId MarketStore::upsert_locked(Db& db, const Instrument& in) {
+    auto s = db.prepare(
+        "INSERT INTO instrument (symbol, kind, name, primary_exchange, currency, underlying_id, expiry, strike, opt_right, "
+        "multiplier, option_root, synthetic, fetched_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) "
+        "ON CONFLICT(symbol) DO UPDATE SET kind = excluded.kind, name = COALESCE(NULLIF(excluded.name, ''), name), "
+        "primary_exchange = COALESCE(NULLIF(excluded.primary_exchange, ''), primary_exchange), "
+        "currency = COALESCE(NULLIF(excluded.currency, ''), currency), "
+        "underlying_id = COALESCE(excluded.underlying_id, underlying_id), expiry = COALESCE(excluded.expiry, expiry), "
+        "strike = COALESCE(excluded.strike, strike), opt_right = COALESCE(excluded.opt_right, opt_right), "
+        "multiplier = excluded.multiplier, option_root = COALESCE(NULLIF(excluded.option_root, ''), option_root), "
+        "synthetic = excluded.synthetic, fetched_at = excluded.fetched_at");
+    s.bind(1, in.code).bind(2, kind_name(in.kind)).bind(3, in.name).bind(4, in.primary_exchange).bind(5, in.currency);
+    if (in.underlying > 0) s.bind(6, in.underlying);
+    else s.bind_null(6);  // never 0: foreign keys are on
+    if (in.expiry.isValid()) s.bind(7, in.expiry.toString(Qt::ISODate));
+    else s.bind_null(7);
+    s.bind(8, in.strike);  // NaN binds NULL
+    if (in.right.isNull()) s.bind_null(9);
+    else s.bind(9, QString(in.right));
+    s.bind(10, in.multiplier > 0 ? in.multiplier : 1.0).bind(11, in.option_root).bind(12, qint64(in.synthetic ? 1 : 0)).bind(13, now_ms());
+    if (!s.run()) return 0;
+    auto q = db.prepare("SELECT id FROM instrument WHERE symbol = ?1");
+    q.bind(1, in.code);
     return q.step() ? q.i64(0) : 0;
 }
 
+InstrumentId MarketStore::upsert_instrument(const Instrument& in) {
+    InstrumentId id = 0;
+    writer_->run([&](Db& db) { id = upsert_locked(db, in); });
+    return id;
+}
+
 void MarketStore::upsert_instruments(const QVector<Instrument>& list) {
-    std::lock_guard lock(m_);
-    Transaction tx(*db_);
-    for (const auto& i : list) upsert_instrument(i);
-    tx.commit();
+    writer_->run([&](Db& db) {
+        for (const auto& i : list) upsert_locked(db, i);
+    });
 }
 
 std::optional<Instrument> MarketStore::instrument(InstrumentId id) {
@@ -146,21 +237,24 @@ std::optional<Instrument> MarketStore::instrument(InstrumentId id) {
     return row_to_instrument(s);
 }
 
-std::optional<Instrument> MarketStore::find(const QString& code, const QString& exchange) {
+std::optional<Instrument> MarketStore::find(const QString& symbol) {
     std::lock_guard lock(m_);
-    auto s = db_->prepare(QString("SELECT %1 FROM instrument WHERE code = ?1 COLLATE NOCASE AND exchange = ?2 COLLATE NOCASE")
-                              .arg(kInstrumentCols));
-    s.bind(1, code).bind(2, exchange);
+    auto s = db_->prepare(QString("SELECT %1 FROM instrument WHERE symbol = ?1").arg(kInstrumentCols));
+    s.bind(1, symbol.trimmed());
     if (!s.step()) return std::nullopt;
     return row_to_instrument(s);
 }
 
-std::optional<Instrument> MarketStore::find_by_isin(const QString& isin) {
+QVector<Instrument> MarketStore::options_of(InstrumentId underlying, const QDate& expiry) {
     std::lock_guard lock(m_);
-    auto s = db_->prepare(QString("SELECT %1 FROM instrument WHERE isin = ?1 LIMIT 1").arg(kInstrumentCols));
-    s.bind(1, isin.toUpper());
-    if (!s.step()) return std::nullopt;
-    return row_to_instrument(s);
+    QVector<Instrument> out;
+    auto s = db_->prepare(QString("SELECT %1 FROM instrument WHERE underlying_id = ?1 AND (?2 IS NULL OR expiry = ?2) "
+                                  "ORDER BY expiry, strike, opt_right").arg(kInstrumentCols));
+    s.bind(1, underlying);
+    if (expiry.isValid()) s.bind(2, expiry.toString(Qt::ISODate));
+    else s.bind_null(2);
+    while (s.step()) out.push_back(row_to_instrument(s));
+    return out;
 }
 
 QVector<Instrument> MarketStore::search(const QString& raw, int limit, const SearchFilter& filter) {
@@ -168,12 +262,9 @@ QVector<Instrument> MarketStore::search(const QString& raw, int limit, const Sea
     QVector<Instrument> out;
     const QString q = raw.trimmed();
     if (q.isEmpty()) return out;
-    QString where_extra;
-    if (!filter.exchange.isEmpty()) where_extra += " AND i.exchange = ?8 COLLATE NOCASE";
-    if (!filter.type.isEmpty()) where_extra += " AND i.type = ?9 COLLATE NOCASE";
+    const QString where_extra = filter.kind.isEmpty() ? QString() : QString(" AND i.kind = ?9");
     auto bind_filters = [&](Stmt& s) {
-        if (!filter.exchange.isEmpty()) s.bind(8, filter.exchange);
-        if (!filter.type.isEmpty()) s.bind(9, filter.type);
+        if (!filter.kind.isEmpty()) s.bind(9, filter.kind.toLower());
     };
     QSet<InstrumentId> seen;
     auto collect = [&](Stmt& s) {
@@ -184,27 +275,28 @@ QVector<Instrument> MarketStore::search(const QString& raw, int limit, const Sea
             out.push_back(i);
         }
     };
-    const QString cols = "i.id, i.code, i.exchange, i.name, i.type, i.country, i.quote_currency, i.isin, i.figi, i.cusip, i.synthetic";
+    QString cols;
+    for (const auto& c : QString(kInstrumentCols).split(", ")) cols += (cols.isEmpty() ? "i." : ", i.") + c;
     if (q.contains('*') || q.contains('?')) {
-        const QString pat = q.toUpper();
-        auto s = db_->prepare(QString("SELECT %1 FROM instrument i WHERE (upper(i.code) GLOB ?1 OR upper(i.code || '.' || i.exchange) GLOB ?1 "
-                                      "OR upper(i.name) GLOB ?1 OR upper(i.isin) GLOB ?1)%2 "
-                                      "ORDER BY length(i.code), i.code LIMIT ?2")
+        auto s = db_->prepare(QString("SELECT %1 FROM instrument i WHERE (upper(i.symbol) GLOB ?1 OR upper(i.name) GLOB ?1)%2 "
+                                      "ORDER BY length(i.symbol), i.symbol LIMIT ?2")
                                   .arg(cols, where_extra));
-        s.bind(1, pat).bind(2, qint64(limit));
+        s.bind(1, q.toUpper()).bind(2, qint64(limit));
         bind_filters(s);
         collect(s);
         return out;
     }
-    // Exact symbol / code / ISIN first.
-    {
-        const int dot = q.lastIndexOf('.');
-        auto s = db_->prepare(QString("SELECT %1 FROM instrument i WHERE (i.code = ?1 COLLATE NOCASE OR "
-                                      "(i.code = ?2 COLLATE NOCASE AND i.exchange = ?3 COLLATE NOCASE) OR i.isin = ?4)%2 "
-                                      "ORDER BY i.exchange LIMIT ?5")
-                                  .arg(cols, where_extra));
-        s.bind(1, q).bind(2, dot > 0 ? q.left(dot) : q).bind(3, dot > 0 ? q.mid(dot + 1) : QString("\x01"));
-        s.bind(4, q.toUpper()).bind(5, qint64(limit));
+    {  // the exact symbol first
+        auto s = db_->prepare(QString("SELECT %1 FROM instrument i WHERE i.symbol = ?1%2 LIMIT ?2").arg(cols, where_extra));
+        s.bind(1, q).bind(2, qint64(limit));
+        bind_filters(s);
+        collect(s);
+    }
+    if (out.size() >= limit) return out;
+    {  // then symbols starting with it (stocks before options)
+        auto s = db_->prepare(QString("SELECT %1 FROM instrument i WHERE upper(i.symbol) GLOB ?1%2 "
+                                      "ORDER BY i.kind = 'option', length(i.symbol), i.symbol LIMIT ?2").arg(cols, where_extra));
+        s.bind(1, QString(q.toUpper()).replace('[', "[[]") + "*").bind(2, qint64(limit));
         bind_filters(s);
         collect(s);
     }
@@ -223,114 +315,119 @@ QVector<Instrument> MarketStore::search(const QString& raw, int limit, const Sea
     return out;
 }
 
-int MarketStore::instrument_count(const QString& exchange) {
+int MarketStore::instrument_count() {
     std::lock_guard lock(m_);
-    auto s = exchange.isEmpty() ? db_->prepare("SELECT count(*) FROM instrument")
-                                : db_->prepare("SELECT count(*) FROM instrument WHERE exchange = ?1 COLLATE NOCASE");
-    if (!exchange.isEmpty()) s.bind(1, exchange);
+    auto s = db_->prepare("SELECT count(*) FROM instrument");
     return s.step() ? static_cast<int>(s.i64(0)) : 0;
 }
 
-Millis MarketStore::master_fetched_at(const QString& exchange) {
-    std::lock_guard lock(m_);
-    auto s = db_->prepare("SELECT master_fetched_at FROM exchange WHERE code = ?1 COLLATE NOCASE");
-    s.bind(1, exchange);
-    return s.step() ? s.i64(0) : 0;
+SeriesId MarketStore::series(const SeriesSpec& spec, bool create) {
+    const QString k = spec.str();
+    {
+        std::lock_guard lock(series_m_);
+        if (auto it = series_cache_.find(k); it != series_cache_.end()) return *it;
+    }
+    SeriesId id = 0;
+    auto lookup = [&](Db& db) {
+        auto q = db.prepare("SELECT id FROM series WHERE instrument_id = ?1 AND interval = ?2 AND feed = ?3 AND price_basis = ?4 "
+                            "AND session_scope = ?5 AND adjustment = ?6");
+        q.bind(1, spec.instrument).bind(2, source_name(spec.interval)).bind(3, spec.feed).bind(4, spec.price_basis);
+        q.bind(5, spec.session_scope).bind(6, spec.adjustment);
+        if (q.step()) id = q.i64(0);
+    };
+    {
+        std::lock_guard lock(m_);
+        lookup(*db_);
+    }
+    if (!id && create) {
+        writer_->run([&](Db& db) {
+            lookup(db);
+            if (id) return;
+            auto s = db.prepare("INSERT INTO series (instrument_id, interval, feed, price_basis, session_scope, adjustment) "
+                                "VALUES (?1, ?2, ?3, ?4, ?5, ?6)");
+            s.bind(1, spec.instrument).bind(2, source_name(spec.interval)).bind(3, spec.feed).bind(4, spec.price_basis);
+            s.bind(5, spec.session_scope).bind(6, spec.adjustment);
+            if (s.run()) id = db.last_insert_id();
+        });
+    }
+    if (id) {
+        std::lock_guard lock(series_m_);
+        series_cache_[k] = id;
+        series_interval_[id] = spec.interval;
+    }
+    return id;
 }
 
-void MarketStore::set_master_fetched_at(const QString& exchange, Millis t) {
-    std::lock_guard lock(m_);
-    auto s = db_->prepare("INSERT INTO exchange (code, master_fetched_at) VALUES (?1, ?2) "
-                          "ON CONFLICT(code) DO UPDATE SET master_fetched_at = excluded.master_fetched_at");
-    s.bind(1, exchange).bind(2, t).run();
-}
-
-void MarketStore::upsert_exchange(const ExchangeRow& e) {
-    std::lock_guard lock(m_);
-    auto s = db_->prepare(
-        "INSERT INTO exchange (code, name, operating_mic, country, currency, timezone, details_json, details_fetched_at) "
-        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(code) DO UPDATE SET "
-        "name = COALESCE(NULLIF(excluded.name, ''), name), operating_mic = COALESCE(NULLIF(excluded.operating_mic, ''), operating_mic), "
-        "country = COALESCE(NULLIF(excluded.country, ''), country), currency = COALESCE(NULLIF(excluded.currency, ''), currency), "
-        "timezone = COALESCE(NULLIF(excluded.timezone, ''), timezone), "
-        "details_json = COALESCE(excluded.details_json, details_json), "
-        "details_fetched_at = COALESCE(excluded.details_fetched_at, details_fetched_at)");
-    s.bind(1, e.code).bind(2, e.name).bind(3, e.mic).bind(4, e.country).bind(5, e.currency).bind(6, e.timezone);
-    if (e.details.isEmpty()) s.bind_null(7);
-    else s.bind(7, json_text(e.details));
-    if (e.details_fetched_at) s.bind(8, e.details_fetched_at);
-    else s.bind_null(8);
-    s.run();
-}
-
-std::optional<ExchangeRow> MarketStore::exchange(const QString& code) {
-    std::lock_guard lock(m_);
-    auto s = db_->prepare("SELECT code, name, operating_mic, country, currency, timezone, details_json, details_fetched_at "
-                          "FROM exchange WHERE code = ?1 COLLATE NOCASE");
-    s.bind(1, code);
-    if (!s.step()) return std::nullopt;
-    ExchangeRow e{s.text(0), s.text(1), s.text(2), s.text(3), s.text(4), s.text(5), json_obj(s.text(6)), s.i64(7)};
-    return e;
-}
-
-QVector<ExchangeRow> MarketStore::exchanges() {
-    std::lock_guard lock(m_);
-    QVector<ExchangeRow> out;
-    auto s = db_->prepare("SELECT code, name, operating_mic, country, currency, timezone FROM exchange WHERE name IS NOT NULL ORDER BY code");
-    while (s.step()) out.push_back(ExchangeRow{s.text(0), s.text(1), s.text(2), s.text(3), s.text(4), s.text(5), {}, 0});
-    return out;
-}
-
-void MarketStore::write_bars(InstrumentId id, SourceInterval iv, const QVector<BarRec>& bars) {
-    if (bars.isEmpty()) return;
-    std::lock_guard lock(m_);
-    Transaction tx(*db_);
-    auto s = db_->prepare(
-        "INSERT INTO bar (instrument_id, interval, t, o, h, l, c, v, adj_c, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) "
-        "ON CONFLICT(instrument_id, interval, t) DO UPDATE SET o = excluded.o, h = excluded.h, l = excluded.l, c = excluded.c, "
-        "v = excluded.v, adj_c = excluded.adj_c, status = excluded.status WHERE excluded.status <= bar.status");
-    const QString name = source_name(iv);
+void MarketStore::write_bars_locked(Db& db, SeriesId series, const QVector<BarRec>& bars) {
+    auto s = db.prepare(
+        "INSERT INTO bar (series_id, t, o, h, l, c, v, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) "
+        "ON CONFLICT(series_id, t) DO UPDATE SET o = excluded.o, h = excluded.h, l = excluded.l, c = excluded.c, "
+        "v = excluded.v, status = excluded.status WHERE excluded.status <= bar.status");
     for (const auto& b : bars) {
         s.reset();
-        s.bind(1, id).bind(2, name).bind(3, b.t).bind(4, b.o).bind(5, b.h).bind(6, b.l).bind(7, b.c);
-        s.bind(8, b.v).bind(9, b.adj_c).bind(10, qint64(b.status));
+        s.bind(1, series).bind(2, b.t).bind(3, b.o).bind(4, b.h).bind(5, b.l).bind(6, b.c).bind(7, b.v).bind(8, qint64(b.status & kBarProvisional));
         s.run();
     }
-    tx.commit();
 }
 
-void MarketStore::write_no_trade(InstrumentId id, SourceInterval iv, const QVector<Millis>& times) {
-    if (times.isEmpty()) return;
+void MarketStore::write_bars(SeriesId series, const QVector<BarRec>& bars) {
+    if (bars.isEmpty() || !series) return;
+    writer_->run([&](Db& db) { write_bars_locked(db, series, bars); });
+}
+
+void MarketStore::post_bars(SeriesId series, const QVector<BarRec>& bars) {
+    if (bars.isEmpty() || !series) return;
+    writer_->post([this, series, bars](Db& db) { write_bars_locked(db, series, bars); });
+}
+
+QVector<QPair<SeriesId, SeriesSpec>> MarketStore::series_of(InstrumentId instrument) {
     std::lock_guard lock(m_);
-    Transaction tx(*db_);
-    auto s = db_->prepare("INSERT OR IGNORE INTO no_trade (instrument_id, interval, t) VALUES (?1, ?2, ?3)");
-    const QString name = source_name(iv);
-    for (const Millis t : times) {
-        s.reset();
-        s.bind(1, id).bind(2, name).bind(3, t);
-        s.run();
+    QVector<QPair<SeriesId, SeriesSpec>> out;
+    auto q = db_->prepare("SELECT id, interval, feed, price_basis, session_scope, adjustment FROM series WHERE instrument_id = ?1 ORDER BY id");
+    q.bind(1, instrument);
+    while (q.step()) {
+        SeriesSpec sp;
+        sp.instrument = instrument;
+        sp.interval = source_from(q.text(1)).value_or(SourceInterval::D1);
+        sp.feed = q.text(2);
+        sp.price_basis = q.text(3);
+        sp.session_scope = q.text(4);
+        sp.adjustment = q.text(5);
+        out.push_back({q.i64(0), sp});
     }
-    tx.commit();
-}
-
-QVector<Millis> MarketStore::read_no_trade(InstrumentId id, SourceInterval iv, Millis from, Millis to) {
-    std::lock_guard lock(m_);
-    QVector<Millis> out;
-    auto s = db_->prepare("SELECT t FROM no_trade WHERE instrument_id = ?1 AND interval = ?2 AND t >= ?3 AND t < ?4 ORDER BY t");
-    s.bind(1, id).bind(2, source_name(iv)).bind(3, from).bind(4, to);
-    while (s.step()) out.push_back(s.i64(0));
     return out;
 }
 
-QVector<BarRec> MarketStore::read_bars(InstrumentId id, SourceInterval iv, Millis from, Millis to, int limit, bool newest_first) {
-    std::lock_guard lock(m_);
+void MarketStore::write_bars_batch(const QVector<QPair<SeriesId, QVector<BarRec>>>& batch) {
+    if (batch.isEmpty()) return;
+    writer_->run([&](Db& db) {
+        for (const auto& [sid, bars] : batch)
+            if (sid) write_bars_locked(db, sid, bars);
+    });
+}
+
+QVector<BarRec> MarketStore::read_bars(SeriesId series, Millis from, Millis to, int limit, bool newest_first) {
     QVector<BarRec> out;
-    QString sql = "SELECT t, o, h, l, c, v, adj_c, status FROM bar WHERE instrument_id = ?1 AND interval = ?2 AND t >= ?3 AND t < ?4 ORDER BY t";
+    if (!series) return out;
+    SourceInterval iv = SourceInterval::D1;
+    bool known = false;
+    {
+        std::lock_guard lock(series_m_);
+        known = series_interval_.contains(series);
+        iv = series_interval_.value(series, SourceInterval::D1);
+    }
+    std::lock_guard lock(m_);
+    if (!known) {
+        auto q = db_->prepare("SELECT interval FROM series WHERE id = ?1");
+        q.bind(1, series);
+        if (q.step()) iv = source_from(q.text(0)).value_or(SourceInterval::D1);
+    }
+    QString sql = "SELECT t, o, h, l, c, v, status FROM bar WHERE series_id = ?1 AND t >= ?2 AND t < ?3 ORDER BY t";
     if (newest_first) sql += " DESC";
     if (limit > 0) sql += " LIMIT " + QString::number(limit);
     auto s = db_->prepare(sql);
-    s.bind(1, id).bind(2, source_name(iv)).bind(3, from).bind(4, to);
-    const qint64 dur = iv == SourceInterval::D1 ? 86400000LL : qint64(source_minutes(iv)) * 60000;
+    s.bind(1, series).bind(2, from).bind(3, to);
+    const qint64 dur = interval_ms(iv);
     while (s.step()) {
         BarRec b;
         b.t = s.i64(0);
@@ -340,147 +437,124 @@ QVector<BarRec> MarketStore::read_bars(InstrumentId id, SourceInterval iv, Milli
         b.l = s.f64(3);
         b.c = s.f64(4);
         b.v = s.f64(5);
-        b.adj_c = s.f64(6);
-        b.status = static_cast<quint16>(s.i64(7));
+        b.status = static_cast<quint16>(s.i64(6));
         out.push_back(b);
     }
     if (newest_first) std::reverse(out.begin(), out.end());
     return out;
 }
 
-std::optional<BarRec> MarketStore::last_bar(InstrumentId id, SourceInterval iv) {
-    auto v = read_bars(id, iv, std::numeric_limits<Millis>::min(), std::numeric_limits<Millis>::max(), 1, true);
+std::optional<BarRec> MarketStore::last_bar(SeriesId series) {
+    auto v = read_bars(series, std::numeric_limits<Millis>::min(), std::numeric_limits<Millis>::max(), 1, true);
     if (v.isEmpty()) return std::nullopt;
     return v.front();
 }
 
-std::optional<BarRec> MarketStore::first_bar(InstrumentId id, SourceInterval iv) {
-    auto v = read_bars(id, iv, std::numeric_limits<Millis>::min(), std::numeric_limits<Millis>::max(), 1, false);
+std::optional<BarRec> MarketStore::first_bar(SeriesId series) {
+    auto v = read_bars(series, std::numeric_limits<Millis>::min(), std::numeric_limits<Millis>::max(), 1, false);
     if (v.isEmpty()) return std::nullopt;
     return v.front();
 }
 
-std::optional<QPair<Millis, Millis>> MarketStore::alt_bar_span(InstrumentId id, SourceInterval iv, Millis from, Millis to) {
+qint64 MarketStore::bar_count(SeriesId series) {
     std::lock_guard lock(m_);
-    auto s = db_->prepare("SELECT min(t), max(t), count(*) FROM bar WHERE instrument_id = ?1 AND interval = ?2 AND t >= ?3 AND t < ?4 "
-                          "AND (status & ?5) != 0");
-    s.bind(1, id).bind(2, source_name(iv)).bind(3, from).bind(4, to).bind(5, qint64(kBarAltSource));
-    if (!s.step() || s.i64(2) == 0) return std::nullopt;
-    return qMakePair(Millis(s.i64(0)), Millis(s.i64(1)));
-}
-
-int MarketStore::delete_alt_bars(InstrumentId id, SourceInterval iv, Millis from, Millis to) {
-    std::lock_guard lock(m_);
-    auto s = db_->prepare("DELETE FROM bar WHERE instrument_id = ?1 AND interval = ?2 AND t >= ?3 AND t < ?4 AND (status & ?5) != 0");
-    s.bind(1, id).bind(2, source_name(iv)).bind(3, from).bind(4, to).bind(5, qint64(kBarAltSource));
-    if (!s.run()) return 0;
-    return db_->changes();
-}
-
-qint64 MarketStore::bar_count(InstrumentId id, SourceInterval iv) {
-    std::lock_guard lock(m_);
-    auto s = db_->prepare("SELECT count(*) FROM bar WHERE instrument_id = ?1 AND interval = ?2");
-    s.bind(1, id).bind(2, source_name(iv));
+    auto s = db_->prepare("SELECT count(*) FROM bar WHERE series_id = ?1");
+    s.bind(1, series);
     return s.step() ? s.i64(0) : 0;
 }
 
-void MarketStore::add_coverage(InstrumentId id, SourceInterval iv, Millis from, Millis to, int status) {
-    if (to <= from) return;
-    std::lock_guard lock(m_);
-    Transaction tx(*db_);
-    const QString name = source_name(iv);
-    // Merge with overlapping/adjacent rows of the same status.
-    auto sel = db_->prepare("SELECT from_t, to_t FROM coverage WHERE instrument_id = ?1 AND interval = ?2 AND status = ?3 "
-                            "AND to_t >= ?4 AND from_t <= ?5");
-    sel.bind(1, id).bind(2, name).bind(3, qint64(status)).bind(4, from).bind(5, to);
-    Millis lo = from, hi = to;
-    while (sel.step()) {
-        lo = std::min(lo, sel.i64(0));
-        hi = std::max(hi, sel.i64(1));
-    }
-    auto del = db_->prepare("DELETE FROM coverage WHERE instrument_id = ?1 AND interval = ?2 AND status = ?3 AND to_t >= ?4 AND from_t <= ?5");
-    del.bind(1, id).bind(2, name).bind(3, qint64(status)).bind(4, from).bind(5, to).run();
-    auto ins = db_->prepare("INSERT OR REPLACE INTO coverage (instrument_id, interval, from_t, to_t, status, fetched_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)");
-    ins.bind(1, id).bind(2, name).bind(3, lo).bind(4, hi).bind(5, qint64(status)).bind(6, now_ms()).run();
-    if (status == 0) {
-        // Final coverage supersedes provisional rows inside [from, to).
-        auto sel2 = db_->prepare("SELECT from_t, to_t, fetched_at FROM coverage WHERE instrument_id = ?1 AND interval = ?2 AND status = 1 "
-                                 "AND to_t > ?3 AND from_t < ?4");
-        sel2.bind(1, id).bind(2, name).bind(3, from).bind(4, to);
-        QVector<Coverage> keep;
+void MarketStore::add_coverage(SeriesId series, Millis from, Millis to, CoverageStatus status) {
+    if (to <= from || !series) return;
+    writer_->run([&](Db& db) {
+        const qint64 st = qint64(status);
+        // Merge with overlapping or adjacent rows of the same status.
+        auto sel = db.prepare("SELECT from_t, to_t FROM coverage WHERE series_id = ?1 AND status = ?2 AND to_t >= ?3 AND from_t <= ?4");
+        sel.bind(1, series).bind(2, st).bind(3, from).bind(4, to);
+        Millis lo = from, hi = to;
+        while (sel.step()) {
+            lo = std::min(lo, sel.i64(0));
+            hi = std::max(hi, sel.i64(1));
+        }
+        auto del = db.prepare("DELETE FROM coverage WHERE series_id = ?1 AND status = ?2 AND to_t >= ?3 AND from_t <= ?4");
+        del.bind(1, series).bind(2, st).bind(3, from).bind(4, to).run();
+        // Any other status inside [from, to) is superseded by this answer (e.g. final over provisional).
+        auto sel2 = db.prepare("SELECT from_t, to_t, status, fetched_at FROM coverage WHERE series_id = ?1 AND status != ?2 "
+                               "AND to_t > ?3 AND from_t < ?4");
+        sel2.bind(1, series).bind(2, st).bind(3, from).bind(4, to);
+        QVector<std::tuple<Millis, Millis, qint64, Millis>> keep;
         while (sel2.step()) {
             const Millis a = sel2.i64(0), b = sel2.i64(1);
-            if (a < from) keep.push_back({a, from, 1, sel2.i64(2)});
-            if (b > to) keep.push_back({to, b, 1, sel2.i64(2)});
+            if (a < from) keep.push_back({a, from, sel2.i64(2), sel2.i64(3)});
+            if (b > to) keep.push_back({to, b, sel2.i64(2), sel2.i64(3)});
         }
-        auto del2 = db_->prepare("DELETE FROM coverage WHERE instrument_id = ?1 AND interval = ?2 AND status = 1 AND to_t > ?3 AND from_t < ?4");
-        del2.bind(1, id).bind(2, name).bind(3, from).bind(4, to).run();
-        for (const auto& c : keep) {
-            auto i2 = db_->prepare("INSERT OR REPLACE INTO coverage (instrument_id, interval, from_t, to_t, status, fetched_at) VALUES (?1, ?2, ?3, ?4, 1, ?5)");
-            i2.bind(1, id).bind(2, name).bind(3, c.from).bind(4, c.to).bind(5, c.fetched_at).run();
+        auto del2 = db.prepare("DELETE FROM coverage WHERE series_id = ?1 AND status != ?2 AND to_t > ?3 AND from_t < ?4");
+        del2.bind(1, series).bind(2, st).bind(3, from).bind(4, to).run();
+        auto ins = db.prepare("INSERT OR REPLACE INTO coverage (series_id, from_t, to_t, status, fetched_at) VALUES (?1, ?2, ?3, ?4, ?5)");
+        ins.bind(1, series).bind(2, lo).bind(3, hi).bind(4, st).bind(5, now_ms()).run();
+        for (const auto& [a, b, s2, f] : keep) {
+            ins.reset();
+            ins.bind(1, series).bind(2, a).bind(3, b).bind(4, s2).bind(5, f).run();
         }
-    }
-    tx.commit();
+    });
 }
 
-QVector<Coverage> MarketStore::coverage(InstrumentId id, SourceInterval iv) {
+QVector<Coverage> MarketStore::coverage(SeriesId series) {
     std::lock_guard lock(m_);
     QVector<Coverage> out;
-    auto s = db_->prepare("SELECT from_t, to_t, status, fetched_at FROM coverage WHERE instrument_id = ?1 AND interval = ?2 ORDER BY from_t");
-    s.bind(1, id).bind(2, source_name(iv));
-    while (s.step()) out.push_back({s.i64(0), s.i64(1), static_cast<int>(s.i64(2)), s.i64(3)});
+    auto s = db_->prepare("SELECT from_t, to_t, status, fetched_at FROM coverage WHERE series_id = ?1 ORDER BY from_t");
+    s.bind(1, series);
+    while (s.step()) out.push_back({s.i64(0), s.i64(1), CoverageStatus(s.i64(2)), s.i64(3)});
     return out;
 }
 
-void MarketStore::clear_coverage(InstrumentId id, SourceInterval iv, Millis from, Millis to) {
-    std::lock_guard lock(m_);
-    auto s = db_->prepare("DELETE FROM coverage WHERE instrument_id = ?1 AND interval = ?2 AND from_t >= ?3 AND to_t <= ?4");
-    s.bind(1, id).bind(2, source_name(iv)).bind(3, from).bind(4, to).run();
+void MarketStore::clear_coverage(SeriesId series, Millis from, Millis to) {
+    writer_->run([&](Db& db) {
+        auto s = db.prepare("DELETE FROM coverage WHERE series_id = ?1 AND from_t >= ?2 AND to_t <= ?3");
+        s.bind(1, series).bind(2, from).bind(3, to).run();
+    });
 }
 
-void MarketStore::write_splits(InstrumentId id, const QVector<Split>& sp) {
-    std::lock_guard lock(m_);
-    Transaction tx(*db_);
-    for (const auto& x : sp) {
-        auto s = db_->prepare("INSERT OR REPLACE INTO split (instrument_id, date, numerator, denominator) VALUES (?1, ?2, ?3, ?4)");
-        s.bind(1, id).bind(2, x.date).bind(3, x.numerator).bind(4, x.denominator).run();
-    }
-    tx.commit();
+void MarketStore::set_earliest(SeriesId series, Millis t) {
+    writer_->run([&](Db& db) {
+        auto s = db.prepare("UPDATE series SET earliest_t = ?2 WHERE id = ?1");
+        s.bind(1, series).bind(2, t).run();
+    });
 }
 
-QVector<Split> MarketStore::splits(InstrumentId id) {
+std::optional<Millis> MarketStore::earliest(SeriesId series) {
     std::lock_guard lock(m_);
-    QVector<Split> out;
-    auto s = db_->prepare("SELECT date, numerator, denominator FROM split WHERE instrument_id = ?1 ORDER BY date");
-    s.bind(1, id);
-    while (s.step()) out.push_back({s.text(0), s.f64(1), s.f64(2)});
-    return out;
+    auto s = db_->prepare("SELECT earliest_t FROM series WHERE id = ?1");
+    s.bind(1, series);
+    if (!s.step() || s.is_null(0)) return std::nullopt;
+    return s.i64(0);
 }
 
-void MarketStore::write_dividends(InstrumentId id, const QVector<Dividend>& dv) {
-    std::lock_guard lock(m_);
-    Transaction tx(*db_);
-    for (const auto& x : dv) {
-        auto s = db_->prepare("INSERT OR REPLACE INTO dividend (instrument_id, ex_date, value, unadjusted_value, currency, payment_date) "
-                              "VALUES (?1, ?2, ?3, ?4, ?5, ?6)");
-        s.bind(1, id).bind(2, x.ex_date).bind(3, x.value).bind(4, x.unadjusted).bind(5, x.currency).bind(6, x.payment_date).run();
-    }
-    tx.commit();
+void MarketStore::write_calendar_days(const QVector<CalendarDay>& days) {
+    if (days.isEmpty()) return;
+    writer_->run([&](Db& db) {
+        auto s = db.prepare("INSERT OR REPLACE INTO calendar_day (date, open_min, close_min, source) VALUES (?1, ?2, ?3, ?4)");
+        for (const auto& d : days) {
+            s.reset();
+            s.bind(1, d.date.toString(Qt::ISODate)).bind(2, qint64(d.open_min)).bind(3, qint64(d.close_min)).bind(4, d.source).run();
+        }
+    });
 }
 
-QVector<Dividend> MarketStore::dividends(InstrumentId id) {
+QVector<CalendarDay> MarketStore::calendar_days(const QDate& from, const QDate& to) {
     std::lock_guard lock(m_);
-    QVector<Dividend> out;
-    auto s = db_->prepare("SELECT ex_date, value, unadjusted_value, currency, payment_date FROM dividend WHERE instrument_id = ?1 ORDER BY ex_date");
-    s.bind(1, id);
-    while (s.step()) out.push_back({s.text(0), s.f64(1), s.f64(2), s.text(3), s.text(4)});
+    QVector<CalendarDay> out;
+    auto s = db_->prepare("SELECT date, open_min, close_min, source FROM calendar_day WHERE date >= ?1 AND date <= ?2 ORDER BY date");
+    s.bind(1, from.isValid() ? from.toString(Qt::ISODate) : QString("0000-00-00"));
+    s.bind(2, to.isValid() ? to.toString(Qt::ISODate) : QString("9999-99-99"));
+    while (s.step()) out.push_back({QDate::fromString(s.text(0), Qt::ISODate), int(s.i64(1)), int(s.i64(2)), s.text(3)});
     return out;
 }
 
 void MarketStore::negative_put(const QString& key, Millis expires_at) {
-    std::lock_guard lock(m_);
-    auto s = db_->prepare("INSERT OR REPLACE INTO negative_cache (key, expires_at) VALUES (?1, ?2)");
-    s.bind(1, key).bind(2, expires_at).run();
+    writer_->run([&](Db& db) {
+        auto s = db.prepare("INSERT OR REPLACE INTO negative_cache (key, expires_at) VALUES (?1, ?2)");
+        s.bind(1, key).bind(2, expires_at).run();
+    });
 }
 
 bool MarketStore::negative_has(const QString& key) {
@@ -490,58 +564,34 @@ bool MarketStore::negative_has(const QString& key) {
     return s.step() && s.i64(0) > now_ms();
 }
 
-void MarketStore::add_calls(const QString& day, qint64 calls) {
-    std::lock_guard lock(m_);
-    auto s = db_->prepare("INSERT INTO api_usage (day, counted_calls) VALUES (?1, ?2) "
-                          "ON CONFLICT(day) DO UPDATE SET counted_calls = counted_calls + excluded.counted_calls");
-    s.bind(1, day).bind(2, calls).run();
-}
-
-qint64 MarketStore::counted_calls(const QString& day) {
-    std::lock_guard lock(m_);
-    auto s = db_->prepare("SELECT counted_calls FROM api_usage WHERE day = ?1");
-    s.bind(1, day);
-    return s.step() ? s.i64(0) : 0;
-}
-
-void MarketStore::set_user_sync(const QString& day, const QJsonObject& user) {
-    std::lock_guard lock(m_);
-    auto s = db_->prepare("INSERT INTO api_usage (day, counted_calls, last_user_sync, user_json) VALUES (?1, 0, ?2, ?3) "
-                          "ON CONFLICT(day) DO UPDATE SET last_user_sync = excluded.last_user_sync, user_json = excluded.user_json, counted_calls = 0");
-    s.bind(1, day).bind(2, now_ms()).bind(3, json_text(user)).run();
-}
-
 QVector<MarketStore::UsageRow> MarketStore::usage() {
     std::lock_guard lock(m_);
     QVector<UsageRow> out;
-    auto s = db_->prepare("SELECT i.id, i.code || '.' || i.exchange, count(b.t) FROM instrument i JOIN bar b ON b.instrument_id = i.id "
-                          "GROUP BY i.id ORDER BY 3 DESC");
+    auto s = db_->prepare("SELECT i.id, i.symbol, count(b.t) FROM instrument i JOIN series r ON r.instrument_id = i.id "
+                          "JOIN bar b ON b.series_id = r.id GROUP BY i.id ORDER BY 3 DESC");
     while (s.step()) out.push_back({s.i64(0), s.text(1), s.i64(2)});
     return out;
 }
 
 void MarketStore::purge_instrument(InstrumentId id) {
-    std::lock_guard lock(m_);
-    Transaction tx(*db_);
-    for (const char* t : {"bar", "coverage", "split", "dividend"}) {
-        auto s = db_->prepare(QString("DELETE FROM %1 WHERE instrument_id = ?1").arg(t));
-        s.bind(1, id).run();
-    }
-    tx.commit();
+    writer_->run([&](Db& db) {
+        auto b = db.prepare("DELETE FROM bar WHERE series_id IN (SELECT id FROM series WHERE instrument_id = ?1)");
+        b.bind(1, id).run();
+        auto c = db.prepare("DELETE FROM coverage WHERE series_id IN (SELECT id FROM series WHERE instrument_id = ?1)");
+        c.bind(1, id).run();
+    });
 }
 
 void MarketStore::prune(SourceInterval iv, Millis older_than) {
-    std::lock_guard lock(m_);
-    Transaction tx(*db_);
-    auto s = db_->prepare("DELETE FROM bar WHERE interval = ?1 AND t < ?2");
-    s.bind(1, source_name(iv)).bind(2, older_than).run();
-    auto c = db_->prepare("DELETE FROM coverage WHERE interval = ?1 AND to_t <= ?2");
-    c.bind(1, source_name(iv)).bind(2, older_than).run();
-    auto q = db_->prepare("DELETE FROM no_trade WHERE interval = ?1 AND t < ?2");
-    q.bind(1, source_name(iv)).bind(2, older_than).run();
-    auto c2 = db_->prepare("UPDATE coverage SET from_t = ?2 WHERE interval = ?1 AND from_t < ?2");
-    c2.bind(1, source_name(iv)).bind(2, older_than).run();
-    tx.commit();
+    writer_->run([&](Db& db) {
+        const QString sub = "(SELECT id FROM series WHERE interval = ?1)";
+        auto s = db.prepare("DELETE FROM bar WHERE series_id IN " + sub + " AND t < ?2");
+        s.bind(1, source_name(iv)).bind(2, older_than).run();
+        auto c = db.prepare("DELETE FROM coverage WHERE series_id IN " + sub + " AND to_t <= ?2");
+        c.bind(1, source_name(iv)).bind(2, older_than).run();
+        auto c2 = db.prepare("UPDATE coverage SET from_t = ?2 WHERE series_id IN " + sub + " AND from_t < ?2");
+        c2.bind(1, source_name(iv)).bind(2, older_than).run();
+    });
 }
 
 void MarketStore::optimize() {
@@ -550,6 +600,7 @@ void MarketStore::optimize() {
 }
 
 void MarketStore::vacuum() {
+    writer_->flush();
     std::lock_guard lock(m_);
     db_->exec("VACUUM");
 }
@@ -562,8 +613,11 @@ std::unique_ptr<UserStore> UserStore::open(const QString& path, QString* error) 
     s->db_ = Db::open(path, false, error);
     if (!s->db_) return nullptr;
     if (!migrate(*s->db_, kUserMigrations, error)) return nullptr;
+    s->writer_ = std::make_unique<StoreWriter>(*s->db_, s->m_);
     return s;
 }
+
+UserStore::~UserStore() { writer_.reset(); }
 
 QVariant UserStore::setting(const QString& key, const QVariant& fallback) {
     std::lock_guard lock(m_);
@@ -576,11 +630,13 @@ QVariant UserStore::setting(const QString& key, const QVariant& fallback) {
 }
 
 void UserStore::set_setting(const QString& key, const QVariant& value) {
-    std::lock_guard lock(m_);
     QJsonArray a;
     a.append(QJsonValue::fromVariant(value));
-    auto s = db_->prepare("INSERT OR REPLACE INTO setting (key, value) VALUES (?1, ?2)");
-    s.bind(1, key).bind(2, QString::fromUtf8(QJsonDocument(a).toJson(QJsonDocument::Compact))).run();
+    const QString text = QString::fromUtf8(QJsonDocument(a).toJson(QJsonDocument::Compact));
+    writer_->run([&](Db& db) {
+        auto s = db.prepare("INSERT OR REPLACE INTO setting (key, value) VALUES (?1, ?2)");
+        s.bind(1, key).bind(2, text).run();
+    });
 }
 
 QVector<Watchlist> UserStore::watchlists() {
@@ -592,10 +648,12 @@ QVector<Watchlist> UserStore::watchlists() {
 }
 
 qint64 UserStore::add_watchlist(const QString& name) {
-    std::lock_guard lock(m_);
-    auto s = db_->prepare("INSERT INTO watchlist (name, position) VALUES (?1, (SELECT COALESCE(MAX(position), 0) + 1 FROM watchlist))");
-    if (!s.bind(1, name).run()) return 0;  // not saved: the caller says so
-    return db_->last_insert_id();
+    qint64 id = 0;
+    writer_->run([&](Db& db) {
+        auto s = db.prepare("INSERT INTO watchlist (name, position) VALUES (?1, (SELECT COALESCE(MAX(position), 0) + 1 FROM watchlist))");
+        if (s.bind(1, name).run()) id = db.last_insert_id();  // 0: not saved, the caller says so
+    });
+    return id;
 }
 
 QVector<WatchItem> UserStore::watch_items(qint64 list_id) {
@@ -611,123 +669,39 @@ QVector<WatchItem> UserStore::watch_items(qint64 list_id) {
 }
 
 qint64 UserStore::add_watch_item(const WatchItem& i) {
-    std::lock_guard lock(m_);
-    auto s = db_->prepare("INSERT INTO watch_item (list_id, instrument_id, symbol, display_name, decimals, position, config) "
-                          "VALUES (?1, ?2, ?3, ?4, ?5, (SELECT COALESCE(MAX(position), 0) + 1 FROM watch_item WHERE list_id = ?1), ?6)");
-    s.bind(1, i.list_id).bind(2, i.instrument).bind(3, i.symbol).bind(4, i.display_name).bind(5, qint64(i.decimals)).bind(6, json_text(i.config));
-    if (!s.run()) return 0;  // not saved: the caller says so
-    return db_->last_insert_id();
+    qint64 id = 0;
+    writer_->run([&](Db& db) {
+        auto s = db.prepare("INSERT INTO watch_item (list_id, instrument_id, symbol, display_name, decimals, position, config) "
+                            "VALUES (?1, ?2, ?3, ?4, ?5, (SELECT COALESCE(MAX(position), 0) + 1 FROM watch_item WHERE list_id = ?1), ?6)");
+        s.bind(1, i.list_id).bind(2, i.instrument).bind(3, i.symbol).bind(4, i.display_name).bind(5, qint64(i.decimals)).bind(6, json_text(i.config));
+        if (s.run()) id = db.last_insert_id();
+    });
+    return id;
 }
 
 void UserStore::update_watch_item(const WatchItem& i) {
-    std::lock_guard lock(m_);
-    auto s = db_->prepare("UPDATE watch_item SET instrument_id = ?2, symbol = ?3, display_name = ?4, decimals = ?5, config = ?6 WHERE id = ?1");
-    s.bind(1, i.id).bind(2, i.instrument).bind(3, i.symbol).bind(4, i.display_name).bind(5, qint64(i.decimals)).bind(6, json_text(i.config));
-    s.run();
+    writer_->run([&](Db& db) {
+        auto s = db.prepare("UPDATE watch_item SET instrument_id = ?2, symbol = ?3, display_name = ?4, decimals = ?5, config = ?6 WHERE id = ?1");
+        s.bind(1, i.id).bind(2, i.instrument).bind(3, i.symbol).bind(4, i.display_name).bind(5, qint64(i.decimals)).bind(6, json_text(i.config));
+        s.run();
+    });
 }
 
 void UserStore::remove_watch_item(qint64 id) {
-    std::lock_guard lock(m_);
-    auto s = db_->prepare("DELETE FROM watch_item WHERE id = ?1");
-    s.bind(1, id).run();
+    writer_->run([&](Db& db) {
+        auto s = db.prepare("DELETE FROM watch_item WHERE id = ?1");
+        s.bind(1, id).run();
+    });
 }
 
 void UserStore::reorder_watch_items(qint64 list_id, const QVector<qint64>& ids) {
-    std::lock_guard lock(m_);
-    Transaction tx(*db_);
-    for (int k = 0; k < ids.size(); ++k) {
-        auto s = db_->prepare("UPDATE watch_item SET position = ?2 WHERE id = ?1 AND list_id = ?3");
-        s.bind(1, ids[k]).bind(2, qint64(k)).bind(3, list_id).run();
-    }
-    tx.commit();
-}
-
-QVector<PortfolioRow> UserStore::portfolios() {
-    std::lock_guard lock(m_);
-    QVector<PortfolioRow> out;
-    auto s = db_->prepare("SELECT id, name, base_currency, method, include_fees, show_closed, allow_short FROM portfolio ORDER BY id");
-    while (s.step())
-        out.push_back({s.i64(0), s.text(1), s.text(2), s.text(3), s.i64(4) != 0, s.i64(5) != 0, s.i64(6) != 0});
-    return out;
-}
-
-qint64 UserStore::save_portfolio(const PortfolioRow& p) {
-    std::lock_guard lock(m_);
-    if (p.id == 0) {
-        auto s = db_->prepare("INSERT INTO portfolio (name, base_currency, method, include_fees, show_closed, allow_short) VALUES (?1, ?2, ?3, ?4, ?5, ?6)");
-        s.bind(1, p.name).bind(2, p.base_currency).bind(3, p.method).bind(4, qint64(p.include_fees)).bind(5, qint64(p.show_closed)).bind(6, qint64(p.allow_short));
-        if (!s.run()) return 0;
-        return db_->last_insert_id();
-    }
-    auto s = db_->prepare("UPDATE portfolio SET name = ?2, base_currency = ?3, method = ?4, include_fees = ?5, show_closed = ?6, allow_short = ?7 WHERE id = ?1");
-    s.bind(1, p.id).bind(2, p.name).bind(3, p.base_currency).bind(4, p.method).bind(5, qint64(p.include_fees)).bind(6, qint64(p.show_closed)).bind(7, qint64(p.allow_short));
-    s.run();
-    return p.id;
-}
-
-QVector<TxnRow> UserStore::transactions(qint64 portfolio_id) {
-    std::lock_guard lock(m_);
-    QVector<TxnRow> out;
-    auto s = db_->prepare("SELECT id, portfolio_id, type, subtype, instrument_id, symbol, description, ticker, isin, security_id, "
-                          "security_id_type, currency, exchange, date, units, price, total, fee, fee_currency, fx_rate, amount, "
-                          "split_ratio, notes, txn_currency FROM txn WHERE portfolio_id = ?1 ORDER BY date, id");
-    s.bind(1, portfolio_id);
-    while (s.step()) {
-        TxnRow t;
-        t.id = s.i64(0);
-        t.portfolio_id = s.i64(1);
-        t.type = s.text(2);
-        t.subtype = s.text(3);
-        t.instrument = s.i64(4);
-        t.symbol = s.text(5);
-        t.description = s.text(6);
-        t.ticker = s.text(7);
-        t.isin = s.text(8);
-        t.security_id = s.text(9);
-        t.security_id_type = s.text(10);
-        t.currency = s.text(11);
-        t.exchange = s.text(12);
-        t.date = s.i64(13);
-        t.units = s.f64(14);
-        t.price = s.f64(15);
-        t.total = s.f64(16);
-        t.fee = s.f64(17);
-        t.fee_currency = s.text(18);
-        t.fx_rate = s.f64(19);
-        t.amount = s.f64(20);
-        t.split_ratio = s.f64(21);
-        t.notes = s.text(22);
-        t.txn_currency = s.text(23);
-        for (double* d : {&t.units, &t.price, &t.total, &t.fee, &t.amount})
-            if (!std::isfinite(*d)) *d = 0;
-        out.push_back(t);
-    }
-    return out;
-}
-
-qint64 UserStore::save_transaction(const TxnRow& t) {
-    std::lock_guard lock(m_);
-    const QString cols = "portfolio_id, type, subtype, instrument_id, symbol, description, ticker, isin, security_id, security_id_type, "
-                         "currency, exchange, date, units, price, total, fee, fee_currency, fx_rate, amount, split_ratio, notes, txn_currency";
-    Stmt s = t.id == 0
-                 ? db_->prepare("INSERT INTO txn (" + cols + ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?24)")
-                 : db_->prepare("UPDATE txn SET portfolio_id = ?1, type = ?2, subtype = ?3, instrument_id = ?4, symbol = ?5, description = ?6, "
-                                "ticker = ?7, isin = ?8, security_id = ?9, security_id_type = ?10, currency = ?11, exchange = ?12, date = ?13, "
-                                "units = ?14, price = ?15, total = ?16, fee = ?17, fee_currency = ?18, fx_rate = ?19, amount = ?20, "
-                                "split_ratio = ?21, notes = ?22, txn_currency = ?24 WHERE id = ?23");
-    s.bind(1, t.portfolio_id).bind(2, t.type).bind(3, t.subtype).bind(4, t.instrument).bind(5, t.symbol).bind(6, t.description);
-    s.bind(7, t.ticker).bind(8, t.isin).bind(9, t.security_id).bind(10, t.security_id_type).bind(11, t.currency).bind(12, t.exchange);
-    s.bind(13, t.date).bind(14, t.units).bind(15, t.price).bind(16, t.total).bind(17, t.fee).bind(18, t.fee_currency);
-    s.bind(19, t.fx_rate).bind(20, t.amount).bind(21, t.split_ratio).bind(22, t.notes).bind(24, t.txn_currency);
-    if (t.id != 0) s.bind(23, t.id);
-    if (!s.run()) return 0;  // not saved (e.g. no such portfolio): the caller says so
-    return t.id == 0 ? db_->last_insert_id() : t.id;
-}
-
-void UserStore::delete_transaction(qint64 id) {
-    std::lock_guard lock(m_);
-    auto s = db_->prepare("DELETE FROM txn WHERE id = ?1");
-    s.bind(1, id).run();
+    writer_->run([&](Db& db) {
+        auto s = db.prepare("UPDATE watch_item SET position = ?2 WHERE id = ?1 AND list_id = ?3");
+        for (int k = 0; k < ids.size(); ++k) {
+            s.reset();
+            s.bind(1, ids[k]).bind(2, qint64(k)).bind(3, list_id).run();
+        }
+    });
 }
 
 std::optional<QJsonObject> UserStore::layout_template(const QString& symbol) {
@@ -739,15 +713,18 @@ std::optional<QJsonObject> UserStore::layout_template(const QString& symbol) {
 }
 
 void UserStore::save_layout_template(const QString& symbol, const QJsonObject& setup) {
-    std::lock_guard lock(m_);
-    auto s = db_->prepare("INSERT OR REPLACE INTO layout_template (symbol, data, saved_at) VALUES (?1, ?2, ?3)");
-    s.bind(1, symbol).bind(2, json_text(setup)).bind(3, now_ms()).run();
+    const QString text = json_text(setup);
+    writer_->run([&](Db& db) {
+        auto s = db.prepare("INSERT OR REPLACE INTO layout_template (symbol, data, saved_at) VALUES (?1, ?2, ?3)");
+        s.bind(1, symbol).bind(2, text).bind(3, now_ms()).run();
+    });
 }
 
 void UserStore::delete_layout_template(const QString& symbol) {
-    std::lock_guard lock(m_);
-    auto s = db_->prepare("DELETE FROM layout_template WHERE symbol = ?1");
-    s.bind(1, symbol).run();
+    writer_->run([&](Db& db) {
+        auto s = db.prepare("DELETE FROM layout_template WHERE symbol = ?1");
+        s.bind(1, symbol).run();
+    });
 }
 
 bool UserStore::is_trusted(const QString& path, const QString& sha256) {
@@ -758,15 +735,18 @@ bool UserStore::is_trusted(const QString& path, const QString& sha256) {
 }
 
 void UserStore::trust(const QString& path, const QString& sha256) {
-    std::lock_guard lock(m_);
-    auto s = db_->prepare("INSERT OR REPLACE INTO trusted_plugin (path, sha256, trusted_at) VALUES (?1, ?2, ?3)");
-    s.bind(1, path).bind(2, sha256).bind(3, now_ms()).run();
+    writer_->run([&](Db& db) {
+        auto s = db.prepare("INSERT OR REPLACE INTO trusted_plugin (path, sha256, trusted_at) VALUES (?1, ?2, ?3)");
+        s.bind(1, path).bind(2, sha256).bind(3, now_ms()).run();
+    });
 }
 
 void UserStore::save_workspace(const QString& name, const QJsonObject& ws) {
-    std::lock_guard lock(m_);
-    auto s = db_->prepare("INSERT OR REPLACE INTO workspace (name, data, saved_at) VALUES (?1, ?2, ?3)");
-    s.bind(1, name).bind(2, json_text(ws)).bind(3, now_ms()).run();
+    const QString text = json_text(ws);
+    writer_->run([&](Db& db) {
+        auto s = db.prepare("INSERT OR REPLACE INTO workspace (name, data, saved_at) VALUES (?1, ?2, ?3)");
+        s.bind(1, name).bind(2, text).bind(3, now_ms()).run();
+    });
 }
 
 std::optional<QJsonObject> UserStore::workspace(const QString& name) {
@@ -786,9 +766,10 @@ QStringList UserStore::workspace_names() {
 }
 
 void UserStore::register_script(const QString& id, const QString& dir) {
-    std::lock_guard lock(m_);
-    auto s = db_->prepare("INSERT OR REPLACE INTO script (id, dir, created_at) VALUES (?1, ?2, ?3)");
-    s.bind(1, id).bind(2, dir).bind(3, now_ms()).run();
+    writer_->run([&](Db& db) {
+        auto s = db.prepare("INSERT OR REPLACE INTO script (id, dir, created_at) VALUES (?1, ?2, ?3)");
+        s.bind(1, id).bind(2, dir).bind(3, now_ms()).run();
+    });
 }
 
 QVector<QPair<QString, QString>> UserStore::scripts() {
@@ -800,9 +781,28 @@ QVector<QPair<QString, QString>> UserStore::scripts() {
 }
 
 void UserStore::unregister_script(const QString& id) {
+    writer_->run([&](Db& db) {
+        auto s = db.prepare("DELETE FROM script WHERE id = ?1");
+        s.bind(1, id).run();
+    });
+}
+
+std::optional<BrokerContractRow> UserStore::broker_contract(const QString& broker, const QString& symbol) {
     std::lock_guard lock(m_);
-    auto s = db_->prepare("DELETE FROM script WHERE id = ?1");
-    s.bind(1, id).run();
+    auto s = db_->prepare("SELECT broker, symbol, ref, tradable, detail_json, fetched_at FROM broker_contract WHERE broker = ?1 AND symbol = ?2");
+    s.bind(1, broker).bind(2, symbol);
+    if (!s.step()) return std::nullopt;
+    return BrokerContractRow{s.text(0), s.text(1), s.text(2), s.i64(3) != 0, json_obj(s.text(4)), s.i64(5)};
+}
+
+void UserStore::put_broker_contract(const BrokerContractRow& r) {
+    const QString detail = json_text(r.detail);
+    writer_->run([&](Db& db) {
+        auto s = db.prepare("INSERT OR REPLACE INTO broker_contract (broker, symbol, ref, tradable, detail_json, fetched_at) "
+                            "VALUES (?1, ?2, ?3, ?4, ?5, ?6)");
+        s.bind(1, r.broker).bind(2, r.symbol).bind(3, r.ref).bind(4, qint64(r.tradable ? 1 : 0)).bind(5, detail);
+        s.bind(6, r.fetched_at ? r.fetched_at : now_ms()).run();
+    });
 }
 
 }  // namespace swa::store
