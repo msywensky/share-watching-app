@@ -8,6 +8,7 @@
 #include <QTimer>
 #include <QVector>
 
+#include <atomic>
 #include <map>
 #include <optional>
 #include <mutex>

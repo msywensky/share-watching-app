@@ -14,7 +14,10 @@
 #include <QNetworkRequest>
 #include <QPointer>
 #include <QTimeZone>
+#include <QSet>
 #include <QWebSocket>
+
+#include <cmath>
 
 #include "alpaca/alpaca_providers.hpp"
 #include "base/base.hpp"

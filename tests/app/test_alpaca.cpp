@@ -6,6 +6,8 @@
 #include <QProcessEnvironment>
 #include <QPushButton>
 
+#include <limits>
+
 using namespace swa;
 using namespace swa_test;
 namespace mp_ = swa::market::msgpack;

@@ -34,6 +34,9 @@ if(NOT WIN32 AND NOT SWA_QTKEYCHAIN STREQUAL "OFF")
     set(BUILD_TEST_APPLICATION OFF)
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
     FetchContent_MakeAvailable(qtkeychain)
+    # QtKeychain's own sources use `emit`; the project-wide QT_NO_KEYWORDS must not reach them
+    # (GCC/Clang only here: the -U comes after the -D on the command line).
+    target_compile_options(qt6keychain PRIVATE -UQT_NO_KEYWORDS)
     unset(BUILD_SHARED_LIBS)
     unset(CMAKE_POSITION_INDEPENDENT_CODE)
     set(SWA_QTKEYCHAIN_TARGET qt6keychain)
