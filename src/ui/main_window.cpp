@@ -635,7 +635,10 @@ void MainWindow::size_side_panels(double share) {
     ads::CDockAreaWidget* area = watchlist_dock_ && !watchlist_dock_->isClosed() ? watchlist_dock_->dockAreaWidget() : nullptr;
     if (!area) return;
     auto has_chart = [this](QWidget* w) {
-        for (auto* a : w->findChildren<ads::CDockAreaWidget*>() << qobject_cast<ads::CDockAreaWidget*>(w))
+        // A named list: a range-for over `findChildren() << x` iterates a temporary that is already gone.
+        QList<ads::CDockAreaWidget*> areas = w->findChildren<ads::CDockAreaWidget*>();
+        if (auto* self = qobject_cast<ads::CDockAreaWidget*>(w)) areas.append(self);
+        for (auto* a : std::as_const(areas))
             if (a)
                 for (auto* d : a->dockWidgets())
                     if (chart_docks_.value(d->objectName()) == d) return true;
