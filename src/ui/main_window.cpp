@@ -534,9 +534,51 @@ void MainWindow::apply_layout_preset(const QString& preset) {
         add(7, ads::BottomDockWidgetArea, a3);
     }
     for (int i = n; i < ds.size(); ++i) docks_->addDockWidgetTabToArea(ds[i], a0);
-    // Every window in the preset gets the same size; done once the docks have their geometry.
-    QTimer::singleShot(0, this, [this] { equalise_chart_splitters(); });
+    // Every window in the preset gets the same size, and the side panels (watchlist, portfolio...)
+    // a narrow column; done once the docks have their geometry.
+    QTimer::singleShot(0, this, [this] {
+        size_side_panels(kSidePanelShare);
+        equalise_chart_splitters();
+    });
     schedule_save();
+}
+
+void MainWindow::size_side_panels(double share) {
+    // The splitter that holds the panel column beside the charts: the nearest horizontal one above
+    // the watchlist's area that also holds a chart window.
+    ads::CDockAreaWidget* area = watchlist_dock_ && !watchlist_dock_->isClosed() ? watchlist_dock_->dockAreaWidget() : nullptr;
+    if (!area) return;
+    auto has_chart = [this](QWidget* w) {
+        for (auto* a : w->findChildren<ads::CDockAreaWidget*>() << qobject_cast<ads::CDockAreaWidget*>(w))
+            if (a)
+                for (auto* d : a->dockWidgets())
+                    if (chart_docks_.value(d->objectName()) == d) return true;
+        return false;
+    };
+    QWidget* child = area;
+    for (QWidget* w = area->parentWidget(); w; child = w, w = w->parentWidget()) {
+        auto* s = qobject_cast<ads::CDockSplitter*>(w);
+        if (!s || s->orientation() != Qt::Horizontal) continue;
+        const int panel = s->indexOf(child);
+        bool charts_beside = false;
+        for (int i = 0; i < s->count(); ++i)
+            if (i != panel && s->widget(i)->isVisible() && has_chart(s->widget(i))) charts_beside = true;
+        if (panel < 0 || !charts_beside) continue;
+        QList<int> sizes = s->sizes();
+        int total = 0, others = 0;
+        for (int i = 0; i < sizes.size(); ++i) {
+            total += sizes[i];
+            if (i != panel) others += sizes[i];
+        }
+        if (total <= 0) return;
+        const int want = std::max(int(total * share), child->minimumSizeHint().width());
+        const int rest = total - want;
+        for (int i = 0; i < sizes.size(); ++i)
+            if (i != panel) sizes[i] = others > 0 ? int(qint64(sizes[i]) * rest / others) : rest / std::max(1, int(sizes.size()) - 1);
+        sizes[panel] = want;
+        s->setSizes(sizes);
+        return;
+    }
 }
 
 void MainWindow::equalise_chart_splitters() {
