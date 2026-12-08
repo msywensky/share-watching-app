@@ -428,7 +428,7 @@ ChartWindow* MainWindow::active_window() const {
 void MainWindow::update_new_action() {
     const bool full = charts_.size() >= kMaxWindows;
     new_action_->setEnabled(!full);
-    new_action_->setToolTip(full ? "At most 8 chart windows may be open" : "Open a new chart window");
+    new_action_->setToolTip(full ? QString("At most %1 chart windows may be open").arg(kMaxWindows) : QString("Open a new chart window"));
     for (auto* w : charts_) w->set_can_add_chart(!full);
     update_new_chart_buttons();
 }
@@ -476,7 +476,7 @@ ChartWindow* MainWindow::new_chart_beside(ChartWindow* from) {
 
 ChartWindow* MainWindow::new_chart_window(const QString& symbol, const QString& id_in, ads::CDockAreaWidget* beside, bool split) {
     if (charts_.size() >= kMaxWindows) {
-        statusBar()->showMessage("At most 8 chart windows may be open", 4000);
+        statusBar()->showMessage(QString("At most %1 chart windows may be open").arg(kMaxWindows), 4000);
         return nullptr;
     }
     QString id = id_in;

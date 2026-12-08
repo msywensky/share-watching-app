@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// swa_ui: the main window (ADS dock manager, up to 8 chart windows, the Watchlist / Portfolio / Trigger events windows, menus, status bar).
+// swa_ui: the main window (ADS dock manager, up to 20 chart windows, the Watchlist / Portfolio / Trigger events windows, menus, status bar).
 #pragma once
 
 #include <QHash>
@@ -33,7 +33,7 @@ class MainWindow : public QMainWindow {
 public:
     // "Alpaca: connected · sip · 12/30" (account numbers masked).
     static QString broker_status_text(const QString& name, const hub::BrokerStatus& st);
-    static constexpr int kMaxWindows = 8;
+    static constexpr int kMaxWindows = 20;  // design §8 said 8; see decision 0002
     explicit MainWindow(AppContext& ctx, QWidget* parent = nullptr);
     ~MainWindow() override;
 

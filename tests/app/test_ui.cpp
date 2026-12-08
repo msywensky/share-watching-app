@@ -1478,3 +1478,55 @@ TEST_CASE("a chart's New chart opens its symbol in its link colour, as a tab or 
     CHECK(mw.chart_windows().size() == ui::MainWindow::kMaxWindows);
     mw.hide();
 }
+
+TEST_CASE("the main window opens up to 20 chart windows", "[ui][integration]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market);
+    history::HistoryService hist(*s.market, cal, master, hub);
+    history::QuoteService quotes(hub, cal);
+    indicators::IndicatorHost host(hist, master, cal, SWA_TEST_TZDATA);
+    QTemporaryDir tmp;
+    scripting::BuildService builds(tmp.path() + "/sdk", tmp.path() + "/builds");
+    ui::AppContext ctx;
+    ctx.hub = &hub;
+    ctx.market = s.market.get();
+    ctx.user = s.user.get();
+    ctx.calendar = &cal;
+    ctx.master = &master;
+    ctx.history = &hist;
+    ctx.quotes = &quotes;
+    ctx.indicators = &host;
+    ctx.builds = &builds;
+    struct Restore {
+        ~Restore() { ui::apply_ui_font(ui::UiFont{}); }
+    } restore;
+    struct FlushDeletes {
+        ~FlushDeletes() { QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete); }
+    } flush_after;
+    auto owner = std::make_unique<ui::MainWindow>(ctx);
+    struct FlushFirst {
+        std::unique_ptr<ui::MainWindow>& w;
+        ~FlushFirst() {
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            w.reset();
+        }
+    } flush_first{owner};
+    ui::MainWindow& mw = *owner;
+    STATIC_REQUIRE(ui::MainWindow::kMaxWindows == 20);  // e.g. 4 link groups of 4 timeframes, with room to spare
+    QAction* new_chart = nullptr;
+    for (auto* a : mw.findChildren<QAction*>())
+        if (a->shortcut() == QKeySequence(QKeySequence::New)) new_chart = a;
+    REQUIRE(new_chart);
+    while (mw.chart_windows().size() < ui::MainWindow::kMaxWindows) REQUIRE(mw.new_chart_window());
+    CHECK_FALSE(new_chart->isEnabled());
+    CHECK(new_chart->toolTip() == "At most 20 chart windows may be open");
+    CHECK_FALSE(mw.new_chart_window());
+    CHECK(mw.chart_windows().size() == 20);
+    // Saved and restored, all 20 come back.
+    mw.save_workspace("twenty");
+    mw.restore_workspace("twenty");
+    CHECK(mw.chart_windows().size() == 20);
+}
+

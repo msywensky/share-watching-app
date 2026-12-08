@@ -25,7 +25,7 @@ macOS, with providers chosen in Settings → Brokers. Without an Alpaca key the 
   read-through. Re-opening a chart costs zero requests. Intervals 1m–1M are derived locally
   (session-anchored) on the NYSE calendar (holidays, early closes), and **Tools → Data Browser**
   queries the store like the API.
-- **Up to eight chart windows** (dock, tab, split, float) with layout presets and symbol-link groups.
+- **Up to 20 chart windows** (dock, tab, split, float) with layout presets and symbol-link groups.
 - **Layers** are containers: indicator layers hold indicators, trigger layers hold triggers and
   drawings layers hold drawings, beside the chart layer (Bars, Candles, Hollow, Volume Candles, Line,
   Stepped Line, Heikin Ashi, Renko, Kagi) and the volume layer. Each layer has visibility, z-order,
