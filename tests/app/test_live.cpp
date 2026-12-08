@@ -513,6 +513,10 @@ TEST_CASE("the demo provider streams granted symbols from its feed thread and st
     REQUIRE(list.size() == 3);
     CHECK(demo.id() == "demo");
     CHECK(demo.pools().size() == 1);
+    // The demo only trades in the extended session (04:00-20:00 New York, weekdays).
+    const Millis t0 = QDateTime::currentMSecsSinceEpoch();
+    if (!cal.is_open("US", t0, SessionMode::Extended).value_or(false) || !cal.is_open("US", t0 + 3000, SessionMode::Extended).value_or(false))
+        SKIP("the demo market is closed now");
     QObject ctx;
     QVector<hub::TradeEvent> trades;
     auto sub = hub.subscribe(hub::TradeTopic{list[0].id}, &ctx, [&](const hub::TradeEvent& e) { trades << e; }, hub::Throttle::ordered());

@@ -32,6 +32,10 @@
 #include <QHeaderView>
 #include <QTableWidget>
 #include <QTreeWidget>
+#include <QWebSocket>
+#include <QWebSocketServer>
+#include "alpaca/alpaca.hpp"
+#include "alpaca/alpaca_providers.hpp"
 #include "app/live.hpp"
 #include "base/base.hpp"
 #include "chart/chart_types.hpp"
@@ -47,6 +51,9 @@
 #include "market/reconnect.hpp"
 #include "market/providers.hpp"
 #include "market/live_alloc.hpp"
+#include "market/msgpack.hpp"
+#include "market/nasdaq.hpp"
+#include "market/registry.hpp"
 #include "market/symbology.hpp"
 #include "portfolio/portfolio.hpp"
 #include "scripting/scripting.hpp"
@@ -57,6 +64,7 @@
 #include "ui/dialogs.hpp"
 #include "ui/live_table_model.hpp"
 #include "ui/panels.hpp"
+#include "ui/main_window.hpp"
 
 namespace swa_test {
 using namespace swa;
@@ -227,6 +235,164 @@ inline market::LiveDemand demand(InstrumentId id, int priority, bool pinned = fa
     if (!d.channels) d.channels = hub::TradesChannel;
     d.pinned = pinned;
     return d;
+}
+
+
+template <class F>
+bool wait_until(F done, int ms = 4000) {
+    for (int i = 0; i < ms / 10 && !done(); ++i) spin(10);
+    return done();
+}
+
+// A scripted HTTP transport: records every request; `handler` answers (default 404). Answers are
+// delivered from the event loop, as a real transport does. The test keeps `shared` after the
+// transport is moved into a provider.
+struct FakeHttp final : market::HttpTransport {
+    struct Shared {
+        std::mutex m;
+        QVector<market::HttpRequest> requests;
+        std::function<market::HttpResponse(const market::HttpRequest&)> handler;
+        int count() {
+            std::lock_guard l(m);
+            return int(requests.size());
+        }
+        QVector<market::HttpRequest> all() {
+            std::lock_guard l(m);
+            return requests;
+        }
+        int count_path(const QString& path) {
+            std::lock_guard l(m);
+            int n = 0;
+            for (const auto& r : requests) n += r.url.path() == path;
+            return n;
+        }
+    };
+    std::shared_ptr<Shared> shared = std::make_shared<Shared>();
+    void get(const market::HttpRequest& req, std::function<void(market::HttpResponse)> done) override {
+        std::function<market::HttpResponse(const market::HttpRequest&)> h;
+        {
+            std::lock_guard l(shared->m);
+            shared->requests.push_back(req);
+            h = shared->handler;
+        }
+        market::HttpResponse r;
+        if (h) r = h(req);
+        else r.status = 404;
+        QTimer::singleShot(0, qApp, [done, r] { done(r); });
+    }
+};
+
+inline market::msgpack::Value mp(const QByteArray& b) {
+    auto r = market::msgpack::decode(b);
+    return r.value ? *r.value : market::msgpack::Value{};
+}
+
+// A local stand-in for Alpaca's stock stream (synthetic; the protocol from Alpaca's public docs):
+// sends "connected", checks the auth message, keeps the subscription per channel and answers with
+// the full subscription list. Frames are MessagePack. `refuse_code` answers the auth with that error.
+class FakeAlpacaStream : public QObject {
+public:
+    QWebSocketServer server{"fake-alpaca", QWebSocketServer::NonSecureMode};
+    QVector<market::msgpack::Value> received;  // every client message, decoded
+    QHash<QString, QSet<QString>> subs;        // channel -> symbols
+    int connections{0};
+    int refuse_code{0};
+    QString expect_key{"PKTEST"};
+    QWebSocket* client{nullptr};
+    FakeAlpacaStream() {
+        server.listen(QHostAddress::LocalHost, 0);
+        QObject::connect(&server, &QWebSocketServer::newConnection, this, [this] {
+            client = server.nextPendingConnection();
+            ++connections;
+            QObject::connect(client, &QWebSocket::binaryMessageReceived, this, [this](const QByteArray& b) { on_message(mp(b)); });
+            send_control("success", "connected");
+        });
+    }
+    QString host() const { return QString("ws://127.0.0.1:%1").arg(server.serverPort()); }
+    void send_raw(const QByteArray& b) {
+        if (client) client->sendBinaryMessage(b);
+    }
+    void send_control(const char* type, const char* msg, int code = 0) {
+        market::msgpack::Writer w;
+        w.array(1).map(code ? 3 : 2).str("T").str(type).str("msg").str(msg);
+        if (code) w.str("code").integer(code);
+        send_raw(w.bytes());
+    }
+    void send_trade(const QString& sym, double price, Millis t) {
+        market::msgpack::Writer w;
+        w.array(1).map(5).str("T").str("t").str("S").str(sym).str("p").number(price).str("s").integer(100);
+        w.str("t").timestamp(t / 1000, std::uint32_t((t % 1000) * 1000000));
+        send_raw(w.bytes());
+    }
+    void send_bar(const char* type, const QString& sym, Millis t, double c) {
+        market::msgpack::Writer w;
+        w.array(1).map(8).str("T").str(type).str("S").str(sym).str("o").number(c).str("h").number(c + 1).str("l").number(c - 1);
+        w.str("c").number(c).str("v").integer(1000).str("t").timestamp(t / 1000);
+        send_raw(w.bytes());
+    }
+    QVector<market::msgpack::Value> actions(const QString& action) const {
+        QVector<market::msgpack::Value> out;
+        for (const auto& m : received)
+            if (m.find("action") && m.find("action")->to_string() == action) out.push_back(m);
+        return out;
+    }
+    void drop() {
+        if (client) client->abort();
+    }
+
+private:
+    void on_message(const market::msgpack::Value& m) {
+        received.push_back(m);
+        const QString action = m.find("action") ? m.find("action")->to_string() : QString();
+        if (action == "auth") {
+            if (refuse_code) {
+                send_control("error", refuse_code == 406 ? "connection limit exceeded" : "auth failed", refuse_code);
+                return;
+            }
+            if (m.find("key") && m.find("key")->to_string() == expect_key) send_control("success", "authenticated");
+            else send_control("error", "auth failed", 402);
+            return;
+        }
+        if (action == "subscribe" || action == "unsubscribe") {
+            for (std::size_t k = 0; k + 1 < m.map.size(); k += 2) {
+                const QString ch = m.map[k].to_string();
+                if (ch == "action") continue;
+                for (const auto& s : m.map[k + 1].array) {
+                    if (action == "subscribe") subs[ch].insert(s.to_string());
+                    else subs[ch].remove(s.to_string());
+                }
+            }
+            market::msgpack::Writer w;
+            const QStringList chans{"trades", "quotes", "bars", "updatedBars", "dailyBars"};
+            w.array(1).map(std::uint32_t(1 + chans.size())).str("T").str("subscription");
+            for (const auto& ch : chans) {
+                const auto list = subs.value(ch).values();
+                w.str(ch).array(std::uint32_t(list.size()));
+                for (const auto& s : list) w.str(s);
+            }
+            send_raw(w.bytes());
+        }
+    }
+};
+
+inline alpaca::Config alpaca_test_config(const QString& stream_host = {}) {
+    alpaca::Config c;
+    c.key_id = "PKTEST";
+    c.secret = "test-secret";
+    c.plan = "algo_trader_plus";
+    c.feed = "sip";
+    c.rate_per_minute = 6000;
+    c.data_host = "https://data.test";
+    c.trading_host_override = "https://trading.test";
+    if (!stream_host.isEmpty()) c.stream_host = stream_host;
+    return c;
+}
+
+inline market::HttpResponse http(int status, const QByteArray& body) {
+    market::HttpResponse r;
+    r.status = status;
+    r.body = body;
+    return r;
 }
 
 }  // namespace swa_test

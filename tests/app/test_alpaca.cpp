@@ -1,0 +1,862 @@
+// SPDX-License-Identifier: Apache-2.0
+// Phase 2: Alpaca providers, MessagePack, scheduler rules, the registry, the Nasdaq symbol files and
+// the split check. Every response here is synthetic, written from Alpaca's public documentation.
+#include "test_support.hpp"
+
+#include <QProcessEnvironment>
+#include <QPushButton>
+
+using namespace swa;
+using namespace swa_test;
+namespace mp_ = swa::market::msgpack;
+
+namespace {
+template <class F>
+void wait_for(F done, int ms = 4000) {
+    wait_until(done, ms);
+}
+}  // namespace
+
+// ================================================================ MessagePack
+TEST_CASE("msgpack decodes what the writer encodes, timestamps included", "[alpaca][msgpack]") {
+    mp_::Writer w;
+    w.array(2);
+    w.map(6).str("T").str("t").str("S").str("SYNA").str("p").number(123.25).str("s").integer(300);
+    w.str("n").integer(-5).str("t").timestamp(1764237600, 123000000);
+    w.map(3).str("c").array(2).str("@").str("I").str("ok").boolean(true).str("big").integer(5000000000LL);
+    const auto r = mp_::decode(w.bytes());
+    REQUIRE(r.value);
+    CHECK(r.consumed == w.bytes().size());
+    REQUIRE(r.value->is_array());
+    REQUIRE(r.value->array.size() == 2);
+    const auto& t = r.value->array[0];
+    CHECK(t.find("T")->to_string() == "t");
+    CHECK(t.find("S")->to_string() == "SYNA");
+    CHECK(t.find("p")->to_double(0) == 123.25);
+    CHECK(t.find("s")->to_int() == 300);
+    CHECK(t.find("n")->to_int() == -5);
+    CHECK(t.find("t")->to_millis() == 1764237600123LL);
+    CHECK(t.find("missing") == nullptr);
+    const auto& m = r.value->array[1];
+    CHECK(m.find("c")->array.size() == 2);
+    CHECK(m.find("ok")->b);
+    CHECK(m.find("big")->to_int() == 5000000000LL);
+    // RFC 3339 strings convert too (JSON frames and REST bodies).
+    CHECK(mp_::rfc3339_millis("2025-11-27T10:00:00.5Z") == 1764237600500LL);
+}
+
+TEST_CASE("msgpack refuses truncated and too deeply nested input", "[alpaca][msgpack]") {
+    mp_::Writer w;
+    w.map(1).str("msg").str("authenticated");
+    const QByteArray full = w.bytes();
+    for (int n = 1; n < full.size(); ++n) CHECK_FALSE(mp_::decode(full.left(n)).value);
+    QByteArray deep(mp_::kMaxDepth + 5, char(0x91));  // nested one-element arrays
+    deep.append(char(0xc0));
+    CHECK_FALSE(mp_::decode(deep).value);
+}
+
+// ================================================================ configuration and errors
+TEST_CASE("the Basic plan never uses SIP; capacities follow the plan", "[alpaca][config]") {
+    alpaca::Config c;
+    c.plan = "basic";
+    c.feed = "sip";
+    CHECK(c.effective_feed() == "iex");
+    CHECK(c.stock_symbol_capacity() == 30);
+    CHECK(c.stream_url().endsWith("/v2/iex"));
+    c.plan = "algo_trader_plus";
+    CHECK(c.effective_feed() == "sip");
+    CHECK(c.stock_symbol_capacity() < 0);
+    c.key_id = "PKABC";
+    CHECK(c.paper());
+    c.key_id = "AKABC";
+    CHECK_FALSE(c.paper());
+    c.environment = "paper";
+    CHECK(c.trading_host().contains("paper"));
+    // The interactive reserve is set for the account's scheduler.
+    CHECK(c.scheduler_rules().interactive_reserve > 0);
+}
+
+TEST_CASE("Alpaca HTTP statuses and stream errors map to fetch errors", "[alpaca][errors]") {
+    using market::FetchError;
+    CHECK(alpaca::map_http(200, "{}") == FetchError::None);
+    CHECK(alpaca::map_http(0, {}) == FetchError::Disconnected);
+    CHECK(alpaca::map_http(401, R"({"message":"unauthorized"})") == FetchError::Auth);
+    CHECK(alpaca::map_http(403, R"({"message":"subscription does not permit querying recent SIP data"})") == FetchError::NotEntitled);
+    CHECK(alpaca::map_http(429, R"({"message":"too many requests"})") == FetchError::Pacing);
+    CHECK(alpaca::map_http(400, R"({"message":"invalid symbol: ZZZZ!"})") == FetchError::UnknownSymbol);
+    CHECK(alpaca::map_http(400, R"({"message":"invalid timeframe"})") == FetchError::Other);
+    CHECK(alpaca::map_http(500, {}) == FetchError::Other);
+    CHECK(alpaca::map_stream_error(402) == FetchError::Auth);
+    CHECK(alpaca::map_stream_error(409) == FetchError::NotEntitled);
+    CHECK(alpaca::map_stream_error(406) == FetchError::Pacing);
+    QString msg;
+    alpaca::map_http(401, R"({"message":"unauthorized"})", &msg);
+    CHECK(msg.contains("401"));
+}
+
+TEST_CASE("the channels a demand subscribes", "[alpaca][live]") {
+    using market::Channel;
+    CHECK(alpaca::AlpacaLiveProvider::channel_names(market::Trades) == QStringList{"trades"});
+    CHECK(alpaca::AlpacaLiveProvider::channel_names(market::Quotes) == QStringList{"quotes"});
+    CHECK(alpaca::AlpacaLiveProvider::channel_names(market::SessionBar) == QStringList{"dailyBars"});
+    CHECK(alpaca::AlpacaLiveProvider::channel_names(market::FinalBars) == (QStringList{"bars", "updatedBars"}));
+    CHECK(alpaca::AlpacaLiveProvider::channel_names(std::uint8_t(market::Trades | market::Quotes)).size() == 2);
+}
+
+// ================================================================ parsers
+TEST_CASE("bars parse in both shapes, keep the in-progress bar and stamp daily bars by the calendar", "[alpaca][parse]") {
+    const QByteArray multi = R"({"bars":{"SYNA":[{"t":"2025-11-24T15:01:00Z","o":2,"h":3,"l":1,"c":2.5,"v":10},
+        {"t":"2025-11-24T15:00:00Z","o":1,"h":2,"l":0.5,"c":1.5,"v":20}],"SYNB":[{"t":"2025-11-24T15:00:00Z","o":5,"h":6,"l":4,"c":5,"v":1}]},
+        "next_page_token":"abc"})";
+    const auto p = alpaca::parse_bars(multi, SourceInterval::M1, nullptr);
+    REQUIRE(p.ok);
+    CHECK(p.next_page == "abc");
+    REQUIRE(p.bars.value("SYNA").size() == 2);
+    CHECK(p.bars["SYNA"][0].t == utc(2025, 11, 24, 15, 0));  // sorted
+    CHECK(p.bars["SYNA"][1].t_end == utc(2025, 11, 24, 15, 2));
+    CHECK(p.bars.value("SYNB").size() == 1);
+    const QByteArray single = R"({"symbol":"SYNA","bars":[{"t":"2025-11-24T05:00:00Z","o":1,"h":2,"l":1,"c":2,"v":5}],"next_page_token":null})";
+    const auto d = alpaca::parse_bars(single, SourceInterval::D1, [](const QDate& day) { return QDateTime(day, QTime(14, 30), QTimeZone::UTC).toMSecsSinceEpoch(); });
+    REQUIRE(d.bars.value("SYNA").size() == 1);
+    CHECK(d.bars["SYNA"][0].t == utc(2025, 11, 24, 14, 30));
+    CHECK(d.next_page.isEmpty());
+    CHECK_FALSE(alpaca::parse_bars("not json", SourceInterval::M1, nullptr).ok);
+}
+
+TEST_CASE("snapshots: a zero bid or ask means no side, the previous close comes from prevDailyBar", "[alpaca][parse]") {
+    const QByteArray body = R"({"SYNA":{"latestTrade":{"t":"2025-11-24T15:00:00Z","p":10.5,"s":100},
+        "latestQuote":{"t":"2025-11-24T15:00:01Z","bp":0,"bs":0,"ap":10.6,"as":2},
+        "dailyBar":{"t":"2025-11-24T05:00:00Z","o":10,"h":11,"l":9,"c":10.5,"v":1000},"prevDailyBar":{"c":9.75}}})";
+    const auto s = alpaca::parse_snapshots(body);
+    REQUIRE(s.size() == 1);
+    CHECK(s[0].symbol == "SYNA");
+    CHECK(s[0].last == 10.5);
+    CHECK(std::isnan(s[0].bid));
+    CHECK(s[0].ask == 10.6);
+    CHECK(s[0].previous_close == 9.75);
+    CHECK(s[0].volume == 1000);
+}
+
+TEST_CASE("the calendar marks weekdays it leaves out as closed", "[alpaca][parse]") {
+    const QByteArray body = R"([{"date":"2025-11-26","open":"09:30","close":"16:00"},{"date":"2025-11-28","open":"09:30","close":"13:00"}])";
+    const auto days = alpaca::parse_calendar(body, QDate(2025, 11, 26), QDate(2025, 11, 30));
+    REQUIRE(days.size() == 3);  // Wed, Thu (holiday), Fri; the weekend is left alone
+    CHECK(days[0].open_min == 570);
+    CHECK(days[1].date == QDate(2025, 11, 27));
+    CHECK(days[1].closed());
+    CHECK(days[2].close_min == 780);
+    CHECK(days[2].source == "alpaca");
+    CHECK(alpaca::parse_calendar("[]", QDate(2025, 11, 26), QDate(2025, 11, 30)).isEmpty());
+}
+
+TEST_CASE("assets and splits parse", "[alpaca][parse]") {
+    const auto assets = alpaca::parse_assets(R"([{"id":"a1","class":"us_equity","symbol":"SYNA","name":"Synthetic A","exchange":"NASDAQ","status":"active","tradable":true},
+        {"id":"a2","class":"crypto","symbol":"BTC/USD","status":"active"},{"id":"a3","class":"us_equity","symbol":"OLD","status":"inactive"}])");
+    REQUIRE(assets.size() == 1);
+    CHECK(assets[0].tradable);
+    CHECK(assets[0].exchange == "NASDAQ");
+    const auto sp = alpaca::parse_splits(R"({"corporate_actions":{"forward_splits":[{"symbol":"SYNA","new_rate":4,"old_rate":1}],
+        "reverse_splits":[{"symbol":"SYNB","new_rate":1,"old_rate":10}]},"next_page_token":"n2"})", "SYNA");
+    REQUIRE(sp.ok);
+    CHECK(sp.factor == 4.0);
+    CHECK(sp.count == 1);
+    CHECK(sp.next_page == "n2");
+}
+
+// ================================================================ scheduler and pager
+TEST_CASE("background requests leave the interactive reserve; a 429 pauses until the reset time", "[alpaca][scheduler]") {
+    FakeHttp* fake = nullptr;
+    auto t = std::make_unique<FakeHttp>();
+    fake = t.get();
+    auto shared = fake->shared;
+    shared->handler = [](const market::HttpRequest&) { return http(200, "{}"); };
+    market::SchedulerRules rules;
+    rules.rate_per_minute = 1;  // no refill during the test
+    rules.burst = 5;
+    rules.max_in_flight = 50;
+    rules.interactive_reserve = 0.2;  // 1 token of 5
+    market::RequestScheduler sched(std::move(t), rules);
+    int done = 0;
+    auto submit = [&](int priority, const QString& key) {
+        market::RequestScheduler::Request r;
+        r.dedupe = key;
+        r.priority = priority;
+        r.build = [key](const market::RequestScheduler::Request&) {
+            market::HttpRequest h;
+            h.url = QUrl("https://data.test/" + key);
+            return h;
+        };
+        sched.submit(std::move(r), [&](const market::HttpResponse&) { ++done; });
+    };
+    for (int i = 0; i < 6; ++i) submit(market::Background, QString("bg%1").arg(i));
+    spin(100);
+    CHECK(shared->count() == 4);  // the fifth token is the reserve
+    submit(market::Interactive, "open-chart");
+    spin(100);
+    CHECK(shared->count() == 5);
+    CHECK(shared->all().last().url.path() == "/open-chart");
+
+    // 429 with X-RateLimit-Reset five seconds ahead.
+    auto t2 = std::make_unique<FakeHttp>();
+    auto s2 = t2->shared;
+    const qint64 reset = QDateTime::currentMSecsSinceEpoch() / 1000 + 5;
+    s2->handler = [reset](const market::HttpRequest&) {
+        auto r = http(429, R"({"message":"too many requests"})");
+        r.rate_limit_reset_s = reset;
+        return r;
+    };
+    market::RequestScheduler s429(std::move(t2), market::SchedulerRules{});
+    market::RequestScheduler::Request r;
+    r.dedupe = "x";
+    r.build = [](const market::RequestScheduler::Request&) { return market::HttpRequest{QUrl("https://data.test/x")}; };
+    s429.submit(std::move(r), [](const market::HttpResponse&) {});
+    wait_for([&] { return s429.paused_until() > 0; });
+    const qint64 pause = s429.paused_until() - QDateTime::currentMSecsSinceEpoch();
+    CHECK(pause > 2000);
+    CHECK(pause <= 6000);
+    // A reset an hour away is capped by max_pause_s.
+    auto t3 = std::make_unique<FakeHttp>();
+    auto s3 = t3->shared;
+    s3->handler = [](const market::HttpRequest&) {
+        auto r = http(429, {});
+        r.rate_limit_reset_s = QDateTime::currentMSecsSinceEpoch() / 1000 + 3600;
+        return r;
+    };
+    market::SchedulerRules capped;
+    capped.max_pause_s = 30;
+    market::RequestScheduler s3s(std::move(t3), capped);
+    market::RequestScheduler::Request r3;
+    r3.dedupe = "y";
+    r3.build = [](const market::RequestScheduler::Request&) { return market::HttpRequest{QUrl("https://data.test/y")}; };
+    s3s.submit(std::move(r3), [](const market::HttpResponse&) {});
+    wait_for([&] { return s3s.paused_until() > 0; });
+    CHECK(s3s.paused_until() - QDateTime::currentMSecsSinceEpoch() <= 30000);
+}
+
+TEST_CASE("the pager follows next_page_token and stops on the last page", "[alpaca][pager]") {
+    auto t = std::make_unique<FakeHttp>();
+    auto shared = t->shared;
+    shared->handler = [](const market::HttpRequest& rq) {
+        const QUrlQuery q(rq.url);
+        if (!q.hasQueryItem("page_token")) return http(200, R"({"bars":{"SYNA":[]},"next_page_token":"p2"})");
+        if (q.queryItemValue("page_token") == "p2") return http(200, R"({"bars":{"SYNA":[]},"next_page_token":"p3"})");
+        return http(200, R"({"bars":{"SYNA":[]},"next_page_token":null})");
+    };
+    const alpaca::Config cfg = alpaca_test_config();
+    market::RequestScheduler sched(std::move(t), cfg.scheduler_rules());
+    alpaca::Pager pager(sched, cfg);
+    int pages = -1;
+    QStringList tokens;
+    pager.run(alpaca::Endpoint::Bars, QUrlQuery("symbols=SYNA&timeframe=1Min"), market::Interactive, "bars",
+              [&](const QByteArray& body) {
+                  const auto p = alpaca::parse_bars(body, SourceInterval::M1, nullptr);
+                  return p.next_page;
+              },
+              [&](const market::HttpResponse&, int n) { pages = n; });
+    wait_for([&] { return pages >= 0; });
+    CHECK(pages == 3);
+    REQUIRE(shared->count() == 3);
+    const auto all = shared->all();
+    CHECK(QUrlQuery(all[0].url).queryItemValue("limit") == "10000");
+    CHECK(all[0].header("APCA-API-KEY-ID") == "PKTEST");
+    // Unpaged endpoints get no limit or token, and go to the trading host.
+    const QUrl u = pager.url(alpaca::Endpoint::Calendar, QUrlQuery("start=2025-11-01"));
+    CHECK(u.host() == "trading.test");
+    CHECK_FALSE(QUrlQuery(u).hasQueryItem("limit"));
+}
+
+// ================================================================ history provider
+TEST_CASE("charts opened together share one multi-symbol bars request", "[alpaca][history]") {
+    TempStores ts;
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    auto t = std::make_unique<FakeHttp>();
+    auto shared = t->shared;
+    shared->handler = [](const market::HttpRequest& rq) {
+        if (rq.url.path() != "/v2/stocks/bars") return http(404, {});
+        return http(200, R"({"bars":{"SYNA":[{"t":"2025-11-24T15:00:00Z","o":1,"h":2,"l":0.5,"c":1.5,"v":10}],
+            "SYNB":[{"t":"2025-11-24T15:00:00Z","o":5,"h":6,"l":4,"c":5.5,"v":10}]},"next_page_token":null})");
+    };
+    alpaca::AlpacaRest rest(alpaca_test_config(), std::move(t));
+    alpaca::AlpacaHistoryProvider hist(rest, cal);
+    QHash<QString, market::FetchResult> got;
+    const Millis from = utc(2025, 11, 24, 14), to = utc(2025, 11, 24, 21);
+    for (const char* s : {"SYNA", "SYNB", "SYNC"})
+        hist.fetch(stock(0, s), SourceInterval::M1, from, to, market::Interactive, [&got, s](market::FetchResult r) { got.insert(s, r); });
+    wait_for([&] { return got.size() == 3; });
+    REQUIRE(got.size() == 3);
+    CHECK(shared->count() == 1);
+    CHECK(QUrlQuery(shared->all()[0].url).queryItemValue("symbols") == "SYNA,SYNB,SYNC");
+    CHECK(QUrlQuery(shared->all()[0].url).queryItemValue("feed") == "sip");
+    CHECK(QUrlQuery(shared->all()[0].url).queryItemValue("adjustment") == "split");
+    CHECK(got["SYNA"].bars.size() == 1);
+    CHECK(got["SYNB"].bars[0].c == 5.5);
+    CHECK(got["SYNC"].error == market::FetchError::NoData);  // nothing traded: not an unknown symbol
+}
+
+TEST_CASE("a 403 marks the feed not entitled and later fetches fail without a request", "[alpaca][history][entitlement]") {
+    TempStores ts;
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    auto t = std::make_unique<FakeHttp>();
+    auto shared = t->shared;
+    shared->handler = [](const market::HttpRequest&) { return http(403, R"({"message":"subscription does not permit querying recent SIP data"})"); };
+    alpaca::AlpacaRest rest(alpaca_test_config(), std::move(t));
+    alpaca::AlpacaHistoryProvider hist(rest, cal);
+    QString changed;
+    QObject::connect(&rest, &alpaca::AlpacaRest::entitlement_changed, &rest, [&](const QString& feed, const QString&) { changed = feed; });
+    std::optional<market::FetchResult> first, second;
+    hist.fetch(stock(0, "SYNA"), SourceInterval::M1, utc(2025, 11, 24), utc(2025, 11, 25), market::Interactive,
+               [&](market::FetchResult r) { first = r; });
+    wait_for([&] { return first.has_value() && !changed.isEmpty(); });
+    REQUIRE(first);
+    CHECK(first->error == market::FetchError::NotEntitled);
+    CHECK(changed == "sip");
+    CHECK(rest.not_entitled("sip"));
+    const int n = shared->count();
+    hist.fetch(stock(0, "SYNA"), SourceInterval::M1, utc(2025, 11, 24), utc(2025, 11, 25), market::Interactive,
+               [&](market::FetchResult r) { second = r; });
+    REQUIRE(second);
+    CHECK(second->error == market::FetchError::NotEntitled);
+    CHECK(shared->count() == n);
+}
+
+TEST_CASE("a feed change opens a new series", "[alpaca][history][entitlement]") {
+    TempStores ts;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*ts.market);
+    Instrument in = stock(0, "SYNA");
+    in.id = master.ensure(in);
+    auto cfg = alpaca_test_config();
+    alpaca::AlpacaRest sip_rest(cfg, std::make_unique<FakeHttp>());
+    cfg.feed = "iex";
+    alpaca::AlpacaRest iex_rest(cfg, std::make_unique<FakeHttp>());
+    cfg.plan = "basic";
+    cfg.feed = "sip";  // Basic: SIP is never used
+    alpaca::AlpacaRest basic_rest(cfg, std::make_unique<FakeHttp>());
+    alpaca::AlpacaHistoryProvider sip(sip_rest, cal), iex(iex_rest, cal), basic(basic_rest, cal);
+    CHECK(basic.feed(in) == "iex");
+    history::HistoryService hist(*ts.market, cal, master, hub);
+    hist.set_provider(&sip);
+    const auto a = hist.series_id(in, SourceInterval::M1);
+    hist.set_provider(&iex);
+    const auto b = hist.series_id(in, SourceInterval::M1);
+    hist.set_provider(&basic);
+    const auto c = hist.series_id(in, SourceInterval::M1);
+    CHECK(a != b);
+    CHECK(b == c);
+}
+
+// ================================================================ stream
+namespace {
+struct StreamRig {
+    TempStores ts;
+    hub::DataHub hub;
+    market::MarketCalendar cal{*ts.market, SWA_TEST_TZDATA};
+    market::InstrumentMaster master{*ts.market};
+    FakeAlpacaStream server;
+    std::shared_ptr<FakeHttp::Shared> http_log;
+    std::unique_ptr<alpaca::AlpacaRest> rest;
+    std::unique_ptr<alpaca::AlpacaLiveProvider> live;
+    QObject ctx;
+    explicit StreamRig(const QString& plan = "algo_trader_plus") {
+        auto t = std::make_unique<FakeHttp>();
+        http_log = t->shared;
+        http_log->handler = [](const market::HttpRequest& rq) {
+            if (rq.url.path() == "/v2/stocks/snapshots") {
+                QJsonObject o;
+                for (const auto& s : QUrlQuery(rq.url).queryItemValue("symbols").split(','))
+                    o.insert(s, QJsonObject{{"latestTrade", QJsonObject{{"p", 10.0}, {"s", 1}, {"t", "2025-11-24T15:00:00Z"}}},
+                                            {"prevDailyBar", QJsonObject{{"c", 9.0}}}});
+                return http(200, QJsonDocument(o).toJson(QJsonDocument::Compact));
+            }
+            return http(404, {});
+        };
+        auto cfg = alpaca_test_config(server.host());
+        cfg.plan = plan;
+        rest = std::make_unique<alpaca::AlpacaRest>(cfg, std::move(t));
+        live = std::make_unique<alpaca::AlpacaLiveProvider>(*rest, hub, cal);
+        live->set_reconnect_rules({50, 200, 2.0, 0, 0});
+    }
+    ~StreamRig() { live->stop(); }
+    Instrument add(const QString& code) {
+        Instrument in = stock(0, code);
+        in.id = master.ensure(in);
+        return in;
+    }
+    bool connected() { return wait_until([&] { return live->state() == "connected"; }, 5000); }
+};
+market::DemandDiff added(const Instrument& in, std::uint8_t channels, quint64 gen = 1) {
+    market::DemandDiff d;
+    d.added.push_back(market::LiveDemand{in, hub::WatchlistDemand, channels, false});
+    d.generation = gen;
+    return d;
+}
+}  // namespace
+
+TEST_CASE("the stream authenticates, subscribes incrementally and publishes trades", "[alpaca][live][stream]") {
+    StreamRig rig;
+    const auto a = rig.add("SYNA");
+    const auto b = rig.add("SYNB");
+    QVector<hub::TradeEvent> trades;
+    auto sub = rig.hub.subscribe(hub::TradeTopic{a.id}, &rig.ctx, [&](const hub::TradeEvent& e) { trades.push_back(e); }, hub::Throttle::ordered());
+    QStringList states;
+    auto fs = rig.hub.subscribe(hub::FeedStatusTopic{a.id}, &rig.ctx, [&](const hub::FeedStatus& f) { states << f.state; }, hub::Throttle::ordered());
+    rig.live->start();
+    REQUIRE(rig.connected());
+    REQUIRE(rig.server.actions("auth").size() == 1);
+    CHECK(rig.server.actions("auth")[0].find("key")->to_string() == "PKTEST");
+    rig.live->apply(added(a, std::uint8_t(market::Trades | market::Quotes)));
+    rig.live->apply(added(b, market::Trades));
+    REQUIRE(wait_until([&] { return rig.server.subs.value("trades").size() == 2; }));
+    CHECK(rig.server.subs.value("quotes") == QSet<QString>{"SYNA"});
+    REQUIRE(wait_until([&] { return states.contains("live"); }));
+    CHECK(rig.live->states().value(a.id) == market::SubState::Acknowledged);
+    // A channel change sends only the difference.
+    market::DemandDiff ch;
+    ch.changed.push_back(market::LiveDemand{a, hub::WatchlistDemand, market::Trades, false});
+    ch.generation = 1;
+    rig.live->apply(ch);
+    REQUIRE(wait_until([&] { return rig.server.subs.value("quotes").isEmpty(); }));
+    REQUIRE(rig.server.actions("unsubscribe").size() == 1);
+    CHECK(rig.server.subs.value("trades").size() == 2);
+    // Trades for subscribed symbols reach the hub with provider and generation.
+    rig.server.send_trade("SYNA", 12.5, utc(2025, 11, 24, 15, 0) + 250);
+    REQUIRE(wait_until([&] { return !trades.isEmpty(); }));
+    CHECK(trades[0].price == 12.5);
+    CHECK(trades[0].time == utc(2025, 11, 24, 15, 0) + 250);
+    CHECK(trades[0].provider == "alpaca");
+    CHECK(trades[0].generation == 1);
+    // Removal unsubscribes and shows the symbol as off.
+    market::DemandDiff rm;
+    rm.removed.push_back(b.id);
+    rm.generation = 1;
+    rig.live->apply(rm);
+    REQUIRE(wait_until([&] { return !rig.server.subs.value("trades").contains("SYNB"); }));
+}
+
+TEST_CASE("after a dropped connection the stream reconnects and subscribes everything again", "[alpaca][live][stream]") {
+    StreamRig rig;
+    const auto a = rig.add("SYNA");
+    QStringList states;
+    auto fs = rig.hub.subscribe(hub::FeedStatusTopic{a.id}, &rig.ctx, [&](const hub::FeedStatus& f) { states << f.state; }, hub::Throttle::ordered());
+    rig.live->start();
+    REQUIRE(rig.connected());
+    rig.live->apply(added(a, market::Trades));
+    REQUIRE(wait_until([&] { return states.contains("live"); }));
+    rig.server.subs.clear();
+    rig.server.drop();
+    REQUIRE(wait_until([&] { return states.contains("offline"); }));
+    REQUIRE(wait_until([&] { return rig.server.connections == 2 && rig.server.subs.value("trades").contains("SYNA"); }, 5000));
+    REQUIRE(wait_until([&] { return states.count("live") >= 2; }));
+}
+
+TEST_CASE("bars and corrections from the stream", "[alpaca][live][stream]") {
+    StreamRig rig;
+    const auto a = rig.add("SYNA");
+    QVector<hub::LiveBar> bars;
+    auto sub = rig.hub.subscribe(hub::LiveBarTopic{a.id}, &rig.ctx, [&](const hub::LiveBar& b) { bars.push_back(b); }, hub::Throttle::ordered());
+    rig.live->start();
+    REQUIRE(rig.connected());
+    rig.live->apply(added(a, market::FinalBars));
+    REQUIRE(wait_until([&] { return rig.server.subs.value("bars").contains("SYNA") && rig.server.subs.value("updatedBars").contains("SYNA"); }));
+    const Millis m = utc(2025, 11, 24, 15, 0);
+    rig.server.send_bar("b", "SYNA", m, 10);
+    rig.server.send_bar("u", "SYNA", m, 10.25);
+    {
+        mp_::Writer w;  // a corrected trade inside the minute
+        w.array(1).map(3).str("T").str("c").str("S").str("SYNA").str("t").timestamp(m / 1000 + 30);
+        rig.server.send_raw(w.bytes());
+    }
+    REQUIRE(wait_until([&] { return bars.size() == 3; }));
+    CHECK(bars[0].final);
+    CHECK(bars[0].feed == "sip");
+    CHECK(bars[0].bar.t == m);
+    CHECK(bars[0].bar.t_end == m + 60000);
+    CHECK(bars[1].bar.c == 10.25);
+    CHECK(bars[2].refetch);
+    CHECK(bars[2].bar.t == m);
+}
+
+TEST_CASE("a connection limit refusal moves the watchlist to snapshots", "[alpaca][live][stream]") {
+    StreamRig rig;
+    rig.server.refuse_code = 406;
+    history::LiveBarBuilder builder(rig.hub, *rig.ts.market);
+    QVector<Instrument> ins{rig.add("SYNA"), rig.add("SYNB")};
+    app::LiveCoordinator coord(rig.hub, rig.master, builder, rig.live.get());
+    std::vector<hub::Subscription> want;
+    for (const auto& in : ins)
+        want.push_back(rig.hub.subscribe(hub::TradeTopic{in.id}, &rig.ctx, [](const hub::TradeEvent&) {}, hub::Throttle::latest(1000),
+                                         hub::WatchlistDemand));
+    rig.live->start();
+    REQUIRE(wait_until([&] { return rig.live->refused(); }, 5000));
+    CHECK(rig.live->state() == "refused");
+    CHECK(rig.live->capacity() == 0);
+    REQUIRE(rig.live->pools().size() == 1);
+    CHECK(rig.live->pools()[0].capacity == 0);
+    spin(400);  // the coordinator re-allocates: nothing streams
+    rig.http_log->requests.clear();
+    coord.rotator().tick();
+    REQUIRE(wait_until([&] { return rig.http_log->count_path("/v2/stocks/snapshots") > 0; }));
+    const auto rows = rig.hub.last(hub::LiveSymbolsTopic{});
+    REQUIRE(rows);
+    for (const auto& r : *rows) CHECK(r.state == "snapshot");
+}
+
+TEST_CASE("a rejected key is not retried", "[alpaca][live][stream]") {
+    StreamRig rig;
+    rig.server.expect_key = "SOMEONE-ELSE";
+    rig.live->start();
+    REQUIRE(wait_until([&] { return rig.live->refused(); }, 5000));
+    spin(800);  // well past the test reconnect delays
+    CHECK(rig.server.connections == 1);
+    CHECK(rig.live->state() == "refused");
+}
+
+TEST_CASE("a daily-bar subscription gets its previous close from one snapshot call", "[alpaca][live][stream]") {
+    StreamRig rig;
+    const auto a = rig.add("SYNA");
+    QVector<hub::SessionStats> stats;
+    auto sub = rig.hub.subscribe(hub::SessionTopic{a.id}, &rig.ctx, [&](const hub::SessionStats& s) { stats.push_back(s); }, hub::Throttle::ordered());
+    rig.live->start();
+    REQUIRE(rig.connected());
+    rig.live->apply(added(a, market::SessionBar));
+    REQUIRE(wait_until([&] { return rig.http_log->count_path("/v2/stocks/snapshots") == 1 && !stats.isEmpty(); }));
+    CHECK(stats[0].previous_close == 9.0);
+    REQUIRE(wait_until([&] { return rig.server.subs.value("dailyBars").contains("SYNA"); }));
+    rig.server.send_bar("d", "SYNA", utc(2025, 11, 24, 5), 11);
+    REQUIRE(wait_until([&] { return stats.size() >= 2; }));
+    CHECK(stats.last().last == 11);
+    CHECK(stats.last().previous_close == 9.0);
+    CHECK(stats.last().origin == hub::FieldOrigin::Stream);
+}
+
+// ================================================================ history service: stream and splits
+namespace {
+struct SplitHistory final : market::IHistoryProvider {
+    double divisor{1.0};
+    std::optional<double> factor;
+    int fetches{0}, factor_calls{0};
+    Millis last_from{0}, last_to{0};
+    QString id() const override { return "test"; }
+    bool available() const override { return true; }
+    bool supports(SourceInterval) const override { return true; }
+    int max_range_days(SourceInterval) const override { return 100000; }
+    QString feed(const Instrument&) const override { return "test"; }
+    void fetch(const Instrument&, SourceInterval iv, Millis from, Millis to, int, std::function<void(market::FetchResult)> done) override {
+        ++fetches;
+        last_from = from;
+        last_to = to;
+        market::FetchResult r;
+        if (iv == SourceInterval::D1)
+            for (Millis t = from; t < to; t += 86400000LL) r.bars.push_back(bar(t, 100 / divisor, 101 / divisor, 99 / divisor, 100 / divisor, 10, 86400000LL));
+        done(std::move(r));
+    }
+    void split_factor(const Instrument&, const QDate&, const QDate&, std::function<void(std::optional<double>)> done) override {
+        ++factor_calls;
+        done(factor);
+    }
+};
+struct SplitRig {
+    TempStores ts;
+    hub::DataHub hub;
+    market::MarketCalendar cal{*ts.market, SWA_TEST_TZDATA};
+    market::InstrumentMaster master{*ts.market};
+    SplitHistory src;
+    history::HistoryService hist{*ts.market, cal, master, hub};
+    Instrument in;
+    qint64 sid{0};
+    explicit SplitRig(bool two_bars = true) {
+        in = stock(0, "SYNA");
+        in.id = master.ensure(in);
+        hist.set_provider(&src);
+        sid = hist.series_id(in, SourceInterval::D1);
+        const Millis d = (QDateTime::currentMSecsSinceEpoch() / 86400000LL - 3) * 86400000LL;
+        QVector<BarRec> bars{bar(d, 100, 101, 99, 100, 10, 86400000LL)};
+        if (two_bars) bars.push_front(bar(d - 86400000LL, 100, 101, 99, 100, 10, 86400000LL));
+        ts.market->write_bars(sid, bars);
+    }
+    std::optional<bool> run() {
+        std::optional<bool> out;
+        hist.check_splits(in.id, [&](bool v) { out = v; });
+        wait_until([&] { return out.has_value(); });
+        return out;
+    }
+};
+}  // namespace
+
+TEST_CASE("a split is detected when two stored bars agree on the price factor", "[history][splits]") {
+    SplitRig rig;
+    rig.src.divisor = 4;  // a 4-for-1 split: the provider's adjusted closes are a quarter
+    const auto r = rig.run();
+    REQUIRE(r);
+    CHECK(*r);
+    CHECK(rig.src.factor_calls == 0);
+    CHECK(rig.ts.market->bar_count(rig.sid) == 0);  // purged; loaded again when opened
+}
+
+TEST_CASE("a split check on a normal day changes nothing and runs at most once a day", "[history][splits]") {
+    SplitRig rig;
+    const auto r = rig.run();
+    REQUIRE(r);
+    CHECK_FALSE(*r);
+    CHECK(rig.ts.market->bar_count(rig.sid) == 2);
+    CHECK(rig.hist.split_probes() == 1);
+    const auto again = rig.run();
+    REQUIRE(again);
+    CHECK_FALSE(*again);
+    CHECK(rig.hist.split_probes() == 1);  // not asked again today
+    CHECK(rig.src.fetches == 1);
+}
+
+TEST_CASE("a single differing bar needs corporate-action evidence before bars are cleared", "[history][splits]") {
+    SECTION("no evidence: bars kept") {
+        SplitRig rig(false);
+        rig.src.divisor = 2;
+        const auto r = rig.run();
+        REQUIRE(r);
+        CHECK_FALSE(*r);
+        CHECK(rig.src.factor_calls == 1);
+        CHECK(rig.ts.market->bar_count(rig.sid) == 1);
+    }
+    SECTION("corporate actions confirm: bars cleared") {
+        SplitRig rig(false);
+        rig.src.divisor = 2;
+        rig.src.factor = 2.0;
+        const auto r = rig.run();
+        REQUIRE(r);
+        CHECK(*r);
+        CHECK(rig.ts.market->bar_count(rig.sid) == 0);
+    }
+}
+
+TEST_CASE("streamed minutes of another feed are not stored; a correction fetches the minute again", "[history][live][alpaca]") {
+    TempStores ts;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*ts.market);
+    Instrument in = stock(0, "SYNTH");
+    in.id = master.ensure(in);
+    RecordingHistory src;  // provider "test", feed "test"
+    history::HistoryService hist(*ts.market, cal, master, hub);
+    hist.set_provider(&src);
+    const SeriesKey key{in.id, Interval::M1, SessionMode::Regular};
+    hist.open(key);
+    wait_for([&] {
+        std::lock_guard l(src.mu);
+        return !src.asked.isEmpty();
+    });
+    spin(300);
+    const auto sid = hist.series_id(in, SourceInterval::M1, false);
+    REQUIRE(sid);
+    const auto before = ts.market->bar_count(sid);
+    const Millis minute = (QDateTime::currentMSecsSinceEpoch() / 60000 - 3) * 60000;
+    auto send = [&](const QString& feed, bool refetch = false) {
+        hub::LiveBar lb;
+        lb.instrument = in.id;
+        lb.bar = bar(minute, 5, 6, 4, 5.5);
+        lb.final = true;
+        lb.closed = true;
+        lb.provider = "test";
+        lb.feed = feed;
+        lb.refetch = refetch;
+        hub.publish(hub::LiveBarTopic{in.id}, lb);
+        spin(100);
+        ts.market->writer().flush();
+    };
+    send("iex");  // another feed of the same provider: an overlay only
+    CHECK(ts.market->bar_count(sid) == before);
+    send("test");
+    CHECK(ts.market->bar_count(sid) == before + 1);
+    auto asked = [&] {
+        std::lock_guard l(src.mu);
+        return src.asked.size();
+    };
+    const auto n = asked();
+    send({}, true);
+    REQUIRE(wait_until([&] { return asked() > n; }));
+    std::lock_guard l(src.mu);
+    CHECK(src.asked.last().first <= minute);
+    CHECK(src.asked.last().second >= minute + 60000);
+}
+
+// ================================================================ shared components
+TEST_CASE("concurrent requests for the same key share one fetch", "[base][inflight]") {
+    base::InflightMerger<QString, int> merger;
+    std::function<void(int)> complete;
+    int starts = 0;
+    QVector<int> results;
+    for (int i = 0; i < 3; ++i)
+        merger.request("alpaca\x1fSYNA", [&](const int& r) { results.push_back(r); }, [&](std::function<void(int)> c) {
+            ++starts;
+            complete = c;
+        });
+    CHECK(starts == 1);
+    CHECK(merger.merged() == 2);
+    CHECK(merger.pending("alpaca\x1fSYNA"));
+    complete(42);
+    CHECK(results == QVector<int>{42, 42, 42});
+    CHECK_FALSE(merger.pending("alpaca\x1fSYNA"));
+}
+
+TEST_CASE("the broker registry picks configured providers by rank and remembers the user's choice", "[market][registry]") {
+    TempStores ts;
+    market::BrokerRegistry reg;
+    reg.add(demo::registry_entry());
+    reg.add(alpaca::registry_entry());
+    const auto* e = reg.entry("alpaca");
+    REQUIRE(e);
+    CHECK(e->provides(market::History));
+    CHECK(e->provides(market::Live));
+    CHECK_FALSE(e->provides(market::Orders));
+    CHECK(reg.providing(market::Live).size() == 2);
+    // Without keys Alpaca isn't configured: the demo is used.
+    base::SecretStore::remove(reg.setting_name("alpaca", "key_id"));
+    base::SecretStore::remove(reg.setting_name("alpaca", "secret"));
+    base::SecretStore::set_environment_name(reg.setting_name("alpaca", "key_id"), "SWA_TEST_UNSET_KEY_ID");
+    base::SecretStore::set_environment_name(reg.setting_name("alpaca", "secret"), "SWA_TEST_UNSET_SECRET");
+    CHECK_FALSE(reg.configured("alpaca", *ts.user));
+    CHECK(reg.selected(market::History, *ts.user) == "demo");
+    // Saving keys (secrets go to the SecretStore, the rest to settings) makes Alpaca the default.
+    market::BrokerSettings s;
+    s.values = {{"key_id", "PKSYNTHETIC"}, {"secret", "synthetic-secret"}, {"plan", "basic"}, {"rate_limit", 150}};
+    reg.save("alpaca", s, *ts.user);
+    CHECK(ts.user->setting("broker_alpaca_plan").toString() == "basic");
+    CHECK(ts.user->setting("broker_alpaca_secret").toString().isEmpty());  // never in the database
+    CHECK(reg.configured("alpaca", *ts.user));
+    CHECK(reg.selected(market::Live, *ts.user) == "alpaca");
+    const auto back = reg.settings("alpaca", *ts.user);
+    CHECK(back.text("key_id") == "PKSYNTHETIC");
+    CHECK(alpaca::config_from(back.values).rate_per_minute == 150);
+    CHECK(alpaca::config_from(back.values).effective_feed() == "iex");
+    // An explicit "Use for" choice wins.
+    market::BrokerRegistry::set_selected(market::Live, *ts.user, "demo");
+    CHECK(reg.selected(market::Live, *ts.user) == "demo");
+    CHECK(reg.selected(market::History, *ts.user) == "alpaca");
+    market::BrokerRegistry::set_selected(market::Live, *ts.user, "");
+    CHECK(reg.selected(market::Live, *ts.user) == "alpaca");
+    base::SecretStore::remove(reg.setting_name("alpaca", "key_id"));
+    base::SecretStore::remove(reg.setting_name("alpaca", "secret"));
+}
+
+TEST_CASE("secrets fall back to the environment and are reported as such", "[base][secrets]") {
+    const QString name = "swa_test_env_secret";
+    base::SecretStore::remove(name);
+    qputenv("SWA_TEST_ENV_SECRET", "from-env");
+    base::SecretStore::set_environment_name(name, "SWA_TEST_ENV_SECRET");
+    QString source;
+    CHECK(base::SecretStore::read(name, &source) == "from-env");
+    CHECK(source == "environment");
+    CHECK(base::SecretStore::read_stored(name).isEmpty());
+    qunsetenv("SWA_TEST_ENV_SECRET");
+    CHECK(base::SecretStore::read(name, &source).isEmpty());
+    CHECK(source.isEmpty());
+}
+
+TEST_CASE("broker contracts are cached by broker and symbol, concurrent lookups merged", "[market][registry]") {
+    TempStores ts;
+    market::BrokerContractCache cache(*ts.user);
+    int fetches = 0;
+    std::function<void(std::optional<store::BrokerContractRow>)> complete;
+    QVector<QString> got;
+    for (int i = 0; i < 2; ++i)
+        cache.resolve("alpaca", "SYNA", 3600000, [&](auto done) {
+            ++fetches;
+            complete = done;
+        }, [&](std::optional<store::BrokerContractRow> r) { got.push_back(r ? r->ref : QString()); });
+    CHECK(fetches == 1);
+    CHECK(cache.merged() == 1);
+    complete(store::BrokerContractRow{"alpaca", "SYNA", "asset-1", true, {}, 0});
+    CHECK(got == QVector<QString>{"asset-1", "asset-1"});
+    CHECK(cache.get("alpaca", "SYNA"));
+    CHECK_FALSE(cache.get("ib", "SYNA"));
+    // Fresh in the store: no fetch.
+    cache.resolve("alpaca", "SYNA", 3600000, [&](auto) { ++fetches; }, [](auto) {});
+    CHECK(fetches == 1);
+}
+
+TEST_CASE("the Nasdaq Trader symbol files parse; test issues are skipped", "[market][nasdaq]") {
+    const QByteArray listed =
+        "Symbol|Security Name|Market Category|Test Issue|Financial Status|Round Lot Size|ETF|NextShares\r\n"
+        "SYNA|Synthetic A Inc. - Common Stock|Q|N|N|100|N|N\r\n"
+        "SYNE|Synthetic ETF Trust|G|N|N|100|Y|N\r\n"
+        "ZZZT|Test Issue Corp|Q|Y|N|100|N|N\r\n"
+        "File Creation Time: 1124202517:01|||||||\r\n";
+    const auto a = market::parse_nasdaq_listed(listed);
+    REQUIRE(a.ok);
+    CHECK(a.instruments.size() == 2);
+    CHECK(a.skipped_test == 1);
+    CHECK(a.instruments[0].code == "SYNA");
+    CHECK(a.instruments[0].primary_exchange == "NASDAQ");
+    CHECK(a.instruments[1].kind == InstrumentKind::Etf);
+    const QByteArray other =
+        "ACT Symbol|Security Name|Exchange|CQS Symbol|ETF|Round Lot Size|Test Issue|NASDAQ Symbol\n"
+        "SYNB|Synthetic B Corp Common Stock|N|SYNB|N|100|N|SYNB\n"
+        "SYNP|Synthetic Arca Fund|P|SYNP|Y|100|N|SYNP\n"
+        "SYNT|Synthetic Test|N|SYNT|N|100|Y|SYNT\n"
+        "File Creation Time: 1124202517:01|||||||\n";
+    const auto b = market::parse_other_listed(other);
+    REQUIRE(b.ok);
+    REQUIRE(b.instruments.size() == 2);
+    CHECK(b.instruments[0].primary_exchange == "NYSE");
+    CHECK(b.instruments[1].primary_exchange == "NYSE Arca");
+    CHECK(b.skipped_test == 1);
+    CHECK_FALSE(market::parse_nasdaq_listed("garbage").ok);
+}
+
+TEST_CASE("the status bar shows each broker's state, feed and lines", "[ui][brokers]") {
+    hub::BrokerStatus st;
+    st.state = "connected";
+    st.feed = "sip";
+    st.lines_used = 12;
+    st.lines_capacity = 30;
+    CHECK(ui::MainWindow::broker_status_text("Alpaca", st) == "Alpaca: connected · sip · 12/30");
+    st.lines_capacity = -1;
+    CHECK(ui::MainWindow::broker_status_text("Alpaca", st) == "Alpaca: connected · sip · 12 streaming");
+}
+
+TEST_CASE("Settings → Brokers is built from the registry and saves secrets to the SecretStore", "[ui][brokers]") {
+    TempStores ts;
+    market::BrokerRegistry reg;
+    reg.add(demo::registry_entry());
+    reg.add(alpaca::registry_entry());
+    for (const char* k : {"key_id", "secret"}) {
+        base::SecretStore::remove(reg.setting_name("alpaca", k));
+        base::SecretStore::set_environment_name(reg.setting_name("alpaca", k), "SWA_TEST_UNSET_" + QString(k).toUpper());
+    }
+    ui::AppContext ctx;
+    ctx.user = ts.user.get();
+    ctx.brokers = &reg;
+    ctx.history_provider = ctx.live_provider = "demo";
+    int changed = 0;
+    ctx.brokers_changed = [&] {
+        ++changed;
+        return QString();
+    };
+    ui::BrokersPage page(ctx);
+    auto* key = qobject_cast<QLineEdit*>(page.field("alpaca", "key_id"));
+    auto* secret = qobject_cast<QLineEdit*>(page.field("alpaca", "secret"));
+    auto* plan = qobject_cast<QComboBox*>(page.field("alpaca", "plan"));
+    REQUIRE(key);
+    REQUIRE(secret);
+    REQUIRE(plan);
+    CHECK(secret->echoMode() == QLineEdit::Password);
+    CHECK(page.test_button("alpaca"));
+    REQUIRE(page.use_for(market::Live));
+    CHECK(page.use_for(market::Live)->findData("alpaca") >= 0);
+    key->setText("PKSYNTHETIC");
+    secret->setText("synthetic-secret");
+    plan->setCurrentIndex(plan->findData("algo_trader_plus"));
+    const QString note = page.save();
+    CHECK(changed == 1);
+    CHECK(note.contains("restart"));  // the history provider changes after a restart
+    CHECK(reg.configured("alpaca", *ts.user));
+    CHECK(ts.user->setting("broker_alpaca_plan").toString() == "algo_trader_plus");
+    CHECK(ts.user->setting("broker_alpaca_secret").toString().isEmpty());
+    CHECK(base::SecretStore::read_stored(reg.setting_name("alpaca", "secret")) == "synthetic-secret");
+    // Test connection without keys answers at once, without a request.
+    ui::BrokersPage again(ctx);
+    qobject_cast<QLineEdit*>(again.field("alpaca", "key_id"))->clear();
+    for (const char* k : {"key_id", "secret"}) base::SecretStore::remove(reg.setting_name("alpaca", k));
+    again.test_button("alpaca")->click();
+    CHECK(again.test_result("alpaca")->text().contains("API key"));
+}
