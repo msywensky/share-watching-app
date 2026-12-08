@@ -27,6 +27,8 @@
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTableView>
+
+#include <algorithm>
 #include <QScrollBar>
 #include <QShowEvent>
 #include <QTextStream>
@@ -43,6 +45,24 @@
 #include "ui/dialogs.hpp"
 
 namespace swa::ui {
+namespace {
+// Row height from the table's font, kept in step when the interface font changes (Settings -> Display).
+class RowHeightFollower final : public QObject {
+public:
+    explicit RowHeightFollower(QTableView* t) : QObject(t), t_(t) { apply(); }
+    bool eventFilter(QObject* o, QEvent* e) override {
+        if (o == t_ && e->type() == QEvent::FontChange) apply();
+        return false;
+    }
+    void apply() { t_->verticalHeader()->setDefaultSectionSize(std::max(22, QFontMetrics(t_->font()).height() + 8)); }
+
+private:
+    QTableView* t_;
+};
+}  // namespace
+
+void follow_font_row_height(QTableView* t) { t->installEventFilter(new RowHeightFollower(t)); }
+
 
 namespace {
 QToolButton* tool(const QString& text, const QString& tip, QWidget* parent, bool checkable = false) {
@@ -355,7 +375,7 @@ WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
     table_->setSelectionMode(QAbstractItemView::SingleSelection);
     table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table_->verticalHeader()->hide();
-    table_->verticalHeader()->setDefaultSectionSize(22);
+    follow_font_row_height(table_);
     table_->setContextMenuPolicy(Qt::CustomContextMenu);
     table_->horizontalHeader()->setStretchLastSection(true);
     table_->horizontalHeader()->setSectionsMovable(true);

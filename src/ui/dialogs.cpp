@@ -7,6 +7,7 @@
 #include <QDateTimeEdit>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
+#include <QFontComboBox>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -38,6 +39,7 @@
 #include "market/market.hpp"
 #include "market/registry.hpp"
 #include "scripting/scripting.hpp"
+#include "ui/ui_font.hpp"
 
 namespace swa::ui {
 
@@ -1244,6 +1246,67 @@ SettingsDialog::SettingsDialog(AppContext& ctx, QWidget* parent) : QDialog(paren
     theme_->addItems({"dark", "light"});
     theme_->setCurrentText(ctx_.user->setting("theme", "dark").toString());
     pf->addRow("Theme", theme_);
+    // Interface font: each machine keeps its own (the user database is per machine).
+    const UiFont uf = load_ui_font(*ctx_.user);
+    const QFont sys = system_ui_font();
+    system_font_ = new QCheckBox("Use the system font", disp);
+    system_font_->setChecked(uf.family.isEmpty());
+    font_family_ = new QFontComboBox(disp);
+    font_family_->setCurrentFont(QFont(uf.family.isEmpty() ? sys.family() : uf.family));
+    font_family_->setEnabled(!system_font_->isChecked());
+    auto* family_row = new QWidget(disp);
+    auto* fh = new QHBoxLayout(family_row);
+    fh->setContentsMargins(0, 0, 0, 0);
+    fh->addWidget(font_family_, 1);
+    fh->addWidget(system_font_);
+    pf->addRow("Font", family_row);
+    font_size_ = new QDoubleSpinBox(disp);
+    font_size_->setRange(UiFont::kMinSize, UiFont::kMaxSize);
+    font_size_->setDecimals(1);
+    font_size_->setSingleStep(0.5);
+    font_size_->setSuffix(" pt");
+    font_size_->setValue(uf.size > 0 ? uf.size : sys.pointSizeF());
+    auto* smaller = new QToolButton(disp);
+    smaller->setText("A−");
+    smaller->setToolTip("Smaller text");
+    auto* larger = new QToolButton(disp);
+    larger->setText("A+");
+    larger->setToolTip("Larger text");
+    auto* reset_font = new QPushButton("System default", disp);
+    reset_font->setToolTip(QString("The system's font and size (%1, %2 pt)").arg(sys.family()).arg(sys.pointSizeF()));
+    auto* size_row = new QWidget(disp);
+    auto* sh = new QHBoxLayout(size_row);
+    sh->setContentsMargins(0, 0, 0, 0);
+    sh->addWidget(font_size_);
+    sh->addWidget(smaller);
+    sh->addWidget(larger);
+    sh->addStretch(1);
+    sh->addWidget(reset_font);
+    pf->addRow("Text size", size_row);
+    font_preview_ = new QLabel("The quick brown fox: AAPL 231.45  +1.20 (+0.52%)", disp);
+    font_preview_->setFrameShape(QFrame::StyledPanel);
+    font_preview_->setMinimumHeight(40);
+    pf->addRow("Preview", font_preview_);
+    pf->addRow(new QLabel("Applies to the whole window when you press OK. Saved on this computer only.", disp));
+    show_outside_hours_ = new QCheckBox("Say how many bars outside the chart's session are hidden", disp);
+    show_outside_hours_->setToolTip("A note at the bottom of each chart: the source bars (e.g. 1-minute) in its loaded history "
+                                    "that fall outside the session it shows, such as extended hours when they are off.");
+    show_outside_hours_->setChecked(ctx_.user->setting("show_outside_hours_notice", false).toBool());
+    pf->addRow("Charts", show_outside_hours_);
+    connect(system_font_, &QCheckBox::toggled, this, [this](bool on) {
+        font_family_->setEnabled(!on);
+        update_font_preview();
+    });
+    connect(font_family_, &QFontComboBox::currentFontChanged, this, [this] { update_font_preview(); });
+    connect(font_size_, &QDoubleSpinBox::valueChanged, this, [this] { update_font_preview(); });
+    connect(smaller, &QToolButton::clicked, this, [this] { font_size_->setValue(font_size_->value() - 1); });
+    connect(larger, &QToolButton::clicked, this, [this] { font_size_->setValue(font_size_->value() + 1); });
+    connect(reset_font, &QPushButton::clicked, this, [this, sys] {
+        system_font_->setChecked(true);
+        font_family_->setCurrentFont(sys);
+        font_size_->setValue(sys.pointSizeF());
+    });
+    update_font_preview();
     tabs->addTab(disp, "Display");
     auto* ind = new QWidget();
     auto* inf = new QFormLayout(ind);
@@ -1288,8 +1351,21 @@ SettingsDialog::SettingsDialog(AppContext& ctx, QWidget* parent) : QDialog(paren
     connect(bb, &QDialogButtonBox::rejected, this, &QDialog::reject);
 }
 
+void SettingsDialog::update_font_preview() {
+    UiFont f;
+    if (!system_font_->isChecked()) f.family = font_family_->currentFont().family();
+    f.size = font_size_->value();
+    font_preview_->setFont(resolve_ui_font(f));
+}
+
 void SettingsDialog::save() {
     auto* u = ctx_.user;
+    UiFont f;
+    if (!system_font_->isChecked()) f.family = font_family_->currentFont().family();
+    // The system's size is stored as "system default", so it follows the system if that changes.
+    if (std::fabs(font_size_->value() - system_ui_font().pointSizeF()) > 0.01) f.size = font_size_->value();
+    save_ui_font(*u, f);
+    u->set_setting("show_outside_hours_notice", show_outside_hours_->isChecked());
     const QString note = brokers_ ? brokers_->save() : QString();
     if (!note.isEmpty()) QMessageBox::information(this, "Brokers", note);
     u->set_setting("theme", theme_->currentText());

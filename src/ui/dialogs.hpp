@@ -30,6 +30,8 @@ class QTabWidget;
 class QFormLayout;
 class QPushButton;
 
+class QFontComboBox;
+
 namespace swa::ui {
 
 // Search with wildcards (* ?) on symbol and description, plus a kind filter (stock, ETF, option).
@@ -263,10 +265,22 @@ public:
     SettingsDialog(AppContext& ctx, QWidget* parent = nullptr);
     void save();
     BrokersPage* brokers() const { return brokers_; }
+    // Display: the interface font.
+    QFontComboBox* font_family() const { return font_family_; }
+    QCheckBox* system_font() const { return system_font_; }
+    QDoubleSpinBox* font_size() const { return font_size_; }
+    QLabel* font_preview() const { return font_preview_; }
+    QCheckBox* show_outside_hours() const { return show_outside_hours_; }
 
 private:
+    void update_font_preview();
     AppContext& ctx_;
     QComboBox* theme_;
+    QFontComboBox* font_family_;
+    QCheckBox* system_font_;
+    QDoubleSpinBox* font_size_;
+    QLabel* font_preview_;
+    QCheckBox* show_outside_hours_;
     BrokersPage* brokers_{nullptr};
     QLineEdit* cmake_;
     QLineEdit* ninja_;

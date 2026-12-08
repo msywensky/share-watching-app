@@ -100,6 +100,46 @@ ChartView::ChartView(QWidget* parent) : QWidget(parent) {
     setMinimumSize(320, 220);
     panes_.push_back(Pane{0, 3.0});
     backfill_timer_.start();
+    update_metrics();
+}
+
+void ChartView::update_metrics() {
+    // The axes and text rows follow the font, so a larger interface font never clips prices or times.
+    const QFontMetrics fm(font());
+    line_h_ = std::max(16, fm.lineSpacing() + 2);
+    axis_w_ = std::max(72, fm.horizontalAdvance(QStringLiteral("000000.00")) + 14);
+    xaxis_h_ = std::max(24, fm.height() + 10);
+}
+
+void ChartView::changeEvent(QEvent* e) {
+    if (e->type() == QEvent::FontChange) {
+        update_metrics();
+        invalidate();
+    }
+    QWidget::changeEvent(e);
+}
+
+void ChartView::set_show_outside_hours(bool on) {
+    if (show_outside_hours_ == on) return;
+    show_outside_hours_ = on;
+    invalidate();
+}
+
+QString ChartView::notice_text() const {
+    if (!series_) return {};
+    QString n = series_->notice;
+    if (show_outside_hours_ && series_->outside_hours > 0) {
+        // Counted in the source bars behind the chart (1-minute for intraday charts) over the whole
+        // loaded history, which is why it is the same on every timeframe built from that source.
+        const QString& src = series_->source;
+        const QString res = src == "1m" ? "1-minute" : src == "5m" ? "5-minute" : src == "1h" ? "hourly" : src == "1d" ? "daily" : src;
+        const QString h = QString("%1 %2 source bar%3 outside the chart's session hidden")
+                              .arg(series_->outside_hours)
+                              .arg(res)
+                              .arg(series_->outside_hours == 1 ? "" : "s");
+        n = n.isEmpty() ? h : n + "; " + h;
+    }
+    return n;
 }
 
 void ChartView::set_theme(const Theme& t) {
@@ -585,7 +625,7 @@ void ChartView::render(QPainter& p) {
     p.setRenderHint(QPainter::Antialiasing, true);
     if (bars_.isEmpty()) {
         p.setPen(theme_.text);
-        QString msg = series_ ? (series_->notice.isEmpty() ? QString("No data in the store yet") : series_->notice) : QString("Loading…");
+        QString msg = series_ ? (notice_text().isEmpty() ? QString("No data in the store yet") : notice_text()) : QString("Loading…");
         if (series_ && !series_->pending.isEmpty()) msg = "Fetching history…";
         else if (series_ && !empty_hint_.isEmpty()) msg = empty_hint_;  // why there is no data
         p.drawText(rect().adjusted(40, 0, -40 - axis_w_, -xaxis_h_), Qt::AlignCenter | Qt::TextWordWrap, msg);
@@ -1529,28 +1569,28 @@ void ChartView::render_y_axis(QPainter& p, const Pane& pane) {
             if (y < pane.plot.top() + 6 || y > pane.plot.bottom() - 6) continue;
             QString label = format_price(v, dec);
             if (pane.id != 0 && std::fabs(v) >= 1e6) label = QString::number(v / 1e6, 'f', 1) + "M";
-            p.drawText(QRectF(pane.axis.left() + 4, y - 8, axis_w_ - 6, 16), Qt::AlignLeft | Qt::AlignVCenter, label);
+            p.drawText(QRectF(pane.axis.left() + 4, y - line_h_ / 2.0, axis_w_ - 6, line_h_), Qt::AlignLeft | Qt::AlignVCenter, label);
         }
     }
     if (pane.id == 0 && last_real(bars_) && cfg_.last_price_line && chart_visible()) {  // part of the chart layer
         const auto& last = *last_real(bars_);
         const double y = y_of(pane, last.c);
         const QColor c = last.c >= last.o ? cfg_.up : cfg_.down;
-        p.fillRect(QRectF(pane.axis.left(), y - 9, axis_w_, 18), c);
+        p.fillRect(QRectF(pane.axis.left(), y - line_h_ / 2.0 - 1, axis_w_, line_h_ + 2), c);
         p.setPen(Qt::white);
-        p.drawText(QRectF(pane.axis.left() + 4, y - 9, axis_w_ - 6, 18), Qt::AlignLeft | Qt::AlignVCenter, format_price(last.c, decimals_));
+        p.drawText(QRectF(pane.axis.left() + 4, y - line_h_ / 2.0 - 1, axis_w_ - 6, line_h_ + 2), Qt::AlignLeft | Qt::AlignVCenter, format_price(last.c, decimals_));
     }
     if (pane.id == 0 && !currency_label_.isEmpty()) {
         p.setPen(theme_.text);
         QFont f = font();
         f.setPointSizeF(f.pointSizeF() * 0.85);
         p.setFont(f);
-        p.drawText(QRectF(pane.axis.left() + 2, pane.plot.bottom() - 16, axis_w_ - 4, 14), Qt::AlignCenter, currency_label_);
+        p.drawText(QRectF(pane.axis.left() + 2, pane.plot.bottom() - line_h_, axis_w_ - 4, line_h_ - 2), Qt::AlignCenter, currency_label_);
         p.setFont(font());
     }
     if (!pane.auto_scale) {
         p.setPen(theme_.accent);
-        p.drawText(QRectF(pane.axis.left() + 2, pane.plot.top() + 2, axis_w_ - 4, 14), Qt::AlignRight, "M");
+        p.drawText(QRectF(pane.axis.left() + 2, pane.plot.top() + 2, axis_w_ - 4, line_h_), Qt::AlignRight, "M");
     }
 }
 
@@ -1593,7 +1633,7 @@ void ChartView::render_x_axis(QPainter& p) {
     p.setFont(font());
     if (series_ && series_->clock_aligned) {
         p.setPen(theme_.accent);
-        p.drawText(QRectF(4, r.top() + 4, 160, 16), Qt::AlignLeft, "clock-aligned 1h source");
+        p.drawText(QRectF(4, r.top() + 4, 4 + QFontMetrics(font()).horizontalAdvance("clock-aligned 1h source"), line_h_), Qt::AlignLeft, "clock-aligned 1h source");
     }
 }
 
@@ -1604,20 +1644,27 @@ void ChartView::render_overlay(QPainter& p) {
     if (mouse_in_ && !bars_.isEmpty()) idx = std::clamp(int(std::lround(index_at(mouse_.x()))), 0, int(bars_.size()) - 1);
     const Pane* main = pane(0);
     if (!main) return;
-    int y = main->plot.top() + 16;
+    int y = main->plot.top() + line_h_;
     p.setPen(theme_.text);
     QFont bold = font();
     bold.setBold(true);
     p.setFont(bold);
+    // The badges sit at the right of the first line; the text before them is cut short with "…"
+    // rather than run under them (large interface fonts, narrow charts).
+    int badges_left = width() - axis_w_ - 8;
+    for (const auto& badge : badges_) badges_left -= QFontMetrics(font()).horizontalAdvance(badge) + 12 + 6;
+    const int text_limit = badges_left - 4;
     QString head = title_ + "  ·  " + interval_name(interval_);
+    head = QFontMetrics(bold).elidedText(head, Qt::ElideRight, std::max(0, text_limit - 8));
     p.drawText(QPointF(8, y), head);
     int hx = 8 + QFontMetrics(bold).horizontalAdvance(head) + 10;
     p.setFont(font());
+    const auto fit = [&](const QString& t) { return QFontMetrics(font()).elidedText(t, Qt::ElideRight, std::max(0, text_limit - hx)); };
     if (idx >= 0 && idx < bars_.size() && is_placeholder(bars_[idx])) {
         const auto& b = bars_[idx];
         (void)b;
         p.setPen(QColor(150, 150, 160));
-        p.drawText(QPointF(hx, y), "No data from the provider for this slot, though the market was open");
+        p.drawText(QPointF(hx, y), fit("No data from the provider for this slot, though the market was open"));
     } else if (idx >= 0 && idx < bars_.size()) {
         const auto& b = bars_[idx];
         const QColor c = b.c >= b.o ? cfg_.up : cfg_.down;
@@ -1632,13 +1679,13 @@ void ChartView::render_overlay(QPainter& p) {
         else if (is_provisional(b)) ohlc += "  (provisional)";
         if (b.status & kBarExtended) ohlc += "  (extended hours)";
         if (b.status & kBarIncomplete) ohlc += "  (incomplete: part of its data is missing)";
-        p.drawText(QPointF(hx, y), ohlc);
+        p.drawText(QPointF(hx, y), fit(ohlc));
     }
     int bx = width() - axis_w_ - 8;
     for (const auto& badge : badges_) {
         const int w = QFontMetrics(font()).horizontalAdvance(badge) + 12;
         bx -= w;
-        QRectF br(bx, main->plot.top() + 4, w, 18);
+        QRectF br(bx, main->plot.top() + 4, w, line_h_ + 2);
         p.setPen(Qt::NoPen);
         p.setBrush(badge.contains("synthetic", Qt::CaseInsensitive) || badge.contains("DEMO") ? QColor(156, 39, 176, 200)
                    : badge.contains("Live off") || badge.contains("Snapshots")              ? QColor(255, 152, 0, 200)
@@ -1667,7 +1714,7 @@ void ChartView::render_overlay(QPainter& p) {
         const Pane* pn = pane(l.pane);
         if (!pn) continue;
         int& ly = pane_y[pn->id];
-        if (ly == 0) ly = pn->plot.top() + (pn->id == 0 ? 34 : 16);
+        if (ly == 0) ly = pn->plot.top() + (pn->id == 0 ? 2 * line_h_ + 2 : line_h_);
         const StudyView sv = lookup_(l.id);
         QColor dim = theme_.text;
         dim.setAlpha(110);
@@ -1748,19 +1795,19 @@ void ChartView::render_overlay(QPainter& p) {
             p.drawLine(c.topRight(), c.bottomLeft());
         }
         legend_rows_.push_back(row);
-        ly += 16;
+        ly += line_h_;
     }
     if (drawings_ro_) {
         p.setPen(QColor(255, 152, 0));
         p.drawText(QPointF(8, height() - xaxis_h_ - 8), "Drawings are read-only in base-currency mode");
     }
-    if (series_ && !series_->notice.isEmpty() && !bars_.isEmpty()) {
+    if (const QString n = notice_text(); !n.isEmpty() && !bars_.isEmpty()) {
         p.setPen(QColor(255, 152, 0));
-        p.drawText(QPointF(8, height() - xaxis_h_ - 22), series_->notice);
+        p.drawText(QPointF(8, height() - xaxis_h_ - 8 - line_h_), n);
     }
     if (series_ && !series_->pending.isEmpty() && !bars_.isEmpty()) {
         p.setPen(theme_.accent);
-        p.drawText(QPointF(8, height() - xaxis_h_ - 36), "Fetching history…");
+        p.drawText(QPointF(8, height() - xaxis_h_ - 8 - 2 * line_h_), "Fetching history…");
     }
     if (!mouse_in_ || bars_.isEmpty()) return;
     // Crosshair spans all panes.
@@ -1770,9 +1817,9 @@ void ChartView::render_overlay(QPainter& p) {
     if (const Pane* pn = pane_at(mouse_)) {
         p.drawLine(QPointF(0, mouse_.y()), QPointF(width() - axis_w_, mouse_.y()));
         const double v = value_at(*pn, mouse_.y());
-        p.fillRect(QRectF(width() - axis_w_, mouse_.y() - 9, axis_w_, 18), theme_.label_bg);
+        p.fillRect(QRectF(width() - axis_w_, mouse_.y() - line_h_ / 2.0 - 1, axis_w_, line_h_ + 2), theme_.label_bg);
         p.setPen(Qt::white);
-        p.drawText(QRectF(width() - axis_w_ + 4, mouse_.y() - 9, axis_w_ - 6, 18), Qt::AlignLeft | Qt::AlignVCenter,
+        p.drawText(QRectF(width() - axis_w_ + 4, mouse_.y() - line_h_ / 2.0 - 1, axis_w_ - 6, line_h_ + 2), Qt::AlignLeft | Qt::AlignVCenter,
                    format_price(v, pn->id == 0 ? decimals_ : 2));
     }
     if (idx >= 0 && idx < times_.size()) {

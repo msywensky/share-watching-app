@@ -33,6 +33,7 @@
 #include "store/stores.hpp"
 #include "ui/chart_window.hpp"
 #include "ui/dialogs.hpp"
+#include "ui/ui_font.hpp"
 #include "ui/script_editor.hpp"
 
 namespace swa::ui {
@@ -86,10 +87,19 @@ MainWindow::MainWindow(AppContext& ctx, QWidget* parent) : QMainWindow(parent), 
     save_timer_.setSingleShot(true);
     save_timer_.setInterval(2000);  // workspaces auto-save with a 2 s debounce (design §18)
     connect(&save_timer_, &QTimer::timeout, this, [this] { save_workspace(); });
-    set_theme(ctx_.user->setting("theme", "dark").toString());
+    apply_display_settings();
 }
 
 MainWindow::~MainWindow() = default;
+
+void MainWindow::apply_display_settings() {
+    // The theme first: changing the colour scheme makes Qt reset the platform's per-class fonts
+    // (menus, item views, the status bar), which would undo the interface font.
+    set_theme(ctx_.user->setting("theme", "dark").toString());
+    apply_ui_font(load_ui_font(*ctx_.user));
+    const bool outside = ctx_.user->setting("show_outside_hours_notice", false).toBool();
+    for (auto* w : charts_) w->view()->set_show_outside_hours(outside);
+}
 
 QString MainWindow::broker_status_text(const QString& name, const hub::BrokerStatus& st) {
     QString t = name + ": " + (st.state.isEmpty() ? QString("off") : st.state);
@@ -281,11 +291,11 @@ void MainWindow::build_menus() {
     auto* theme = view->addMenu("Theme");
     theme->addAction("Dark", this, [this] {
         ctx_.user->set_setting("theme", "dark");
-        set_theme("dark");
+        apply_display_settings();
     });
     theme->addAction("Light", this, [this] {
         ctx_.user->set_setting("theme", "light");
-        set_theme("light");
+        apply_display_settings();
     });
 
     auto* ind = menuBar()->addMenu("&Indicators");
@@ -340,7 +350,7 @@ void MainWindow::build_menus() {
     });
     tools->addAction("Settings…", this, [this] {
         SettingsDialog d(ctx_, this);
-        if (d.exec() == QDialog::Accepted) set_theme(ctx_.user->setting("theme", "dark").toString());
+        if (d.exec() == QDialog::Accepted) apply_display_settings();
     });
     auto* help = menuBar()->addMenu("&Help");
     // The diagnostic log (API keys are always masked) for reporting problems.
@@ -424,6 +434,7 @@ ChartWindow* MainWindow::new_chart_window(const QString& symbol, const QString& 
     }
     auto* w = new ChartWindow(ctx_, id);
     w->set_theme(ctx_.user->setting("theme", "dark").toString() == "dark" ? chart::Theme::dark_theme() : chart::Theme::light_theme());
+    w->view()->set_show_outside_hours(ctx_.user->setting("show_outside_hours_notice", false).toBool());
     auto* dock = new ads::CDockWidget("Chart");
     dock->setObjectName(id);
     // No scroll area: a narrow window shrinks its chart (the toolbar wraps) instead of scrolling,
@@ -526,9 +537,51 @@ void MainWindow::apply_layout_preset(const QString& preset) {
         add(7, ads::BottomDockWidgetArea, a3);
     }
     for (int i = n; i < ds.size(); ++i) docks_->addDockWidgetTabToArea(ds[i], a0);
-    // Every window in the preset gets the same size; done once the docks have their geometry.
-    QTimer::singleShot(0, this, [this] { equalise_chart_splitters(); });
+    // Every window in the preset gets the same size, and the side panels (watchlist, portfolio...)
+    // a narrow column; done once the docks have their geometry.
+    QTimer::singleShot(0, this, [this] {
+        size_side_panels(kSidePanelShare);
+        equalise_chart_splitters();
+    });
     schedule_save();
+}
+
+void MainWindow::size_side_panels(double share) {
+    // The splitter that holds the panel column beside the charts: the nearest horizontal one above
+    // the watchlist's area that also holds a chart window.
+    ads::CDockAreaWidget* area = watchlist_dock_ && !watchlist_dock_->isClosed() ? watchlist_dock_->dockAreaWidget() : nullptr;
+    if (!area) return;
+    auto has_chart = [this](QWidget* w) {
+        for (auto* a : w->findChildren<ads::CDockAreaWidget*>() << qobject_cast<ads::CDockAreaWidget*>(w))
+            if (a)
+                for (auto* d : a->dockWidgets())
+                    if (chart_docks_.value(d->objectName()) == d) return true;
+        return false;
+    };
+    QWidget* child = area;
+    for (QWidget* w = area->parentWidget(); w; child = w, w = w->parentWidget()) {
+        auto* s = qobject_cast<ads::CDockSplitter*>(w);
+        if (!s || s->orientation() != Qt::Horizontal) continue;
+        const int panel = s->indexOf(child);
+        bool charts_beside = false;
+        for (int i = 0; i < s->count(); ++i)
+            if (i != panel && s->widget(i)->isVisible() && has_chart(s->widget(i))) charts_beside = true;
+        if (panel < 0 || !charts_beside) continue;
+        QList<int> sizes = s->sizes();
+        int total = 0, others = 0;
+        for (int i = 0; i < sizes.size(); ++i) {
+            total += sizes[i];
+            if (i != panel) others += sizes[i];
+        }
+        if (total <= 0) return;
+        const int want = std::max(int(total * share), child->minimumSizeHint().width());
+        const int rest = total - want;
+        for (int i = 0; i < sizes.size(); ++i)
+            if (i != panel) sizes[i] = others > 0 ? int(qint64(sizes[i]) * rest / others) : rest / std::max(1, int(sizes.size()) - 1);
+        sizes[panel] = want;
+        s->setSizes(sizes);
+        return;
+    }
 }
 
 void MainWindow::equalise_chart_splitters() {

@@ -39,6 +39,9 @@ public:
     void apply_layout_preset(const QString& preset);
     // Gives the chart windows that share a splitter equal sizes (layout presets call it).
     void equalise_chart_splitters();
+    // Gives the side-panel column (watchlist, portfolio...) `share` of the width beside the charts.
+    void size_side_panels(double share);
+    static constexpr double kSidePanelShare = 0.15;
     void restore_workspace(const QString& name = "__autosave__");
     void save_workspace(const QString& name = "__autosave__");
     void open_script(const QString& script_id);
@@ -46,6 +49,8 @@ public:
     QVector<ChartWindow*> chart_windows() const;
     void set_build_status(const QString& s);
     void set_theme(const QString& theme);
+    // Settings -> Display: the theme, then the interface font.
+    void apply_display_settings();
     ChartWindow* active_window() const;
     // The Watchlist, Portfolio and Trigger events windows: dock windows of their own that move,
     // tab, float and close independently. show_panels opens (or closes) all three.

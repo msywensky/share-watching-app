@@ -722,8 +722,7 @@ BarSeriesPtr HistoryService::build(const SeriesKey& key, Millis from, const Inst
         }
         bars = std::move(kept);
     }
-    if (s->outside_hours > 0)
-        add_notice(QString("%1 bar%2 outside trading hours not shown").arg(s->outside_hours).arg(s->outside_hours == 1 ? "" : "s"));
+    // s->outside_hours is reported by the chart only when Settings -> Display asks for it.
     // Trim to the requested range (keep the bucket containing `from`).
     auto first = std::lower_bound(bars.begin(), bars.end(), from, [](const BarRec& b, Millis t) { return b.t_end <= t; });
     if (first != bars.begin()) bars.erase(bars.begin(), first);

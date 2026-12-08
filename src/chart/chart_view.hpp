@@ -52,6 +52,11 @@ public:
     using StudyLookup = std::function<StudyView(const QString& layer)>;
     void set_study_lookup(StudyLookup f) { lookup_ = std::move(f); }
     void set_theme(const Theme& t);
+    // Settings -> Display: whether the chart says how many source bars outside its session it hides.
+    void set_show_outside_hours(bool on);
+    bool show_outside_hours() const { return show_outside_hours_; }
+    // The series' notice, with the hidden-bars note when enabled ("" when there is nothing to say).
+    QString notice_text() const;
     void set_series(BarSeriesPtr s, bool keep_view = true);
     BarSeriesPtr series() const { return series_; }
     const QVector<BarRec>& display_bars() const { return bars_; }
@@ -113,6 +118,8 @@ public:
     QString selected_drawing() const { return selected_; }
     void select_drawing(const QString& uid);
     bool y_auto(int pane) const;
+    int price_axis_width() const { return axis_w_; }
+    int time_axis_height() const { return xaxis_h_; }
     // Every pane back to automatic scaling (another symbol's prices make a manual range meaningless).
     void auto_scale_all();
     double bar_spacing() const { return spacing_; }
@@ -140,6 +147,7 @@ Q_SIGNALS:
     void view_changed();
 
 protected:
+    void changeEvent(QEvent* e) override;
     void paintEvent(QPaintEvent*) override;
     void resizeEvent(QResizeEvent*) override;
     void mousePressEvent(QMouseEvent*) override;
@@ -247,6 +255,9 @@ private:
     double spacing_{kDefaultSpacing};
     double right_offset_{5.0};  // in bars
     int axis_w_{72}, xaxis_h_{24};
+    bool show_outside_hours_{false};
+    int line_h_{16};  // one line of text in the chart's font (axis labels, legend rows)
+    void update_metrics();  // axis sizes and line height from the font (Settings -> Display)
     // interaction
     DrawTool tool_{DrawTool::None};
     bool magnet_{true};
