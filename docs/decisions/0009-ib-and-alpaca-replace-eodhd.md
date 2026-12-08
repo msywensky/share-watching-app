@@ -157,6 +157,15 @@ Account forces paper or live. Option endpoints come in Phase 3.
 - **Corrections and cancels** publish a `LiveBar` with `refetch`: `HistoryService` clears that
   minute's coverage and reconciles it, whether or not the bar was stored yet (simpler than patching
   the forming bar, same result once the minute closes).
+- **Trade conditions (SIP rules).** Each streamed trade's conditions (`c`) and tape (`z`) are mapped
+  by `market::sip_trade_flags` to what it may update, using Alpaca's published matrix (Market Data
+  FAQ, "How are bars aggregated?", from the CTS, UTP and TDDS specifications; the strictest rule of
+  all conditions wins). Live 1-minute bars follow Alpaca's update rules, so they match Alpaca's own
+  bars: odd lots, average-price, cash, contingent and similar prints add volume but move no price;
+  official opens and closes move nothing; a minute with only volume-only trades makes no bar. The
+  watchlist's last price and session range move only on qualifying trades (each trade carries the
+  last qualifying price), and a snapshot whose latest trade doesn't qualify shows the latest minute
+  bar's close.
 - **Previous close** is cached from one multi-symbol snapshot when symbols are first subscribed with
   the SessionBar channel, and added to each `dailyBars` session event.
 - **Refusals.** 402 (key rejected) and 409 (feed not entitled) stop reconnecting until the settings

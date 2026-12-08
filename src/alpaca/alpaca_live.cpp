@@ -21,6 +21,7 @@
 
 #include "alpaca/alpaca_providers.hpp"
 #include "base/base.hpp"
+#include "market/sip.hpp"
 
 namespace swa::alpaca {
 
@@ -182,6 +183,7 @@ void AlpacaLiveProvider::fetch_previous_close(const QStringList& symbols) {
             gen = self->generation_;
             for (const auto& s : snaps) {
                 if (std::isfinite(s.previous_close)) self->prev_close_.insert(s.symbol, s.previous_close);
+                if (std::isfinite(s.last) && !self->last_price_.contains(s.symbol)) self->last_price_.insert(s.symbol, s.last);
                 if (auto id = self->by_symbol_.value(s.symbol, 0)) found.push_back({id, s});
             }
         }
@@ -216,8 +218,10 @@ void AlpacaLiveProvider::snapshot(const QVector<Instrument>& batch, std::uint8_t
         {
             std::lock_guard l(self->m_);
             gen = self->generation_;
-            for (const auto& s : snaps)
+            for (const auto& s : snaps) {
                 if (std::isfinite(s.previous_close)) self->prev_close_.insert(s.symbol, s.previous_close);
+                if (std::isfinite(s.last) && !self->last_price_.contains(s.symbol)) self->last_price_.insert(s.symbol, s.last);
+            }
         }
         QVector<market::SnapshotResult> results;
         const Millis now = now_ms();
@@ -237,8 +241,9 @@ void AlpacaLiveProvider::snapshot(const QVector<Instrument>& batch, std::uint8_t
             if ((missing & market::Trades) && std::isfinite(s.last)) {
                 hub::TradeEvent t;
                 t.instrument = in.id;
-                t.price = s.last;
+                t.price = s.last;  // the last price that counts (SIP rules)
                 t.size = s.last_size;
+                t.updates = hub::TradeUpdatesLast;
                 t.time = s.last_time;
                 t.origin = hub::FieldOrigin::Snapshot;
                 t.provider = kId;
@@ -429,9 +434,18 @@ void AlpacaLiveProvider::handle(const Value& msg) {
         e.size = d(msg.find("s"));
         e.time = ms(msg.find("t"));
         e.provider = kId;
+        // Sale conditions and tape decide what the trade may update (SIP rules).
+        QStringList conds;
+        if (const Value* c = msg.find("c"); c && c->is_array())
+            for (const auto& x : c->array) conds << x.to_string();
+        const QString tape = str(msg.find("z"));
+        e.updates = market::sip_trade_flags(tape.isEmpty() ? QChar() : tape.at(0), conds);
+        const QString sym = str(msg.find("S"));
         {
             std::lock_guard l(m_);
             e.generation = generation_;
+            if ((e.updates & hub::TradeUpdatesLast) && std::isfinite(e.price)) last_price_.insert(sym, e.price);
+            e.last = last_price_.value(sym, kNaN);
         }
         hub_.publish(hub::TradeTopic{id}, e);
     } else if (type == "q") {

@@ -117,8 +117,11 @@ BarsPage parse_bars(const QByteArray& body, SourceInterval iv, const std::functi
 
 struct Snapshot {
     QString symbol;
+    // The last price that counts under the SIP rules: latestTrade when it qualifies, else the
+    // latest minute bar's close (Alpaca builds bars with the same rules), else the daily close.
     double last{kNaN}, last_size{kNaN};
     Millis last_time{0};
+    std::uint8_t last_updates{0};  // hub::TradeUpdate flags of latestTrade
     double bid{kNaN}, ask{kNaN}, bid_size{kNaN}, ask_size{kNaN};
     Millis quote_time{0};
     double open{kNaN}, high{kNaN}, low{kNaN}, close{kNaN}, volume{kNaN};

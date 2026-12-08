@@ -172,6 +172,7 @@ private:
     QHash<InstrumentId, Sub> subs_;
     QHash<QString, InstrumentId> by_symbol_;
     QHash<QString, double> prev_close_;
+    QHash<QString, double> last_price_;  // the last price that counts (SIP rules), per symbol
     quint64 generation_{0};
     QString state_{"off"}, message_;
     bool refused_{false};

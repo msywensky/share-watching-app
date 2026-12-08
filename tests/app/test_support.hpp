@@ -53,6 +53,7 @@
 #include "market/live_alloc.hpp"
 #include "market/msgpack.hpp"
 #include "market/nasdaq.hpp"
+#include "market/sip.hpp"
 #include "market/registry.hpp"
 #include "market/symbology.hpp"
 #include "portfolio/portfolio.hpp"
@@ -318,10 +319,14 @@ public:
         if (code) w.str("code").integer(code);
         send_raw(w.bytes());
     }
-    void send_trade(const QString& sym, double price, Millis t) {
+    void send_trade(const QString& sym, double price, Millis t, const QStringList& conditions = {"@"}, const QString& tape = "C",
+                    int size = 100) {
         market::msgpack::Writer w;
-        w.array(1).map(5).str("T").str("t").str("S").str(sym).str("p").number(price).str("s").integer(100);
+        w.array(1).map(7).str("T").str("t").str("S").str(sym).str("p").number(price).str("s").integer(size);
         w.str("t").timestamp(t / 1000, std::uint32_t((t % 1000) * 1000000));
+        w.str("c").array(std::uint32_t(conditions.size()));
+        for (const auto& c : conditions) w.str(c);
+        w.str("z").str(tape);
         send_raw(w.bytes());
     }
     void send_bar(const char* type, const QString& sym, Millis t, double c) {

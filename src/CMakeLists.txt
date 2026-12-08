@@ -71,7 +71,7 @@ swa_module(swa_market SOURCES market/market.cpp market/market.hpp market/provide
   market/broker.cpp market/broker.hpp market/symbology.cpp market/symbology.hpp
   market/black_scholes.cpp market/black_scholes.hpp market/net.cpp market/net.hpp
   market/reconnect.cpp market/reconnect.hpp market/live_alloc.cpp market/live_alloc.hpp
-  market/msgpack.cpp market/msgpack.hpp market/registry.cpp market/registry.hpp market/nasdaq.cpp market/nasdaq.hpp
+  market/msgpack.cpp market/msgpack.hpp market/sip.cpp market/sip.hpp market/registry.cpp market/registry.hpp market/nasdaq.cpp market/nasdaq.hpp
   DEPS swa_hub swa_store Qt6::Network Qt6::Concurrent)
 swa_module(swa_demo SOURCES demo/demo.cpp demo/demo.hpp DEPS swa_market Qt6::Concurrent)
 # L3.5: Alpaca market data (REST + WebSocket stream)

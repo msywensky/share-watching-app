@@ -1191,43 +1191,53 @@ void LiveBarBuilder::on_trade(const hub::TradeEvent& e) {
     if (!std::isfinite(e.price) || e.price <= 0 || !subs_.count(e.instrument)) return;
     if (e.origin == hub::FieldOrigin::Snapshot) return;  // a snapshot's last price isn't a trade
     if (hub::stale_generation(e.generation, generation_)) return;  // late, from a previous generation
+    // The SIP rules (market::sip_trade_flags), as Alpaca builds its bars: an odd lot adds volume but
+    // doesn't move the prices; an official close moves nothing.
+    const bool oc = e.updates & hub::TradeUpdatesLast, hl = e.updates & hub::TradeUpdatesHighLow,
+               vol = (e.updates & hub::TradeUpdatesVolume) && std::isfinite(e.size);
+    if (!oc && !hl && !vol) return;
+    auto priced = [](const BarRec& b) { return std::isfinite(b.o) && std::isfinite(b.h) && std::isfinite(b.l) && std::isfinite(b.c); };
     const Millis minute = (e.time / 60000) * 60000;
     hub::LiveBar closed;
     bool have_closed = false;
     auto& b = current_[e.instrument];
     if (b.t != minute) {
         if (b.t != 0 && minute > b.t) {
-            closed.instrument = e.instrument;
-            closed.bar = b;
-            closed.closed = true;
-            closed.provider = e.provider;
-            closed.generation = e.generation;
-            have_closed = true;
+            if (priced(b)) {  // a minute with only volume-only trades makes no bar
+                closed.instrument = e.instrument;
+                closed.bar = b;
+                closed.closed = true;
+                closed.provider = e.provider;
+                closed.generation = e.generation;
+                have_closed = true;
+            }
         } else if (b.t != 0 && minute < b.t) {
             return;  // out of order trade for a closed minute
         }
         b = BarRec{};
         b.t = minute;
         b.t_end = minute + 60000;
-        b.o = b.h = b.l = b.c = e.price;
-        b.v = std::isfinite(e.size) ? e.size : kNaN;
+        b.o = b.h = b.l = b.c = b.v = kNaN;
         b.status = kBarProvisional;
-    } else {
-        b.h = std::max(b.h, e.price);
-        b.l = std::min(b.l, e.price);
-        b.c = e.price;
-        if (std::isfinite(e.size)) b.v = (std::isfinite(b.v) ? b.v : 0) + e.size;
     }
-    hub::LiveBar cur;
-    cur.instrument = e.instrument;
-    cur.bar = b;
-    cur.provider = e.provider;
-    cur.generation = e.generation;
+    if (oc && !std::isfinite(b.o)) b.o = e.price;
+    if (hl) {
+        b.h = std::isfinite(b.h) ? std::max(b.h, e.price) : e.price;
+        b.l = std::isfinite(b.l) ? std::min(b.l, e.price) : e.price;
+    }
+    if (oc) b.c = e.price;
+    if (vol) b.v = (std::isfinite(b.v) ? b.v : 0) + e.size;
     if (have_closed) {
         if (series_)
             if (const auto sid = series_(e.instrument)) store_.post_bars(sid, {closed.bar});
         hub_.publish(hub::LiveBarTopic{e.instrument}, closed);
     }
+    if (!priced(b)) return;  // not shown until a trade sets its prices
+    hub::LiveBar cur;
+    cur.instrument = e.instrument;
+    cur.bar = b;
+    cur.provider = e.provider;
+    cur.generation = e.generation;
     hub_.publish(hub::LiveBarTopic{e.instrument}, cur);
 }
 
@@ -1249,11 +1259,17 @@ void QuoteService::watch(const Instrument& in) {
         auto& s = it->second.snap;
         // A snapshot older than the stream value never overwrites it.
         if (e.origin == hub::FieldOrigin::Snapshot && s.last_origin == hub::FieldOrigin::Stream && e.time <= s.time) return;
-        s.last = e.price;
+        // Only trades that count under the SIP rules move the last price and the session range
+        // (an odd lot or an average-price print doesn't). `last` carries the qualifying price.
+        const double last = std::isfinite(e.last) ? e.last : (e.updates & hub::TradeUpdatesLast) ? e.price : kNaN;
+        if (!std::isfinite(last)) return;
+        s.last = last;
         s.time = e.time;
         s.last_origin = e.origin;
-        if (std::isfinite(s.high) && e.price > s.high) s.high = e.price;
-        if (std::isfinite(s.low) && e.price < s.low) s.low = e.price;
+        if (e.updates & hub::TradeUpdatesSessionHighLow) {
+            if (std::isfinite(s.high) && e.price > s.high) s.high = e.price;
+            if (std::isfinite(s.low) && e.price < s.low) s.low = e.price;
+        }
         s.live = e.origin == hub::FieldOrigin::Stream;
         s.stale = false;
         s.source = e.synthetic ? "demo" : e.origin == hub::FieldOrigin::Stream ? "stream" : "snapshot";

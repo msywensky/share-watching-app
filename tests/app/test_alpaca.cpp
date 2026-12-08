@@ -862,3 +862,136 @@ TEST_CASE("Settings → Brokers is built from the registry and saves secrets to 
     again.test_button("alpaca")->click();
     CHECK(again.test_result("alpaca")->text().contains("API key"));
 }
+
+// ================================================================ SIP trade conditions
+TEST_CASE("SIP sale conditions decide what a trade updates, strictest rule first", "[alpaca][sip]") {
+    using namespace swa::hub;
+    const std::uint8_t all = TradeUpdatesAll;
+    CHECK(market::sip_trade_flags('C', {"@"}) == all);
+    CHECK(market::sip_trade_flags('A', {" "}) == all);
+    CHECK(market::sip_trade_flags('C', {}) == all);
+    CHECK(market::sip_trade_flags('C', {"@", "I"}) == TradeUpdatesVolume);  // odd lot: volume only
+    CHECK(market::sip_trade_flags('A', {"B"}) == TradeUpdatesVolume);       // tapes A/B: average price trade
+    CHECK(market::sip_trade_flags('C', {"B"}) == all);                      // tape C: bunched trade
+    CHECK(market::sip_trade_flags('C', {"M"}) == 0);                        // official close: nothing
+    CHECK(market::sip_trade_flags('C', {"Q"}) == 0);                        // official open: nothing
+    // Extended hours: the minute bar and the last price, but not the session's prices.
+    CHECK(market::sip_trade_flags('C', {"@", "T"}) == (TradeUpdatesLast | TradeUpdatesHighLow | TradeUpdatesVolume));
+    // Derivatively priced: volume for the minute; the session's high/low, its open/close only if first.
+    CHECK(market::sip_trade_flags('B', {" ", "4"}) == (TradeUpdatesVolume | TradeUpdatesSessionHighLow | TradeUpdatesSessionFirst));
+    // Alpaca's own example: @, 4 and I on Nasdaq update only the volume.
+    CHECK(market::sip_trade_flags('C', {"@", "4", "I"}) == TradeUpdatesVolume);
+    // Corrected consolidated close: the session's prices, no volume.
+    CHECK(market::sip_trade_flags('A', {"9"}) == (TradeUpdatesSessionLast | TradeUpdatesSessionHighLow));
+    CHECK(market::sip_trade_flags('C', {"F", "Z"}) == (TradeUpdatesVolume | TradeUpdatesSessionHighLow | TradeUpdatesSessionFirst));
+    CHECK(market::sip_trade_flags(QChar(), {"I"}) == TradeUpdatesVolume);  // no tape: the code's rule
+}
+
+TEST_CASE("live minute bars follow the SIP rules: odd lots add volume but move no price", "[alpaca][sip][live]") {
+    TempStores ts;
+    hub::DataHub hub;
+    history::LiveBarBuilder builder(hub, *ts.market);
+    const InstrumentId id = 7;
+    builder.track(id);
+    QObject ctx;
+    QVector<hub::LiveBar> bars;
+    auto sub = hub.subscribe(hub::LiveBarTopic{id}, &ctx, [&](const hub::LiveBar& b) { bars.push_back(b); }, hub::Throttle::ordered());
+    const Millis m = utc(2025, 11, 24, 15, 0);
+    auto trade = [&](Millis t, double price, double size, std::uint8_t updates) {
+        hub::TradeEvent e;
+        e.instrument = id;
+        e.price = price;
+        e.size = size;
+        e.time = t;
+        e.updates = updates;
+        e.provider = "alpaca";
+        hub.publish(hub::TradeTopic{id}, e);
+    };
+    trade(m + 1000, 100, 5, hub::TradeUpdatesVolume);  // an odd lot opens the minute: no bar yet
+    spin(50);
+    CHECK(bars.isEmpty());
+    trade(m + 2000, 101, 200, hub::TradeUpdatesAll);
+    trade(m + 3000, 150, 3, hub::TradeUpdatesVolume);  // an odd lot far above: high unchanged
+    trade(m + 4000, 90, 100, hub::TradeUpdatesSessionHighLow | hub::TradeUpdatesVolume | hub::TradeUpdatesSessionFirst);
+    trade(m + 5000, 999, 100000, 0);                   // official close: ignored entirely
+    spin(50);
+    REQUIRE_FALSE(bars.isEmpty());
+    const BarRec b = bars.last().bar;
+    CHECK(b.o == 101);
+    CHECK(b.h == 101);
+    CHECK(b.l == 101);
+    CHECK(b.c == 101);
+    CHECK(b.v == 308);  // 5 + 200 + 3 + 100
+    // A minute with only odd lots makes no bar; the previous one closes with its own figures.
+    trade(m + 61000, 120, 7, hub::TradeUpdatesVolume);
+    spin(50);
+    REQUIRE(bars.last().closed);
+    CHECK(bars.last().bar.t == m);
+    CHECK(bars.last().bar.c == 101);
+}
+
+TEST_CASE("the watchlist's last price moves only on trades that count", "[alpaca][sip][quotes]") {
+    TempStores ts;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    history::QuoteService quotes(hub, cal);
+    Instrument in = stock(9, "SYNA");
+    quotes.watch(in);
+    auto trade = [&](double price, std::uint8_t updates, double last) {
+        hub::TradeEvent e;
+        e.instrument = in.id;
+        e.price = price;
+        e.size = 10;
+        e.time = QDateTime::currentMSecsSinceEpoch();
+        e.updates = updates;
+        e.last = last;
+        hub.publish(hub::TradeTopic{in.id}, e);
+        spin(150);  // past the display throttle
+    };
+    trade(100, hub::TradeUpdatesAll, 100);
+    REQUIRE(quotes.snapshot(in.id));
+    CHECK(quotes.snapshot(in.id)->last == 100);
+    trade(140, hub::TradeUpdatesVolume, 100);  // odd lot: the qualifying last is carried
+    CHECK(quotes.snapshot(in.id)->last == 100);
+    trade(140, hub::TradeUpdatesVolume, kNaN);  // no qualifying price known yet: nothing changes
+    CHECK(quotes.snapshot(in.id)->last == 100);
+    trade(101, hub::TradeUpdatesAll, 101);
+    CHECK(quotes.snapshot(in.id)->last == 101);
+}
+
+TEST_CASE("the stream tags trades with their SIP flags and carries the last price that counts", "[alpaca][sip][stream]") {
+    StreamRig rig;
+    const auto a = rig.add("SYNA");
+    QVector<hub::TradeEvent> trades;
+    auto sub = rig.hub.subscribe(hub::TradeTopic{a.id}, &rig.ctx, [&](const hub::TradeEvent& e) { trades.push_back(e); }, hub::Throttle::ordered());
+    rig.live->start();
+    REQUIRE(rig.connected());
+    rig.live->apply(added(a, market::Trades));
+    REQUIRE(wait_until([&] { return rig.server.subs.value("trades").contains("SYNA"); }));
+    const Millis t = utc(2025, 11, 24, 15, 0);
+    rig.server.send_trade("SYNA", 10.0, t, {"@"}, "C");
+    rig.server.send_trade("SYNA", 10.9, t + 1, {"@", "I"}, "C", 7);
+    rig.server.send_trade("SYNA", 10.5, t + 2, {"B"}, "A");
+    REQUIRE(wait_until([&] { return trades.size() == 3; }));
+    CHECK(trades[0].updates == hub::TradeUpdatesAll);
+    CHECK(trades[0].last == 10.0);
+    CHECK(trades[1].updates == hub::TradeUpdatesVolume);
+    CHECK(trades[1].last == 10.0);  // the odd lot doesn't change the last price
+    CHECK(trades[1].size == 7);
+    CHECK(trades[2].updates == hub::TradeUpdatesVolume);  // tape A "B": average price trade
+    CHECK(trades[2].last == 10.0);
+}
+
+TEST_CASE("a snapshot whose latest trade is an odd lot shows the latest minute bar's close", "[alpaca][sip][parse]") {
+    const auto s = alpaca::parse_snapshots(R"({"SYNA":{"latestTrade":{"t":"2025-11-24T15:00:30Z","p":10.9,"s":3,"c":["@","I"],"z":"C"},
+        "minuteBar":{"t":"2025-11-24T15:00:00Z","o":10,"h":10.2,"l":9.9,"c":10.1,"v":500},
+        "dailyBar":{"o":9,"h":11,"l":8,"c":10.1,"v":9000},"prevDailyBar":{"c":9.5}},
+        "SYNB":{"latestTrade":{"t":"2025-11-24T15:00:30Z","p":20.5,"s":100,"c":[" "],"z":"A"}}})");
+    REQUIRE(s.size() == 2);
+    const auto& a = s[0].symbol == "SYNA" ? s[0] : s[1];
+    const auto& b = s[0].symbol == "SYNA" ? s[1] : s[0];
+    CHECK(a.last == 10.1);
+    CHECK(a.last_updates == hub::TradeUpdatesVolume);
+    CHECK(b.last == 20.5);
+    CHECK(b.last_size == 100);
+}

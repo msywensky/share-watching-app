@@ -4,6 +4,7 @@
 // the requested resolution, daily timestamps map through MarketCalendar::daily_bar_time, and the
 // in-progress bar is kept (HistoryService marks it provisional).
 #include "alpaca/alpaca.hpp"
+#include "market/sip.hpp"
 
 #include <QDebug>
 #include <QJsonArray>
@@ -274,9 +275,18 @@ QVector<Snapshot> parse_snapshots(const QByteArray& body) {
         Snapshot x;
         x.symbol = it.key();
         const auto t = s.value("latestTrade").toObject();
-        x.last = num(t.value("p"));
-        x.last_size = num(t.value("s"));
+        QStringList conds;
+        for (const auto& c : t.value("c").toArray()) conds << c.toString();
+        const QString tape = t.value("z").toString();
+        x.last_updates = market::sip_trade_flags(tape.isEmpty() ? QChar() : tape.at(0), conds);
         x.last_time = when(t.value("t"));
+        if (x.last_updates & hub::TradeUpdatesLast) {
+            x.last = num(t.value("p"));
+            x.last_size = num(t.value("s"));
+        } else {  // e.g. an odd lot: the latest minute bar's close is the last that counts
+            x.last = num(s.value("minuteBar").toObject().value("c"));
+            if (!std::isfinite(x.last)) x.last = num(s.value("dailyBar").toObject().value("c"));
+        }
         const auto q = s.value("latestQuote").toObject();
         x.bid = num(q.value("bp"));
         x.ask = num(q.value("ap"));
