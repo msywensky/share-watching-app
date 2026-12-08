@@ -29,6 +29,9 @@ class LocalApi;
 namespace indicators {
 class IndicatorHost;
 }
+namespace options {
+class OptionChainService;
+}
 namespace scripting {
 class ScriptRegistry;
 class BuildService;
@@ -58,6 +61,12 @@ struct AppContext {
     // The broker registry (Settings → Brokers is built from it) and the providers in use.
     market::BrokerRegistry* brokers{nullptr};
     QString history_provider, live_provider;  // registry ids
+    // The option chain (Phase 3): the service behind the Option Chain window, the registry id of its
+    // provider, and the stream capacity for option rows (pool units; < 0 unlimited) so the strikes
+    // menu can mark counts that exceed it.
+    options::OptionChainService* chain{nullptr};
+    QString chain_provider;
+    std::function<int()> option_capacity;
     // Applies changed broker settings that take effect at once (the live provider); returns a note
     // for the user, empty when nothing changed now. History provider changes need a restart.
     std::function<QString()> brokers_changed;

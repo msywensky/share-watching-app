@@ -27,6 +27,7 @@ namespace swa::ui {
 
 class ChartWindow;
 class ScriptEditor;
+class OptionChainPanel;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -70,6 +71,11 @@ public:
     // tab, float and close independently. show_panels opens (or closes) all three.
     void show_panels(bool on);
     QVector<ads::CDockWidget*> panel_docks() const { return {watchlist_dock_, portfolio_dock_, triggers_dock_, live_dock_}; }
+    // The Option Chain window (View → Option chain): opens docked below the charts or floating, as
+    // Settings → Charts says. It follows symbols sent to its link colour and never sends any.
+    OptionChainPanel* option_chain() const { return chain_; }
+    ads::CDockWidget* chain_dock() const { return chain_dock_; }
+    void open_option_chain();
     void save_workspace_as();           // every window and its layers, under a name
     void load_workspace_interactive();  // the reverse
 
@@ -87,6 +93,9 @@ private:
     void schedule_save();
     void remove_chart_window(ChartWindow* w);
     void link_symbol(ChartWindow* from, int group, const Instrument& in);
+    // Docks the chain in its own area under the chart windows (not under the side-panel column).
+    void dock_chain_below_charts();
+    void chain_colour_chosen(int group);
 
     AppContext& ctx_;
     ads::CDockManager* docks_{nullptr};
@@ -96,6 +105,9 @@ private:
     ads::CDockWidget* triggers_dock_{nullptr};
     ads::CDockWidget* live_dock_{nullptr};
     ads::CDockWidget* editor_dock_{nullptr};
+    ads::CDockWidget* chain_dock_{nullptr};
+    OptionChainPanel* chain_{nullptr};
+    bool chain_placed_{false};  // docked or floated by open_option_chain (or restored) in this layout
     QHash<QString, ads::CDockWidget*> chart_docks_;
     QHash<QString, ChartWindow*> charts_;
     QPointer<ChartWindow> active_;

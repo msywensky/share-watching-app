@@ -27,11 +27,13 @@
 #include "market/market.hpp"
 #include "market/nasdaq.hpp"
 #include "market/registry.hpp"
+#include "options/options.hpp"
 #include "scripting/scripting.hpp"
 #include "store/stores.hpp"
 #include "ui/app_context.hpp"
 #include "ui/chart_window.hpp"
 #include "ui/main_window.hpp"
+#include "ui/chart_prefs.hpp"
 
 using namespace swa;
 
@@ -60,12 +62,13 @@ int main(int argc, char** argv) {
     QCommandLineOption layout_opt("layout", "Apply a layout preset (1, 2x2, 2x4, ...).", "preset");
     QCommandLineOption ind_opt("indicators", "Comma-separated indicator ids to add to the active window.", "ids");
     QCommandLineOption fresh_opt("fresh-workspace", "Ignore the saved workspace.");
+    QCommandLineOption chain_opt("option-chain", "Open the Option Chain window (placed as Settings → Charts says).");
     QCommandLineOption prebuilt_opt("prebuilt-indicators",
                                     "Do not use a C++ toolchain: built-in indicators load the modules shipped with the app "
                                     "(as on a PC without a compiler); user scripts are not built.");
     QCommandLineOption type_opt("chart-type", "Chart type key for the active window (candles, heikin_ashi, renko, ...).", "type");
     cli.addOptions({demo_opt, alpaca_opt, ib_opt, data_opt, shot_opt, delay_opt, exit_opt, build_opt, symbol_opt, interval_opt,
-                    layout_opt, ind_opt, fresh_opt, type_opt, prebuilt_opt});
+                    layout_opt, ind_opt, fresh_opt, type_opt, prebuilt_opt, chain_opt});
     cli.process(app);
 
     base::Paths::init(cli.value(data_opt));
@@ -161,6 +164,13 @@ int main(int argc, char** argv) {
     }
     app::LiveCoordinator live(hub, master, live_bars, live_inst ? live_inst->live() : nullptr);
     live.set_quotes(&quotes);
+    // The option chain (Phase 3): contracts are cached in the history provider's market db, so the
+    // chain comes from the history provider (the demo in demo mode). Rows stream through the live
+    // provider like any other symbol.
+    options::OptionChainService chain(hub, master, calendar);
+    const QString chain_id = history_inst && history_inst->chain() ? history_id : QString();
+    chain.set_provider(history_inst ? history_inst->chain() : nullptr);
+    hub.publish(hub::OptionModelTopic{}, hub::OptionModel{ui::load_chart_prefs(*user).risk_free_rate_pct / 100.0});
     // The symbol master and the observed trading calendar: shortly after start-up, then daily.
     auto daily_refresh = [&master, &calendar, &history, history_inst, history_id] {
         master.refresh_master();
@@ -253,6 +263,15 @@ int main(int argc, char** argv) {
     ctx.brokers = &registry;
     ctx.history_provider = history_id;
     ctx.live_provider = live_id;
+    ctx.chain = &chain;
+    ctx.chain_provider = chain_id;
+    ctx.option_capacity = [&instances, &live_id]() -> int {
+        auto it = instances.find(live_id);
+        if (it == instances.end() || !it->second->live()) return -1;
+        for (const auto& p : it->second->live()->pools())
+            if (p.id == "option_quotes") return p.capacity;
+        return -1;  // no separate option pool (the demo): unlimited for marking
+    };
     ctx.data_source = demo ? QString("Demo (synthetic)")
                            : registry.entry(history_id)->name + (history_inst && !history_inst->feed().isEmpty() ? " · " + history_inst->feed() : QString());
     ctx.brokers_changed = [&apply_brokers, &ctx, &live_id] {
@@ -334,6 +353,7 @@ int main(int argc, char** argv) {
                 if (auto iv = interval_from(cli.value(interval_opt))) w->set_interval(*iv);
         }
     }
+    if (cli.isSet(chain_opt)) win->open_option_chain();
     if (cli.isSet(type_opt)) {
         if (auto* w = win->active_window()) {
             if (auto t = chart::chart_type_from(cli.value(type_opt))) w->set_chart_type(*t);

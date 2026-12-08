@@ -42,6 +42,7 @@
 
 #include "history/history.hpp"
 #include "market/market.hpp"
+#include "options/options.hpp"
 #include "portfolio/portfolio.hpp"
 #include "ui/dialogs.hpp"
 
@@ -259,6 +260,17 @@ void WatchlistModel::apply_snapshot(InstrumentId id, const hub::QuoteSnapshot& s
     }
 }
 
+void WatchlistModel::apply_option_tick(InstrumentId id, const hub::OptionTick& t) {
+    for (int r = 0; r < int(rows_.size()); ++r) {
+        auto& row = *rows_[r];
+        if (row.in.id != id) continue;
+        if (options::merge_tick(row.otick, t) || !row.has_otick) {
+            row.has_otick = true;
+            mark_changed(r);
+        }
+    }
+}
+
 void WatchlistModel::refresh_all() {
     for (int r = 0; r < int(rows_.size()); ++r) mark_changed(r);
 }
@@ -268,6 +280,13 @@ QString WatchlistModel::status_text(const Row& row) const {
     const bool closed = !row.in.synthetic && ctx_.calendar &&
                         !ctx_.calendar->is_open(row.in.exchange, QDateTime::currentMSecsSinceEpoch()).value_or(true);
     if (muted_.contains(row.in.symbol())) return "Live off";
+    if (row.in.is_option()) {
+        if (!row.has_otick) return "…";
+        if (row.in.synthetic) return "Demo";
+        if (closed) return "Closed";
+        const auto o = row.otick.bid.valid() ? row.otick.bid.origin : row.otick.last.origin;
+        return o == hub::FieldOrigin::Stream ? "Live" : o == hub::FieldOrigin::Snapshot ? "Snapshot" : "…";
+    }
     if (!row.has_snap) return "…";
     if (s.source == "demo") return "Demo";
     if (closed) return "Closed";
@@ -286,6 +305,47 @@ QString WatchlistModel::cell_text(int r, const QString& col) const {
     const double pct = ref != 0 ? 100.0 * chg / ref : kNaN;
     const int dec = row.item.decimals >= 0 ? row.item.decimals : decimals_;
     if (col == "Symbol") return row.item.display_name.isEmpty() ? row.in.display_name() : row.item.display_name;
+    if (row.in.is_option()) {
+        // An option row: "AAPL 18 Dec 26 250 C", values from its option ticks.
+        const auto& o = row.otick;
+        auto v = [](const hub::OptionField& f) { return f.valid() ? f.value : kNaN; };
+        const int odec = dec >= 0 ? dec : 2;
+        const double olast = v(o.last), oprev = v(o.previous_close), ochg = olast - oprev;
+        if (col == "Description") return row.in.name.isEmpty() ? row.in.display_name() : row.in.name;
+        if (col == "Last") return format_price(olast, odec);
+        if (col == "Bid") return format_price(v(o.bid), odec);
+        if (col == "Ask") return format_price(v(o.ask), odec);
+        if (col == "Chg") return std::isfinite(ochg) ? (ochg >= 0 ? "+" : "") + format_price(ochg, odec) : QStringLiteral("—");
+        if (col == "Chg %")
+            return std::isfinite(ochg) && oprev != 0 ? QString("%1%2%").arg(ochg >= 0 ? "+" : "").arg(100 * ochg / oprev, 0, 'f', 2)
+                                                     : QStringLiteral("—");
+        if (col == "Volume") return o.volume.valid() ? QLocale::system().toString(o.volume.value, 'f', 0) : QStringLiteral("—");
+        if (col == "IV") return o.iv.valid() ? QString("%1%").arg(o.iv.value * 100, 0, 'f', 1) : QStringLiteral("—");
+        if (col == "Delta") return o.delta.valid() ? QString::number(o.delta.value, 'f', 3) : QStringLiteral("—");
+        if (col == "Currency") return row.in.currency;
+        if (col == "Status") return status_text(row);
+        if (col == "Updated") {
+            const Millis t = std::max(o.bid.time, o.last.time);
+            return t ? QDateTime::fromMSecsSinceEpoch(t).toString("HH:mm:ss") : QString();
+        }
+        if (col == "Source") {
+            const auto& f = o.bid.valid() ? o.bid : o.last;
+            if (row.in.synthetic) return "demo";
+            if (f.origin == hub::FieldOrigin::Snapshot && f.time)
+                return QString("snapshot %1s").arg(std::max<qint64>(0, (QDateTime::currentMSecsSinceEpoch() - f.time) / 1000));
+            QString src = f.origin == hub::FieldOrigin::Stream ? "stream" : QString();
+            if (ctx_.chain && ctx_.chain->provider() && ctx_.chain->provider()->feed() == "indicative") src += " (indicative, delayed)";
+            return src;
+        }
+        return QStringLiteral("—");
+    }
+    if (col == "IV" || col == "Delta") return {};
+    if (col == "Source") {
+        if (!row.has_snap) return {};
+        if (s.source == "snapshot" && s.time)
+            return QString("snapshot %1s").arg(std::max<qint64>(0, (QDateTime::currentMSecsSinceEpoch() - s.time) / 1000));
+        return s.source;
+    }
     if (col == "Description") return row.in.name;
     if (col == "Last") return format_price(last, dec);
     if (col == "Chg") return std::isfinite(chg) ? (chg >= 0 ? "+" : "") + format_price(chg, dec) : QStringLiteral("—");
@@ -341,7 +401,8 @@ QVariant WatchlistModel::data(const QModelIndex& idx, int role) const {
                                       : st == "Closed"             ? SymbolState::Closed
                                                                    : SymbolState::Unknown;
                 if (role == Qt::DecorationRole) return symbol_state_icon(s);
-                return symbol_state_tip(s);
+                // An option row shows its OCC code in the tooltip.
+                return row.in.is_option() ? row.in.symbol() + "\n" + symbol_state_tip(s) : symbol_state_tip(s);
             }
             return {};
         default: return {};
@@ -438,7 +499,7 @@ WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
     connect(settings, &QToolButton::clicked, this, &WatchlistPanel::settings_dialog);
     connect(table_, &QTableView::doubleClicked, this, [this](const QModelIndex& i) {
         auto& rows = model_->rows();
-        if (i.row() >= 0 && i.row() < int(rows.size())) Q_EMIT open_symbol(rows[i.row()]->in, false);
+        if (i.row() >= 0 && i.row() < int(rows.size())) Q_EMIT open_symbol(chart_target(rows[i.row()]->in), false);
     });
     connect(table_, &QTableView::customContextMenuRequested, this, &WatchlistPanel::context_menu);
     reload();
@@ -457,6 +518,16 @@ void WatchlistPanel::hideEvent(QHideEvent* e) {
 bool WatchlistPanel::eventFilter(QObject* o, QEvent* e) {
     if (o == table_->viewport() && e->type() == QEvent::Resize) demand_timer_.start();
     return QWidget::eventFilter(o, e);
+}
+
+Instrument WatchlistPanel::chart_target(const Instrument& in) const {
+    if (!in.is_option()) return in;
+    if (in.underlying)
+        if (auto u = ctx_.master->by_id(in.underlying)) return *u;
+    QString root = in.option_root;
+    while (!root.isEmpty() && root.back().isDigit()) root.chop(1);
+    if (auto u = ctx_.master->resolve(root)) return *u;
+    return {};
 }
 
 QSet<InstrumentId> WatchlistPanel::demanded() const {
@@ -482,7 +553,10 @@ void WatchlistPanel::update_demand() {
     for (int r = 0; r < int(rows.size()); ++r) {
         auto& row = *rows[r];
         const bool want = shown && r >= first && r <= last;
-        if (want && !row.demand.active())
+        if (want && !row.demand.active() && row.in.is_option())  // options: quotes and trades, same live path
+            row.demand = ctx_.hub->subscribe(hub::OptionTickTopic{row.in.id}, this, [](const hub::OptionTick&) {}, hub::Throttle::latest(1000),
+                                             hub::WatchlistDemand, hub::QuotesChannel | hub::TradesChannel);
+        else if (want && !row.demand.active())
             row.demand = ctx_.hub->subscribe(hub::TradeTopic{row.in.id}, this, [](const hub::TradeEvent&) {}, hub::Throttle::latest(1000),
                                              hub::WatchlistDemand, channels);
         else if (!want && row.demand.active())
@@ -531,8 +605,12 @@ void WatchlistPanel::reload() {
 void WatchlistPanel::subscribe_row(WatchlistModel::Row& row) {
     const InstrumentId id = row.in.id;
     // Display only: latest value, at most 10 a second (the model coalesces repaints too).
-    row.snap_sub = ctx_.hub->subscribe(hub::SnapshotTopic{id}, this, [this, id](const hub::QuoteSnapshot& s) { model_->apply_snapshot(id, s); },
-                                       hub::Throttle::latest(100));
+    if (row.in.is_option())
+        row.snap_sub = ctx_.hub->subscribe(hub::OptionTickTopic{id}, this, [this, id](const hub::OptionTick& t) { model_->apply_option_tick(id, t); },
+                                           hub::Throttle::latest(100));
+    else
+        row.snap_sub = ctx_.hub->subscribe(hub::SnapshotTopic{id}, this, [this, id](const hub::QuoteSnapshot& s) { model_->apply_snapshot(id, s); },
+                                           hub::Throttle::latest(100));
 }
 
 void WatchlistPanel::add_symbol(const Instrument& in) {
@@ -586,8 +664,8 @@ void WatchlistPanel::context_menu(const QPoint& p) {
     auto* chosen = m.exec(table_->viewport()->mapToGlobal(p));
     if (!chosen) return;
     auto& row = *rows[r];
-    if (chosen == open) Q_EMIT open_symbol(row.in, false);
-    else if (chosen == open_new) Q_EMIT open_symbol(row.in, true);
+    if (chosen == open) Q_EMIT open_symbol(chart_target(row.in), false);
+    else if (chosen == open_new) Q_EMIT open_symbol(chart_target(row.in), true);
     else if (chosen == rename) {
         bool ok = false;
         const QString n = QInputDialog::getText(this, "Display name", "Display name (empty = symbol)", QLineEdit::Normal, row.item.display_name, &ok);
@@ -624,7 +702,7 @@ void WatchlistPanel::settings_dialog() {
     auto* f = new QFormLayout(&d);
     auto* cols = new QListWidget(&d);
     const QStringList all = {"Symbol", "Description", "Last", "Chg", "Chg %", "Bid", "Ask", "Currency", "Status", "Updated",
-                             "Open", "High", "Low", "Volume", "Prev close"};
+                             "Open", "High", "Low", "Volume", "Prev close", "IV", "Delta", "Source"};
     for (const auto& c : model_->columns()) {
         auto* it = new QListWidgetItem(c, cols);
         it->setCheckState(Qt::Checked);

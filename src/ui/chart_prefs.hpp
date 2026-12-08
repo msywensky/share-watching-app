@@ -30,6 +30,10 @@ struct ChartPrefs {
     bool show_outside_hours{false};           // the "source bars outside the session hidden" note
     QVector<QString> hidden_buttons;          // keys from chart_toolbar_buttons()
     bool new_chart_split{false};              // a chart's "new chart": split beside it (else a tab in its area)
+    // The Option Chain window (Phase 3, owner decision): opens docked below the charts (default) or
+    // floating; and the risk-free rate, in percent, for local IV and greeks.
+    bool chain_floating{false};
+    double risk_free_rate_pct{4.0};
     bool button_shown(const QString& key) const { return !hidden_buttons.contains(key); }
 };
 
