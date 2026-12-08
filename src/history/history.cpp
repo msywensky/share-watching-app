@@ -619,8 +619,11 @@ void HistoryService::publish_snapshot(const SeriesKey& key, BarSeriesPtr s, bool
         it->live_merge_last = false;
         it->bucket_minutes.clear();
         it->bucket_base_valid = false;
+        // The cutoff is where the source data ends, not where the last bar's bucket ends: on a 5m
+        // chart the newest bar is the bucket still forming, and the minutes after the source data
+        // must be merged into it, not skipped until the next bucket opens.
         const BarRec* lr = s ? last_real(s->bars) : nullptr;
-        it->history_cutoff = lr ? lr->t_end : 0;
+        it->history_cutoff = lr ? (s->source_end > 0 ? std::min(lr->t_end, s->source_end) : lr->t_end) : 0;
     }
     QPointer<HistoryService> self(this);
     QMetaObject::invokeMethod(this, [self, key, revised] {
@@ -670,6 +673,8 @@ BarSeriesPtr HistoryService::build(const SeriesKey& key, Millis from, const Inst
     const qint64 sid = series_id(in, src, false);
     // Read a little earlier than `from` so the first aggregated bucket is complete.
     QVector<BarRec> bars = sid ? store_.read_bars(sid, from - kDay, std::numeric_limits<Millis>::max()) : QVector<BarRec>{};
+    for (const auto& b : bars) s->source_end = std::max(s->source_end, b.t_end);
+    s->source_end = std::min(s->source_end, now);
     const auto sess = cal_.sessions(in.exchange);
     const auto zone = cal_.zone(sess.timezone);
     // Trading hours (design §6.4): `grid` places the chart's buckets; `open` is when the market
@@ -1046,7 +1051,8 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
         if (lb.session && intraday) continue;  // a session summary only sets daily-and-above bars
         Millis start, end;
         if (intraday) {
-            if (m.t < e.history_cutoff) continue;  // already part of history
+            const Millis m_end = m.t_end > m.t ? m.t_end : m.t + 60000;
+            if (m_end <= e.history_cutoff) continue;  // already part of history
             const qint64 len = qint64(interval_minutes(e.key.interval)) * 60000;
             if (e.snap->clock_aligned) {
                 const auto z = cal_.zone(cal_.sessions(in.exchange).timezone);
@@ -1129,7 +1135,10 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
             } else {
                 cur.h = std::max(cur.h, x.h);
                 cur.l = std::min(cur.l, x.l);
-                if (add_volume && std::isfinite(x.v)) cur.v = (std::isfinite(cur.v) ? cur.v : 0) + x.v;
+                // The minute the history ends in is partly in the base bar already: its prices
+                // count, its volume doesn't (it would be counted twice).
+                const bool in_history = intraday && x.t < e.history_cutoff;
+                if (add_volume && !in_history && std::isfinite(x.v)) cur.v = (std::isfinite(cur.v) ? cur.v : 0) + x.v;
             }
             cur.c = x.c;
         }

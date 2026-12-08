@@ -534,3 +534,75 @@ TEST_CASE("streamed final minutes are stored only in a series of the same provid
     send("test", minute + 60000, 7);
     CHECK(rig.s.market->bar_count(sid) == before + 2);
 }
+
+
+namespace {
+// 1-minute bars up to and including the minute in progress, as Alpaca answers (its t_end is ahead).
+struct InProgressHistory final : market::IHistoryProvider {
+    QString id() const override { return "test"; }
+    bool available() const override { return true; }
+    bool supports(SourceInterval) const override { return true; }
+    int max_range_days(SourceInterval) const override { return 100000; }
+    QString feed(const Instrument&) const override { return "test"; }
+    void fetch(const Instrument&, SourceInterval iv, Millis from, Millis to, int, std::function<void(market::FetchResult)> done) override {
+        market::FetchResult r;
+        const Millis now = QDateTime::currentMSecsSinceEpoch();
+        if (iv == SourceInterval::M1)
+            for (Millis t = std::max(from, now - 3 * 3600000LL) / 60000 * 60000; t < std::min(to, now); t += 60000)
+                r.bars.push_back(bar(t, 20, 21, 19, 20, 100));
+        if (r.bars.isEmpty()) r.error = market::FetchError::NoData;
+        done(std::move(r));
+    }
+};
+}  // namespace
+
+TEST_CASE("live minutes move the bar still forming on charts above 1 minute", "[history][live]") {
+    const QDate today = QDateTime::currentDateTimeUtc().date();
+    if (today.dayOfWeek() > 5) SKIP("the test exchange trades on weekdays");
+    const int minute_of_day = QDateTime::currentDateTimeUtc().time().hour() * 60 + QDateTime::currentDateTimeUtc().time().minute();
+    if (minute_of_day < 5 || minute_of_day > 1430) SKIP("too close to the test exchange's day boundary");
+    TempStores ts;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*ts.market);
+    Instrument in;
+    in.code = "LIVE5";
+    in.exchange = "TEST";  // trades all day (UTC), so the test runs at any hour
+    in.id = master.ensure(in);
+    InProgressHistory src;
+    history::HistoryService hist(*ts.market, cal, master, hub);
+    hist.set_provider(&src);
+    for (Interval iv : {Interval::M5, Interval::M1}) {
+        CAPTURE(int(iv));
+        const SeriesKey key{in.id, iv, SessionMode::Regular};
+        hist.open(key);
+        for (int i = 0; i < 200 && !(hist.snapshot(key) && !hist.snapshot(key)->bars.isEmpty()); ++i) spin(20);
+        REQUIRE(hist.snapshot(key));
+        REQUIRE_FALSE(hist.snapshot(key)->bars.isEmpty());
+        const Millis now = QDateTime::currentMSecsSinceEpoch();
+        auto send = [&](Millis t, double h, double c) {
+            hub::LiveBar lb;
+            lb.instrument = in.id;
+            lb.bar = bar(t, 20, h, 19, c, 7);
+            lb.bar.status = kBarProvisional;
+            lb.provider = "test";
+            hub.publish(hub::LiveBarTopic{in.id}, lb);
+            spin(50);
+        };
+        const Millis minute = now / 60000 * 60000;
+        send(minute - 10 * 60000, 500, 400);  // long since in history: ignored
+        auto s = hist.snapshot(key);
+        CHECK(s->at(s->count() - 1).h < 100);
+        send(minute, 30, 25);  // the minute in progress (the history ends inside it)
+        s = hist.snapshot(key);
+        const BarRec& last = s->at(s->count() - 1);
+        CHECK(last.h == 30);
+        CHECK(last.c == 25);
+        CHECK(last.t <= minute);
+        CHECK(last.t_end > minute);
+        // Its volume is partly in the history bar already: not added again.
+        const BarRec& hist_last = s->bars.back();
+        CHECK(last.v == hist_last.v);
+        hist.close(key);
+    }
+}
