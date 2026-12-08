@@ -6,9 +6,10 @@ and options, with **Interactive Brokers** and **Alpaca** as its data sources and
 ## Status
 
 The app is being rebuilt around Interactive Brokers and Alpaca, with option chains, a broker-only
-portfolio and single-leg trading (`docs/ib-alpaca-trading-plan.md`, decision 0009). **Phase 1 is
-done:** the previous data vendor, the gap filler and FX are gone, the stores have a fresh schema, and
-the app runs in **demo mode** (synthetic data) until the Alpaca providers arrive in Phase 2.
+portfolio and single-leg trading (`docs/ib-alpaca-trading-plan.md`, decision 0009). **Phase 2 is
+done:** **Alpaca** stock data (history, live streams, symbols, trading calendar) on Windows, Linux and
+macOS, with providers chosen in Settings → Brokers. Without an Alpaca key the app runs in **demo mode**
+(synthetic data). Option chains arrive in Phase 3 and Interactive Brokers in Phase 4.
 
 - Requirements trace: `docs/requirements-traceability.md`. Decisions: `docs/decisions/`.
 
@@ -124,8 +125,21 @@ scripts\build-msvc.bat clean    # rebuild from scratch
 The app builds indicator scripts with the same MSVC: when it was not started from a Developer
 prompt, it loads the environment of the matching `vcvars64.bat` itself.
 
-Linux and macOS use the same CMake project (GCC ≥ 12, Clang ≥ 16 or AppleClang). Only Windows has
-been built and run so far.
+## Building (Linux and macOS)
+
+The same CMake project (GCC ≥ 12, Clang ≥ 16 or AppleClang) with Qt 6.8 and Qt WebSockets:
+
+```bash
+./buildlinux.sh          # Linux: needs libsecret-1-dev and pkg-config; QT_DIR=<qt>/gcc_64 if Qt isn't found
+./buildlinux.sh test     # build, then run the tests (not the 60 s load test)
+./buildmac.sh            # macOS: Homebrew Qt, CMake and Ninja
+```
+
+API secrets go to the OS keychain through QtKeychain (libsecret on Linux, Keychain on macOS), used
+from the system or fetched during configure (`-DSWA_QTKEYCHAIN=AUTO|FETCH|OFF`). On macOS an unsigned
+local build may ask for Keychain access again after a rebuild: choose **Always Allow**. CI builds
+and tests all three platforms; running on a Linux desktop and on Apple Silicon is still to be
+confirmed (decision 0009).
 
 ## Running
 
@@ -134,7 +148,15 @@ build\bin\ShareWatchingApp.exe --demo          # synthetic offline data, no acco
 build\bin\ShareWatchingApp.exe --build-indicators --demo   # build and load every indicator, then exit
 ```
 
-`--alpaca` and `--ib` are placeholders until Phases 2 and 4; the app starts in demo mode either way.
+**Alpaca**: enter the API key ID and secret (paper or live keys both give market data), the market
+data plan (Basic: IEX, 30 streamed symbols; Algo Trader Plus: SIP) and the rate limit in
+**Tools → Settings → Brokers → Alpaca**, then **Test connection**. The secret is kept in the OS keychain
+(Windows Credential Manager, macOS Keychain, libsecret), never in a file; Alpaca's
+`APCA_API_KEY_ID` and `APCA_API_SECRET_KEY` environment variables are read when nothing is stored.
+With keys set, Alpaca is the default for stock history and live data; "Use for" picks a provider per
+feature. `--alpaca` forces Alpaca (demo mode with a note when there is no key); `--ib` is a
+placeholder until Phase 4. Alpaca allows one stock stream per account: a second instance streaming
+with the same account is refused and refreshes its watchlist by snapshots instead.
 
 Other options: `--symbol DEMO1 --interval 5m --indicators swa.vwap,swa.rsi --layout 2x2
 --chart-type heikin_ashi --data-dir <dir> --screenshot out.png`, and `--prebuilt-indicators` (use

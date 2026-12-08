@@ -11,6 +11,7 @@ No GPL, AGPL or SSPL code is used (design §3.3). LGPL components are linked dyn
 | nlohmann/json | 3.12.0 | MIT | Header-only JSON library used by the NTF framework and the indicator SDK. Licence: `third_party/nlohmann/LICENSE.MIT` |
 | Catch2 (amalgamated) | 3.16.1 | BSL-1.0 | Test framework, tests only. Licence: `third_party/catch2/LICENSE.txt` |
 | IANA Time Zone Database (TZif files) | 2026f | Public domain | Bundled in `resources/tzdata`, taken from the Python `tzdata` package (Apache-2.0 packaging; data public domain). Licence file: `resources/tzdata/LICENSE` |
+| QtKeychain | 0.15.0 | BSD-3-Clause | Linux and macOS only: stores API secrets in libsecret / the macOS Keychain. Used from the system when found, otherwise fetched from https://github.com/frankosterfeld/qtkeychain and linked statically into `swa_base`. |
 | MinGW-w64 GCC runtime (libstdc++, libgcc, winpthreads) | GCC 13.1 (Qt toolchain) | GPL-3.0 with GCC Runtime Library Exception; winpthreads MIT/BSD | Runtime DLLs deployed with the application; linked statically into indicator plugin modules. The runtime exception permits this for any licence. |
 
 ## Build tools (not distributed)
@@ -23,9 +24,14 @@ scripts. The design calls for bundling them in release packages; their licences 
 Market data comes from Interactive Brokers and Alpaca under the user's own accounts and
 subscriptions and is cached only for the account holder's personal use. Neither the repository nor
 any package contains market data, API keys, account numbers or recorded vendor responses. Demo mode uses synthetic data generated at run time and
-labelled as synthetic.
+labelled as synthetic. Tests use synthetic responses written from the vendors' public documentation.
+
+The symbol list is downloaded at run time from Nasdaq Trader's public symbol directory
+(`nasdaqlisted.txt`, `otherlisted.txt`, https://www.nasdaqtrader.com), once a day, for the user's
+own symbol search; it is not redistributed.
 
 ## Clean-room statement
 
-The code was written for this project. No code was copied from the projects surveyed in
+The code was written for this project, from public documentation only (Alpaca's API and
+WebSocket docs, the MessagePack specification, the Nasdaq Trader file definitions). No code was copied from the projects surveyed in
 `open_source_market_apps_analysis.md` (several are AGPL-3.0, GPL or EPL).
