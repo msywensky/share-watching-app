@@ -33,6 +33,7 @@
 #include "store/stores.hpp"
 #include "ui/chart_window.hpp"
 #include "ui/dialogs.hpp"
+#include "ui/link_button.hpp"
 #include "ui/ui_font.hpp"
 #include "ui/script_editor.hpp"
 
@@ -185,18 +186,12 @@ void MainWindow::build_panels() {
     for (auto* d : panel_docks())
         connect(d, &ads::CDockWidget::closed, this, &MainWindow::schedule_save);
     dock_panels_default(panel_docks());
-    connect(watchlist_, &WatchlistPanel::open_symbol, this, [this](const Instrument& in, bool new_window) {
-        ChartWindow* w = new_window ? new_chart_window() : active_window();
-        if (!w) w = new_chart_window();
-        if (!w) return;
-        w->set_instrument(in);
-        link_symbol(w, w->link_group(), in);
-    });
-    connect(portfolio_, &PortfolioPanel::open_symbol, this, [this](const Instrument& in, bool) {
-        ChartWindow* w = active_window();
-        if (!w) w = new_chart_window();
-        if (w) w->set_instrument(in);
-    });
+    connect(watchlist_, &WatchlistPanel::open_symbol, this,
+            [this](const Instrument& in, bool new_window) { send_to_charts(watchlist_->link_group(), in, new_window); });
+    connect(portfolio_, &PortfolioPanel::open_symbol, this,
+            [this](const Instrument& in, bool new_window) { send_to_charts(portfolio_->link_group(), in, new_window); });
+    connect(watchlist_->link_button(), &LinkButton::group_chosen, this, &MainWindow::schedule_save);
+    connect(portfolio_, &PortfolioPanel::state_changed, this, &MainWindow::schedule_save);
     connect(triggers_, &TriggerEventsPanel::activate, this, [this](const QString& wid, qint64 t) {
         if (auto* w = charts_.value(wid)) {
             w->go_to_time(t);
@@ -477,6 +472,34 @@ ChartWindow* MainWindow::new_chart_window(const QString& symbol, const QString& 
     return w;
 }
 
+void MainWindow::send_to_charts(int group, const Instrument& in, bool new_window) {
+    if (new_window) {  // "Open in new window": the new chart joins the panel's group
+        auto* w = new_chart_window();
+        if (!w) return;
+        if (group > 0) w->set_link_group(group);
+        if (w->set_instrument(in)) link_symbol(w, w->link_group(), in);
+        return;
+    }
+    ChartWindow* first = nullptr;
+    if (group == 0) {
+        // No link: the chart that last had focus (and the charts linked to it).
+        first = active_window();
+        if (!first) first = new_chart_window();
+    } else {
+        for (auto* w : charts_)
+            if (w->link_group() == group) {
+                first = w;
+                break;
+            }
+        if (!first && (first = new_chart_window())) {  // no chart in the group yet: open one in it
+            first->set_link_group(group);
+            statusBar()->showMessage(QString("Opened a new %1 chart for %2").arg(link_name(group), in.symbol()), 4000);
+        }
+    }
+    if (!first) return;  // at most 8 windows: new_chart_window has said so
+    if (first->set_instrument(in)) link_symbol(first, first->link_group(), in);
+}
+
 void MainWindow::link_symbol(ChartWindow* from, int group, const Instrument& in) {
     if (group == 0) return;
     for (auto* w : charts_)
@@ -664,6 +687,7 @@ void MainWindow::save_workspace(const QString& name) {
                    {"windows", windows},
                    {"active", active_ ? active_->id() : QString()},
                    {"watchlist", watchlist_->state()},
+                   {"portfolio", portfolio_->state()},
                    {"geometry", QString::fromLatin1(saveGeometry().toBase64())}};
     // Workspaces never contain market data (design §3.4).
     ctx_.user->save_workspace(name, ws);
@@ -676,9 +700,15 @@ void MainWindow::restore_workspace(const QString& name) {
     charts_.clear();
     chart_docks_.clear();
     if (!ws || ws->value("windows").toArray().isEmpty()) {
-        // First run: one chart window with a sensible default.
-        auto* w = new_chart_window(ctx_.demo ? "DEMO1.US" : "AAPL.US");
-        if (w && !w->instrument().valid() && ctx_.demo) w->set_instrument(*ctx_.master->resolve("DEMO1.US"));
+        // First run: one chart window with a sensible default, linked (Red) to the watchlist and
+        // portfolio, so a clicked symbol has a visible destination.
+        const QString first = ctx_.demo ? "DEMO1" : "AAPL";  // US symbols, no exchange suffix
+        auto* w = new_chart_window(first);
+        if (w && !w->instrument().valid())
+            if (auto in = ctx_.master->resolve(first)) w->set_instrument(*in);
+        if (w) w->set_link_group(kDefaultLinkGroup);
+        watchlist_->set_link_group(kDefaultLinkGroup);
+        portfolio_->set_link_group(kDefaultLinkGroup);
         restoring_ = false;
         return;
     }
@@ -705,6 +735,7 @@ void MainWindow::restore_workspace(const QString& name) {
             for (auto* d : unplaced) d->toggleView(false);
     }
     watchlist_->restore(ws->value("watchlist").toObject());
+    portfolio_->restore(ws->value("portfolio").toObject());
     if (auto* w = charts_.value(ws->value("active").toString())) active_ = w;
     restoring_ = false;
 }

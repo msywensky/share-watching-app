@@ -1146,3 +1146,112 @@ TEST_CASE("the hidden-bars note shows only when Settings -> Display asks for it"
     v.set_show_outside_hours(false);
     CHECK(v.notice_text() == "showing 5-minute bars");
 }
+
+TEST_CASE("panels send symbols to the charts in their link colour", "[ui][integration][link]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market);
+    history::HistoryService hist(*s.market, cal, master, hub);
+    history::QuoteService quotes(hub, cal);
+    indicators::IndicatorHost host(hist, master, cal, SWA_TEST_TZDATA);
+    QTemporaryDir tmp;
+    scripting::BuildService builds(tmp.path() + "/sdk", tmp.path() + "/builds");
+    ui::AppContext ctx;
+    ctx.hub = &hub;
+    ctx.market = s.market.get();
+    ctx.user = s.user.get();
+    ctx.calendar = &cal;
+    ctx.master = &master;
+    ctx.history = &hist;
+    ctx.quotes = &quotes;
+    ctx.indicators = &host;
+    ctx.builds = &builds;
+    struct Restore {
+        ~Restore() { ui::apply_ui_font(ui::UiFont{}); }
+    } restore;  // MainWindow applies the display settings
+    auto make = [&](const QString& code) {
+        Instrument in;
+        in.code = code;
+        in.exchange = "US";
+        in.currency = "USD";
+        in.synthetic = true;
+        in.id = master.ensure(in);
+        return in;
+    };
+    const Instrument aaa = make("AAA"), bbb = make("BBB"), ccc = make("CCC"), ddd = make("DDD");
+    // Restoring a workspace closes chart windows with delete-on-close (a deferred delete): run those
+    // while the services above still exist, not in a later test's event loop.
+    struct FlushDeletes {
+        ~FlushDeletes() { QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete); }
+    } flush_after;
+    auto owner = std::make_unique<ui::MainWindow>(ctx);
+    struct FlushFirst {
+        std::unique_ptr<ui::MainWindow>& w;
+        ~FlushFirst() {
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            w.reset();
+        }
+    } flush_first{owner};
+    ui::MainWindow& mw = *owner;
+    mw.restore_workspace("no-such-workspace");  // a new workspace
+    REQUIRE(mw.chart_windows().size() == 1);
+    auto* red = mw.chart_windows()[0];
+    // A new workspace links its chart, the watchlist and the portfolio in Red.
+    CHECK(red->link_group() == 1);
+    CHECK(mw.watchlist()->link_group() == 1);
+    CHECK(mw.portfolio()->link_group() == 1);
+
+    // Red watchlist: the Red chart gets the symbol.
+    Q_EMIT mw.watchlist()->open_symbol(aaa, false);
+    CHECK(red->instrument().id == aaa.id);
+    CHECK(mw.chart_windows().size() == 1);
+
+    // No Red chart left: a new chart opens, in Red; the other chart keeps its symbol.
+    red->set_link_group(2);
+    Q_EMIT mw.watchlist()->open_symbol(bbb, false);
+    REQUIRE(mw.chart_windows().size() == 2);
+    ui::ChartWindow* opened = nullptr;
+    for (auto* w : mw.chart_windows())
+        if (w != red) opened = w;
+    REQUIRE(opened);
+    CHECK(opened->link_group() == 1);
+    CHECK(opened->instrument().id == bbb.id);
+    CHECK(red->instrument().id == aaa.id);
+
+    // No link: the chart that last had focus, as before.
+    mw.watchlist()->set_link_group(0);
+    Q_EMIT mw.watchlist()->open_symbol(ccc, false);
+    CHECK(mw.active_window()->instrument().id == ccc.id);
+    CHECK(mw.chart_windows().size() == 2);
+
+    // "Open in new window" from a Green portfolio: the new chart joins Green, with the other Green chart.
+    mw.portfolio()->set_link_group(2);
+    Q_EMIT mw.portfolio()->open_symbol(ddd, true);
+    REQUIRE(mw.chart_windows().size() == 3);
+    int green = 0;
+    for (auto* w : mw.chart_windows())
+        if (w->link_group() == 2) {
+            ++green;
+            CHECK(w->instrument().id == ddd.id);
+        }
+    CHECK(green == 2);
+
+    // The panels' colours are saved with the workspace; one saved before the buttons means No link.
+    mw.watchlist()->set_link_group(3);
+    mw.save_workspace("links");
+    mw.watchlist()->set_link_group(0);
+    mw.portfolio()->set_link_group(0);
+    mw.restore_workspace("links");
+    CHECK(mw.watchlist()->link_group() == 3);
+    CHECK(mw.portfolio()->link_group() == 2);
+    auto old = s.user->workspace("links").value();
+    QJsonObject wl = old["watchlist"].toObject();
+    wl.remove("link");
+    old["watchlist"] = wl;
+    old.remove("portfolio");
+    s.user->save_workspace("old", old);
+    mw.restore_workspace("old");
+    CHECK(mw.watchlist()->link_group() == 0);
+    CHECK(mw.portfolio()->link_group() == 0);
+}

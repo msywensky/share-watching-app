@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ui/chart_window.hpp"
+#include "ui/link_button.hpp"
 
 #include <QApplication>
 #include <QCheckBox>
@@ -40,8 +41,6 @@
 namespace swa::ui {
 
 namespace {
-const QColor kLinkColours[] = {QColor(128, 128, 128), QColor(239, 83, 80), QColor(38, 166, 154), QColor(41, 98, 255), QColor(255, 235, 59)};
-const char* kLinkNames[] = {"No link", "Red", "Green", "Blue", "Yellow"};
 
 QToolButton* tbtn(const QString& text, const QString& tip, QWidget* parent, bool checkable = false) {
     auto* b = new QToolButton(parent);
@@ -667,11 +666,8 @@ bool ChartWindow::eventFilter(QObject* o, QEvent* e) {
 void ChartWindow::build_toolbar(QWidget* bar) {
     auto* h = new FlowLayout(bar, 2);
     h->setContentsMargins(4, 2, 4, 2);
-    link_btn_ = tbtn("●", "Symbol-link group", bar);
-    auto* lm = new QMenu(link_btn_);
-    for (int i = 0; i < 5; ++i) lm->addAction(kLinkNames[i], [this, i] { set_link_group(i); });
-    link_btn_->setMenu(lm);
-    link_btn_->setPopupMode(QToolButton::InstantPopup);
+    link_btn_ = new LinkButton(bar);
+    connect(link_btn_, &LinkButton::group_chosen, this, [this](int g) { set_link_group(g); });
     h->addWidget(link_btn_);
     symbol_ = new QLineEdit(bar);
     symbol_->setPlaceholderText("Symbol");
@@ -782,11 +778,8 @@ void ChartWindow::set_chart_type(chart::ChartType t) {
 }
 
 void ChartWindow::set_link_group(int g) {
-    link_ = std::clamp(g, 0, 4);
-    // Scoped to the button, so its group menu keeps the application's style.
-    link_btn_->setObjectName("linkButton");
-    link_btn_->setStyleSheet(QString("QToolButton#linkButton { color: %1; font-size: 14px; }").arg(kLinkColours[link_].name()));
-    link_btn_->setToolTip(QString("Symbol-link group: %1").arg(kLinkNames[link_]));
+    link_ = std::clamp(g, 0, kLinkGroups - 1);
+    link_btn_->set_group(link_);
     Q_EMIT state_changed();
 }
 

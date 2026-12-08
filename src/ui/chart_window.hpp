@@ -27,6 +27,8 @@ class QJsonArray;
 
 namespace swa::ui {
 
+class LinkButton;
+
 class ChartWindow;
 
 // Layer manager: layers (top level, in z-order) and what each holds (indicators, triggers or
@@ -200,7 +202,7 @@ private:
     QToolButton* session_btn_;
     QToolButton* live_btn_;
     void retry_gap(Millis from, Millis to);  // the gap block's right-click menu: fetch the range again
-    QToolButton* link_btn_;
+    LinkButton* link_btn_;
     QToolButton* layers_btn_;
     QToolButton* draw_btn_;
     QLabel* status_;

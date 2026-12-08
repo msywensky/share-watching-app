@@ -52,6 +52,12 @@ public:
     // Settings -> Display: the theme, then the interface font.
     void apply_display_settings();
     ChartWindow* active_window() const;
+    // Sends a symbol chosen in a panel to the charts in `group` (0: the last-focused chart; a group
+    // with no chart opens a new one in it). `new_window`: a new chart, joining the group.
+    void send_to_charts(int group, const Instrument& in, bool new_window);
+    static constexpr int kDefaultLinkGroup = 1;  // Red: a new workspace's chart, watchlist and portfolio
+    WatchlistPanel* watchlist() const { return watchlist_; }
+    PortfolioPanel* portfolio() const { return portfolio_; }
     // The Watchlist, Portfolio and Trigger events windows: dock windows of their own that move,
     // tab, float and close independently. show_panels opens (or closes) all three.
     void show_panels(bool on);
