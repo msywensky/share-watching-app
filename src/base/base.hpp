@@ -55,6 +55,9 @@ public:
     static QString read_stored(const QString& name);  // keychain or session only, no environment
     static bool remove(const QString& name);
     static void set_environment_name(const QString& name, const QString& env);
+    // Keep every secret in session memory and never touch the OS keychain (the test suite, so
+    // headless CI never waits for a keychain prompt and the developer's keychain stays clean).
+    static void set_session_only(bool on);
 };
 
 QString sha256_file(const QString& path);
