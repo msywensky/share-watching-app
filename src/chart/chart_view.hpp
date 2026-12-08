@@ -63,6 +63,8 @@ public:
     void set_config(const ChartConfig& c);
     const ChartConfig& config() const { return cfg_; }
     void set_header(const QString& title, const QString& currency_label, Interval iv, int decimals);
+    const QString& header_title() const { return title_; }
+    const QStringList& badges() const { return badges_; }
     void set_badges(const QStringList& b);
     // Shown instead of "No data in the store yet" when the window knows why there is no data.
     void set_empty_hint(const QString& hint) {
@@ -94,6 +96,7 @@ public:
     void set_tool(DrawTool t);
     DrawTool tool() const { return tool_; }
     void set_magnet(bool on) { magnet_ = on; }
+    bool magnet() const { return magnet_; }
     void scroll_to_latest();
     // Reset Axis: the latest bar at the right, the default bar spacing (zoom 1), every pane back to
     // auto-scale, and the main pane scaled so the visible bars fill its centre 75%.

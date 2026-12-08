@@ -27,6 +27,9 @@ class QJsonArray;
 
 namespace swa::ui {
 
+class LinkButton;
+struct ChartPrefs;
+
 class ChartWindow;
 
 // Layer manager: layers (top level, in z-order) and what each holds (indicators, triggers or
@@ -67,6 +70,10 @@ public:
     Instrument instrument() const { return in_; }
     void set_interval(Interval iv);
     Interval interval() const { return iv_; }
+    // Settings -> Charts: toolbar buttons, the company name and the hidden-bars note.
+    void apply_chart_prefs(const ChartPrefs& p);
+    QToolButton* toolbar_button(const QString& key) const;  // keys from chart_toolbar_buttons()
+    void set_can_add_chart(bool on) { can_add_chart_ = on; }  // false at the window limit
     int link_group() const { return link_; }
     void set_link_group(int g);
     void set_chart_type(chart::ChartType t);
@@ -147,6 +154,7 @@ Q_SIGNALS:
     void trigger_event(swa::ui::TriggerEvent e);
     void state_changed();
     void focused(swa::ui::ChartWindow* w);
+    void new_chart_requested(swa::ui::ChartWindow* w);  // right-click "New chart in <colour>"
 
 protected:
     bool eventFilter(QObject* o, QEvent* e) override;
@@ -200,7 +208,14 @@ private:
     QToolButton* session_btn_;
     QToolButton* live_btn_;
     void retry_gap(Millis from, Millis to);  // the gap block's right-click menu: fetch the range again
-    QToolButton* link_btn_;
+    LinkButton* link_btn_;
+    QToolButton* search_btn_{nullptr};
+    QToolButton* ind_btn_{nullptr};
+    bool show_name_{false};
+    bool session_button_shown_{true};
+    bool can_add_chart_{true};
+    QString header_title() const;  // the symbol, plus the company name when Settings -> Charts shows it
+    void fill_drawing_menu(QMenu* m);
     QToolButton* layers_btn_;
     QToolButton* draw_btn_;
     QLabel* status_;

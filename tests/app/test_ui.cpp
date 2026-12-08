@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SWA tests: chart view, chart window and UI. Synthetic fixtures only (P21).
 #include "test_support.hpp"
+#include <DockAreaTitleBar.h>
+#include <DockAreaWidget.h>
+#include <DockWidget.h>
 
 
 TEST_CASE("Heikin Ashi, Renko and Kagi transforms", "[chart]") {
@@ -486,6 +489,7 @@ TEST_CASE("an empty chart says why it is empty", "[ui]") {
     // No data provider connected.
     ctx.demo = false;
     ui::ChartWindow w(ctx, "chart-noprovider");
+    w.set_interval(Interval::D1);  // the failure below is for the daily series
     w.set_instrument(real);
     spin(200);  // reopening the cached series rebuilds it
     auto* v = w.findChild<chart::ChartView*>();
@@ -775,6 +779,7 @@ TEST_CASE("one built indicator module serves instances with different inputs, wi
     }
     s.market->write_bars(hist.series_id(in, SourceInterval::D1), bars);
     ui::ChartWindow w(ctx, "chart-ema");
+    w.set_interval(Interval::D1);  // daily bars (new charts start on Settings -> Charts' default)
     w.set_instrument(in);
     // Three EMAs of one script: lengths 7, 14 and 20, plus a saved value the script never declared.
     w.add_indicator("swa.ma", QJsonObject{{"ma_type", "ema"}, {"length", 7}});
@@ -1119,7 +1124,7 @@ TEST_CASE("Settings -> Display sets the interface font and size, per machine", "
     }
     CHECK(ui::load_ui_font(*s.user).family.isEmpty());
     CHECK(ui::load_ui_font(*s.user).size == 0);
-    // The hidden-bars note: off unless asked for.
+    // The hidden-bars note (Settings -> Charts): off unless asked for.
     {
         ui::SettingsDialog d(ctx);
         CHECK_FALSE(d.show_outside_hours()->isChecked());
@@ -1129,7 +1134,7 @@ TEST_CASE("Settings -> Display sets the interface font and size, per machine", "
     CHECK(s.user->setting("show_outside_hours_notice", false).toBool());
 }
 
-TEST_CASE("the hidden-bars note shows only when Settings -> Display asks for it", "[ui][settings]") {
+TEST_CASE("the hidden-bars note shows only when Settings -> Charts asks for it", "[ui][settings]") {
     chart::ChartView v;
     auto s = std::make_shared<BarSeries>();
     s->bars.push_back(bar(utc(2026, 7, 1, 13, 30), 100, 101, 99, 100));
@@ -1145,4 +1150,331 @@ TEST_CASE("the hidden-bars note shows only when Settings -> Display asks for it"
     CHECK(v.notice_text() == "showing 5-minute bars; 763 1-minute source bars outside the chart's session hidden");
     v.set_show_outside_hours(false);
     CHECK(v.notice_text() == "showing 5-minute bars");
+}
+
+TEST_CASE("panels send symbols to the charts in their link colour", "[ui][integration][link]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market);
+    history::HistoryService hist(*s.market, cal, master, hub);
+    history::QuoteService quotes(hub, cal);
+    indicators::IndicatorHost host(hist, master, cal, SWA_TEST_TZDATA);
+    QTemporaryDir tmp;
+    scripting::BuildService builds(tmp.path() + "/sdk", tmp.path() + "/builds");
+    ui::AppContext ctx;
+    ctx.hub = &hub;
+    ctx.market = s.market.get();
+    ctx.user = s.user.get();
+    ctx.calendar = &cal;
+    ctx.master = &master;
+    ctx.history = &hist;
+    ctx.quotes = &quotes;
+    ctx.indicators = &host;
+    ctx.builds = &builds;
+    struct Restore {
+        ~Restore() { ui::apply_ui_font(ui::UiFont{}); }
+    } restore;  // MainWindow applies the display settings
+    auto make = [&](const QString& code) {
+        Instrument in;
+        in.code = code;
+        in.exchange = "US";
+        in.currency = "USD";
+        in.synthetic = true;
+        in.id = master.ensure(in);
+        return in;
+    };
+    const Instrument aaa = make("AAA"), bbb = make("BBB"), ccc = make("CCC"), ddd = make("DDD");
+    // Restoring a workspace closes chart windows with delete-on-close (a deferred delete): run those
+    // while the services above still exist, not in a later test's event loop.
+    struct FlushDeletes {
+        ~FlushDeletes() { QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete); }
+    } flush_after;
+    auto owner = std::make_unique<ui::MainWindow>(ctx);
+    struct FlushFirst {
+        std::unique_ptr<ui::MainWindow>& w;
+        ~FlushFirst() {
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            w.reset();
+        }
+    } flush_first{owner};
+    ui::MainWindow& mw = *owner;
+    mw.restore_workspace("no-such-workspace");  // a new workspace
+    REQUIRE(mw.chart_windows().size() == 1);
+    auto* red = mw.chart_windows()[0];
+    // A new workspace links its chart, the watchlist and the portfolio in Red.
+    CHECK(red->link_group() == 1);
+    CHECK(mw.watchlist()->link_group() == 1);
+    CHECK(mw.portfolio()->link_group() == 1);
+
+    // Red watchlist: the Red chart gets the symbol.
+    Q_EMIT mw.watchlist()->open_symbol(aaa, false);
+    CHECK(red->instrument().id == aaa.id);
+    CHECK(mw.chart_windows().size() == 1);
+
+    // No Red chart left: a new chart opens, in Red; the other chart keeps its symbol.
+    red->set_link_group(2);
+    Q_EMIT mw.watchlist()->open_symbol(bbb, false);
+    REQUIRE(mw.chart_windows().size() == 2);
+    ui::ChartWindow* opened = nullptr;
+    for (auto* w : mw.chart_windows())
+        if (w != red) opened = w;
+    REQUIRE(opened);
+    CHECK(opened->link_group() == 1);
+    CHECK(opened->instrument().id == bbb.id);
+    CHECK(red->instrument().id == aaa.id);
+
+    // No link: the chart that last had focus, as before.
+    mw.watchlist()->set_link_group(0);
+    Q_EMIT mw.watchlist()->open_symbol(ccc, false);
+    CHECK(mw.active_window()->instrument().id == ccc.id);
+    CHECK(mw.chart_windows().size() == 2);
+
+    // "Open in new window" from a Green portfolio: the new chart joins Green, with the other Green chart.
+    mw.portfolio()->set_link_group(2);
+    Q_EMIT mw.portfolio()->open_symbol(ddd, true);
+    REQUIRE(mw.chart_windows().size() == 3);
+    int green = 0;
+    for (auto* w : mw.chart_windows())
+        if (w->link_group() == 2) {
+            ++green;
+            CHECK(w->instrument().id == ddd.id);
+        }
+    CHECK(green == 2);
+
+    // The panels' colours are saved with the workspace; one saved before the buttons means No link.
+    mw.watchlist()->set_link_group(3);
+    mw.save_workspace("links");
+    mw.watchlist()->set_link_group(0);
+    mw.portfolio()->set_link_group(0);
+    mw.restore_workspace("links");
+    CHECK(mw.watchlist()->link_group() == 3);
+    CHECK(mw.portfolio()->link_group() == 2);
+    auto old = s.user->workspace("links").value();
+    QJsonObject wl = old["watchlist"].toObject();
+    wl.remove("link");
+    old["watchlist"] = wl;
+    old.remove("portfolio");
+    s.user->save_workspace("old", old);
+    mw.restore_workspace("old");
+    CHECK(mw.watchlist()->link_group() == 0);
+    CHECK(mw.portfolio()->link_group() == 0);
+}
+
+TEST_CASE("chart windows follow Settings -> Charts: timeframe, name and toolbar buttons", "[ui][integration][settings]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market);
+    history::HistoryService hist(*s.market, cal, master, hub);
+    history::QuoteService quotes(hub, cal);
+    indicators::IndicatorHost host(hist, master, cal, SWA_TEST_TZDATA);
+    QTemporaryDir tmp;
+    scripting::BuildService builds(tmp.path() + "/sdk", tmp.path() + "/builds");
+    ui::AppContext ctx;
+    ctx.hub = &hub;
+    ctx.market = s.market.get();
+    ctx.user = s.user.get();
+    ctx.calendar = &cal;
+    ctx.master = &master;
+    ctx.history = &hist;
+    ctx.quotes = &quotes;
+    ctx.indicators = &host;
+    ctx.builds = &builds;
+    struct Restore {
+        ~Restore() { ui::apply_ui_font(ui::UiFont{}); }
+    } restore;
+    Instrument in;
+    in.code = "AAA";
+    in.name = "Aaa Holdings Inc";
+    in.exchange = "US";
+    in.currency = "USD";
+    in.synthetic = true;
+    in.id = master.ensure(in);
+
+    // Defaults: 5-minute charts, no company name, every button, no hidden-bars note.
+    const ui::ChartPrefs d0 = ui::load_chart_prefs(*s.user);
+    CHECK(d0.default_interval == Interval::M5);
+    CHECK_FALSE(d0.show_name);
+    CHECK_FALSE(d0.show_outside_hours);
+    CHECK(d0.hidden_buttons.isEmpty());
+
+    struct FlushDeletes {
+        ~FlushDeletes() { QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete); }
+    } flush_after;
+    auto owner = std::make_unique<ui::MainWindow>(ctx);
+    struct FlushFirst {
+        std::unique_ptr<ui::MainWindow>& w;
+        ~FlushFirst() {
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            w.reset();
+        }
+    } flush_first{owner};
+    ui::MainWindow& mw = *owner;
+    mw.restore_workspace("no-such-workspace");
+    REQUIRE(mw.chart_windows().size() == 1);
+    auto* w = mw.chart_windows()[0];
+    CHECK(w->interval() == Interval::M5);
+    REQUIRE(w->set_instrument(in));
+    spin(100);
+    CHECK(w->view()->header_title() == "AAA");  // the symbol only
+    for (const auto& b : ui::chart_toolbar_buttons())
+        if (auto* tb = w->toolbar_button(b.key)) CHECK_FALSE(tb->isHidden());  // the + is the dock area's
+
+    // Settings -> Charts: 15-minute default, the name on, the type / session / drawing buttons off.
+    {
+        ui::SettingsDialog d(ctx);
+        CHECK(d.default_interval()->currentData().toInt() == int(Interval::M5));
+        CHECK_FALSE(d.show_name()->isChecked());
+        d.default_interval()->setCurrentIndex(d.default_interval()->findData(int(Interval::M15)));
+        d.show_name()->setChecked(true);
+        for (const char* k : {"type", "session", "drawing"}) d.toolbar_button(k)->setChecked(false);
+        d.save();
+    }
+    mw.apply_display_settings();
+    CHECK(w->interval() == Interval::M5);  // an open chart keeps its timeframe
+    CHECK(w->view()->header_title() == "AAA  Aaa Holdings Inc");
+    for (const char* k : {"type", "session", "drawing"}) CHECK(w->toolbar_button(k)->isHidden());
+    for (const char* k : {"search", "live", "indicators", "layers"}) CHECK_FALSE(w->toolbar_button(k)->isHidden());
+    auto* fresh = mw.new_chart_window();
+    REQUIRE(fresh);
+    CHECK(fresh->interval() == Interval::M15);
+    CHECK(fresh->toolbar_button("type")->isHidden());
+
+    // Extended hours with the session button hidden: an ETH badge says so.
+    CHECK_FALSE(w->view()->badges().contains("ETH"));
+    w->toolbar_button("session")->setChecked(true);  // still works when hidden (the chart settings set it)
+    spin(50);
+    w->apply_chart_prefs(ui::load_chart_prefs(*s.user));
+    CHECK(w->view()->badges().contains("ETH"));
+
+    // A saved workspace keeps its own timeframe whatever the default.
+    mw.save_workspace("prefs");
+    mw.restore_workspace("prefs");
+    bool five = false;
+    for (auto* c : mw.chart_windows()) five = five || c->interval() == Interval::M5;
+    CHECK(five);
+}
+
+TEST_CASE("a chart's New chart opens its symbol in its link colour, as a tab or split beside it", "[ui][integration][link]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market);
+    history::HistoryService hist(*s.market, cal, master, hub);
+    history::QuoteService quotes(hub, cal);
+    indicators::IndicatorHost host(hist, master, cal, SWA_TEST_TZDATA);
+    QTemporaryDir tmp;
+    scripting::BuildService builds(tmp.path() + "/sdk", tmp.path() + "/builds");
+    ui::AppContext ctx;
+    ctx.hub = &hub;
+    ctx.market = s.market.get();
+    ctx.user = s.user.get();
+    ctx.calendar = &cal;
+    ctx.master = &master;
+    ctx.history = &hist;
+    ctx.quotes = &quotes;
+    ctx.indicators = &host;
+    ctx.builds = &builds;
+    struct Restore {
+        ~Restore() { ui::apply_ui_font(ui::UiFont{}); }
+    } restore;
+    Instrument in;
+    in.code = "AAA";
+    in.exchange = "US";
+    in.currency = "USD";
+    in.synthetic = true;
+    in.id = master.ensure(in);
+    struct FlushDeletes {
+        ~FlushDeletes() { QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete); }
+    } flush_after;
+    auto owner = std::make_unique<ui::MainWindow>(ctx);
+    struct FlushFirst {
+        std::unique_ptr<ui::MainWindow>& w;
+        ~FlushFirst() {
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            w.reset();
+        }
+    } flush_first{owner};
+    ui::MainWindow& mw = *owner;
+    mw.restore_workspace("no-such-workspace");
+    REQUIRE(mw.chart_windows().size() == 1);
+    auto* first = mw.chart_windows()[0];
+    first->set_interval(Interval::H1);
+    REQUIRE(first->set_instrument(in));
+    first->set_link_group(3);
+    // A hidden tab leaves its area's widget tree: ask the dock window. Panels are found by parent.
+    auto area_of = [&](QWidget* w) -> ads::CDockAreaWidget* {
+        if (auto* c = qobject_cast<ui::ChartWindow*>(w)) return mw.chart_dock(c) ? mw.chart_dock(c)->dockAreaWidget() : nullptr;
+        for (QObject* o = w; o; o = o->parent())
+            if (auto* a = qobject_cast<ads::CDockAreaWidget*>(o)) return a;
+        return nullptr;
+    };
+    auto plus_of = [](ads::CDockAreaWidget* a) { return a ? a->titleBar()->findChild<QToolButton*>("newChartButton") : nullptr; };
+
+    // The + shows beside chart tabs only, not the panels'.
+    auto* plus = plus_of(area_of(first));
+    REQUIRE(plus);
+    CHECK_FALSE(plus->isHidden());
+    CHECK(plus_of(area_of(mw.watchlist()))->isHidden());
+
+    // Default: a tab in the same area, same symbol and colour, the default timeframe.
+    plus->click();
+    REQUIRE(mw.chart_windows().size() == 2);
+    ui::ChartWindow* tab = nullptr;
+    for (auto* w : mw.chart_windows())
+        if (w != first) tab = w;
+    REQUIRE(tab);
+    CHECK(tab->instrument().id == in.id);
+    CHECK(tab->link_group() == 3);
+    CHECK(tab->interval() == Interval::M5);
+    CHECK(area_of(tab) == area_of(first));
+
+    // Settings -> Charts "Split beside it": a new area; the right-click entry does the same.
+    {
+        ui::SettingsDialog d(ctx);
+        CHECK(d.new_chart_split()->currentIndex() == 0);
+        d.new_chart_split()->setCurrentIndex(1);
+        d.toolbar_button("new_chart")->setChecked(false);
+        d.save();
+    }
+    mw.apply_display_settings();
+    CHECK(plus->isHidden());  // the + follows its toolbar checkbox
+    Q_EMIT first->new_chart_requested(first);
+    REQUIRE(mw.chart_windows().size() == 3);
+    ui::ChartWindow* split = nullptr;
+    for (auto* w : mw.chart_windows())
+        if (w != first && w != tab) split = w;
+    REQUIRE(split);
+    CHECK(split->instrument().id == in.id);
+    CHECK(split->link_group() == 3);
+    CHECK(area_of(split) != area_of(first));
+
+    // Ctrl+N with a chart focused: a chart in its colour, no symbol search.
+    QAction* ctrl_n = nullptr;
+    for (auto* a : mw.findChildren<QAction*>())
+        if (a->shortcut() == QKeySequence(QKeySequence::New)) ctrl_n = a;
+    REQUIRE(ctrl_n);
+    mw.show();
+    mw.chart_dock(first)->setAsCurrentTab();
+    mw.activateWindow();
+    auto* box = first->findChild<QLineEdit*>();
+    REQUIRE(box);
+    box->setFocus();
+    spin(50);
+    if (QApplication::focusWidget() == box) {
+        ctrl_n->trigger();
+        REQUIRE(mw.chart_windows().size() == 4);
+        int linked = 0;
+        for (auto* w : mw.chart_windows()) linked += w->link_group() == 3 && w->instrument().id == in.id;
+        CHECK(linked == 4);
+    } else {
+        WARN("no keyboard focus on this platform: Ctrl+N from a chart not checked");
+    }
+
+    // At the window limit the action is refused, and nothing else opens.
+    while (mw.chart_windows().size() < ui::MainWindow::kMaxWindows) REQUIRE(mw.new_chart_beside(first));
+    CHECK_FALSE(mw.new_chart_beside(first));
+    CHECK(mw.chart_windows().size() == ui::MainWindow::kMaxWindows);
+    mw.hide();
 }

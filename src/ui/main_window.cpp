@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ui/main_window.hpp"
 
+#include <DockAreaTabBar.h>
+#include <DockAreaTitleBar.h>
 #include <DockAreaWidget.h>
 #include <DockManager.h>
 #include <DockSplitter.h>
@@ -22,6 +24,7 @@
 #include <QSplitter>
 #include <QStatusBar>
 #include <QToolBar>
+#include <QToolButton>
 #include <QStyleFactory>
 #include <QStyleHints>
 #include <QVBoxLayout>
@@ -33,6 +36,8 @@
 #include "store/stores.hpp"
 #include "ui/chart_window.hpp"
 #include "ui/dialogs.hpp"
+#include "ui/link_button.hpp"
+#include "ui/chart_prefs.hpp"
 #include "ui/ui_font.hpp"
 #include "ui/script_editor.hpp"
 
@@ -53,6 +58,7 @@ MainWindow::MainWindow(AppContext& ctx, QWidget* parent) : QMainWindow(parent), 
     auto* load = tb->addAction("Load…", this, [this] { load_workspace_interactive(); });
     load->setToolTip("Restore every chart window and its layers from a saved workspace");
     docks_ = new ads::CDockManager(this);
+    connect(docks_, &ads::CDockManager::dockAreaCreated, this, &MainWindow::add_new_chart_button);
     ads_sheet_ = docks_->styleSheet();  // the library's sheet; set_theme appends the tab colours
     build_panels();
     build_menus();
@@ -97,8 +103,9 @@ void MainWindow::apply_display_settings() {
     // (menus, item views, the status bar), which would undo the interface font.
     set_theme(ctx_.user->setting("theme", "dark").toString());
     apply_ui_font(load_ui_font(*ctx_.user));
-    const bool outside = ctx_.user->setting("show_outside_hours_notice", false).toBool();
-    for (auto* w : charts_) w->view()->set_show_outside_hours(outside);
+    const ChartPrefs prefs = load_chart_prefs(*ctx_.user);  // Settings -> Charts
+    for (auto* w : charts_) w->apply_chart_prefs(prefs);
+    update_new_chart_buttons();
 }
 
 QString MainWindow::broker_status_text(const QString& name, const hub::BrokerStatus& st) {
@@ -185,18 +192,12 @@ void MainWindow::build_panels() {
     for (auto* d : panel_docks())
         connect(d, &ads::CDockWidget::closed, this, &MainWindow::schedule_save);
     dock_panels_default(panel_docks());
-    connect(watchlist_, &WatchlistPanel::open_symbol, this, [this](const Instrument& in, bool new_window) {
-        ChartWindow* w = new_window ? new_chart_window() : active_window();
-        if (!w) w = new_chart_window();
-        if (!w) return;
-        w->set_instrument(in);
-        link_symbol(w, w->link_group(), in);
-    });
-    connect(portfolio_, &PortfolioPanel::open_symbol, this, [this](const Instrument& in, bool) {
-        ChartWindow* w = active_window();
-        if (!w) w = new_chart_window();
-        if (w) w->set_instrument(in);
-    });
+    connect(watchlist_, &WatchlistPanel::open_symbol, this,
+            [this](const Instrument& in, bool new_window) { send_to_charts(watchlist_->link_group(), in, new_window); });
+    connect(portfolio_, &PortfolioPanel::open_symbol, this,
+            [this](const Instrument& in, bool new_window) { send_to_charts(portfolio_->link_group(), in, new_window); });
+    connect(watchlist_->link_button(), &LinkButton::group_chosen, this, &MainWindow::schedule_save);
+    connect(portfolio_, &PortfolioPanel::state_changed, this, &MainWindow::schedule_save);
     connect(triggers_, &TriggerEventsPanel::activate, this, [this](const QString& wid, qint64 t) {
         if (auto* w = charts_.value(wid)) {
             w->go_to_time(t);
@@ -242,6 +243,15 @@ void MainWindow::show_panels(bool on) {
 void MainWindow::build_menus() {
     auto* file = menuBar()->addMenu("&File");
     new_action_ = file->addAction("New chart window", QKeySequence::New, this, [this] {
+        // From a chart with a symbol (it, or a widget in it, has focus): a chart in its colour.
+        for (QWidget* f = QApplication::focusWidget(); f; f = f->parentWidget())
+            if (auto* from = qobject_cast<ChartWindow*>(f)) {
+                if (from->instrument().valid()) {
+                    new_chart_beside(from);
+                    return;
+                }
+                break;
+            }
         if (auto* w = new_chart_window()) {
             SymbolSearchDialog d(ctx_, this);
             if (d.exec() == QDialog::Accepted && d.selected()) w->set_instrument(*d.selected());
@@ -419,9 +429,52 @@ void MainWindow::update_new_action() {
     const bool full = charts_.size() >= kMaxWindows;
     new_action_->setEnabled(!full);
     new_action_->setToolTip(full ? "At most 8 chart windows may be open" : "Open a new chart window");
+    for (auto* w : charts_) w->set_can_add_chart(!full);
+    update_new_chart_buttons();
 }
 
-ChartWindow* MainWindow::new_chart_window(const QString& symbol, const QString& id_in) {
+void MainWindow::add_new_chart_button(ads::CDockAreaWidget* area) {
+    auto* bar = area->titleBar();
+    auto* b = new QToolButton(bar);
+    b->setText("+");
+    b->setAutoRaise(true);
+    b->setObjectName("newChartButton");
+    b->setToolTip("New chart: this chart's symbol and link colour, the default timeframe (Ctrl+N)");
+    b->hide();
+    bar->insertWidget(bar->indexOf(bar->tabBar()) + 1, b);
+    connect(b, &QToolButton::clicked, this, [this, a = QPointer<ads::CDockAreaWidget>(area)] {
+        if (!a || !a->currentDockWidget()) return;
+        if (auto* from = charts_.value(a->currentDockWidget()->objectName())) new_chart_beside(from);
+    });
+    connect(area, &ads::CDockAreaWidget::currentChanged, this, &MainWindow::update_new_chart_buttons);
+    new_chart_buttons_.push_back({b, area});
+}
+
+void MainWindow::update_new_chart_buttons() {
+    const bool shown = !ctx_.user || load_chart_prefs(*ctx_.user).button_shown("new_chart");
+    const bool full = charts_.size() >= kMaxWindows;
+    new_chart_buttons_.removeIf([](const NewChartButton& n) { return !n.button || !n.area; });
+    for (const auto& n : new_chart_buttons_) {
+        auto* cur = n.area->currentDockWidget();
+        n.button->setVisible(shown && cur && charts_.contains(cur->objectName()));  // chart areas only
+        n.button->setEnabled(!full);
+    }
+}
+
+ads::CDockWidget* MainWindow::chart_dock(const ChartWindow* w) const { return w ? chart_docks_.value(w->id()) : nullptr; }
+
+ChartWindow* MainWindow::new_chart_beside(ChartWindow* from) {
+    if (!from) return new_chart_window();
+    auto* dock = chart_docks_.value(from->id());
+    const bool split = ctx_.user && load_chart_prefs(*ctx_.user).new_chart_split;
+    auto* w = new_chart_window({}, {}, dock ? dock->dockAreaWidget() : nullptr, split);
+    if (!w) return nullptr;
+    w->set_link_group(from->link_group());
+    if (from->instrument().valid()) w->set_instrument(from->instrument());
+    return w;
+}
+
+ChartWindow* MainWindow::new_chart_window(const QString& symbol, const QString& id_in, ads::CDockAreaWidget* beside, bool split) {
     if (charts_.size() >= kMaxWindows) {
         statusBar()->showMessage("At most 8 chart windows may be open", 4000);
         return nullptr;
@@ -434,7 +487,6 @@ ChartWindow* MainWindow::new_chart_window(const QString& symbol, const QString& 
     }
     auto* w = new ChartWindow(ctx_, id);
     w->set_theme(ctx_.user->setting("theme", "dark").toString() == "dark" ? chart::Theme::dark_theme() : chart::Theme::light_theme());
-    w->view()->set_show_outside_hours(ctx_.user->setting("show_outside_hours_notice", false).toBool());
     auto* dock = new ads::CDockWidget("Chart");
     dock->setObjectName(id);
     // No scroll area: a narrow window shrinks its chart (the toolbar wraps) instead of scrolling,
@@ -443,16 +495,19 @@ ChartWindow* MainWindow::new_chart_window(const QString& symbol, const QString& 
     dock->setFeature(ads::CDockWidget::DockWidgetDeleteOnClose, true);
     charts_[id] = w;
     chart_docks_[id] = dock;
-    ads::CDockAreaWidget* area = nullptr;
-    for (auto* d : chart_docks_)
-        if (d != dock && d->dockAreaWidget()) {
-            area = d->dockAreaWidget();
-            break;
-        }
-    if (area) docks_->addDockWidgetTabToArea(dock, area);
+    ads::CDockAreaWidget* area = beside;
+    if (!area)
+        for (auto* d : chart_docks_)
+            if (d != dock && d->dockAreaWidget()) {
+                area = d->dockAreaWidget();
+                break;
+            }
+    if (area && split && beside) docks_->addDockWidget(ads::RightDockWidgetArea, dock, area);
+    else if (area) docks_->addDockWidgetTabToArea(dock, area);
     else docks_->addDockWidget(ads::LeftDockWidgetArea, dock);
     connect(w, &ChartWindow::title_changed, dock, [dock](const QString& t) { dock->setWindowTitle(t); });
     connect(w, &ChartWindow::focused, this, [this](ChartWindow* cw) { active_ = cw; });
+    connect(w, &ChartWindow::new_chart_requested, this, [this](ChartWindow* from) { new_chart_beside(from); });
     connect(w, &ChartWindow::state_changed, this, &MainWindow::schedule_save);
     connect(w, &ChartWindow::symbol_chosen, this, [this, w](int g, const Instrument& in) { link_symbol(w, g, in); });
     connect(w, &ChartWindow::interval_chosen, this, [this, w](int g, Interval iv) {
@@ -475,6 +530,34 @@ ChartWindow* MainWindow::new_chart_window(const QString& symbol, const QString& 
         if (auto in = ctx_.master->resolve(symbol)) w->set_instrument(*in);
     schedule_save();
     return w;
+}
+
+void MainWindow::send_to_charts(int group, const Instrument& in, bool new_window) {
+    if (new_window) {  // "Open in new window": the new chart joins the panel's group
+        auto* w = new_chart_window();
+        if (!w) return;
+        if (group > 0) w->set_link_group(group);
+        if (w->set_instrument(in)) link_symbol(w, w->link_group(), in);
+        return;
+    }
+    ChartWindow* first = nullptr;
+    if (group == 0) {
+        // No link: the chart that last had focus (and the charts linked to it).
+        first = active_window();
+        if (!first) first = new_chart_window();
+    } else {
+        for (auto* w : charts_)
+            if (w->link_group() == group) {
+                first = w;
+                break;
+            }
+        if (!first && (first = new_chart_window())) {  // no chart in the group yet: open one in it
+            first->set_link_group(group);
+            statusBar()->showMessage(QString("Opened a new %1 chart for %2").arg(link_name(group), in.symbol()), 4000);
+        }
+    }
+    if (!first) return;  // at most 8 windows: new_chart_window has said so
+    if (first->set_instrument(in)) link_symbol(first, first->link_group(), in);
 }
 
 void MainWindow::link_symbol(ChartWindow* from, int group, const Instrument& in) {
@@ -664,6 +747,7 @@ void MainWindow::save_workspace(const QString& name) {
                    {"windows", windows},
                    {"active", active_ ? active_->id() : QString()},
                    {"watchlist", watchlist_->state()},
+                   {"portfolio", portfolio_->state()},
                    {"geometry", QString::fromLatin1(saveGeometry().toBase64())}};
     // Workspaces never contain market data (design §3.4).
     ctx_.user->save_workspace(name, ws);
@@ -676,9 +760,15 @@ void MainWindow::restore_workspace(const QString& name) {
     charts_.clear();
     chart_docks_.clear();
     if (!ws || ws->value("windows").toArray().isEmpty()) {
-        // First run: one chart window with a sensible default.
-        auto* w = new_chart_window(ctx_.demo ? "DEMO1.US" : "AAPL.US");
-        if (w && !w->instrument().valid() && ctx_.demo) w->set_instrument(*ctx_.master->resolve("DEMO1.US"));
+        // First run: one chart window with a sensible default, linked (Red) to the watchlist and
+        // portfolio, so a clicked symbol has a visible destination.
+        const QString first = ctx_.demo ? "DEMO1" : "AAPL";  // US symbols, no exchange suffix
+        auto* w = new_chart_window(first);
+        if (w && !w->instrument().valid())
+            if (auto in = ctx_.master->resolve(first)) w->set_instrument(*in);
+        if (w) w->set_link_group(kDefaultLinkGroup);
+        watchlist_->set_link_group(kDefaultLinkGroup);
+        portfolio_->set_link_group(kDefaultLinkGroup);
         restoring_ = false;
         return;
     }
@@ -705,6 +795,7 @@ void MainWindow::restore_workspace(const QString& name) {
             for (auto* d : unplaced) d->toggleView(false);
     }
     watchlist_->restore(ws->value("watchlist").toObject());
+    portfolio_->restore(ws->value("portfolio").toObject());
     if (auto* w = charts_.value(ws->value("active").toString())) active_ = w;
     restoring_ = false;
 }

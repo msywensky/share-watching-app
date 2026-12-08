@@ -31,6 +31,8 @@ class QTabWidget;
 
 namespace swa::ui {
 
+class LinkButton;
+
 // Keeps a table's row height in step with its font (Settings -> Display).
 void follow_font_row_height(QTableView* t);
 
@@ -105,6 +107,10 @@ public:
     void restore(const QJsonObject& o);
     WatchlistModel* model() { return model_; }
     QTableView* view() { return table_; }
+    // The symbol-link group symbols are sent to (0 = the last-focused chart).
+    int link_group() const;
+    void set_link_group(int g);
+    LinkButton* link_button() const { return link_btn_; }
     // Instruments holding live demand now (visible rows while the panel is shown and Live is on).
     QSet<InstrumentId> demanded() const;
     void update_demand();
@@ -128,6 +134,7 @@ private:
     qint64 list_id_{0};
     WatchlistModel* model_;
     QTableView* table_;
+    LinkButton* link_btn_{nullptr};
     QToolButton* live_;
     QToolButton* display_;
     bool live_on_{true};
@@ -140,12 +147,20 @@ class PortfolioPanel : public QWidget {
     Q_OBJECT
 public:
     PortfolioPanel(AppContext& ctx, QWidget* parent = nullptr);
+    // The symbol-link group symbols are sent to (0 = the last-focused chart).
+    int link_group() const;
+    void set_link_group(int g);
+    LinkButton* link_button() const { return link_btn_; }
+    QJsonObject state() const;
+    void restore(const QJsonObject& o);
 
 Q_SIGNALS:
     void open_symbol(swa::Instrument in, bool new_window);
+    void state_changed();
 
 private:
     AppContext& ctx_;
+    LinkButton* link_btn_{nullptr};
 };
 
 struct TriggerEvent {
