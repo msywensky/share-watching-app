@@ -106,6 +106,24 @@ struct CalendarDay {
     friend bool operator==(const CalendarDay&, const CalendarDay&) = default;
 };
 
+// One option chain list: (provider, feed, underlying, expiry, option root), the key of the per-day
+// chain cache (docs/ib-alpaca-trading-plan.md, Phase 3 item 3).
+struct ChainKey {
+    QString provider, feed;
+    InstrumentId underlying{0};
+    QDate expiry;
+    QString root;
+    QString str() const {
+        return provider + "|" + feed + "|" + QString::number(underlying) + "|" + expiry.toString(Qt::ISODate) + "|" + root;
+    }
+};
+// A chain contract with the open interest the contract list reported (NaN when none).
+struct ChainContractRow {
+    Instrument instrument;
+    double open_interest{kNaN};
+    QDate oi_date;
+};
+
 class MarketStore {
 public:
     static std::unique_ptr<MarketStore> open(const QString& path, QString* error = nullptr);
@@ -124,6 +142,13 @@ public:
     QVector<Instrument> search(const QString& query, int limit, const SearchFilter& filter = {});
     QVector<Instrument> options_of(InstrumentId underlying, const QDate& expiry = {});
     int instrument_count();
+    // Option chains: stores one expiry's contracts of one root in a transaction (the underlying must
+    // already exist), with their open interest, and records when the list was fetched for `key`.
+    // Returns the contracts with their ids.
+    QVector<Instrument> upsert_chain(const ChainKey& key, const QVector<ChainContractRow>& contracts, Millis fetched_at);
+    std::optional<Millis> chain_fetched_at(const ChainKey& key);
+    // The stored contracts of an expiry (all roots when `root` is empty), by strike, with open interest.
+    QVector<ChainContractRow> chain(InstrumentId underlying, const QDate& expiry, const QString& root);
 
     // Series, bars and coverage ---------------------------------------------
     SeriesId series(const SeriesSpec& spec, bool create = true);  // 0 when absent and !create

@@ -56,6 +56,7 @@ private:
     QHash<QString, Want> demand_;                       // kind|key -> best demand
     QHash<InstrumentId, market::LiveDemand> granted_;   // what the provider was last told
     QSet<InstrumentId> tracked_;
+    QSet<InstrumentId> chain_primed_;  // not-streaming chain rows already primed once
     QStringList muted_;  // LiveSymbol names switched off
     hub::Subscription muted_sub_;
     QTimer batch_;

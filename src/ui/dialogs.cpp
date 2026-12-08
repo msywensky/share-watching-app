@@ -75,18 +75,20 @@ QPushButton* colour_button(const QColor& c, QWidget* parent) {
 QColor button_colour(QPushButton* b) { return b->property("colour").value<QColor>(); }
 
 // ================================================================ symbol search
-SymbolSearchDialog::SymbolSearchDialog(AppContext& ctx, QWidget* parent, const QString& initial) : QDialog(parent), ctx_(ctx) {
+SymbolSearchDialog::SymbolSearchDialog(AppContext& ctx, QWidget* parent, const QString& initial, bool allow_options)
+    : QDialog(parent), ctx_(ctx), allow_options_(allow_options) {
     setWindowTitle("Symbol search");
     resize(760, 460);
     auto* v = new QVBoxLayout(this);
     auto* row = new QHBoxLayout();
     query_ = new QLineEdit(initial, this);
-    query_->setPlaceholderText("Ticker, description or OCC option symbol. Wildcards: * and ?  (e.g. AAPL, BRK.B, Vanguard*)");
+    query_->setPlaceholderText(allow_options ? "Ticker, description or OCC option symbol. Wildcards: * and ?  (e.g. AAPL, BRK.B, Vanguard*)"
+                                             : "Ticker or description. Wildcards: * and ?  (e.g. AAPL, BRK.B, Vanguard*)");
     type_ = new QComboBox(this);
     type_->addItem("Any kind", QString());
     type_->addItem("Stock", QString("stock"));
     type_->addItem("ETF", QString("etf"));
-    type_->addItem("Option", QString("option"));
+    if (allow_options) type_->addItem("Option", QString("option"));
     row->addWidget(query_, 1);
     row->addWidget(type_);
     v->addLayout(row);
@@ -144,7 +146,10 @@ void SymbolSearchDialog::run_search() {
     });
 }
 
-void SymbolSearchDialog::show_results(const QVector<Instrument>& r, bool final) {
+void SymbolSearchDialog::show_results(const QVector<Instrument>& found, bool final) {
+    QVector<Instrument> r;
+    for (const auto& in : found)
+        if (allow_options_ || !in.is_option()) r.push_back(in);
     results_ = r;
     table_->setRowCount(r.size());
     for (int i = 0; i < r.size(); ++i) {
@@ -1341,6 +1346,25 @@ SettingsDialog::SettingsDialog(AppContext& ctx, QWidget* parent) : QDialog(paren
                              buttons));
     qobject_cast<QLabel*>(bl->itemAt(bl->count() - 1)->widget())->setWordWrap(true);
     cf->addRow(buttons);
+    auto* chain = new QGroupBox("Option chain", charts);
+    auto* chf = new QFormLayout(chain);
+    chain_placement_ = new QComboBox(chain);
+    chain_placement_->addItem("Docked below the charts", false);
+    chain_placement_->addItem("Floating", true);
+    chain_placement_->setCurrentIndex(cp.chain_floating ? 1 : 0);
+    chain_placement_->setToolTip("Where View → Option chain opens the chain window. Docked: in its own area under the chart "
+                                 "windows (not in the narrow side-panel column).");
+    chf->addRow("Opens", chain_placement_);
+    risk_free_rate_ = new QDoubleSpinBox(chain);
+    risk_free_rate_->setRange(0.0, 20.0);
+    risk_free_rate_->setDecimals(2);
+    risk_free_rate_->setSingleStep(0.25);
+    risk_free_rate_->setSuffix(" %");
+    risk_free_rate_->setValue(cp.risk_free_rate_pct);
+    risk_free_rate_->setToolTip("The continuously compounded risk-free rate for IV and greeks computed in the app "
+                                "(Black-Scholes, no dividends).");
+    chf->addRow("Risk-free rate", risk_free_rate_);
+    cf->addRow(chain);
     tabs->addTab(charts, "Charts");
     auto* ind = new QWidget();
     auto* inf = new QFormLayout(ind);
@@ -1404,9 +1428,12 @@ void SettingsDialog::save() {
     cp.show_name = show_name_->isChecked();
     cp.show_outside_hours = show_outside_hours_->isChecked();
     cp.new_chart_split = new_chart_split_->currentData().toBool();
+    cp.chain_floating = chain_placement_->currentData().toBool();
+    cp.risk_free_rate_pct = risk_free_rate_->value();
     for (auto it = toolbar_buttons_.begin(); it != toolbar_buttons_.end(); ++it)
         if (!it.value()->isChecked()) cp.hidden_buttons << it.key();
     save_chart_prefs(*u, cp);
+    if (ctx_.hub) ctx_.hub->publish(hub::OptionModelTopic{}, hub::OptionModel{cp.risk_free_rate_pct / 100.0});
     const QString note = brokers_ ? brokers_->save() : QString();
     if (!note.isEmpty()) QMessageBox::information(this, "Brokers", note);
     u->set_setting("theme", theme_->currentText());

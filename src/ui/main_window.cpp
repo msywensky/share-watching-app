@@ -29,6 +29,9 @@
 #include <QStyleHints>
 #include <QVBoxLayout>
 
+#include <algorithm>
+#include <utility>
+
 #include "base/base.hpp"
 #include "market/market.hpp"
 #include "market/registry.hpp"
@@ -37,6 +40,7 @@
 #include "ui/chart_window.hpp"
 #include "ui/dialogs.hpp"
 #include "ui/link_button.hpp"
+#include "ui/option_chain.hpp"
 #include "ui/chart_prefs.hpp"
 #include "ui/ui_font.hpp"
 #include "ui/script_editor.hpp"
@@ -197,6 +201,20 @@ void MainWindow::build_panels() {
     connect(portfolio_, &PortfolioPanel::open_symbol, this,
             [this](const Instrument& in, bool new_window) { send_to_charts(portfolio_->link_group(), in, new_window); });
     connect(watchlist_->link_button(), &LinkButton::group_chosen, this, &MainWindow::schedule_save);
+    // The Option Chain window: registered with the dock manager (closed) so layouts can place it;
+    // View → Option chain opens it where Settings → Charts says.
+    chain_ = new OptionChainPanel(ctx_);
+    chain_dock_ = make("Option chain", "option-chain-panel", chain_);
+    docks_->addDockWidget(ads::BottomDockWidgetArea, chain_dock_);
+    chain_dock_->toggleView(false);
+    connect(chain_dock_, &ads::CDockWidget::closed, this, &MainWindow::schedule_save);
+    connect(chain_, &OptionChainPanel::state_changed, this, &MainWindow::schedule_save);
+    connect(chain_, &OptionChainPanel::link_group_chosen, this, &MainWindow::chain_colour_chosen);
+    connect(chain_, &OptionChainPanel::add_to_watchlist, this, [this](const Instrument& in) {
+        watchlist_->add_symbol(in);
+        if (watchlist_dock_->isClosed()) watchlist_dock_->toggleView(true);
+        statusBar()->showMessage("Added " + in.display_name() + " to the watchlist", 4000);
+    });
     connect(portfolio_, &PortfolioPanel::state_changed, this, &MainWindow::schedule_save);
     connect(triggers_, &TriggerEventsPanel::activate, this, [this](const QString& wid, qint64 t) {
         if (auto* w = charts_.value(wid)) {
@@ -253,7 +271,7 @@ void MainWindow::build_menus() {
                 break;
             }
         if (auto* w = new_chart_window()) {
-            SymbolSearchDialog d(ctx_, this);
+            SymbolSearchDialog d(ctx_, this, {}, /*allow_options=*/false);
             if (d.exec() == QDialog::Accepted && d.selected()) w->set_instrument(*d.selected());
         }
     });
@@ -297,6 +315,15 @@ void MainWindow::build_menus() {
         show_panels(!any_open);
     });
     all->setShortcut(QKeySequence("Ctrl+Shift+P"));
+    // The chain opens where Settings → Charts says (docked below the charts, or floating).
+    auto* chain = view->addAction("Option chain");
+    chain->setCheckable(true);
+    chain->setChecked(!chain_dock_->isClosed());
+    connect(chain, &QAction::triggered, this, [this](bool on) {
+        if (on) open_option_chain();
+        else chain_dock_->toggleView(false);
+    });
+    connect(chain_dock_, &ads::CDockWidget::viewToggled, chain, [chain](bool open) { chain->setChecked(open); });
     view->addSeparator();
     auto* theme = view->addMenu("Theme");
     theme->addAction("Dark", this, [this] {
@@ -564,6 +591,87 @@ void MainWindow::link_symbol(ChartWindow* from, int group, const Instrument& in)
     if (group == 0) return;
     for (auto* w : charts_)
         if (w != from && w->link_group() == group) w->set_instrument(in);
+    // The chain only receives: it follows the symbol sent to its colour (an option: its underlying).
+    if (chain_ && chain_->link_group() == group) chain_->follow(in);
+}
+
+void MainWindow::chain_colour_chosen(int group) {
+    // Choosing a colour loads that colour's current symbol; a colour without a chart keeps the chain's.
+    if (group == 0) return;
+    for (auto* w : charts_)
+        if (w->link_group() == group && w->instrument().valid()) {
+            chain_->follow(w->instrument());
+            return;
+        }
+}
+
+void MainWindow::open_option_chain() {
+    const ChartPrefs prefs = load_chart_prefs(*ctx_.user);
+    if (prefs.chain_floating) {
+        chain_dock_->toggleView(true);
+        if (!chain_dock_->isFloating()) chain_dock_->setFloating();
+    } else {
+        if (chain_dock_->isFloating() || !chain_placed_) dock_chain_below_charts();
+        chain_dock_->toggleView(true);
+    }
+    chain_placed_ = true;
+    chain_dock_->raise();
+    schedule_save();
+}
+
+void MainWindow::dock_chain_below_charts() {
+    // First at the bottom of the whole dock container; then, when the side-panel column sits beside
+    // the charts, the chain's area moves into a vertical splitter with the chart windows, so it spans
+    // the charts only. (The docking library restructures its splitters the same way when it docks.)
+    auto* area = docks_->addDockWidget(ads::BottomDockWidgetArea, chain_dock_);
+    if (!area) return;
+    ads::CDockAreaWidget* panel_area = watchlist_dock_ && !watchlist_dock_->isClosed() ? watchlist_dock_->dockAreaWidget() : nullptr;
+    if (!panel_area || panel_area == area) return;
+    auto holds_chart = [this](QWidget* w) {
+        QList<ads::CDockAreaWidget*> areas = w->findChildren<ads::CDockAreaWidget*>();
+        if (auto* self = qobject_cast<ads::CDockAreaWidget*>(w)) areas.append(self);
+        for (auto* a : std::as_const(areas))
+            for (auto* d : a->dockWidgets())
+                if (chart_docks_.value(d->objectName()) == d) return true;
+        return false;
+    };
+    QWidget* child = panel_area;
+    for (QWidget* w = panel_area->parentWidget(); w; child = w, w = w->parentWidget()) {
+        auto* h = qobject_cast<ads::CDockSplitter*>(w);
+        if (!h || h->orientation() != Qt::Horizontal || h->isAncestorOf(area)) continue;
+        const int panel = h->indexOf(child);
+        QVector<QWidget*> charts;
+        int first = -1;
+        for (int i = 0; i < h->count(); ++i)
+            if (i != panel && holds_chart(h->widget(i))) {
+                charts << h->widget(i);
+                if (first < 0) first = i;
+            }
+        if (panel < 0 || charts.isEmpty()) continue;
+        auto split = [](Qt::Orientation o) {
+            auto* s = new ads::CDockSplitter(o);
+            s->setOpaqueResize(ads::CDockManager::testConfigFlag(ads::CDockManager::OpaqueSplitterResize));
+            s->setChildrenCollapsible(false);
+            return s;
+        };
+        auto* column = split(Qt::Vertical);
+        h->insertWidget(first, column);
+        QWidget* top = charts.front();
+        if (charts.size() > 1) {
+            auto* row = split(Qt::Horizontal);
+            for (auto* c : charts) row->addWidget(c);
+            top = row;
+        }
+        column->addWidget(top);
+        column->addWidget(area);  // leaves the container's bottom splitter
+        top->show();
+        area->show();
+        column->show();
+        const int height = std::max(200, column->height());
+        column->setSizes({height * 62 / 100, height - height * 62 / 100});
+        QTimer::singleShot(0, this, [this] { size_side_panels(kSidePanelShare); });
+        return;
+    }
 }
 
 void MainWindow::apply_layout_preset(const QString& preset) {
@@ -748,6 +856,7 @@ void MainWindow::save_workspace(const QString& name) {
                    {"active", active_ ? active_->id() : QString()},
                    {"watchlist", watchlist_->state()},
                    {"portfolio", portfolio_->state()},
+                   {"chain", chain_->state()},
                    {"geometry", QString::fromLatin1(saveGeometry().toBase64())}};
     // Workspaces never contain market data (design §3.4).
     ctx_.user->save_workspace(name, ws);
@@ -769,6 +878,8 @@ void MainWindow::restore_workspace(const QString& name) {
         if (w) w->set_link_group(kDefaultLinkGroup);
         watchlist_->set_link_group(kDefaultLinkGroup);
         portfolio_->set_link_group(kDefaultLinkGroup);
+        chain_->set_link_group(kDefaultLinkGroup);
+        if (w && w->instrument().valid()) chain_->follow(w->instrument());
         restoring_ = false;
         return;
     }
@@ -787,7 +898,15 @@ void MainWindow::restore_workspace(const QString& name) {
             unplaced << d;
             docks_->removeDockWidget(d);
         }
+    // A layout from before the Option Chain window: keep the chain out while it is restored, then
+    // register it again, closed and not yet placed.
+    chain_placed_ = !ads_state.isEmpty() && ads_state.contains(chain_dock_->objectName().toLatin1());
+    if (!ads_state.isEmpty() && !chain_placed_) docks_->removeDockWidget(chain_dock_);
     if (!ads_state.isEmpty()) docks_->restoreState(ads_state);
+    if (!ads_state.isEmpty() && !chain_placed_) {
+        docks_->addDockWidget(ads::BottomDockWidgetArea, chain_dock_);
+        chain_dock_->toggleView(false);
+    }
     restoreGeometry(QByteArray::fromBase64(ws->value("geometry").toString().toLatin1()));
     if (!unplaced.isEmpty()) {
         dock_panels_default(unplaced);
@@ -796,6 +915,7 @@ void MainWindow::restore_workspace(const QString& name) {
     }
     watchlist_->restore(ws->value("watchlist").toObject());
     portfolio_->restore(ws->value("portfolio").toObject());
+    chain_->restore(ws->value("chain").toObject());
     if (auto* w = charts_.value(ws->value("active").toString())) active_ = w;
     restoring_ = false;
 }

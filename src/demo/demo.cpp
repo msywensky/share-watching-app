@@ -8,6 +8,9 @@
 #include <cmath>
 #include <random>
 
+#include "market/black_scholes.hpp"
+#include "market/symbology.hpp"
+
 namespace swa::demo {
 
 namespace {
@@ -293,8 +296,8 @@ void DemoMarket::apply(const market::DemandDiff& diff) {
             generation_ = diff.generation;
         }
         for (const auto id : diff.removed) live_.remove(id);
-        for (const auto& d : diff.added) live_[d.instrument.id] = {d.instrument.symbol(), d.channels};
-        for (const auto& d : diff.changed) live_[d.instrument.id] = {d.instrument.symbol(), d.channels};
+        for (const auto& d : diff.added) live_[d.instrument.id] = {d.instrument.symbol(), d.channels, d.instrument.is_option()};
+        for (const auto& d : diff.changed) live_[d.instrument.id] = {d.instrument.symbol(), d.channels, d.instrument.is_option()};
         any = !live_.isEmpty();
     }
     for (const auto& d : diff.added)
@@ -386,21 +389,25 @@ hub::SessionStats DemoMarket::session_stats(InstrumentId id, const QString& sym,
     return st;
 }
 
-void DemoMarket::publish_values(InstrumentId id, const QString& sym, Millis now, std::uint8_t channels, hub::FieldOrigin origin,
-                                quint64 gen) {
+double DemoMarket::live_price(const QString& sym, Millis now) {
+    // Within the current minute the price walks open -> low/high -> high/low -> close.
     const Millis minute = (now / 60000) * 60000;
     const double f = (now - minute) / 60000.0;
-    auto path = [f](const BarRec& b) {
-        const bool up = b.c >= b.o;
-        const double first = up ? b.l : b.h, second = up ? b.h : b.l;
-        if (f < 0.3) return b.o + (first - b.o) * (f / 0.3);
-        if (f < 0.7) return first + (second - first) * ((f - 0.3) / 0.4);
-        return second + (b.c - second) * ((f - 0.7) / 0.3);
-    };
+    auto b = current_bar(sym, now);
+    if (!b) return kNaN;
+    const bool up = b->c >= b->o;
+    const double first = up ? b->l : b->h, second = up ? b->h : b->l;
+    if (f < 0.3) return b->o + (first - b->o) * (f / 0.3);
+    if (f < 0.7) return first + (second - first) * ((f - 0.3) / 0.4);
+    return second + (b->c - second) * ((f - 0.7) / 0.3);
+}
+
+void DemoMarket::publish_values(InstrumentId id, const QString& sym, Millis now, std::uint8_t channels, hub::FieldOrigin origin,
+                                quint64 gen) {
     auto b = current_bar(sym, now);
     double price = kNaN;
     if (b) {
-        price = path(*b);
+        price = live_price(sym, now);
         if (channels & market::Trades) {
             hub::TradeEvent e;
             e.instrument = id;
@@ -450,6 +457,13 @@ void DemoMarket::snapshot(const QVector<Instrument>& batch, std::uint8_t missing
     const Millis now = QDateTime::currentMSecsSinceEpoch();
     QVector<market::SnapshotResult> results;
     for (const auto& in : batch) {
+        if (in.is_option()) {
+            auto t = option_tick(in.id, in.symbol(), now, hub::FieldOrigin::Snapshot);
+            t.generation = gen;
+            hub_.publish(hub::OptionTickTopic{in.id}, t);
+            results.push_back({in.id, t.bid.valid() || t.ask.valid(), market::FetchError::None, now});
+            continue;
+        }
         const std::uint8_t ch = missing_channels & std::uint8_t(~market::FinalBars);
         publish_values(in.id, in.symbol(), now, ch ? ch : std::uint8_t(market::Trades | market::SessionBar), hub::FieldOrigin::Snapshot, gen);
         results.push_back({in.id, true, market::FetchError::None, now});
@@ -471,6 +485,12 @@ void DemoMarket::tick() {
     const bool minute_done = last_minute_ != 0 && minute > last_minute_;
     for (auto it = live.begin(); it != live.end(); ++it) {
         const auto& l = *it;
+        if (l.option) {
+            auto t = option_tick(it.key(), l.symbol, now, hub::FieldOrigin::Stream);
+            t.generation = gen;
+            hub_.publish(hub::OptionTickTopic{it.key()}, t);
+            continue;
+        }
         std::uint8_t ch = l.channels & std::uint8_t(market::Trades | market::Quotes);
         if (session_due) ch |= l.channels & market::SessionBar;
         publish_values(it.key(), l.symbol, now, ch, hub::FieldOrigin::Stream, gen);
@@ -488,6 +508,157 @@ void DemoMarket::tick() {
             }
     }
     last_minute_ = minute;
+}
+
+// ================================================================ option chains
+QString DemoMarket::option_root(const QString& underlying) {
+    // OCC roots have at most 6 characters: DEMOETF lists its options under DEMOE.
+    return underlying.size() <= 6 ? underlying.toUpper() : underlying.left(5).toUpper();
+}
+
+double DemoMarket::reference_price(const QString& sym, Millis now) {
+    Model& m = model(sym);
+    for (int k = int(m.days.size()) - 1; k >= 0; --k)
+        if (m.days[k].reg_end <= now) return m.days[k].daily.c;
+    return m.spec.start_price;
+}
+
+QVector<double> DemoMarket::strike_list(const QString& underlying, Millis now) {
+    const double ref = reference_price(underlying, now);
+    const double step = ref < 50 ? 1.0 : ref < 200 ? 2.5 : 5.0;
+    QVector<double> out;
+    for (double k = std::ceil(ref * 0.7 / step) * step; k <= ref * 1.3 + 1e-9; k += step) out.push_back(std::round(k * 1000) / 1000);
+    return out;
+}
+
+QVector<QDate> DemoMarket::expiry_list(Millis now) const {
+    const QDate today = cal_.trading_date("USOPT", now);
+    auto trading = [](QDate d) {  // a holiday Friday moves to the trading day before it
+        while (d.dayOfWeek() > Qt::Friday || market::UsCalendar::holiday(d)) d = d.addDays(-1);
+        return d;
+    };
+    QVector<QDate> out;
+    QDate f = today;
+    while (f.dayOfWeek() != Qt::Friday) f = f.addDays(1);
+    for (int w = 0; w < 8; ++w) out.push_back(trading(f.addDays(7 * w)));
+    for (int k = 0; k < 4; ++k) {  // the next monthlies (third Fridays)
+        QDate m(today.year(), today.month(), 1);
+        m = m.addMonths(k);
+        while (m.dayOfWeek() != Qt::Friday) m = m.addDays(1);
+        out.push_back(trading(m.addDays(14)));
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    QVector<QDate> live;
+    for (const auto& d : out)
+        if (d >= today) live.push_back(d);
+    return live;
+}
+
+void DemoMarket::expiries(const Instrument& underlying, quint64 generation, std::function<void(market::ChainSpec)> done) {
+    const Millis now = QDateTime::currentMSecsSinceEpoch();
+    market::ChainSpec spec;
+    spec.provider = "demo";
+    spec.feed = "demo";
+    spec.generation = generation;
+    bool known = false;
+    for (const auto& sp : specs()) known = known || sp.code.compare(underlying.symbol(), Qt::CaseInsensitive) == 0;
+    if (known) {
+        spec.expiries = expiry_list(now);
+        spec.strikes = strike_list(underlying.symbol(), now);
+        spec.roots.push_back({option_root(underlying.symbol()), 100, true});
+        if (underlying.symbol().compare("DEMO2", Qt::CaseInsensitive) == 0) spec.roots.push_back({"DEMO21", 100, false});
+    }
+    QMetaObject::invokeMethod(this, [done, spec] { done(spec); }, Qt::QueuedConnection);
+}
+
+void DemoMarket::contracts(const Instrument& underlying, const QDate& expiry, const QString& root, quint64 generation,
+                           std::function<void(market::ChainContracts)> done) {
+    const Millis now = QDateTime::currentMSecsSinceEpoch();
+    market::ChainContracts r;
+    r.generation = generation;
+    const QDate yesterday = cal_.trading_date("USOPT", now).addDays(-1);
+    for (double k : strike_list(underlying.symbol(), now))
+        for (QChar right : {QChar('C'), QChar('P')}) {
+            market::symbology::Occ o{root, expiry, right, k};
+            market::ChainContract c;
+            c.instrument.code = market::symbology::occ_compact(o);
+            c.instrument.kind = InstrumentKind::Option;
+            c.instrument.exchange = "USOPT";
+            c.instrument.expiry = expiry;
+            c.instrument.strike = k;
+            c.instrument.right = right;
+            c.instrument.multiplier = 100;
+            c.instrument.option_root = root;
+            c.instrument.synthetic = true;
+            c.instrument.name = market::symbology::occ_display(o) + " (synthetic)";
+            const auto t = option_tick(0, c.instrument.code, now, hub::FieldOrigin::Snapshot);
+            c.open_interest = t.open_interest.value;
+            c.oi_date = yesterday;
+            r.contracts.push_back(c);
+        }
+    QMetaObject::invokeMethod(this, [done, r] { done(r); }, Qt::QueuedConnection);
+}
+
+hub::OptionTick DemoMarket::option_tick(InstrumentId id, const QString& occ_code, Millis now, hub::FieldOrigin origin) {
+    hub::OptionTick t;
+    t.instrument = id;
+    t.provider = "demo";
+    t.snapshot = origin == hub::FieldOrigin::Snapshot;
+    const auto occ = market::symbology::parse_occ(occ_code);
+    if (!occ) return t;
+    QString und;
+    for (const auto& sp : specs())
+        if (option_root(sp.code) == occ->root || (sp.code == "DEMO2" && occ->root == "DEMO21")) und = sp.code;
+    if (und.isEmpty()) return t;
+    const Model& m = model(und);
+    double spot = live_price(und, now);
+    if (!std::isfinite(spot)) spot = reference_price(und, now);
+    const double years = std::max(cal_.years_to_expiry(occ->expiry, now), 1.0 / (365.0 * 24 * 60));
+    // A smile: volatility rises away from the money, a little more for puts below it.
+    const double mny = std::log(occ->strike / spot);
+    const double vol = std::clamp(m.spec.annual_vol * (1.0 + 2.0 * mny * mny - 0.3 * mny), 0.05, 3.0);
+    market::bs::Inputs in{spot, occ->strike, years, hub::risk_free_rate(hub_.last(hub::OptionModelTopic{})), vol, occ->right == 'C'};
+    const auto g = market::bs::greeks(in);
+    if (!g) return t;
+    const double price = std::max(0.01, g->price);
+    const double tick = price < 3.0 ? 0.01 : 0.05;
+    const double half = std::max(tick, price * 0.02);
+    const double bid = std::max(0.0, std::floor((price - half) / tick) * tick);
+    const double ask = std::max(bid + tick, std::ceil((price + half) / tick) * tick);
+    // Deterministic per contract: open interest and a daily volume that accrues over the session.
+    const std::uint64_t h = hash_str(occ_code);
+    const double liquidity = std::exp(-6.0 * mny * mny) * (0.5 + double(h % 1000) / 1000.0);
+    double session = 0;
+    for (int k = int(m.days.size()) - 1; k >= 0; --k)
+        if (m.days[k].reg_start <= now) {
+            const auto& d = m.days[k];
+            session = std::clamp(double(now - d.reg_start) / double(std::max<Millis>(1, d.reg_end - d.reg_start)), 0.0, 1.0);
+            break;
+        }
+    auto f = [now, origin](double v) { return hub::OptionField{v, now, origin}; };
+    auto model = [now](double v) { return hub::OptionField{v, now, hub::FieldOrigin::LocalModel}; };
+    t.bid = f(bid);
+    t.ask = f(ask);
+    t.last = f(std::round(price * 100) / 100);
+    t.volume = f(std::floor(4000.0 * liquidity * session));
+    t.open_interest = {std::floor(9000.0 * liquidity), now, hub::FieldOrigin::Snapshot};
+    t.und_price = f(spot);
+    t.iv = model(vol);
+    t.delta = model(g->delta);
+    t.gamma = model(g->gamma);
+    t.theta = model(g->theta_per_day);
+    t.vega = model(g->vega_per_point);
+    t.model_price = model(g->price);
+    // The previous close: the model price at yesterday's close, with the same smile.
+    double prev_spot = reference_price(und, now);
+    const double prev_years = years + 1.0 / 365.0;
+    market::bs::Inputs pin = in;
+    pin.spot = prev_spot;
+    pin.years = prev_years;
+    const double prev = market::bs::price(pin);
+    if (std::isfinite(prev)) t.previous_close = {std::round(std::max(0.01, prev) * 100) / 100, now, hub::FieldOrigin::Snapshot};
+    return t;
 }
 
 // ================================================================ load generator
@@ -538,7 +709,8 @@ void LoadGenerator::tick() {
             hub_.publish(hub::QuoteTopic{id}, q);
             ++quotes_;
         } else if (cfg_.chain_rows > 0) {
-            const InstrumentId id = cfg_.first_id + cfg_.symbols + (seq_ / 5) % cfg_.chain_rows;
+            // Every row in turn (seq_ / 5 would only reach the odd rows: option ticks fall on seq_ % 10 = 8, 9).
+            const InstrumentId id = cfg_.first_id + cfg_.symbols + InstrumentId(ticks_ % cfg_.chain_rows);
             hub::OptionTick o;
             o.instrument = id;
             o.bid = {1.0, QDateTime::currentMSecsSinceEpoch(), hub::FieldOrigin::Stream};
@@ -558,6 +730,7 @@ public:
     market::IHistoryProvider* history() override { return &market_; }
     market::ILiveProvider* live() override { return &market_; }
     market::ISymbolProvider* symbols() override { return &market_; }
+    market::IOptionChainProvider* chain() override { return &market_; }
     QVector<Instrument> builtin_instruments() override { return market_.instruments(); }
     void start() override {
         hub::BrokerStatus st;
@@ -580,7 +753,7 @@ market::BrokerEntry registry_entry() {
     market::BrokerEntry e;
     e.id = "demo";
     e.name = "Demo (synthetic)";
-    e.features = market::History | market::Live | market::Symbols;
+    e.features = market::History | market::Live | market::Symbols | market::OptionChain;
     e.default_rank = 9;
     e.configured = [](const market::BrokerSettings&) { return true; };
     e.create = [](const market::BrokerSettings&, const market::BrokerContext& ctx) -> std::unique_ptr<market::BrokerInstance> {

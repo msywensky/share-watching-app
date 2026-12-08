@@ -65,6 +65,9 @@ public:
         bool flash_up{true};
         hub::Subscription snap_sub;
         hub::Subscription demand;
+        // Option rows (Phase 3): their values come from OptionTickTopic, not the stock snapshot.
+        hub::OptionTick otick;
+        bool has_otick{false};
     };
     WatchlistModel(AppContext& ctx, QObject* parent = nullptr);
     int rowCount(const QModelIndex& parent = {}) const override;
@@ -83,6 +86,7 @@ public:
     void remove(int r);
     void swap(int a, int b);
     void apply_snapshot(InstrumentId id, const hub::QuoteSnapshot& s);
+    void apply_option_tick(InstrumentId id, const hub::OptionTick& t);
     void refresh_all();  // market open/closed changes
     QString status_text(const Row& row) const;
     QString cell_text(int r, const QString& col) const;  // tests
@@ -113,6 +117,9 @@ public:
     LinkButton* link_button() const { return link_btn_; }
     // Instruments holding live demand now (visible rows while the panel is shown and Live is on).
     QSet<InstrumentId> demanded() const;
+    // What a row sends to the charts: the instrument, or for an option its underlying (owner decision:
+    // the link colours never open a chart of a contract).
+    Instrument chart_target(const Instrument& in) const;
     void update_demand();
 
 Q_SIGNALS:

@@ -34,7 +34,8 @@ struct DemoSpec {
 class DemoMarket final : public QObject,
                          public market::IHistoryProvider,
                          public market::ISymbolProvider,
-                         public market::ILiveProvider {
+                         public market::ILiveProvider,
+                         public market::IOptionChainProvider {
     Q_OBJECT
 public:
     DemoMarket(hub::DataHub& hub, market::MarketCalendar& calendar, QObject* parent = nullptr);
@@ -48,6 +49,7 @@ public:
     bool supports(SourceInterval) const override { return true; }
     int max_range_days(SourceInterval iv) const override;
     QString feed(const Instrument&) const override { return "demo"; }
+    QString feed() const override { return "demo"; }
     void fetch(const Instrument& in, SourceInterval iv, Millis from, Millis to, int priority,
                std::function<void(market::FetchResult)> done) override;
     // ISymbolProvider
@@ -64,6 +66,16 @@ public:
                   std::function<void(QVector<market::SnapshotResult>)> done) override;
     QHash<InstrumentId, market::SubState> states() const override;
     void set_capacity(int lines) { capacity_ = lines; }
+    // IOptionChainProvider: synthetic chains for each demo underlying (Phase 3 item 6). Fridays for
+    // 8 weeks plus the next three monthlies; strikes every 1, 2.5 or 5 by price, within 30% of the
+    // previous close; DEMO2 also lists an adjusted class (DEMO21) to exercise the class selector.
+    void expiries(const Instrument& underlying, quint64 generation, std::function<void(market::ChainSpec)> done) override;
+    void contracts(const Instrument& underlying, const QDate& expiry, const QString& root, quint64 generation,
+                   std::function<void(market::ChainContracts)> done) override;
+    static QString option_root(const QString& underlying);  // the standard class root (OCC roots have at most 6 characters)
+    // A contract's synthetic market at `now`: Black-Scholes on the underlying's price path, with a
+    // volatility smile, bid/ask around the model price, and IV and greeks (origin LocalModel).
+    hub::OptionTick option_tick(InstrumentId id, const QString& occ_code, Millis now, hub::FieldOrigin origin);
     void stop_feed();
     hub::DataHub& hub() { return hub_; }
     int streaming() const;
@@ -98,7 +110,12 @@ private:
     struct Live {
         QString symbol;
         std::uint8_t channels{0};
+        bool option{false};
     };
+    double live_price(const QString& sym, Millis now);
+    double reference_price(const QString& sym, Millis now);  // the previous session's close
+    QVector<double> strike_list(const QString& underlying, Millis now);
+    QVector<QDate> expiry_list(Millis now) const;
     hub::DataHub& hub_;
     market::MarketCalendar& cal_;
     mutable std::recursive_mutex mu_;

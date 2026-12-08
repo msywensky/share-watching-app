@@ -728,7 +728,7 @@ void ChartWindow::build_toolbar(QWidget* bar) {
         const QString s = symbol_->text().trimmed();
         if (s.isEmpty()) return;
         if (auto in = ctx_.master->resolve(s)) {
-            if (set_instrument(*in)) Q_EMIT symbol_chosen(link_, *in);
+            if (set_instrument(*in)) Q_EMIT symbol_chosen(link_, in_);  // an option arrives as its underlying
         } else {
             choose_symbol();
         }
@@ -962,7 +962,19 @@ bool ChartWindow::confirm_discard(const Instrument& next) {
     return true;
 }
 
-bool ChartWindow::set_instrument(const Instrument& in, bool load_setup) {
+bool ChartWindow::set_instrument(const Instrument& sent, bool load_setup) {
+    // Charts don't open option contracts (deferred): an option is shown as its underlying.
+    Instrument in = sent;
+    if (in.is_option()) {
+        std::optional<Instrument> u = in.underlying ? ctx_.master->by_id(in.underlying) : std::nullopt;
+        if (!u) {
+            QString root = in.option_root;
+            while (!root.isEmpty() && root.back().isDigit()) root.chop(1);
+            u = ctx_.master->resolve(root);
+        }
+        if (!u) return false;
+        in = *u;
+    }
     if (in.id == in_.id && series_open_) return true;
     if (load_setup && !confirm_discard(in)) {
         symbol_->setText(in_.symbol());
@@ -1858,7 +1870,7 @@ void ChartWindow::check_triggers() {
 }
 
 void ChartWindow::choose_symbol() {
-    SymbolSearchDialog d(ctx_, this, symbol_->text().trimmed());
+    SymbolSearchDialog d(ctx_, this, symbol_->text().trimmed(), /*allow_options=*/false);
     if (d.exec() != QDialog::Accepted || !d.selected()) return;
     auto in = *d.selected();
     if (!in.id) in.id = ctx_.master->ensure(in);

@@ -243,6 +243,13 @@ std::optional<bool> MarketCalendar::is_open(const QString& exchange, Millis t, S
     return cal.instance_at(t).has_value();
 }
 
+double MarketCalendar::years_to_expiry(const QDate& expiry, Millis now) const {
+    const auto z = zone(sessions("USOPT").timezone);
+    if (!z || !expiry.isValid()) return kNaN;
+    const Millis close = z->local_to_utc(civil(expiry) * 86400000LL + 16LL * 3600000LL);
+    return double(close - now) / (365.0 * 86400000.0);
+}
+
 Millis MarketCalendar::daily_bar_time(const QString& exchange, const QDate& date) const {
     const auto s = sessions(exchange);
     const auto z = zone(s.timezone);
@@ -331,6 +338,27 @@ InstrumentId InstrumentMaster::ensure(const Instrument& in) {
         }
     }
     return store_.upsert_instrument(x);
+}
+
+QVector<Instrument> InstrumentMaster::upsert_chain(const Instrument& underlying, const QDate& expiry, const QString& provider,
+                                                   const QString& feed, const QString& root, const QVector<ChainContract>& contracts,
+                                                   Millis fetched_at) {
+    Instrument und = underlying;
+    und.id = und.id ? und.id : ensure(und);
+    if (!und.id) return {};
+    QVector<store::ChainContractRow> rows;
+    rows.reserve(contracts.size());
+    for (const auto& c : contracts) {
+        store::ChainContractRow r;
+        r.instrument = c.instrument;
+        r.instrument.id = 0;
+        r.instrument.synthetic = r.instrument.synthetic || und.synthetic;
+        if (r.instrument.option_root.isEmpty()) r.instrument.option_root = root;
+        r.open_interest = c.open_interest;
+        r.oi_date = c.oi_date;
+        rows.push_back(r);
+    }
+    return store_.upsert_chain(store::ChainKey{provider, feed, und.id, expiry, root}, rows, fetched_at);
 }
 
 void InstrumentMaster::search(const QString& query, int limit, const QString& kind_filter,

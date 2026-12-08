@@ -124,8 +124,11 @@ class ILiveProvider {        // fx_pairs and set_gap_fill removed
     // snapshot() is called only by SnapshotRotator; providers never run their own polling loops.
 
 class IOptionChainProvider {
-    virtual void expiries(const Instrument& underlying, std::function<void(ChainSpec)> done) = 0;  // expiries, strikes, option roots (IB trading class / Alpaca root symbol), multiplier
-    virtual void contracts(const Instrument& underlying, QDate expiry, std::function<void(QVector<Instrument>)> done) = 0; };
+    virtual QString id() const = 0;
+    virtual QString feed() const = 0;  // "opra", "indicative", "demo", ...: part of the chain cache key
+    virtual void expiries(const Instrument& underlying, quint64 generation, std::function<void(ChainSpec)> done) = 0;  // expiries, strikes, option roots (IB trading class / Alpaca root symbol), multiplier
+    virtual void contracts(const Instrument& underlying, const QDate& expiry, const QString& root, quint64 generation,
+                           std::function<void(ChainContracts)> done) = 0; };  // contracts plus the previous day's open interest
     // Requests and results carry (provider, feed, option_root, generation); OptionChainService drops any result whose
     // generation is no longer current, so a late callback from a previous provider can't fill the new chain.
     // Providers return data only; OptionChainService stores it and picks the default option class.
@@ -294,7 +297,8 @@ Snapshots and polling only: (1) refresh overflow beyond capacity (`SnapshotRotat
 - `QuoteSnapshot` session fields (open, high, low, volume, previous close) are filled from the SessionBar channel, not from daily history.
 - Every live payload carries `provider`, `generation`, and a timestamp and origin per field.
 - **Add**:
-  - `OptionTickTopic{instrument}`: `OptionTick{bid, ask, last, volume, open_interest, iv, delta, gamma, theta, vega, model_price, und_price, snapshot}`, each field with its own time and origin (stream, snapshot, broker model, local model)
+  - `OptionTickTopic{instrument}`: `OptionTick{bid, ask, last, volume, open_interest, iv, delta, gamma, theta, vega, model_price, und_price, previous_close, snapshot}`, each field with its own time and origin (stream, snapshot, broker model, local model). `previous_close` (added in Phase 3) feeds the chain's and watchlist's Change columns
+  - `OptionModelTopic`: the risk-free rate for local IV and greeks (Settings → Charts, Phase 3)
   - `BrokerStatusTopic{broker}`: `{state, accounts, paper flag per account, server_version, lines_used, lines_capacity, message}`. **Every** broker or data provider publishes it (Alpaca with no accounts until its account phase); one status-bar widget renders all of them, with account numbers masked to the last 3 characters. It also shows which provider serves Live / Chain / History, an amber "N orders Unknown" segment (from Phase 8) that opens the Orders dock's Unknown tab, and a details popup per broker on click (lines breakdown, snapshot budget, last reconcile, Reconnect).
   - `PositionsTopic{broker}`
   - `AccountSummaryTopic{broker, account}`: net liquidation, cash, buying power, maintenance margin, day/unrealised/realised P&L
@@ -584,6 +588,14 @@ Alpaca SIP.
 
 ## Phase 3: Options (instruments, chain service, Option Chain window) on demo and Alpaca
 
+**Status: implemented** on branch `feat/phase-3` (tests in `tests/app/test_options.cpp`, plus `[alpaca][options]`,
+`[live][options]` and the 200-row `[perf]` case). The Alpaca exit criteria need the owner's run with real keys
+on Windows, Linux and macOS. Deviations, also in decision 0002: the market cache moves to schema version 2
+(`chain_fetch` and `option_oi` tables: the per-day contract cache and open interest survive restarts);
+`OptionTick` gains `previous_close`; the chain's contracts come from the history provider (they're cached in
+its market db), and its rows stream through the live provider; `--option-chain` opens the window at start-up
+(for screenshot smoke tests).
+
 Goal: the full option chain UI, working offline (demo) and on Alpaca. IB plugs in its provider in
 Phase 6. Trading actions in the chain are added in Phase 8.
 
@@ -610,9 +622,10 @@ Phase 6. Trading actions in the chain are added in Phase 8.
    - Contract lists are cached by `(provider, feed, underlying, expiry, root)` with `chain_fetched_at` and reused within the trading day.
    - Expiry changes are debounced by 250 ms. A response for an underlying or expiry the user has already left is dropped.
    - Publishes rows as `OptionTickTopic`.
-4. **Option Chain dock** (`option-chain-panel`, View menu, docked by default as a tab beside Portfolio):
+4. **Option Chain window** (`option-chain-panel`, View menu):
+   - **Placement** (owner decision, after the side panels became a 15% column): a setting in Settings → Charts, "Option chain opens: Docked below the charts (default) / Floating". Docked means its own dock area under the chart windows, not a tab in the side-panel column, which is too narrow for calls, strike and puts.
    - **Toolbar**:
-     - Symbol box with link-group selector (follows linked charts, like `ChartWindow::link_group`).
+     - Symbol box with a link-colour button (`ui::LinkButton`, as on charts and panels). **The chain only receives** (owner decision): when a chart or a panel sends a symbol to its colour, the chain follows it (an option symbol is followed by its underlying). **Choosing a colour loads that colour's current symbol at once** (the symbol of the colour's charts; if the colour has no chart, the chain keeps its symbol). The chain never sends symbols and never opens charts. New workspaces start it Red, like the watchlist and portfolio.
      - **Expiry dropdown**: every listed expiry as "Fri 18 Dec 2026 · 14d · M". M = monthly (third Friday), W = weekly. Expired ones are hidden.
      - **Strikes dropdown**: 6, 10, 16, 20, 30, 40, All. Default 10; the last choice is remembered.
      - _Centre_ button, underlying last/change, "streaming N · not streaming M" (from the allocator, the same for every provider), and "IV/greeks: local" or "broker" for the greeks' origin.
@@ -622,13 +635,14 @@ Phase 6. Trading actions in the chain are added in Phase 8.
      - Columns are movable and remembered (`remember_columns`).
      - In-the-money cells are shaded, with a separator line at the underlying price carrying the price as a pill.
      - Built on `ui::LiveTableModel` (updates applied at up to 10 Hz in one `dataChanged`), so "All" strikes at full OPRA rates stays smooth.
+     - Row heights follow the interface font (`follow_font_row_height`, Settings → Display), like the watchlist.
    - **Interaction** (this phase):
      - Context menu: Add to watchlist. (Charting option contracts is deferred; see Future phases.)
      - Row selection shows the contract in a footer ("AAPL 18 Dec 26 250 C · ×100").
      - Buy/Sell (double-click Bid/Ask, context menu Buy…/Sell…) are added in Phase 8.
 5. **Options elsewhere**:
    - Watchlist accepts OCC symbols (and "Add to watchlist") and has optional IV and Delta columns. Option rows display as "AAPL 18 Dec 26 250 C" (OCC code in the tooltip), and an optional Source column shows the feed, "delayed" or the snapshot age. Option rows never open history (see the Phase 1 `QuoteService` change). They take the same live path as stocks (streamed or rotated).
-   - Charts open option contracts: TRADES bars, `USOPT` session or the contract's `session_regular`. **No _missing_ placeholders for options**; empty slots are compressed as quiet.
+   - **Clicking an option row in the watchlist sends its underlying ticker** to the charts in the watchlist's colour (owner decision), so the link colours never open a chart of a contract. The chart's symbol search leaves options out. Option contract charts stay deferred (Future phases).
 6. **Demo**: synthetic chains for each demo underlying. Weekly and monthly expiries for 8 weeks; strikes every 1/2.5/5 depending on price. Black-Scholes prices and greeks on the underlying's existing `price_at()` path (`demo.cpp:226`), with bid/ask spreads, so the chain works offline.
 7. **Tests**:
    - Expiry labels (monthly detection, days to expiry across DST).
@@ -645,6 +659,7 @@ Phase 6. Trading actions in the chain are added in Phase 8.
    - **Switch gate**: switch the chain provider twice on the same expiry with requests in flight; inject delayed callbacks, a snapshot older than a stream tick, and an alternate option class. No stale provider's value is shown as current or used by any check.
    - Greeks cross-check stays within its diagnostics budget and pauses under interactive load.
    - UI test: the dock shows 2 × N rows with the expected columns in demo.
+   - UI tests: the chain follows symbols sent to its colour (an option symbol by its underlying) and never sends; choosing a colour loads that colour's symbol; a watchlist option row sends the underlying; the placement setting docks the chain below the charts or floats it.
    - `[perf]`: the budget test gains a 200-row chain at full update rate.
 
 **Exit criteria**:

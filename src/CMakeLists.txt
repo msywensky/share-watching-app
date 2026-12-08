@@ -76,10 +76,11 @@ swa_module(swa_market SOURCES market/market.cpp market/market.hpp market/provide
 swa_module(swa_demo SOURCES demo/demo.cpp demo/demo.hpp DEPS swa_market Qt6::Concurrent)
 # L3.5: Alpaca market data (REST + WebSocket stream)
 swa_module(swa_alpaca SOURCES alpaca/alpaca.hpp alpaca/alpaca_providers.hpp alpaca/alpaca_rest.cpp alpaca/alpaca_history.cpp
-  alpaca/alpaca_live.cpp alpaca/alpaca_entry.cpp DEPS swa_market Qt6::WebSockets Qt6::Concurrent)
+  alpaca/alpaca_live.cpp alpaca/alpaca_options.cpp alpaca/alpaca_entry.cpp DEPS swa_market Qt6::WebSockets Qt6::Concurrent)
 # L4
 swa_module(swa_history SOURCES history/history.cpp history/transforms.cpp history/history.hpp history/transforms.hpp
   DEPS swa_market Qt6::Concurrent)
+swa_module(swa_options SOURCES options/options.cpp options/options.hpp DEPS swa_market)
 # L5
 swa_module(swa_indicators SOURCES indicators/indicators.cpp indicators/indicators.hpp DEPS swa_history)
 # L6
@@ -92,9 +93,9 @@ swa_module(swa_portfolio SOURCES portfolio/portfolio.cpp portfolio/portfolio.hpp
 swa_module(swa_chart SOURCES chart/chart_types.cpp chart/chart_view.cpp chart/chart_types.hpp chart/chart_view.hpp
   DEPS swa_history Qt6::Widgets)
 # L7
-swa_module(swa_ui SOURCES ui/dialogs.cpp ui/panels.cpp ui/chart_window.cpp ui/script_editor.cpp ui/main_window.cpp ui/live_table_model.cpp ui/live_table_model.hpp ui/ui_font.cpp ui/ui_font.hpp ui/link_button.cpp ui/link_button.hpp ui/chart_prefs.cpp ui/chart_prefs.hpp
+swa_module(swa_ui SOURCES ui/dialogs.cpp ui/panels.cpp ui/chart_window.cpp ui/script_editor.cpp ui/main_window.cpp ui/live_table_model.cpp ui/live_table_model.hpp ui/ui_font.cpp ui/ui_font.hpp ui/link_button.cpp ui/link_button.hpp ui/chart_prefs.cpp ui/chart_prefs.hpp ui/option_chain.cpp ui/option_chain.hpp
   ui/app_context.hpp ui/dialogs.hpp ui/panels.hpp ui/chart_window.hpp ui/script_editor.hpp ui/main_window.hpp
-  DEPS swa_chart swa_indicators swa_scripting swa_portfolio ads::qtadvanceddocking-qt6 Qt6::Widgets)
+  DEPS swa_chart swa_indicators swa_scripting swa_portfolio swa_options ads::qtadvanceddocking-qt6 Qt6::Widgets)
 # L8: composition root
 add_library(swa_app_lib STATIC app/live.cpp app/live.hpp)
 target_include_directories(swa_app_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

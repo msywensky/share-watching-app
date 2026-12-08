@@ -44,6 +44,14 @@ CREATE TABLE coverage (series_id INTEGER NOT NULL, from_t INTEGER NOT NULL, to_t
   status INTEGER NOT NULL, fetched_at INTEGER, PRIMARY KEY (series_id, from_t, status));
 CREATE TABLE negative_cache (key TEXT PRIMARY KEY, expires_at INTEGER);
 CREATE TABLE calendar_day (date TEXT PRIMARY KEY, open_min INTEGER, close_min INTEGER, source TEXT);
+)SQL",
+    // v2 (Phase 3): the per-day chain cache, keyed by provider, feed, underlying, expiry and option
+    // root, and the daily open interest that comes with a contract list.
+    R"SQL(
+CREATE TABLE chain_fetch (provider TEXT NOT NULL, feed TEXT NOT NULL, underlying_id INTEGER NOT NULL REFERENCES instrument(id),
+  expiry TEXT NOT NULL, root TEXT NOT NULL, fetched_at INTEGER NOT NULL,
+  PRIMARY KEY (provider, feed, underlying_id, expiry, root));
+CREATE TABLE option_oi (instrument_id INTEGER PRIMARY KEY REFERENCES instrument(id), open_interest REAL, oi_date TEXT);
 )SQL"};
 
 const std::vector<QString> kUserMigrations = {
@@ -254,6 +262,66 @@ QVector<Instrument> MarketStore::options_of(InstrumentId underlying, const QDate
     if (expiry.isValid()) s.bind(2, expiry.toString(Qt::ISODate));
     else s.bind_null(2);
     while (s.step()) out.push_back(row_to_instrument(s));
+    return out;
+}
+
+QVector<Instrument> MarketStore::upsert_chain(const ChainKey& key, const QVector<ChainContractRow>& contracts, Millis fetched_at) {
+    QVector<Instrument> out;
+    out.reserve(contracts.size());
+    const QString expiry = key.expiry.toString(Qt::ISODate);
+    writer_->run([&](Db& db) {
+        auto oi = db.prepare("INSERT OR REPLACE INTO option_oi (instrument_id, open_interest, oi_date) VALUES (?1, ?2, ?3)");
+        auto fa = db.prepare("UPDATE instrument SET chain_fetched_at = ?2 WHERE id = ?1");
+        for (const auto& c : contracts) {
+            Instrument in = c.instrument;
+            in.underlying = key.underlying;
+            in.kind = InstrumentKind::Option;
+            in.exchange = "USOPT";
+            in.id = upsert_locked(db, in);
+            if (!in.id) continue;
+            fa.reset();
+            fa.bind(1, in.id).bind(2, fetched_at).run();
+            if (std::isfinite(c.open_interest)) {
+                oi.reset();
+                oi.bind(1, in.id).bind(2, c.open_interest);
+                if (c.oi_date.isValid()) oi.bind(3, c.oi_date.toString(Qt::ISODate));
+                else oi.bind_null(3);
+                oi.run();
+            }
+            out.push_back(in);
+        }
+        auto f = db.prepare("INSERT OR REPLACE INTO chain_fetch (provider, feed, underlying_id, expiry, root, fetched_at) "
+                            "VALUES (?1, ?2, ?3, ?4, ?5, ?6)");
+        f.bind(1, key.provider).bind(2, key.feed).bind(3, key.underlying).bind(4, expiry).bind(5, key.root).bind(6, fetched_at).run();
+    });
+    return out;
+}
+
+std::optional<Millis> MarketStore::chain_fetched_at(const ChainKey& key) {
+    std::lock_guard lock(m_);
+    auto s = db_->prepare("SELECT fetched_at FROM chain_fetch WHERE provider = ?1 AND feed = ?2 AND underlying_id = ?3 AND expiry = ?4 "
+                          "AND root = ?5");
+    s.bind(1, key.provider).bind(2, key.feed).bind(3, key.underlying).bind(4, key.expiry.toString(Qt::ISODate)).bind(5, key.root);
+    if (!s.step()) return std::nullopt;
+    return s.i64(0);
+}
+
+QVector<ChainContractRow> MarketStore::chain(InstrumentId underlying, const QDate& expiry, const QString& root) {
+    std::lock_guard lock(m_);
+    QVector<ChainContractRow> out;
+    QString cols = QString(kInstrumentCols);
+    cols.replace("id, symbol", "i.id, symbol");
+    auto s = db_->prepare(QString("SELECT %1, o.open_interest, o.oi_date FROM instrument i LEFT JOIN option_oi o ON o.instrument_id = i.id "
+                                  "WHERE underlying_id = ?1 AND expiry = ?2 AND (?3 = '' OR option_root = ?3) "
+                                  "ORDER BY strike, opt_right").arg(cols));
+    s.bind(1, underlying).bind(2, expiry.toString(Qt::ISODate)).bind(3, root);
+    while (s.step()) {
+        ChainContractRow r;
+        r.instrument = row_to_instrument(s);
+        r.open_interest = s.is_null(13) ? kNaN : s.f64(13);
+        r.oi_date = QDate::fromString(s.text(14), Qt::ISODate);
+        out.push_back(r);
+    }
     return out;
 }
 

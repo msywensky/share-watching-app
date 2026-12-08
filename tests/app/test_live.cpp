@@ -624,3 +624,29 @@ TEST_CASE("a thousand updates within 100 ms produce one dataChanged", "[live][ui
     spin(150);
     CHECK(signals == 1);
 }
+
+TEST_CASE("chain rows beyond the stream capacity are primed once and never rotated", "[live][coordinator][options]") {
+    LiveRig rig(1);
+    auto chart = rig.want(0, hub::ChartDemand);
+    std::vector<hub::Subscription> rows;
+    for (int k = 1; k <= 3; ++k)
+        rows.push_back(rig.hub.subscribe(hub::OptionTickTopic{rig.ids[k]}, &rig.ctx, [](const hub::OptionTick&) {}, hub::Throttle::latest(100),
+                                         hub::ChainDemand, hub::QuotesChannel, true));
+    spin(300);
+    REQUIRE(rig.live.diffs.size() == 1);
+    CHECK(ids_of(rig.live.diffs[0].added) == QVector<InstrumentId>{rig.ids[0]});  // the chart outranks the chain
+    auto primed = [&] {
+        QHash<InstrumentId, int> n;
+        for (const auto& s : rig.live.snaps)
+            for (const auto& in : s.batch) ++n[in.id];
+        return n;
+    };
+    for (int k = 1; k <= 3; ++k) CHECK(primed().value(rig.ids[k]) == 1);
+    // The rotator refreshes the overflow, but not chain rows: they show as not streaming.
+    for (int i = 0; i < 5; ++i) rig.coord->rotator().tick();
+    for (int k = 1; k <= 3; ++k) CHECK(primed().value(rig.ids[k]) == 1);
+    // A later re-allocation doesn't prime them again.
+    rig.coord->apply();
+    spin(300);
+    for (int k = 1; k <= 3; ++k) CHECK(primed().value(rig.ids[k]) == 1);
+}

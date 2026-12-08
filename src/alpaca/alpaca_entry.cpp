@@ -22,6 +22,7 @@ public:
         : rest_(cfg, std::move(transport)),  // members: no QObject parent (the instance owns them)
           history_(rest_, *ctx.calendar),
           live_(rest_, *ctx.hub, *ctx.calendar),
+          chain_(rest_, *ctx.calendar, ctx.user),
           hub_(*ctx.hub),
           user_(ctx.user) {
         base::add_secret(cfg.key_id);
@@ -38,6 +39,7 @@ public:
     ~AlpacaInstance() override { live_.stop(); }
     market::IHistoryProvider* history() override { return &history_; }
     market::ILiveProvider* live() override { return &live_; }
+    market::IOptionChainProvider* chain() override { return &chain_; }
     void start() override {
         qInfo().noquote() << "Alpaca:" << (rest_.config().paper() ? "paper" : "live") << "keys, plan" << rest_.config().plan << "feed"
                           << rest_.config().effective_feed() << "rate" << rest_.config().rate_per_minute << "/min";
@@ -85,6 +87,7 @@ private:
     AlpacaRest rest_;
     AlpacaHistoryProvider history_;
     AlpacaLiveProvider live_;
+    AlpacaOptionChainProvider chain_;
     hub::DataHub& hub_;
     store::UserStore* user_;
 };
@@ -156,12 +159,14 @@ market::BrokerEntry registry_entry(TransportFactory transport_factory) {
     market::BrokerEntry e;
     e.id = kId;
     e.name = "Alpaca";
-    e.features = market::History | market::Live;
+    e.features = market::History | market::Live | market::OptionChain;
     e.default_rank = 1;  // IB (rank 0) wins when configured
     e.fields = {
         {"key_id", "API key ID", "PK… (paper) or AK… (live)", "Market data works with paper or live keys.", BrokerField::Kind::Text, true, {}, {}},
         {"secret", "API secret key", "", "Kept in the OS keychain, never in a file.", BrokerField::Kind::Text, true, {}, {}},
-        {"plan", "Market data plan", "", "Basic: IEX stocks (30 streamed symbols). Algo Trader Plus: SIP, unlimited symbols.",
+        {"plan", "Market data plan", "",
+         "Basic: IEX stocks (30 streamed symbols), indicative options (200 quotes). Algo Trader Plus: SIP, unlimited symbols, "
+         "real-time OPRA options (1,000 quotes).",
          BrokerField::Kind::Choice, false, {"basic", "algo_trader_plus"}, "basic"},
         {"feed", "Stock feed", "", "Only feeds the plan includes are used; a feed change starts new stored series.",
          BrokerField::Kind::Choice, false, {"sip", "iex"}, "sip"},

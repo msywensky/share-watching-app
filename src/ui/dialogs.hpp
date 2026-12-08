@@ -38,7 +38,8 @@ namespace swa::ui {
 class SymbolSearchDialog : public QDialog {
     Q_OBJECT
 public:
-    SymbolSearchDialog(AppContext& ctx, QWidget* parent = nullptr, const QString& initial = {});
+    // `allow_options` false (charts): option contracts are left out (option charts are deferred).
+    SymbolSearchDialog(AppContext& ctx, QWidget* parent = nullptr, const QString& initial = {}, bool allow_options = true);
     std::optional<Instrument> selected() const { return selected_; }
 
 private:
@@ -55,6 +56,7 @@ private:
     QVector<Instrument> results_;
     std::optional<Instrument> selected_;
     int generation_{0};
+    bool allow_options_{true};
 };
 
 class IndicatorCatalogDialog : public QDialog {
@@ -276,6 +278,8 @@ public:
     QCheckBox* show_name() const { return show_name_; }
     QComboBox* new_chart_split() const { return new_chart_split_; }
     QCheckBox* toolbar_button(const QString& key) const { return toolbar_buttons_.value(key); }
+    QComboBox* chain_placement() const { return chain_placement_; }
+    QDoubleSpinBox* risk_free_rate() const { return risk_free_rate_; }
 
 private:
     void update_font_preview();
@@ -290,6 +294,8 @@ private:
     QCheckBox* show_name_;
     QComboBox* new_chart_split_;
     QHash<QString, QCheckBox*> toolbar_buttons_;
+    QComboBox* chain_placement_;
+    QDoubleSpinBox* risk_free_rate_;
     BrokersPage* brokers_{nullptr};
     QLineEdit* cmake_;
     QLineEdit* ninja_;

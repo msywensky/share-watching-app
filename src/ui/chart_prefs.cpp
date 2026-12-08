@@ -21,6 +21,8 @@ ChartPrefs load_chart_prefs(store::UserStore& user) {
     p.show_name = user.setting("chart_show_name", false).toBool();
     p.show_outside_hours = user.setting("show_outside_hours_notice", false).toBool();
     p.new_chart_split = user.setting("chart_new_chart_split", false).toBool();
+    p.chain_floating = user.setting("option_chain_floating", false).toBool();
+    p.risk_free_rate_pct = user.setting("option_risk_free_rate_pct", 4.0).toDouble();
     for (const auto& b : chart_toolbar_buttons())
         if (!user.setting("chart_button_" + b.key, true).toBool()) p.hidden_buttons << b.key;
     return p;
@@ -31,6 +33,8 @@ void save_chart_prefs(store::UserStore& user, const ChartPrefs& p) {
     user.set_setting("chart_show_name", p.show_name);
     user.set_setting("show_outside_hours_notice", p.show_outside_hours);
     user.set_setting("chart_new_chart_split", p.new_chart_split);
+    user.set_setting("option_chain_floating", p.chain_floating);
+    user.set_setting("option_risk_free_rate_pct", p.risk_free_rate_pct);
     for (const auto& b : chart_toolbar_buttons()) user.set_setting("chart_button_" + b.key, p.button_shown(b.key));
 }
 
