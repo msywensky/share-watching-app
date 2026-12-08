@@ -661,3 +661,67 @@ TEST_CASE("a late final bar corrects its own minute instead of appending another
         hist.close(key);
     }
 }
+
+TEST_CASE("indicators line up with the chart's bars, with the forming bar left to the live feed", "[history][live][indicators]") {
+    const QDate today = QDateTime::currentDateTimeUtc().date();
+    if (today.dayOfWeek() > 5) SKIP("the test exchange trades on weekdays");
+    const QTime now_t = QDateTime::currentDateTimeUtc().time();
+    const int minute_of_day = now_t.hour() * 60 + now_t.minute();
+    if (minute_of_day < 65 || minute_of_day > 1420) SKIP("too close to the test exchange's day boundary");
+    if (now_t.second() > 50) spin((61 - now_t.second()) * 1000);  // keep the test inside one minute
+    TempStores ts;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*ts.market);
+    Instrument in;
+    in.code = "IND1";
+    in.exchange = "TEST";
+    in.id = master.ensure(in);
+    InProgressHistory src;
+    history::HistoryService hist(*ts.market, cal, master, hub);
+    hist.set_provider(&src);
+    indicators::StoreMarketDataProvider provider(hist, master, cal);
+    const Millis minute = QDateTime::currentMSecsSinceEpoch() / 60000 * 60000;
+    for (Interval iv : {Interval::M1, Interval::M2, Interval::M5, Interval::H1}) {
+        for (const bool live_first : {false, true}) {
+            CAPTURE(int(iv), live_first);
+            const SeriesKey key{in.id, iv, SessionMode::Regular};
+            hist.open(key);
+            for (int i = 0; i < 200 && !(hist.snapshot(key) && !hist.snapshot(key)->bars.isEmpty()); ++i) spin(20);
+            REQUIRE(hist.snapshot(key));
+            auto live = [&](double c) {
+                hub::LiveBar lb;
+                lb.instrument = in.id;
+                lb.bar = bar(minute, 20, std::max(20.0, c), 19, c, 50);
+                lb.bar.status = kBarProvisional;
+                lb.provider = "test";
+                hub.publish(hub::LiveBarTopic{in.id}, lb);
+                spin(100);
+            };
+            if (live_first) live(21);  // the study loads after the live feed has started
+            indicators::StudyContext c;
+            c.instrument = master.by_id(in.id).value();
+            c.interval = iv;
+            auto loaded = provider.load_bars(indicators::to_ntf_context(c), {});
+            REQUIRE(loaded);
+            std::vector<trading::data::DataEvent> evs;
+            auto sid = provider.subscribe(indicators::to_ntf_context(c), [&](const trading::data::DataEvent& e) { evs.push_back(e); });
+            REQUIRE(sid);
+            live(22);
+            const auto s = hist.snapshot(key);
+            REQUIRE(s);
+            // History holds every bar but the forming one, which the live feed opens: the study then
+            // has exactly the chart's bars, so its values sit under the right ones.
+            const BarRec forming = s->at(s->count() - 1);
+            CHECK(forming.t <= minute);
+            CHECK(forming.t_end > minute);
+            REQUIRE(int(loaded.value().size()) == s->count() - 1);
+            CHECK(loaded.value().back().time_open == s->at(s->count() - 2).t);
+            REQUIRE_FALSE(evs.empty());
+            CHECK(evs.back().bar.time_open == forming.t);
+            provider.unsubscribe(sid.value());
+            hist.close(key);
+            spin(50);
+        }
+    }
+}

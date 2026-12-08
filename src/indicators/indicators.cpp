@@ -100,7 +100,7 @@ trading::Result<trading::data::SymbolInfo> StoreMarketDataProvider::symbol_info(
     return cal_.symbol_info(ctx->instrument);
 }
 
-QVector<BarRec> StoreMarketDataProvider::series_for(const StudyContext& c) {
+QVector<BarRec> StoreMarketDataProvider::series_for(const StudyContext& c, bool* forming_left_out) {
     auto snap = history_.snapshot(c.key());
     if (!snap) snap = history_.build_now(c.key(), QDateTime::currentMSecsSinceEpoch() - history::default_lookback_days(c.interval) * 86400000LL);
     QVector<BarRec> bars;
@@ -108,6 +108,7 @@ QVector<BarRec> StoreMarketDataProvider::series_for(const StudyContext& c) {
     const int n = snap->count();
     // The in-progress live bar is delivered through subscribe(), not as history.
     const int hist = snap->tail.isEmpty() ? n : n - 1;
+    if (forming_left_out) *forming_left_out = hist < n;
     bars.reserve(hist);
     for (int i = 0; i < hist; ++i) bars.push_back(snap->at(i));
     switch (c.transform) {
@@ -130,14 +131,20 @@ trading::Result<std::vector<trading::data::Bar>> StoreMarketDataProvider::load_b
                                                                                     const trading::data::DataRange&) {
     auto ctx = from_ntf_context(c, master_);
     if (!ctx) return trading::Error(trading::ErrorCode::InvalidSymbol, "unknown symbol " + c.symbol, "swa.store");
-    auto bars = series_for(*ctx);
-    // History is committed bar by bar; the forming bar (provisional, last) is left to the live feed,
-    // which opens it as a forming bar: a committed bar could not be updated.
-    if (!bars.isEmpty() && is_provisional(bars.back()) && !is_placeholder(bars.back())) bars.removeLast();
+    bool forming_left_out = false;
+    auto bars = series_for(*ctx, &forming_left_out);
+    // History is committed bar by bar; the forming bar is left to the live feed, which opens it: a
+    // committed bar could not be updated. It is left out once (series_for may have done so): plot
+    // values are matched to chart bars by position, so one bar too few shifts every value left.
+    // Forming means its bucket hasn't ended; a recent but finished bar (merely provisional) stays.
+    // Bricks are rebuilt and replayed on data changes, never streamed: they keep every brick.
+    const bool bricks = ctx->transform == Transform::Renko || ctx->transform == Transform::Kagi;
+    if (!bricks && !forming_left_out && !bars.isEmpty() && !is_placeholder(bars.back()) &&
+        bars.back().t_end > QDateTime::currentMSecsSinceEpoch())
+        bars.removeLast();
     std::vector<trading::data::Bar> out;
     out.reserve(bars.size());
     Millis last = std::numeric_limits<Millis>::min();
-    const bool bricks = ctx->transform == Transform::Renko || ctx->transform == Transform::Kagi;
     for (auto b : bars) {
         if (bricks) {
             // Bricks/segments are timed at completion; several can complete in one source bar, so
