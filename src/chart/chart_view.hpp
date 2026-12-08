@@ -113,6 +113,8 @@ public:
     QString selected_drawing() const { return selected_; }
     void select_drawing(const QString& uid);
     bool y_auto(int pane) const;
+    // Every pane back to automatic scaling (another symbol's prices make a manual range meaningless).
+    void auto_scale_all();
     double bar_spacing() const { return spacing_; }
     // An indicator's main input values for its legend, as commercial apps show them after the name
     // (e.g. "14 close" for an EMA): numbers, sources and option choices outside style-like groups.

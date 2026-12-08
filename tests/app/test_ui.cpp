@@ -1004,3 +1004,43 @@ TEST_CASE("visibility drives demand: a hidden watchlist and a hidden chart windo
     spin(20);
     CHECK(hub.demand_priority("trade", QString::number(aapl.id)) == hub::NoDemand);
 }
+
+TEST_CASE("changing a chart's symbol scales the price axis to the new symbol", "[ui][integration]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market);
+    history::HistoryService hist(*s.market, cal, master, hub);
+    indicators::IndicatorHost host(hist, master, cal, SWA_TEST_TZDATA);
+    ui::AppContext ctx;
+    ctx.hub = &hub;
+    ctx.market = s.market.get();
+    ctx.user = s.user.get();
+    ctx.calendar = &cal;
+    ctx.master = &master;
+    ctx.history = &hist;
+    ctx.indicators = &host;
+    auto make = [&](const QString& code) {
+        Instrument in;
+        in.code = code;
+        in.exchange = "US";
+        in.currency = "USD";
+        in.synthetic = true;
+        in.id = master.ensure(in);
+        return in;
+    };
+    const Instrument aaa = make("AAA"), bbb = make("BBB");
+    const QJsonObject manual{{"panes", QJsonArray{QJsonObject{{"id", 0}, {"auto", false}, {"min", 400.0}, {"max", 420.0}}}}};
+    ui::ChartWindow w(ctx, "chart-scale");
+    // A chart opening with a saved view keeps its manual range.
+    w.view()->restore_view_state(manual);
+    w.set_instrument(aaa);
+    CHECK_FALSE(w.view()->y_auto(0));
+    // Another symbol: the old symbol's range would hide the new one's bars.
+    w.set_instrument(bbb);
+    CHECK(w.view()->y_auto(0));
+    // Choosing the same symbol again changes nothing.
+    w.view()->restore_view_state(manual);
+    w.set_instrument(bbb);
+    CHECK_FALSE(w.view()->y_auto(0));
+}
