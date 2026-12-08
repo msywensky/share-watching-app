@@ -46,6 +46,8 @@ public:
     QVector<ChartWindow*> chart_windows() const;
     void set_build_status(const QString& s);
     void set_theme(const QString& theme);
+    // Settings -> Display: the theme, then the interface font.
+    void apply_display_settings();
     ChartWindow* active_window() const;
     // The Watchlist, Portfolio and Trigger events windows: dock windows of their own that move,
     // tab, float and close independently. show_panels opens (or closes) all three.

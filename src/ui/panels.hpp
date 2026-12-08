@@ -31,6 +31,10 @@ class QTabWidget;
 
 namespace swa::ui {
 
+// Keeps a table's row height in step with its font (Settings -> Display).
+void follow_font_row_height(QTableView* t);
+
+
 // A symbol's state now, shown as an icon at the start of every symbol in the Watchlist, Live symbols
 // and Trigger events panels: a lightning bolt (Live: streamed), a snail (Snapshot: refreshed by
 // snapshots because no stream line is free) or a closed eye (Closed: its market is not trading).

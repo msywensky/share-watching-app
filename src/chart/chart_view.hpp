@@ -113,6 +113,8 @@ public:
     QString selected_drawing() const { return selected_; }
     void select_drawing(const QString& uid);
     bool y_auto(int pane) const;
+    int price_axis_width() const { return axis_w_; }
+    int time_axis_height() const { return xaxis_h_; }
     // Every pane back to automatic scaling (another symbol's prices make a manual range meaningless).
     void auto_scale_all();
     double bar_spacing() const { return spacing_; }
@@ -140,6 +142,7 @@ Q_SIGNALS:
     void view_changed();
 
 protected:
+    void changeEvent(QEvent* e) override;
     void paintEvent(QPaintEvent*) override;
     void resizeEvent(QResizeEvent*) override;
     void mousePressEvent(QMouseEvent*) override;
@@ -247,6 +250,8 @@ private:
     double spacing_{kDefaultSpacing};
     double right_offset_{5.0};  // in bars
     int axis_w_{72}, xaxis_h_{24};
+    int line_h_{16};  // one line of text in the chart's font (axis labels, legend rows)
+    void update_metrics();  // axis sizes and line height from the font (Settings -> Display)
     // interaction
     DrawTool tool_{DrawTool::None};
     bool magnet_{true};

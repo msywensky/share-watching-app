@@ -21,6 +21,8 @@
 #include <QColorDialog>
 #include <QDateTimeEdit>
 #include <QDoubleSpinBox>
+#include <QFontComboBox>
+#include <QFontDatabase>
 #include <QTabWidget>
 #include <QToolButton>
 #include <QTemporaryDir>
@@ -66,6 +68,7 @@
 #include "ui/live_table_model.hpp"
 #include "ui/panels.hpp"
 #include "ui/main_window.hpp"
+#include "ui/ui_font.hpp"
 
 namespace swa_test {
 using namespace swa;

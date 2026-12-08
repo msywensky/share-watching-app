@@ -269,7 +269,7 @@ LayerManager::LayerManager(ChartWindow* w, QWidget* parent) : QWidget(parent), w
     v->addWidget(tree_, 1);
     auto* hint = new QLabel("Click a layer to make it the target for new indicators, triggers or drawings.", this);
     hint->setWordWrap(true);
-    hint->setStyleSheet("color: #888; font-size: 11px;");
+    hint->setStyleSheet("color: #888;");  // the interface font (Settings -> Display)
     v->addWidget(hint);
     connect(add_ind, &QToolButton::clicked, this, [this] {
         IndicatorCatalogDialog d(w_->ctx(), this);

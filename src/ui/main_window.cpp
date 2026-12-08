@@ -33,6 +33,7 @@
 #include "store/stores.hpp"
 #include "ui/chart_window.hpp"
 #include "ui/dialogs.hpp"
+#include "ui/ui_font.hpp"
 #include "ui/script_editor.hpp"
 
 namespace swa::ui {
@@ -86,10 +87,17 @@ MainWindow::MainWindow(AppContext& ctx, QWidget* parent) : QMainWindow(parent), 
     save_timer_.setSingleShot(true);
     save_timer_.setInterval(2000);  // workspaces auto-save with a 2 s debounce (design §18)
     connect(&save_timer_, &QTimer::timeout, this, [this] { save_workspace(); });
-    set_theme(ctx_.user->setting("theme", "dark").toString());
+    apply_display_settings();
 }
 
 MainWindow::~MainWindow() = default;
+
+void MainWindow::apply_display_settings() {
+    // The theme first: changing the colour scheme makes Qt reset the platform's per-class fonts
+    // (menus, item views, the status bar), which would undo the interface font.
+    set_theme(ctx_.user->setting("theme", "dark").toString());
+    apply_ui_font(load_ui_font(*ctx_.user));
+}
 
 QString MainWindow::broker_status_text(const QString& name, const hub::BrokerStatus& st) {
     QString t = name + ": " + (st.state.isEmpty() ? QString("off") : st.state);
@@ -281,11 +289,11 @@ void MainWindow::build_menus() {
     auto* theme = view->addMenu("Theme");
     theme->addAction("Dark", this, [this] {
         ctx_.user->set_setting("theme", "dark");
-        set_theme("dark");
+        apply_display_settings();
     });
     theme->addAction("Light", this, [this] {
         ctx_.user->set_setting("theme", "light");
-        set_theme("light");
+        apply_display_settings();
     });
 
     auto* ind = menuBar()->addMenu("&Indicators");
@@ -340,7 +348,7 @@ void MainWindow::build_menus() {
     });
     tools->addAction("Settings…", this, [this] {
         SettingsDialog d(ctx_, this);
-        if (d.exec() == QDialog::Accepted) set_theme(ctx_.user->setting("theme", "dark").toString());
+        if (d.exec() == QDialog::Accepted) apply_display_settings();
     });
     auto* help = menuBar()->addMenu("&Help");
     // The diagnostic log (API keys are always masked) for reporting problems.

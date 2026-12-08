@@ -149,7 +149,7 @@ TEST_CASE("hiding layers keeps the axes; the magnet snaps only to visible items"
     const auto [lo, hi] = shown;
     const int bottom = 400 - 24 - 1, height = 400 - 24;
     auto y_of = [&](double price) { return int(std::lround(bottom - (price - lo) / (hi - lo) * height)); };
-    const int x = 600 - 72 - (5 + 10) * 8 - 4;  // bar 29
+    const int x = 600 - v.price_axis_width() - (5 + 10) * 8 - 4;  // bar 29
     auto click = [&](int y) {
         v.set_magnet(true);
         v.set_tool(chart::DrawTool::HorizontalLine);
@@ -210,7 +210,7 @@ TEST_CASE("Fibonacci levels have their own colours and fill the bands between th
     if (qEnvironmentVariableIsSet("SWA_SHOT_DIR")) img.save(qEnvironmentVariable("SWA_SHOT_DIR") + "/fib_fill.png");
     CHECK(v.render_log().join(QChar(0x0A)).contains("fib levels 3 fill on"));
     // A column near the right edge: green band (100..104) above the red band (96..100).
-    const int x = 600 - 72 - 20;
+    const int x = 600 - v.price_axis_width() - 20;
     int red_top = -1, green_bottom = -1, reds = 0, greens = 0;
     for (int y = 0; y < img.height(); ++y) {
         const QColor px = img.pixelColor(x, y);
@@ -435,7 +435,7 @@ TEST_CASE("a fill item shades between a centre and an outlier line, under the li
     // Green between the lines where the outlier is above the centre, red where it is below.
     // Bar i is centred at x = plot right - (5 + 39 - i) * 8 - 4 (8 px spacing, 5 bars of margin);
     // the columns are half a bar off-centre, clear of the candle wicks.
-    const int right = 600 - 72;
+    const int right = 600 - v.price_axis_width();
     auto column = [&](int bar_index) {
         const int x = right - (5 + 39 - bar_index) * 8 - 4 + 3;
         int green = 0, red = 0;
@@ -1044,4 +1044,79 @@ TEST_CASE("changing a chart's symbol scales the price axis to the new symbol", "
     w.view()->restore_view_state(manual);
     w.set_instrument(bbb);
     CHECK_FALSE(w.view()->y_auto(0));
+}
+
+TEST_CASE("Settings -> Display sets the interface font and size, per machine", "[ui][settings]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market);
+    history::HistoryService hist(*s.market, cal, master, hub);
+    indicators::IndicatorHost host(hist, master, cal, SWA_TEST_TZDATA);
+    QTemporaryDir tmp;
+    scripting::BuildService builds(tmp.path() + "/sdk", tmp.path() + "/builds");
+    ui::AppContext ctx;
+    ctx.hub = &hub;
+    ctx.market = s.market.get();
+    ctx.user = s.user.get();
+    ctx.calendar = &cal;
+    ctx.master = &master;
+    ctx.history = &hist;
+    ctx.indicators = &host;
+    ctx.builds = &builds;
+    const QFont sys = ui::system_ui_font();
+    struct Restore {
+        ~Restore() { ui::apply_ui_font(ui::UiFont{}); }
+    } restore;
+    // Nothing stored: the system's font and size.
+    CHECK(ui::load_ui_font(*s.user).family.isEmpty());
+    CHECK(ui::load_ui_font(*s.user).size == 0);
+    const QString other = [&] {
+        for (const auto& f : QFontDatabase::families())
+            if (f != sys.family() && !QFontDatabase::isPrivateFamily(f)) return f;
+        return sys.family();
+    }();
+    {
+        ui::SettingsDialog d(ctx);
+        CHECK(d.system_font()->isChecked());
+        CHECK_FALSE(d.font_family()->isEnabled());
+        CHECK(d.font_size()->value() == Approx(sys.pointSizeF()));
+        d.system_font()->setChecked(false);
+        d.font_family()->setCurrentFont(QFont(other));
+        d.font_size()->setValue(sys.pointSizeF() + 4);
+        CHECK(d.font_preview()->font().pointSizeF() == Approx(sys.pointSizeF() + 4));
+        d.save();
+    }
+    const ui::UiFont saved = ui::load_ui_font(*s.user);
+    CHECK(saved.family == QFont(other).family());
+    CHECK(saved.size == Approx(sys.pointSizeF() + 4));
+    // Applied app-wide: the chart's axes grow with the text.
+    chart::ChartView v;
+    const int axis_before = v.price_axis_width(), time_before = v.time_axis_height();
+    ui::apply_ui_font(ui::UiFont{QString(), 24});
+    CHECK(QApplication::font().pointSizeF() == Approx(24));
+    // Classes with a platform font of their own (menus, tables...) follow, in proportion.
+    CHECK(QApplication::font("QMenuBar").pointSizeF() > sys.pointSizeF() * 1.5);
+    CHECK(QApplication::font("QAbstractItemView").pointSizeF() > sys.pointSizeF() * 1.5);
+    QApplication::processEvents();
+    CHECK(v.price_axis_width() > axis_before);
+    CHECK(v.time_axis_height() > time_before);
+    // The dialog reopens with what is stored; "System default" goes back to the system's font.
+    {
+        ui::SettingsDialog d(ctx);
+        CHECK_FALSE(d.system_font()->isChecked());
+        CHECK(d.font_size()->value() == Approx(sys.pointSizeF() + 4));
+        auto* reset = [&]() -> QPushButton* {
+            for (auto* b : d.findChildren<QPushButton*>())
+                if (b->text() == "System default") return b;
+            return nullptr;
+        }();
+        REQUIRE(reset);
+        reset->click();
+        CHECK(d.system_font()->isChecked());
+        CHECK(d.font_size()->value() == Approx(sys.pointSizeF()));
+        d.save();
+    }
+    CHECK(ui::load_ui_font(*s.user).family.isEmpty());
+    CHECK(ui::load_ui_font(*s.user).size == 0);
 }
