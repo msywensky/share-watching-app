@@ -606,3 +606,58 @@ TEST_CASE("live minutes move the bar still forming on charts above 1 minute", "[
         hist.close(key);
     }
 }
+
+TEST_CASE("a late final bar corrects its own minute instead of appending another bar", "[history][live]") {
+    const QDate today = QDateTime::currentDateTimeUtc().date();
+    if (today.dayOfWeek() > 5) SKIP("the test exchange trades on weekdays");
+    const int minute_of_day = QDateTime::currentDateTimeUtc().time().hour() * 60 + QDateTime::currentDateTimeUtc().time().minute();
+    if (minute_of_day < 5 || minute_of_day > 1420) SKIP("too close to the test exchange's day boundary");
+    TempStores ts;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*ts.market);
+    Instrument in;
+    in.code = "LATE1";
+    in.exchange = "TEST";
+    in.id = master.ensure(in);
+    InProgressHistory src;
+    history::HistoryService hist(*ts.market, cal, master, hub);
+    hist.set_provider(&src);
+    for (Interval iv : {Interval::M1, Interval::M5}) {
+        CAPTURE(int(iv));
+        const SeriesKey key{in.id, iv, SessionMode::Regular};
+        hist.open(key);
+        for (int i = 0; i < 200 && !(hist.snapshot(key) && !hist.snapshot(key)->bars.isEmpty()); ++i) spin(20);
+        REQUIRE(hist.snapshot(key));
+        const Millis next = (QDateTime::currentMSecsSinceEpoch() / 60000 + 1) * 60000;  // after the history
+        auto send = [&](Millis t, double c, bool final) {
+            hub::LiveBar lb;
+            lb.instrument = in.id;
+            lb.bar = bar(t, 20, std::max(20.0, c), std::min(20.0, c), c, 10);
+            lb.bar.status = final ? 0 : kBarProvisional;
+            lb.final = final;
+            lb.closed = final;
+            lb.provider = "test";
+            hub.publish(hub::LiveBarTopic{in.id}, lb);
+            spin(30);
+        };
+        send(next, 21, false);           // minute k from the trades
+        send(next + 60000, 22, false);   // minute k+1 opens
+        send(next, 23, true);            // minute k's final bar arrives late
+        send(next + 60000, 24, false);   // minute k+1 goes on
+        const auto s = hist.snapshot(key);
+        // The tail is ascending with one bar per bucket.
+        for (int i = 1; i < s->tail.size(); ++i) CHECK(s->tail[i].t > s->tail[i - 1].t);
+        if (iv == Interval::M1) {
+            REQUIRE(s->tail.size() == 2);
+            CHECK(s->tail[0].t == next);
+            CHECK(s->tail[0].c == 23);  // corrected by the final bar
+            CHECK(s->tail[1].c == 24);
+        } else {
+            CHECK(s->at(s->count() - 1).c == 24);
+            for (int i = 0; i < s->count(); ++i)
+                if (i + 1 < s->count()) CHECK(s->at(i + 1).t > s->at(i).t);
+        }
+        hist.close(key);
+    }
+}

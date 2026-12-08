@@ -1081,8 +1081,15 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
         const BarRec* hist_last = last_real(e.snap->bars);
         std::vector<trading::data::DataEvent> evs;
         auto& lbs = e.live_bars;
+        // The bucket this minute belongs to. Usually the newest, but a provider's final bar for a
+        // minute (Alpaca "b", or a corrected "u") arrives seconds after the next minute's trades
+        // have opened a new bucket: it corrects its own bucket in place, never appends a second one.
+        auto pos = std::lower_bound(lbs.begin(), lbs.end(), start, [](const BarRec& b, Millis t) { return b.t < t; });
+        int idx = -1;
         bool is_new = false;
-        if (lbs.isEmpty() || lbs.back().t != start) {
+        if (pos != lbs.end() && pos->t == start) {
+            idx = int(pos - lbs.begin());
+        } else if (pos == lbs.end()) {  // a new newest bucket
             if (!lbs.isEmpty()) {
                 lbs.back().status = kBarProvisional;
                 evs.push_back({trading::data::DataEventType::BarClose, to_ntf(lbs.back(), true)});
@@ -1091,15 +1098,24 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
             nb.t = start;
             nb.t_end = end;
             nb.status = kBarProvisional;
-            e.bucket_minutes.clear();
-            e.bucket_base_valid = false;
             if (lbs.isEmpty() && hist_last && hist_last->t == start) {
                 e.live_merge_last = true;
                 e.bucket_base = *hist_last;
+                e.bucket_base.t = start;
                 e.bucket_base_valid = true;
             }
             lbs.push_back(nb);
+            idx = int(lbs.size()) - 1;
             is_new = true;
+        } else if (pos == lbs.begin()) {
+            continue;  // a late minute for a bucket before the live bars: that bucket is history
+        } else {       // a bucket between live bars that had no trades until now
+            BarRec nb;
+            nb.t = start;
+            nb.t_end = end;
+            nb.status = kBarProvisional;
+            idx = int(pos - lbs.begin());
+            lbs.insert(idx, nb);
         }
         if (lb.session) {
             // The session so far, exactly: today's daily bar (minutes that follow only extend it).
@@ -1108,15 +1124,16 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
             day.t_end = end;
             e.bucket_base = day;
             e.bucket_base_valid = true;
-            for (auto it = e.bucket_minutes.begin(); it != e.bucket_minutes.end();)
-                it = it.key() < m.t ? e.bucket_minutes.erase(it) : std::next(it);
+            for (auto it = e.bucket_minutes.lowerBound(start); it != e.bucket_minutes.end() && it.key() < m.t;)
+                it = e.bucket_minutes.erase(it);
             e.live_merge_last = hist_last && hist_last->t == start;
         } else {
             e.bucket_minutes[mm.t] = mm;  // the latest version of each minute (a final bar corrects it)
         }
-        BarRec& cur = lbs.back();
+        BarRec& cur = lbs[idx];
+        const bool has_base = e.bucket_base_valid && e.bucket_base.t == start;
         bool first = true;
-        if (e.bucket_base_valid) {
+        if (has_base) {
             cur.o = e.bucket_base.o;
             cur.h = e.bucket_base.h;
             cur.l = e.bucket_base.l;
@@ -1124,8 +1141,9 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
             cur.v = e.bucket_base.v;
             first = false;
         }
-        const bool add_volume = intraday || !e.bucket_base_valid;  // daily history volume already covers today so far
-        for (const auto& x : e.bucket_minutes) {
+        const bool add_volume = intraday || !has_base;  // daily history volume already covers today so far
+        for (auto it = e.bucket_minutes.lowerBound(start); it != e.bucket_minutes.end() && it.key() < end; ++it) {
+            const BarRec& x = it.value();
             if (first) {
                 cur.o = x.o;
                 cur.h = x.h;
@@ -1142,7 +1160,10 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
             }
             cur.c = x.c;
         }
-        evs.push_back({is_new ? trading::data::DataEventType::BarOpen : trading::data::DataEventType::BarUpdate, to_ntf(cur, false)});
+        // Indicators follow the newest bar; a correction of an older live bar shows on the chart and
+        // reaches them with the next rebuild.
+        if (is_new) evs.push_back({trading::data::DataEventType::BarOpen, to_ntf(cur, false)});
+        else if (idx == int(lbs.size()) - 1) evs.push_back({trading::data::DataEventType::BarUpdate, to_ntf(cur, false)});
         auto s = std::make_shared<BarSeries>(*e.snap);
         // Placeholders the live feed has overtaken give way to the live bars.
         while (!s->bars.isEmpty() && is_placeholder(s->bars.back()) && !lbs.isEmpty() && s->bars.back().t >= lbs.front().t) {

@@ -134,8 +134,8 @@ private:
         Millis history_cutoff{0};
         QVector<BarRec> live_bars;  // chart-interval live bars (provisional), ascending
         bool live_merge_last{false};
-        QMap<Millis, BarRec> bucket_minutes;  // live 1-minute bars of the current bucket
-        BarRec bucket_base;                   // history part of the current bucket
+        QMap<Millis, BarRec> bucket_minutes;  // live 1-minute bars after the history (latest version of each)
+        BarRec bucket_base;                   // history part of the bucket starting at bucket_base.t
         bool bucket_base_valid{false};
     };
     void schedule_load(const SeriesKey& key, int priority);
