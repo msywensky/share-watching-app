@@ -57,6 +57,10 @@ struct LiveBar {
     // A session summary from the SessionBar channel instead of a minute: bar holds the session's
     // open, high, low, last price and volume so far (it sets today's daily bar).
     bool session{false};
+    // A correction or cancel of a trade inside a minute that may already be stored: the minute
+    // [bar.t, bar.t_end) is fetched again (reconciliation) instead of being patched.
+    bool refetch{false};
+    QString feed;  // e.g. "sip": final bars are stored only in the series of the same feed
     QString provider;
     quint64 generation{0};
 };

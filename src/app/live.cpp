@@ -35,7 +35,10 @@ LiveCoordinator::LiveCoordinator(hub::DataHub& hub, market::InstrumentMaster& ma
     rotator_.start();
 }
 
-LiveCoordinator::~LiveCoordinator() { hub_.set_demand_listener(nullptr); }
+LiveCoordinator::~LiveCoordinator() {
+    hub_.set_demand_listener(nullptr);
+    if (provider_) provider_->set_pools_listener(nullptr);
+}
 
 void LiveCoordinator::set_quotes(history::QuoteService* q) {
     quotes_ = q;
@@ -45,6 +48,7 @@ void LiveCoordinator::set_quotes(history::QuoteService* q) {
 }
 
 void LiveCoordinator::set_provider(market::ILiveProvider* p) {
+    if (provider_) provider_->set_pools_listener(nullptr);
     if (provider_ && !granted_.isEmpty()) {
         market::DemandDiff off;
         off.generation = generation_;
@@ -60,6 +64,16 @@ void LiveCoordinator::set_provider(market::ILiveProvider* p) {
     if (p) {
         allocator_.set_pools(p->pools());
         allocator_.set_cost([p](const market::LiveDemand& d) { return p->stream_cost(d); });
+        // Pools change at run time (a refused stream has capacity 0; a symbol-limit refusal lowers
+        // it): re-allocate, so the overflow goes to SnapshotRotator.
+        QPointer<LiveCoordinator> self(this);
+        p->set_pools_listener([self, p] {
+            QMetaObject::invokeMethod(self.data(), [self, p] {
+                if (!self || self->provider_ != p) return;
+                self->allocator_.set_pools(p->pools());
+                self->apply();
+            }, Qt::QueuedConnection);
+        });
     }
     if (!demand_.isEmpty()) apply();
 }

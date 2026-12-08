@@ -105,6 +105,15 @@ public:
     static trading::data::Bar to_ntf(const BarRec& b, bool confirmed);
     void refresh_tick();  // public for tests: session-end reconciliation
 
+    // Split check (provider-neutral; docs/ib-alpaca-trading-plan.md, Phase 2 item 5): at most once per
+    // instrument per day, the newest stored final daily bars are fetched again for their exact dates
+    // and the closes compared. A ratio beyond 1% invalidates the instrument's stored bars only when
+    // confirmed by the provider's corporate actions or by two stored bars showing the same ratio;
+    // then every series of the instrument is cleared and loaded again. Runs when a series opens;
+    // public for tests. `done` (optional) gets whether the bars were invalidated.
+    void check_splits(InstrumentId id, std::function<void(bool invalidated)> done = nullptr);
+    int split_probes() const { return split_probes_; }
+
 Q_SIGNALS:
     void series_updated(swa::SeriesKey key, bool revised);  // queued to the GUI thread
     void series_live(swa::SeriesKey key);
@@ -169,6 +178,8 @@ private:
     QHash<InstrumentId, Instrument> instruments_;
     QTimer refresh_;
     std::atomic<quint64> revision_{1};
+    QHash<InstrumentId, QDate> split_checked_;  // guarded by m_: the day each instrument was last checked
+    std::atomic<int> split_probes_{0};
 };
 
 // ---------------------------------------------------------------- live bar builder (design §5.6)

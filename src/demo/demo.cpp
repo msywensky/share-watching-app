@@ -490,4 +490,104 @@ void DemoMarket::tick() {
     last_minute_ = minute;
 }
 
+// ================================================================ load generator
+LoadGenerator::LoadGenerator(hub::DataHub& hub, Config cfg, QObject* parent) : QObject(parent), hub_(hub), cfg_(cfg) {}
+
+LoadGenerator::~LoadGenerator() { stop(); }
+
+void LoadGenerator::start() {
+    feed_.start([this](QObject* ctx) {
+        auto* t = new QTimer(ctx);
+        t->setTimerType(Qt::PreciseTimer);
+        t->setInterval(10);
+        next_due_ = QDateTime::currentMSecsSinceEpoch() + 10;
+        QObject::connect(t, &QTimer::timeout, ctx, [this] { tick(); });
+        t->start();
+    });
+}
+
+void LoadGenerator::stop() { feed_.stop(); }
+
+void LoadGenerator::tick() {
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    lateness_ = std::max<qint64>(lateness_, now - next_due_);
+    next_due_ = now + 10;
+    carry_ += cfg_.rate / 100.0;
+    const int n = int(carry_);
+    carry_ -= n;
+    for (int i = 0; i < n; ++i, ++seq_) {
+        const int kind = int(seq_ % 10);  // 5 trades, 3 quotes, 2 option ticks in every 10 messages
+        if (kind < 5) {
+            const InstrumentId id = cfg_.first_id + (seq_ / 2) % cfg_.symbols;
+            hub::TradeEvent e;
+            e.instrument = id;
+            e.price = 100.0 + double(seq_ % 100) / 100.0;
+            e.size = 100;
+            e.time = QDateTime::currentMSecsSinceEpoch();
+            e.provider = "perf";
+            hub_.publish(hub::TradeTopic{id}, e);
+            ++trades_;
+        } else if (kind < 8) {
+            const InstrumentId id = cfg_.first_id + (seq_ / 3) % cfg_.symbols;
+            hub::QuoteEvent q;
+            q.instrument = id;
+            q.bid = 99.99;
+            q.ask = 100.01;
+            q.time = QDateTime::currentMSecsSinceEpoch();
+            q.provider = "perf";
+            hub_.publish(hub::QuoteTopic{id}, q);
+            ++quotes_;
+        } else if (cfg_.chain_rows > 0) {
+            const InstrumentId id = cfg_.first_id + cfg_.symbols + (seq_ / 5) % cfg_.chain_rows;
+            hub::OptionTick o;
+            o.instrument = id;
+            o.bid = {1.0, QDateTime::currentMSecsSinceEpoch(), hub::FieldOrigin::Stream};
+            o.ask = {1.1, QDateTime::currentMSecsSinceEpoch(), hub::FieldOrigin::Stream};
+            o.provider = "perf";
+            hub_.publish(hub::OptionTickTopic{id}, o);
+            ++ticks_;
+        }
+    }
+}
+
+// ================================================================ registry entry
+namespace {
+class DemoInstance final : public market::BrokerInstance {
+public:
+    explicit DemoInstance(const market::BrokerContext& ctx) : market_(*ctx.hub, *ctx.calendar) {}
+    market::IHistoryProvider* history() override { return &market_; }
+    market::ILiveProvider* live() override { return &market_; }
+    market::ISymbolProvider* symbols() override { return &market_; }
+    QVector<Instrument> builtin_instruments() override { return market_.instruments(); }
+    void start() override {
+        hub::BrokerStatus st;
+        st.broker = "demo";
+        st.state = "connected";
+        st.feed = "demo";
+        st.message = "synthetic data";
+        st.lines_capacity = 100;
+        market_.hub().publish(hub::BrokerStatusTopic{"demo"}, st);
+    }
+    void stop() override { market_.stop_feed(); }
+    DemoMarket& market() { return market_; }
+
+private:
+    DemoMarket market_;
+};
+}  // namespace
+
+market::BrokerEntry registry_entry() {
+    market::BrokerEntry e;
+    e.id = "demo";
+    e.name = "Demo (synthetic)";
+    e.features = market::History | market::Live | market::Symbols;
+    e.default_rank = 9;
+    e.configured = [](const market::BrokerSettings&) { return true; };
+    e.create = [](const market::BrokerSettings&, const market::BrokerContext& ctx) -> std::unique_ptr<market::BrokerInstance> {
+        return std::make_unique<DemoInstance>(ctx);
+    };
+    e.test = [](const market::BrokerSettings&, std::function<void(bool, QString)> done) { done(true, "The demo needs no connection."); };
+    return e;
+}
+
 }  // namespace swa::demo

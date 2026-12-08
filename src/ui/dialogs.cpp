@@ -36,6 +36,7 @@
 #include "history/history.hpp"
 #include "indicators/indicators.hpp"
 #include "market/market.hpp"
+#include "market/registry.hpp"
 #include "scripting/scripting.hpp"
 
 namespace swa::ui {
@@ -1061,19 +1062,182 @@ chart::Drawing DrawingStyleDialog::drawing() const {
 }
 
 // ================================================================ SettingsDialog
+// ================================================================ Settings → Brokers
+BrokersPage::BrokersPage(AppContext& ctx, QWidget* parent) : QWidget(parent), ctx_(ctx) {
+    auto* v = new QVBoxLayout(this);
+    if (!ctx_.brokers) {
+        v->addWidget(new QLabel("No broker registry.", this));
+        return;
+    }
+    const auto& reg = *ctx_.brokers;
+    // "Use for": one choice per feature, listing the registered entries that provide it.
+    auto* use = new QGroupBox("Use for", this);
+    auto* uf = new QFormLayout(use);
+    for (market::Feature f : {market::History, market::Live}) {
+        auto* combo = new QComboBox(use);
+        combo->setObjectName("use_for_" + market::feature_key(f));
+        combo->addItem(QString("Automatic (%1)").arg(reg.entry(reg.default_for(f, *ctx_.user)) ? reg.entry(reg.default_for(f, *ctx_.user))->name : QString("Demo")), QString());
+        for (const auto* e : reg.providing(f)) combo->addItem(e->name, e->id);
+        const QString chosen = ctx_.user->setting("use_for_" + market::feature_key(f)).toString();
+        const int at = combo->findData(chosen);
+        combo->setCurrentIndex(at >= 0 ? at : 0);
+        uf->addRow(market::feature_label(f), combo);
+        use_for_.insert(int(f), combo);
+    }
+    uf->addRow(new QLabel(QString("In use: history <b>%1</b>, live <b>%2</b>. A history change takes effect after a restart "
+                                  "(each provider has its own market cache); a live change takes effect at once.")
+                              .arg(reg.entry(ctx_.history_provider) ? reg.entry(ctx_.history_provider)->name : ctx_.history_provider,
+                                   reg.entry(ctx_.live_provider) ? reg.entry(ctx_.live_provider)->name : ctx_.live_provider),
+                          use));
+    v->addWidget(use);
+    // One group per entry with fields, built from the declarations.
+    auto* tabs = new QTabWidget(this);
+    for (const auto& e : reg.entries()) {
+        if (e.fields.isEmpty() && !e.test) continue;
+        auto* page = new QWidget();
+        auto* f = new QFormLayout(page);
+        const auto settings = reg.settings(e.id, *ctx_.user);
+        for (const auto& fd : e.fields) {
+            QWidget* w = nullptr;
+            const QVariant value = settings.value(fd.key, fd.default_value);
+            switch (fd.kind) {
+            case market::BrokerField::Kind::Text: {
+                auto* le = new QLineEdit(page);
+                if (fd.secret) {
+                    le->setEchoMode(QLineEdit::Password);
+                    const QString src = settings.secret_source.value(fd.key);
+                    // A value from the environment isn't shown or saved back unless the user types one.
+                    if (src != "environment") le->setText(value.toString());
+                    le->setPlaceholderText(src == "environment" ? QString("from the environment") : fd.placeholder);
+                } else {
+                    le->setText(value.toString());
+                    le->setPlaceholderText(fd.placeholder);
+                }
+                w = le;
+                break;
+            }
+            case market::BrokerField::Kind::Number: {
+                auto* sb = new QSpinBox(page);
+                sb->setRange(1, 100000);
+                sb->setValue(value.toInt());
+                w = sb;
+                break;
+            }
+            case market::BrokerField::Kind::Bool: {
+                auto* cb = new QCheckBox(page);
+                cb->setChecked(value.toBool());
+                w = cb;
+                break;
+            }
+            case market::BrokerField::Kind::Choice: {
+                auto* cb = new QComboBox(page);
+                for (const auto& c : fd.choices) cb->addItem(c, c);
+                cb->setCurrentIndex(std::max(0, cb->findData(value.toString())));
+                w = cb;
+                break;
+            }
+            }
+            w->setObjectName(e.id + "_" + fd.key);
+            w->setToolTip(fd.help);
+            f->addRow(fd.label, w);
+            fields_.insert(e.id + "/" + fd.key, w);
+        }
+        bool any_secret = false;
+        for (const auto& fd : e.fields) any_secret = any_secret || fd.secret;
+        if (any_secret)
+            f->addRow(new QLabel("Secrets are kept in: " + base::SecretStore::backend() +
+                                     (base::SecretStore::available() ? QString() : QString("\nThey are not written to disk; set them again after a restart, "
+                                                                                           "or use the provider's environment variables.")),
+                                 page));
+        if (e.test) {
+            auto* row = new QHBoxLayout();
+            auto* btn = new QPushButton("Test connection", page);
+            btn->setObjectName(e.id + "_test");
+            auto* result = new QLabel(page);
+            result->setWordWrap(true);
+            row->addWidget(btn);
+            row->addWidget(result, 1);
+            f->addRow(row);
+            tests_.insert(e.id, btn);
+            results_.insert(e.id, result);
+            const QString id = e.id;
+            connect(btn, &QPushButton::clicked, this, [this, id, btn, result] {
+                const auto* entry = ctx_.brokers->entry(id);
+                if (!entry || !entry->test) return;
+                market::BrokerSettings s = ctx_.brokers->settings(id, *ctx_.user);
+                const auto typed = values(id);
+                for (auto it = typed.begin(); it != typed.end(); ++it)
+                    if (!(it.value().toString().isEmpty() && s.values.value(it.key()).isValid())) s.values.insert(it.key(), it.value());
+                btn->setEnabled(false);
+                result->setText("Testing…");
+                QPointer<QPushButton> b(btn);
+                QPointer<QLabel> r(result);
+                entry->test(s, [b, r](bool ok, const QString& msg) {
+                    if (b) b->setEnabled(true);
+                    if (r) r->setText((ok ? "✔ " : "✘ ") + msg);
+                });
+            });
+        }
+        tabs->addTab(page, e.name);
+    }
+    v->addWidget(tabs, 1);
+}
+
+QHash<QString, QVariant> BrokersPage::values(const QString& broker) const {
+    QHash<QString, QVariant> out;
+    const QString prefix = broker + "/";
+    for (auto it = fields_.begin(); it != fields_.end(); ++it) {
+        if (!it.key().startsWith(prefix)) continue;
+        const QString key = it.key().mid(prefix.size());
+        if (auto* le = qobject_cast<QLineEdit*>(it.value())) out.insert(key, le->text().trimmed());
+        else if (auto* sb = qobject_cast<QSpinBox*>(it.value())) out.insert(key, sb->value());
+        else if (auto* cb = qobject_cast<QCheckBox*>(it.value())) out.insert(key, cb->isChecked());
+        else if (auto* co = qobject_cast<QComboBox*>(it.value())) out.insert(key, co->currentData());
+    }
+    return out;
+}
+
+QString BrokersPage::save() {
+    if (!ctx_.brokers) return {};
+    const auto& reg = *ctx_.brokers;
+    QStringList restart;
+    for (const auto& e : reg.entries()) {
+        const auto before = reg.settings(e.id, *ctx_.user).values;
+        market::BrokerSettings s;
+        const auto typed = values(e.id);
+        for (const auto& fd : e.fields) {
+            if (!typed.contains(fd.key)) continue;
+            // An empty secret field keeps what is stored (it may come from the environment); clear a
+            // stored secret by removing it from the keychain.
+            if (fd.secret && typed.value(fd.key).toString().isEmpty()) continue;
+            s.values.insert(fd.key, typed.value(fd.key));
+        }
+        reg.save(e.id, s, *ctx_.user);
+        // A provider in use reads its settings when created: changes apply after a restart.
+        if ((e.id == ctx_.history_provider || e.id == ctx_.live_provider) && reg.settings(e.id, *ctx_.user).values != before)
+            restart << e.name;
+    }
+    QStringList notes;
+    for (const auto& name : restart) notes << QString("%1 settings take effect after a restart.").arg(name);
+    for (auto it = use_for_.begin(); it != use_for_.end(); ++it)
+        market::BrokerRegistry::set_selected(market::Feature(it.key()), *ctx_.user, it.value()->currentData().toString());
+    const QString next_history = reg.selected(market::History, *ctx_.user);
+    if (next_history != ctx_.history_provider && reg.configured(next_history, *ctx_.user))
+        notes << QString("Stock history will come from %1 after a restart.").arg(reg.entry(next_history)->name);
+    if (ctx_.brokers_changed) {
+        const QString live = ctx_.brokers_changed();
+        if (!live.isEmpty()) notes << live;
+    }
+    return notes.join("\n");
+}
+
 SettingsDialog::SettingsDialog(AppContext& ctx, QWidget* parent) : QDialog(parent), ctx_(ctx) {
     setWindowTitle("Settings");
-    resize(520, 480);
+    resize(620, 560);
     auto* v = new QVBoxLayout(this);
     auto* tabs = new QTabWidget(this);
-    auto* data = new QWidget();
-    auto* df = new QFormLayout(data);
-    df->addRow(new QLabel("Data provider: " + (ctx_.data_source.isEmpty() ? QString("none") : ctx_.data_source) +
-                              "\nInteractive Brokers and Alpaca connections are added in later versions (Settings → Brokers).", data));
-    demo_ = new QCheckBox("Demo mode (synthetic offline data; takes effect after restart)", data);
-    demo_->setChecked(ctx_.user->setting("demo_mode", true).toBool());
-    df->addRow(demo_);
-    tabs->addTab(data, "Data");
+    brokers_ = new BrokersPage(ctx_);
+    tabs->addTab(brokers_, "Brokers");
     auto* disp = new QWidget();
     auto* pf = new QFormLayout(disp);
     theme_ = new QComboBox(disp);
@@ -1126,7 +1290,8 @@ SettingsDialog::SettingsDialog(AppContext& ctx, QWidget* parent) : QDialog(paren
 
 void SettingsDialog::save() {
     auto* u = ctx_.user;
-    u->set_setting("demo_mode", demo_->isChecked());
+    const QString note = brokers_ ? brokers_->save() : QString();
+    if (!note.isEmpty()) QMessageBox::information(this, "Brokers", note);
     u->set_setting("theme", theme_->currentText());
     u->set_setting("tool_cmake", cmake_->text());
     u->set_setting("tool_ninja", ninja_->text());

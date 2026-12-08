@@ -10,11 +10,54 @@ function(swa_module name)
   target_link_libraries(${name} PUBLIC ${ARG_DEPS})
 endfunction()
 
+# OS keychain on Linux and macOS (docs/ib-alpaca-trading-plan.md, Phase 2 item 3): QtKeychain
+# (BSD-3-Clause), linked statically. AUTO uses an installed Qt6Keychain package if there is one,
+# otherwise builds the pinned release from source (Linux needs libsecret-1-dev and pkg-config).
+# OFF keeps secrets for the session only (with the environment-variable fallback). Windows always
+# uses Credential Manager directly.
+set(SWA_QTKEYCHAIN AUTO CACHE STRING "OS keychain on Linux/macOS: AUTO, FETCH or OFF")
+set(SWA_HAVE_QTKEYCHAIN OFF)
+if(NOT WIN32 AND NOT SWA_QTKEYCHAIN STREQUAL "OFF")
+  if(SWA_QTKEYCHAIN STREQUAL "AUTO")
+    find_package(Qt6Keychain CONFIG QUIET)
+  endif()
+  if(TARGET Qt6Keychain::Qt6Keychain)
+    set(SWA_QTKEYCHAIN_TARGET Qt6Keychain::Qt6Keychain)
+  else()
+    include(FetchContent)
+    FetchContent_Declare(qtkeychain
+      URL https://github.com/frankosterfeld/qtkeychain/archive/refs/tags/0.15.0.tar.gz
+      URL_HASH SHA256=f4254dc8f0933b06d90672d683eab08ef770acd8336e44dfa030ce041dc2ca22)
+    set(BUILD_WITH_QT6 ON)
+    set(BUILD_SHARED_LIBS OFF)
+    set(BUILD_TRANSLATIONS OFF)
+    set(BUILD_TEST_APPLICATION OFF)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+    FetchContent_MakeAvailable(qtkeychain)
+    unset(BUILD_SHARED_LIBS)
+    unset(CMAKE_POSITION_INDEPENDENT_CODE)
+    set(SWA_QTKEYCHAIN_TARGET qt6keychain)
+  endif()
+  set(SWA_HAVE_QTKEYCHAIN ON)
+  message(STATUS "OS keychain: QtKeychain (${SWA_QTKEYCHAIN_TARGET})")
+endif()
+
 # L0
-swa_module(swa_base SOURCES base/types.cpp base/base.cpp base/base.hpp base/types.hpp
-  DEPS Qt6::Core trading_core)
+set(_swa_base_sources base/types.cpp base/base.cpp base/activity.cpp base/base.hpp base/types.hpp
+  base/activity.hpp base/inflight.hpp)
+if(APPLE)
+  list(APPEND _swa_base_sources base/activity_mac.mm)
+endif()
+swa_module(swa_base SOURCES ${_swa_base_sources} DEPS Qt6::Core trading_core)
 if(WIN32)
   target_link_libraries(swa_base PUBLIC advapi32)
+endif()
+if(APPLE)
+  target_link_libraries(swa_base PUBLIC "-framework Foundation")
+endif()
+if(SWA_HAVE_QTKEYCHAIN)
+  target_link_libraries(swa_base PRIVATE ${SWA_QTKEYCHAIN_TARGET})
+  target_compile_definitions(swa_base PRIVATE SWA_HAVE_QTKEYCHAIN)
 endif()
 # L1
 swa_module(swa_hub SOURCES hub/hub.cpp hub/hub.hpp DEPS swa_base)
@@ -24,8 +67,13 @@ swa_module(swa_store SOURCES store/db.cpp store/stores.cpp store/db.hpp store/st
 swa_module(swa_market SOURCES market/market.cpp market/market.hpp market/providers.hpp
   market/broker.cpp market/broker.hpp market/symbology.cpp market/symbology.hpp
   market/black_scholes.cpp market/black_scholes.hpp market/net.cpp market/net.hpp
-  market/reconnect.cpp market/reconnect.hpp market/live_alloc.cpp market/live_alloc.hpp DEPS swa_hub swa_store Qt6::Network Qt6::Concurrent)
+  market/reconnect.cpp market/reconnect.hpp market/live_alloc.cpp market/live_alloc.hpp
+  market/msgpack.cpp market/msgpack.hpp market/registry.cpp market/registry.hpp market/nasdaq.cpp market/nasdaq.hpp
+  DEPS swa_hub swa_store Qt6::Network Qt6::Concurrent)
 swa_module(swa_demo SOURCES demo/demo.cpp demo/demo.hpp DEPS swa_market Qt6::Concurrent)
+# L3.5: Alpaca market data (REST + WebSocket stream)
+swa_module(swa_alpaca SOURCES alpaca/alpaca.hpp alpaca/alpaca_providers.hpp alpaca/alpaca_rest.cpp alpaca/alpaca_history.cpp
+  alpaca/alpaca_live.cpp alpaca/alpaca_entry.cpp DEPS swa_market Qt6::WebSockets Qt6::Concurrent)
 # L4
 swa_module(swa_history SOURCES history/history.cpp history/transforms.cpp history/history.hpp history/transforms.hpp
   DEPS swa_market Qt6::Concurrent)
@@ -47,7 +95,7 @@ swa_module(swa_ui SOURCES ui/dialogs.cpp ui/panels.cpp ui/chart_window.cpp ui/sc
 # L8: composition root
 add_library(swa_app_lib STATIC app/live.cpp app/live.hpp)
 target_include_directories(swa_app_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(swa_app_lib PUBLIC swa_ui swa_demo)
+target_link_libraries(swa_app_lib PUBLIC swa_ui swa_demo swa_alpaca)
 
 add_executable(swa app/main.cpp)
 target_link_libraries(swa PRIVATE swa_app_lib)

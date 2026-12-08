@@ -235,16 +235,39 @@ private:
     QVector<QDoubleSpinBox*> prices_;  // one per point (null where the tool ignores price)
 };
 
+// Settings → Brokers is built from the broker registry (market::BrokerRegistry): the "Use for"
+// choices at the top, then each entry's declared fields and a Test connection button.
+class BrokersPage : public QWidget {
+    Q_OBJECT
+public:
+    BrokersPage(AppContext& ctx, QWidget* parent = nullptr);
+    // Saves the fields and choices; returns a note for the user (restart needed, provider switched).
+    QString save();
+    QWidget* field(const QString& broker, const QString& key) const { return fields_.value(broker + "/" + key); }
+    QComboBox* use_for(int feature) const { return use_for_.value(feature); }
+    QPushButton* test_button(const QString& broker) const { return tests_.value(broker); }
+    QLabel* test_result(const QString& broker) const { return results_.value(broker); }
+
+private:
+    QHash<QString, QVariant> values(const QString& broker) const;
+    AppContext& ctx_;
+    QHash<QString, QWidget*> fields_;   // "<broker>/<key>"
+    QHash<int, QComboBox*> use_for_;    // market::Feature -> combo (data: registry id, "" = automatic)
+    QHash<QString, QPushButton*> tests_;
+    QHash<QString, QLabel*> results_;
+};
+
 class SettingsDialog : public QDialog {
     Q_OBJECT
 public:
     SettingsDialog(AppContext& ctx, QWidget* parent = nullptr);
     void save();
+    BrokersPage* brokers() const { return brokers_; }
 
 private:
     AppContext& ctx_;
     QComboBox* theme_;
-    QCheckBox* demo_;
+    BrokersPage* brokers_{nullptr};
     QLineEdit* cmake_;
     QLineEdit* ninja_;
     QLineEdit* cxx_;

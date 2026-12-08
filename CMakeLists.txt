@@ -3,6 +3,9 @@ cmake_minimum_required(VERSION 3.24)
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/version.txt" SWA_VERSION LIMIT_COUNT 1)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/version.txt")
 project(ShareWatchingApp VERSION ${SWA_VERSION} LANGUAGES C CXX)
+if(APPLE)
+  enable_language(OBJCXX)  # base/activity_mac.mm (App Nap assertion), QtKeychain's Keychain backend
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

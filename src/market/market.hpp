@@ -53,6 +53,13 @@ public:
     // Fetches split-adjusted bars in [from, to). The callback may run on any thread.
     virtual void fetch(const Instrument& in, SourceInterval iv, Millis from, Millis to, int priority,
                        std::function<void(FetchResult)> done) = 0;
+    // Corporate-action evidence for the split check (HistoryService): the combined price factor of
+    // the splits with an ex-date in [from, to] (a 4-for-1 split gives 4, a 1-for-50 reverse split
+    // 0.02), 1 when there were none, or nullopt when the provider has no such data. Any thread.
+    virtual void split_factor(const Instrument& in, const QDate& from, const QDate& to,
+                              std::function<void(std::optional<double>)> done) {
+        done(std::nullopt);
+    }
 };
 
 class ISymbolProvider {
@@ -138,7 +145,7 @@ public:
     // Local search (wildcards, FTS5 prefix). Remote fallback when fewer than 5 local results.
     // `done` runs on the GUI thread; it may be called twice (local, then merged remote results).
     void search(const QString& query, int limit, const QString& kind_filter, std::function<void(QVector<Instrument>, bool final)> done);
-    // Refreshes the provider's symbol list at most weekly.
+    // Refreshes the provider's symbol list at most daily (the Nasdaq Trader files change daily).
     void refresh_master();
 
 Q_SIGNALS:

@@ -388,7 +388,84 @@ BarSeriesPtr HistoryService::open(const SeriesKey& key) {
     }
     ensure_live_sub(key.instrument);
     if (start) schedule_load(key, 1);
+    if (start) {
+        QPointer<HistoryService> self(this);
+        const InstrumentId id = key.instrument;
+        QTimer::singleShot(2000, this, [self, id] {  // after the chart's own load
+            if (self) self->check_splits(id);
+        });
+    }
     return snap;
+}
+
+void HistoryService::check_splits(InstrumentId id, std::function<void(bool)> done) {
+    auto finish = [done](bool v) {
+        if (done) done(v);
+    };
+    auto inopt = master_.by_id(id);
+    if (!inopt || inopt->synthetic || inopt->is_option() || !provider_ || !provider_->available()) return finish(false);
+    const Instrument in = *inopt;
+    const QDate today = QDateTime::currentDateTimeUtc().date();
+    {
+        std::lock_guard lock(m_);
+        if (split_checked_.value(id) == today) return finish(false);  // at most once per instrument per day
+        split_checked_[id] = today;
+    }
+    const qint64 sid = series_id(in, SourceInterval::D1, false);
+    if (!sid) return finish(false);
+    QVector<BarRec> finals;
+    // read_bars(newest_first) picks the newest rows but returns them in ascending order.
+    const auto recent = store_.read_bars(sid, 0, now_ms(), 10, true);
+    for (auto it = recent.rbegin(); it != recent.rend() && finals.size() < 2; ++it)
+        if (it->status == 0) finals.push_back(*it);  // newest first
+    if (finals.isEmpty()) return finish(false);
+    ++split_probes_;
+    const BarRec newest = finals.front();
+    const std::optional<BarRec> second = finals.size() > 1 ? std::optional<BarRec>(finals[1]) : std::nullopt;
+    const Millis from = second ? second->t : newest.t;
+    const Millis to = newest.t + kDay;
+    QPointer<HistoryService> self(this);
+    provider_->fetch(in, SourceInterval::D1, from, to, 5, [self, in, id, sid, newest, second, finish](market::FetchResult r) {
+        if (!self) return;
+        auto close_at = [&](Millis t) -> double {
+            for (const auto& b : r.bars)
+                if (std::llabs(b.t - t) < 12 * 3600000LL) return b.c;
+            return kNaN;
+        };
+        const double fresh = close_at(newest.t);
+        if (!r.ok() || !std::isfinite(fresh) || fresh <= 0) return finish(false);
+        const double ratio = newest.c / fresh;
+        if (std::fabs(ratio - 1.0) <= 0.01) return finish(false);
+        auto invalidate = [self, in, id](const QString& why, double ratio) {
+            if (!self) return;
+            qWarning().noquote() << "Split detected for" << in.symbol() << QString("(price factor %1, %2)").arg(ratio, 0, 'f', 4).arg(why)
+                                 << "- clearing its stored bars and loading them again";
+            self->store_.purge_instrument(id);
+            QMetaObject::invokeMethod(self.data(), [self, id] {
+                if (self) self->reload_instrument(id);
+            }, Qt::QueuedConnection);
+        };
+        // Evidence 1: two stored bars show the same ratio.
+        if (second) {
+            const double fresh2 = close_at(second->t);
+            if (std::isfinite(fresh2) && fresh2 > 0 && std::fabs(second->c / fresh2 - ratio) / ratio <= 0.01) {
+                invalidate("two stored bars agree", ratio);
+                return finish(true);
+            }
+        }
+        // Evidence 2: the provider's corporate actions.
+        const QDate since = QDateTime::fromMSecsSinceEpoch(newest.t, QTimeZone::UTC).date();
+        self->provider_->split_factor(in, since, QDateTime::currentDateTimeUtc().date(),
+                                      [self, ratio, invalidate, finish, in](std::optional<double> factor) {
+            if (factor && std::fabs(*factor - ratio) / ratio <= 0.02) {
+                invalidate("confirmed by corporate actions", ratio);
+                return finish(true);
+            }
+            qInfo().noquote() << "Split check for" << in.symbol() << QString("- closes differ by a factor of %1").arg(ratio, 0, 'f', 4)
+                              << "without corporate-action evidence: stored bars kept";
+            finish(false);
+        });
+    });
 }
 
 void HistoryService::close(const SeriesKey& key) {
@@ -944,9 +1021,17 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
         in = *it;
     }
     if (hub::stale_generation(lb.generation, live_generation_)) return;  // late, from a previous generation
-    // A finished minute from the stream is stored when it belongs to this provider's series;
-    // otherwise it is a live overlay, shown but never stored.
-    if (lb.final && !lb.session && provider_ && lb.provider == provider_->id()) {
+    if (lb.refetch) {
+        // A trade in this minute was corrected or cancelled: the stored minute is fetched again.
+        const Millis end = lb.bar.t_end > lb.bar.t ? lb.bar.t_end : lb.bar.t + 60000;
+        if (const auto sid = series_id(in, SourceInterval::M1, false)) store_.clear_coverage(sid, lb.bar.t, end);
+        reconcile(lb.instrument, lb.bar.t, end);
+        return;
+    }
+    // A finished minute from the stream is stored when it belongs to this provider's series (same
+    // provider and feed); otherwise it is a live overlay, shown but never stored.
+    if (lb.final && !lb.session && provider_ && lb.provider == provider_->id() &&
+        (lb.feed.isEmpty() || lb.feed == provider_->feed(in))) {
         BarRec b = lb.bar;
         b.status = 0;
         if (const auto sid = series_id(in, SourceInterval::M1)) store_.post_bars(sid, {b});

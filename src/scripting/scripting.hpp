@@ -71,8 +71,10 @@ struct Toolchain {
 
 class ToolchainLocator {
 public:
-    // Order: explicit overrides, the toolchain the SDK was built with, then PATH.
+    // Order: explicit overrides, the toolchain the SDK was built with, then PATH, then the usual
+    // install directories (extra_tool_dirs: an app started from Finder doesn't get the shell's PATH).
     static Toolchain detect(const QString& cmake_override = {}, const QString& ninja_override = {}, const QString& cxx_override = {});
+    static QStringList extra_tool_dirs();  // /opt/homebrew/bin, /usr/local/bin, ... (none on Windows)
 };
 
 struct Problem {

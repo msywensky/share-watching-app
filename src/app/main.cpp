@@ -10,6 +10,7 @@
 #include <QMessageBox>
 #include <QPointer>
 #include <QScreen>
+#include <QStatusBar>
 #include <QSysInfo>
 #include <QThread>
 #include <QTimer>
@@ -18,11 +19,14 @@
 
 #include "app/live.hpp"
 #include "base/base.hpp"
+#include "alpaca/alpaca.hpp"
 #include "demo/demo.hpp"
 #include "history/history.hpp"
 #include "hub/hub.hpp"
 #include "indicators/indicators.hpp"
 #include "market/market.hpp"
+#include "market/nasdaq.hpp"
+#include "market/registry.hpp"
 #include "scripting/scripting.hpp"
 #include "store/stores.hpp"
 #include "ui/app_context.hpp"
@@ -42,8 +46,9 @@ int main(int argc, char** argv) {
     cli.addHelpOption();
     cli.addVersionOption();
     QCommandLineOption demo_opt("demo", "Run in demo mode (synthetic offline data, no key).");
-    // Placeholders: Phase 2 adds the Alpaca data providers, Phase 4 the IB client.
-    QCommandLineOption alpaca_opt("alpaca", "Use Alpaca for market data (not available yet).");
+    QCommandLineOption alpaca_opt("alpaca", "Use Alpaca for stock history and live data (keys from Settings → Brokers or "
+                                            "APCA_API_KEY_ID / APCA_API_SECRET_KEY).");
+    // Placeholder: Phase 4 adds the IB client.
     QCommandLineOption ib_opt("ib", "Use Interactive Brokers (not available yet).");
     QCommandLineOption data_opt("data-dir", "Data directory (default: the per-user app data folder).", "dir");
     QCommandLineOption shot_opt("screenshot", "Save a screenshot of the main window to this PNG after --screenshot-delay ms.", "file");
@@ -83,15 +88,36 @@ int main(int argc, char** argv) {
         QMessageBox::critical(nullptr, "Share Watching App", QString("Cannot open %1: ").arg(store::kUserDbFile) + err);
         return 2;
     }
-    // Until Phase 2 (Alpaca) and Phase 4 (IB) there is no market-data provider: the app runs on the
-    // synthetic demo market (docs/ib-alpaca-trading-plan.md, Phase 1).
-    const bool demo = true;
-    if (cli.isSet(alpaca_opt) || cli.isSet(ib_opt))
-        qWarning().noquote() << "Alpaca and Interactive Brokers are not available yet; starting in demo mode";
-    qInfo().noquote() << "Mode: DEMO (synthetic data)";
-    // Demo data lives in its own cache so synthetic bars can never mix with provider data (P5). The
-    // legacy files (user.db, market.db, market-demo.db) are left untouched: fresh v1 schemas.
-    auto market_db = store::MarketStore::open(base::Paths::data_dir() + "/" + store::kDemoMarketDbFile, &err);
+    // Providers come from the broker registry (docs/ib-alpaca-trading-plan.md, "Adding a broker
+    // later"): Settings → Brokers "Use for" picks one per feature; the default is IB when configured
+    // (Phase 4), otherwise Alpaca when its keys are set, otherwise the synthetic demo.
+    market::BrokerRegistry registry;
+    registry.add(demo::registry_entry());
+    registry.add(alpaca::registry_entry());
+    if (cli.isSet(ib_opt)) qWarning().noquote() << "Interactive Brokers is not available yet (Phase 4)";
+    QString history_id = registry.selected(market::History, *user);
+    QString live_id = registry.selected(market::Live, *user);
+    QString forced_note;
+    if (cli.isSet(demo_opt)) {
+        history_id = live_id = "demo";
+    } else if (cli.isSet(alpaca_opt)) {
+        if (registry.configured("alpaca", *user)) {
+            history_id = live_id = "alpaca";
+        } else {
+            forced_note = "--alpaca: no Alpaca API key (Settings → Brokers, or APCA_API_KEY_ID / APCA_API_SECRET_KEY); starting in demo mode";
+            qWarning().noquote() << forced_note;
+            history_id = live_id = "demo";
+        }
+    }
+    // A provider that isn't configured can't serve anything: fall back to the demo.
+    for (QString* id : {&history_id, &live_id})
+        if (!registry.configured(*id, *user)) *id = "demo";
+    const bool demo = history_id == "demo";
+    qInfo().noquote() << "Providers: history" << history_id << "| live" << live_id << (demo ? "(DEMO: synthetic data)" : "");
+    // One market cache per history provider: data from two providers never mixes in one file. The
+    // legacy files (user.db, market.db, market-demo.db) are left untouched.
+    const QString market_file = history_id == "alpaca" ? store::kAlpacaMarketDbFile : store::kDemoMarketDbFile;
+    auto market_db = store::MarketStore::open(base::Paths::data_dir() + "/" + market_file, &err);
     if (!market_db) {
         QMessageBox::critical(nullptr, "Share Watching App", "Cannot open the market cache: " + err);
         return 2;
@@ -106,17 +132,70 @@ int main(int argc, char** argv) {
     live_bars.set_series([&history](InstrumentId id) { return history.live_series(id); });
     history::LocalApi local_api(*market_db, calendar, master);
     // Providers --------------------------------------------------------------------------
-    std::unique_ptr<demo::DemoMarket> demo_market;
-    market::ILiveProvider* live_provider = nullptr;
-    {
-        demo_market = std::make_unique<demo::DemoMarket>(hub, calendar);
-        for (const auto& in : demo_market->instruments()) master.ensure(in);
-        history.set_provider(demo_market.get());
-        master.set_symbol_provider(demo_market.get());
-        live_provider = demo_market.get();
+    market::BrokerContext broker_ctx{&hub, &calendar, user.get(), &app};
+    std::map<QString, std::unique_ptr<market::BrokerInstance>> instances;
+    auto instance = [&](const QString& id) -> market::BrokerInstance* {
+        auto it = instances.find(id);
+        if (it != instances.end()) return it->second.get();
+        const auto* e = registry.entry(id);
+        if (!e || !e->create) return nullptr;
+        auto inst = e->create(registry.settings(id, *user), broker_ctx);
+        auto* raw = inst.get();
+        instances.emplace(id, std::move(inst));
+        for (const auto& in : raw->builtin_instruments()) master.ensure(in);
+        raw->start();
+        return raw;
+    };
+    market::BrokerInstance* history_inst = instance(history_id);
+    market::BrokerInstance* live_inst = instance(live_id);
+    history.set_provider(history_inst ? history_inst->history() : nullptr);
+    // Symbols: the demo lists its own; real providers use the Nasdaq Trader symbol directory, with the
+    // provider's asset list as the fallback.
+    std::unique_ptr<market::NasdaqSymbolSource> nasdaq;
+    if (history_inst && history_inst->symbols()) {
+        master.set_symbol_provider(history_inst->symbols());
+    } else {
+        nasdaq = std::make_unique<market::NasdaqSymbolSource>(std::make_unique<market::QtHttpTransport>(&app));
+        if (history_inst) nasdaq->set_fallback([history_inst](auto done) { history_inst->fetch_symbols(done); });
+        master.set_symbol_provider(nasdaq.get());
     }
-    app::LiveCoordinator live(hub, master, live_bars, live_provider);
+    app::LiveCoordinator live(hub, master, live_bars, live_inst ? live_inst->live() : nullptr);
     live.set_quotes(&quotes);
+    // The symbol master and the observed trading calendar: shortly after start-up, then daily.
+    auto daily_refresh = [&master, &calendar, &history, history_inst, history_id] {
+        master.refresh_master();
+        if (!history_inst || history_id == "demo") return;
+        const QDate today = QDate::currentDate();
+        history_inst->fetch_calendar(today.addDays(-7), today.addDays(120), [&calendar, &history, history_id](QVector<store::CalendarDay> days) {
+            QMetaObject::invokeMethod(&history, [&calendar, &history, history_id, days] {
+                if (days.isEmpty()) return;
+                if (calendar.apply_overrides(history_id, days) > 0) history.reload_all();
+            });
+        });
+    };
+    QTimer::singleShot(5000, &app, daily_refresh);
+    auto* daily_timer = new QTimer(&app);
+    daily_timer->setInterval(24 * 3600 * 1000);
+    QObject::connect(daily_timer, &QTimer::timeout, &app, daily_refresh);
+    daily_timer->start();
+    // Changing the live provider takes effect at once (a new generation; stale payloads are dropped);
+    // changing the history provider needs a restart (each has its own market cache).
+    auto apply_brokers = [&]() -> QString {
+        QString next = registry.selected(market::Live, *user);
+        if (!registry.configured(next, *user)) next = "demo";
+        if (cli.isSet(demo_opt) || cli.isSet(alpaca_opt) || next == live_id) return {};
+        auto* inst = instance(next);
+        if (!inst || !inst->live()) return {};
+        live.set_provider(inst->live());
+        const QString old = live_id;
+        live_id = next;
+        if (old != history_id) {
+            instances[old]->stop();
+            instances.erase(old);
+        }
+        qInfo().noquote() << "Live provider switched to" << next;
+        return "Live data now comes from " + registry.entry(next)->name + ".";
+    };
     // Symbols switched off in the Live symbols panel are remembered between sessions.
     hub.publish(hub::LiveMutedTopic{}, user->setting("live_muted", QStringList()).toStringList());
     auto muted_saver = hub.subscribe(hub::LiveMutedTopic{}, &app, [&user](const QStringList& names) {
@@ -171,7 +250,16 @@ int main(int argc, char** argv) {
     ctx.builds = &builds;
     ctx.plugins = &plugins;
     ctx.demo = demo;
-    ctx.data_source = "Demo (synthetic)";
+    ctx.brokers = &registry;
+    ctx.history_provider = history_id;
+    ctx.live_provider = live_id;
+    ctx.data_source = demo ? QString("Demo (synthetic)")
+                           : registry.entry(history_id)->name + (history_inst && !history_inst->feed().isEmpty() ? " · " + history_inst->feed() : QString());
+    ctx.brokers_changed = [&apply_brokers, &ctx, &live_id] {
+        const QString msg = apply_brokers();
+        ctx.live_provider = live_id;
+        return msg;
+    };
     ctx.rebuild_script = [&scripts, &builds](const QString& id) {
         if (auto s = scripts.find(id)) builds.build(*s);
     };
@@ -267,6 +355,7 @@ int main(int argc, char** argv) {
         add_ready();
     }
     win->show();
+    if (!forced_note.isEmpty()) win->statusBar()->showMessage(forced_note, 15000);
 
     if (cli.isSet(shot_opt)) {
         const QString path = cli.value(shot_opt);
