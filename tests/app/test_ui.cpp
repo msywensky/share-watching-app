@@ -487,6 +487,7 @@ TEST_CASE("an empty chart says why it is empty", "[ui]") {
     ctx.demo = false;
     ui::ChartWindow w(ctx, "chart-noprovider");
     w.set_instrument(real);
+    spin(200);  // reopening the cached series rebuilds it
     auto* v = w.findChild<chart::ChartView*>();
     CHECK(v->empty_hint().contains("No data provider"));
     // A refused request says what the refusal means.

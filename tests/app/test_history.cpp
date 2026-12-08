@@ -725,3 +725,61 @@ TEST_CASE("indicators line up with the chart's bars, with the forming bar left t
         }
     }
 }
+
+TEST_CASE("a chart reopened from the cache keeps every bar when the next bucket's live minutes arrive", "[history][live]") {
+    const QDate today = QDateTime::currentDateTimeUtc().date();
+    if (today.dayOfWeek() > 5) SKIP("the test exchange trades on weekdays");
+    const QTime now_t = QDateTime::currentDateTimeUtc().time();
+    const int minute_of_day = now_t.hour() * 60 + now_t.minute();
+    if (minute_of_day < 65 || minute_of_day > 1410) SKIP("too close to the test exchange's day boundary");
+    if (now_t.second() > 50) spin((61 - now_t.second()) * 1000);
+    TempStores ts;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*ts.market);
+    Instrument in;
+    in.code = "REOPEN1";
+    in.exchange = "TEST";
+    in.id = master.ensure(in);
+    InProgressHistory src;
+    history::HistoryService hist(*ts.market, cal, master, hub);
+    hist.set_provider(&src);
+    const SeriesKey key{in.id, Interval::M5, SessionMode::Regular};
+    auto wait_loaded = [&] {
+        for (int i = 0; i < 200 && !(hist.snapshot(key) && !hist.snapshot(key)->bars.isEmpty() && hist.snapshot(key)->pending.isEmpty()); ++i) spin(20);
+    };
+    auto send = [&](Millis t, double c) {
+        hub::LiveBar lb;
+        lb.instrument = in.id;
+        lb.bar = bar(t, c, c + 1, c - 1, c, 10);
+        lb.bar.status = kBarProvisional;
+        lb.provider = "test";
+        hub.publish(hub::LiveBarTopic{in.id}, lb);
+        spin(50);
+    };
+    const Millis minute = QDateTime::currentMSecsSinceEpoch() / 60000 * 60000;
+    const Millis bucket = minute / 300000 * 300000;  // the test exchange's 5m buckets are clock-aligned (UTC)
+    hist.open(key);
+    wait_loaded();
+    REQUIRE(hist.snapshot(key));
+    send(minute, 30);  // merges into the history's newest bucket
+    const int before = hist.snapshot(key)->count();
+    CHECK(hist.snapshot(key)->at(before - 1).t == bucket);
+    hist.close(key);
+    // Reopened (e.g. from the watchlist), then the next bucket's first live minute arrives.
+    {
+        QObject quiet;
+        Millis last = QDateTime::currentMSecsSinceEpoch();
+        QObject::connect(&hist, &history::HistoryService::series_updated, &quiet, [&] { last = QDateTime::currentMSecsSinceEpoch(); });
+        hist.open(key);
+        for (int i = 0; i < 100 && QDateTime::currentMSecsSinceEpoch() - last < 500; ++i) spin(20);
+    }
+    send(bucket + 300000, 40);
+    const auto s = hist.snapshot(key);
+    REQUIRE(s);
+    const int n = s->count();
+    CHECK(s->at(n - 1).t == bucket + 300000);
+    CHECK(s->at(n - 2).t == bucket);  // the bucket before it is still there
+    for (int i = 1; i < n; ++i) CHECK(s->at(i).t > s->at(i - 1).t);
+    hist.close(key);
+}

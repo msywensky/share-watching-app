@@ -369,7 +369,7 @@ QSet<InstrumentId> HistoryService::open_instruments() const {
 }
 
 BarSeriesPtr HistoryService::open(const SeriesKey& key) {
-    bool start = false;
+    bool start = false, refresh = false;
     BarSeriesPtr snap;
     {
         std::lock_guard lock(m_);
@@ -378,6 +378,10 @@ BarSeriesPtr HistoryService::open(const SeriesKey& key) {
             e.key = key;
             e.from = now_ms() - default_lookback_days(key.interval) * kDay;
             start = true;
+        } else if (e.refs == 0) {
+            // A cached snapshot stopped at the moment its last window closed; the minutes since are
+            // in the store. It is shown at once and rebuilt (from the store, plus the usual top-up).
+            refresh = true;
         }
         ++e.refs;
         snap = e.snap;
@@ -387,7 +391,7 @@ BarSeriesPtr HistoryService::open(const SeriesKey& key) {
         instruments_[key.instrument] = *in;
     }
     ensure_live_sub(key.instrument);
-    if (start) schedule_load(key, 1);
+    if (start || refresh) schedule_load(key, 1);
     if (start) {
         QPointer<HistoryService> self(this);
         const InstrumentId id = key.instrument;
@@ -474,8 +478,16 @@ void HistoryService::close(const SeriesKey& key) {
     if (it == entries_.end()) return;
     if (--it->refs <= 0) {
         it->refs = 0;
-        // Keep the snapshot cached (shared between windows, P12) but drop live state.
-        it->live_bars.clear();
+        // Keep the snapshot cached (shared between windows, P12) but drop all live state, the
+        // snapshot's live tail included: live updates stop while nobody has it open, and stale
+        // merge state would make the next live minute replace the wrong bar on reopening.
+        it->reset_live();
+        if (it->snap && (!it->snap->tail.isEmpty() || it->snap->replace_last)) {
+            auto s = std::make_shared<BarSeries>(*it->snap);
+            s->tail.clear();
+            s->replace_last = false;
+            it->snap = s;
+        }
     }
 }
 
@@ -615,10 +627,7 @@ void HistoryService::publish_snapshot(const SeriesKey& key, BarSeriesPtr s, bool
         if (it == entries_.end()) return;
         it->snap = s;
         // Live state restarts after a rebuild; minutes after the new cutoff re-merge on the next update.
-        it->live_bars.clear();
-        it->live_merge_last = false;
-        it->bucket_minutes.clear();
-        it->bucket_base_valid = false;
+        it->reset_live();
         // The cutoff is where the source data ends, not where the last bar's bucket ends: on a 5m
         // chart the newest bar is the bucket still forming, and the minutes after the source data
         // must be merged into it, not skipped until the next bucket opens.
