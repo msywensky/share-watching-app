@@ -141,6 +141,20 @@ local build may ask for Keychain access again after a rebuild: choose **Always A
 and tests all three platforms; running on a Linux desktop and on Apple Silicon is still to be
 confirmed (decision 0009).
 
+### Packaging for macOS
+
+`packaging/macos/package.sh` builds a universal `Share Watching App.app`, signs it with a Developer ID
+(hardened runtime) and writes a `.dmg` to `build-mac-package/dist/`. It needs an official Qt kit under
+`~/Qt` (or `QT_DIR`), not Homebrew's. Notarization runs when `NOTARY_PROFILE` names a `notarytool`
+keychain profile:
+
+```bash
+xcrun notarytool store-credentials swa-notary --apple-id <apple id> --team-id <team id>   # once
+NOTARY_PROFILE=swa-notary packaging/macos/package.sh
+```
+
+The script's header lists the other settings. Inside the app, logs go to the data directory's `logs/`.
+
 ## Running
 
 ```powershell
