@@ -44,7 +44,8 @@ public:
     static std::optional<ResolvedContract> from_row(const store::BrokerContractRow& row);
     static QString primary_exchange_for_ib(const QString& listing_venue);
 
-    // `done` runs on the GUI thread. The cache is read and written there too.
+    // Call on the GUI thread (the cache is read and written there). `done` always runs later on the GUI thread,
+    // never inside resolve(), whether the answer comes from the cache, from IB or is nothing.
     void resolve(const Instrument& in, std::function<void(std::optional<ResolvedContract>)> done, qint64 max_age_ms = 24LL * 3600 * 1000);
     int requests_sent() const { return requests_; }
 

@@ -75,7 +75,7 @@ void test_connection(const market::BrokerSettings& s, std::function<void(bool, Q
     });
     QTimer::singleShot(10000, owner, [finish] { finish(false, "No answer within 10 s. Check the port and that the API socket is enabled."); });
     ibproto::Connection::Options o;
-    o.client_id = cfg.client_id;
+    o.client_id = test_client_id(cfg.client_id);  // never the app's own id (see kTestClientId)
     conn->open(cfg.host, cfg.port, o);
 }
 
@@ -94,7 +94,7 @@ market::BrokerEntry registry_entry() {
          "Read-Only API off (only needed for trading), 127.0.0.1 in Trusted IPs.",
          BrokerField::Kind::Text, false, {}, "127.0.0.1"},
         {"port", "Port", "", "TWS paper 7497, TWS live 7496, Gateway paper 4002, Gateway live 4001.", BrokerField::Kind::Number, false, {}, 7497},
-        {"client_id", "Client ID", "", "Each app instance needs its own.", BrokerField::Kind::Number, false, {}, 17},
+        {"client_id", "Client ID", "", "Each app instance needs its own. Test connection uses 9999 (9998 if this is 9999).", BrokerField::Kind::Number, false, {}, 17},
         {"auto_connect", "Connect at start", "", "Connect to IB when the app starts (--ib does it for one run).", BrokerField::Kind::Bool, false, {}, false},
         {"allow_remote", "Allow a remote host", "",
          "The IB API is not encrypted. Allow a host other than this computer only through a protected connection (an SSH tunnel). "
