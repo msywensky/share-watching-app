@@ -217,7 +217,8 @@ Result so far: **blocked on provenance, stopped per the plan's re-scope rule.** 
 |---|---|---|
 | `interactivebrokers.github.io/tws-api/connection.html` | 2026-12-09 | The handshake only conceptually (a negotiated common version; `startApi`; `nextValidId`, `managedAccounts`). No bytes, no framing, no field layouts |
 | Same site, `EClientSocket` reference | 2026-12-09 | Method signatures such as `reqHistoricalData(...)`: SDK API, not wire order. Marked deprecated in favour of IBKR Campus |
-| IBKR Campus (`interactivebrokers.com/campus/...`) | 2026-12-09 | Refused automated fetch (HTTP 403), so not read. Not yet checked by hand |
+| IBKR Campus, "TWS API Architecture" (pasted by the owner) | 2026-12-09 | The protocol is "end-line-delimited" and requests "typically follow a pattern of indicating a message identifier, request identifier, and then directly relevant content". That is all: no handshake bytes, no length prefix, no terminator byte, no field order. It does not say "NUL", which the plan assumed, so the terminator and the length prefix are unconfirmed |
+| IBKR Campus, other pages | 2026-12-09 | Automated fetch refused (HTTP 403). Only pages the owner pastes can be used |
 
 Not found in any page read: the handshake bytes, framing, per-message field order, the protobuf transition
 versions, and when `Decimal` sizes arrived. Those details exist in IB's SDK source, which the clean-room
