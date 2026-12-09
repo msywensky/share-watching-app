@@ -53,6 +53,14 @@ FieldWriter& FieldWriter::put_double(double v) {
     return *this;
 }
 
+FieldWriter& FieldWriter::put_decimal(double v) {
+    char buf[64];
+    const auto res = std::to_chars(buf, buf + sizeof buf, v);
+    body_ += QByteArray(buf, int(res.ptr - buf));
+    body_.append('\0');
+    return *this;
+}
+
 FieldWriter& FieldWriter::put_bool(bool v) {
     body_ += v ? "1" : "0";
     body_.append('\0');

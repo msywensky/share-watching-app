@@ -34,6 +34,12 @@ inline constexpr int StartApi = 71;
 inline constexpr int ReqMktData = 1;
 inline constexpr int CancelMktData = 2;
 inline constexpr int ReqMarketDataType = 59;
+inline constexpr int PlaceOrder = 3;
+inline constexpr int CancelOrder = 4;
+inline constexpr int ReqExecutions = 7;
+inline constexpr int ReqIds = 8;
+inline constexpr int ReqAllOpenOrders = 16;
+inline constexpr int ReqCompletedOrders = 99;
 inline constexpr int ReqPositions = 61;
 inline constexpr int CancelPositions = 64;
 inline constexpr int ReqAccountUpdates = 6;
@@ -70,6 +76,14 @@ inline constexpr int TickSnapshotEnd = 57;
 inline constexpr int MarketDataType = 58;
 inline constexpr int TickReqParams = 81;
 inline constexpr int TickByTick = 99;
+inline constexpr int OrderStatus = 3;
+inline constexpr int OpenOrder = 5;
+inline constexpr int ExecDetails = 11;
+inline constexpr int OpenOrderEnd = 53;
+inline constexpr int ExecDetailsEnd = 55;
+inline constexpr int CommissionReport = 59;
+inline constexpr int CompletedOrder = 101;
+inline constexpr int CompletedOrdersEnd = 102;
 inline constexpr int Position = 61;
 inline constexpr int PositionEnd = 62;
 inline constexpr int AccountValue = 6;
@@ -369,6 +383,124 @@ bool decode_position_end(FieldReader& r);  // [62, 1]: only the version
 bool decode_portfolio_value(FieldReader& r, PortfolioItem& out);
 bool decode_pnl(FieldReader& r, Pnl& out);
 bool decode_pnl_single(FieldReader& r, PnlSingle& out);
+
+// ---------------------------------------------------------------- orders and executions
+// placeOrder (out 3, 114 fields for a plain single-leg order) and openOrder (in 5, 135 fields) were
+// observed on the wire at v178 with a `whatIf` preview (no order placed). orderStatus, completedOrder,
+// execDetails and commissionReport were not seen (no orders on the paper account): their layouts come from
+// ib_async only and are confirmed in Phase 8 with the first paper fills. Single-leg orders only: no combo
+// legs, algos, conditions, scale or hedge fields are ever sent.
+
+// What we choose when placing an order. Everything else is sent as the server's default.
+struct OrderParams {
+    QString action;                      // "BUY" or "SELL"
+    double quantity{0};
+    QString order_type;                  // "LMT" or "MKT"
+    std::optional<double> lmt_price;
+    std::optional<double> aux_price;
+    QString tif;                         // "DAY", "GTC", ...
+    QString account;
+    QString order_ref;
+    QString oca_group;
+    QString good_till_date;
+    int parent_id{0};
+    bool transmit{true};
+    bool outside_rth{false};
+};
+
+// A single-leg order only. Returns nothing for a combo (BAG) contract.
+std::optional<FieldWriter> encode_place_order(int order_id, const Contract& c, const OrderParams& o, bool what_if);
+FieldWriter encode_cancel_order(int order_id);
+FieldWriter encode_req_ids();
+FieldWriter encode_req_all_open_orders();
+FieldWriter encode_req_completed_orders(bool api_only);
+struct ExecutionFilter {
+    int client_id{0};
+    QString account, time, symbol, sec_type, exchange, side;
+};
+FieldWriter encode_req_executions(int req_id, const ExecutionFilter& f);
+
+struct OrderState {
+    QString status;
+    std::optional<double> init_margin_before, maint_margin_before, equity_with_loan_before;
+    std::optional<double> init_margin_change, maint_margin_change, equity_with_loan_change;
+    std::optional<double> init_margin_after, maint_margin_after, equity_with_loan_after;
+    std::optional<double> commission, min_commission, max_commission;
+    QString commission_currency, warning_text;
+    QString completed_time, completed_status;  // completed orders only
+};
+
+struct OrderInfo {
+    int order_id{0};  // 0 for a completed order
+    Contract contract;  // primary_exchange is not sent in these messages
+    QString action;
+    double quantity{0};
+    QString order_type;
+    std::optional<double> lmt_price, aux_price;
+    QString tif, oca_group, account, open_close;
+    QString order_ref;
+    int client_id{0};
+    qint64 perm_id{0};
+    bool outside_rth{false}, hidden{false}, all_or_none{false};
+    QString good_after_time, good_till_date;
+    int parent_id{0};
+    bool what_if{false};
+    double filled_quantity{0};  // completed orders only
+    // Orders with conditions carry condition fields whose layouts we do not decode. The state and the
+    // fields above are valid; the rest of the frame is skipped, and the caller must not modify the order.
+    bool has_conditions{false};
+};
+
+struct OpenOrder {
+    OrderInfo order;
+    OrderState state;
+};
+
+struct OrderStatus {
+    int order_id{0};
+    QString status;
+    double filled{0}, remaining{0}, avg_fill_price{0};
+    qint64 perm_id{0};
+    int parent_id{0};
+    double last_fill_price{0};
+    int client_id{0};
+    QString why_held;
+    double mkt_cap_price{0};
+};
+
+struct Execution {
+    int req_id{0};
+    int order_id{0};
+    Contract contract;
+    QString exec_id, time, account, exchange, side;
+    double shares{0}, price{0};
+    qint64 perm_id{0};
+    int client_id{0};
+    int liquidation{0};
+    double cum_qty{0}, avg_price{0};
+    QString order_ref, ev_rule, model_code;
+    double ev_multiplier{0};
+    int last_liquidity{0};
+    QString pending_price_revision;
+};
+
+struct CommissionReport {
+    QString exec_id;
+    double commission{0};
+    QString currency;
+    std::optional<double> realized_pnl;
+    std::optional<double> yield;
+    int yield_redemption_date{0};
+};
+
+bool decode_open_order(FieldReader& r, OpenOrder& out);
+bool decode_completed_order(FieldReader& r, OpenOrder& out);
+bool decode_order_status(FieldReader& r, OrderStatus& out);
+bool decode_open_order_end(FieldReader& r);
+bool decode_completed_orders_end(FieldReader& r);
+bool decode_exec_details(FieldReader& r, Execution& out);
+bool decode_exec_details_end(FieldReader& r, int& req_id);
+bool decode_commission_report(FieldReader& r, CommissionReport& out);
 
 }  // namespace ibproto
 

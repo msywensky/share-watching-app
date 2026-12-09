@@ -1002,3 +1002,336 @@ TEST_CASE("a real paper TWS answers the account requests", "[.ib-live]") {
     CHECK(summary_rows > 0);
     conn.close();
 }
+
+// ---------------------------------------------------------------- orders and executions
+
+namespace {
+
+OrderParams test_limit_buy() {
+    OrderParams o;
+    o.action = "BUY";
+    o.quantity = 1;
+    o.order_type = "LMT";
+    o.lmt_price = 1.0;
+    o.tif = "DAY";
+    return o;
+}
+
+// An openOrder frame for a plain limit order on a stock, in the layout seen at v178 (synthetic values).
+// `with_dn` adds the eight delta-neutral fields that follow the literal "None" order type.
+QList<QByteArray> open_order_fields(bool what_if, bool with_dn = true, int n_conditions = 0) {
+    QList<QByteArray> f{"4", "111", "TESTA", "STK", "", "0", "?", "", "SMART", "USD", "TESTA", "NMS",   // order id, contract
+                        "BUY", "1", "LMT", "1.0", "0.0", "DAY", "", "DU0000001", "", "0", "", "92", "5551234",
+                        "0", "0", "0", "", "5551234.0/DU0000001/100",                                       // ... permId, alloc
+                        "", "", "",                                                                         // fa*
+                        "", "", "", "", "", "0", "", "-1",                                                  // modelCode ... exemptCode
+                        "0", "", "", "", "", "",                                                            // auction ... stockRange
+                        "2147483647", "0", "0", "0", "", "3", "0", "0", "", "0", "0", "", "0",              // displaySize ... volatilityType
+                        "None", ""};                                                                        // delta-neutral type, aux
+    if (with_dn) f += QList<QByteArray>{"0", "", "", "", "?", "0", "0", ""};
+    f += QList<QByteArray>{"0", "0", "", "", "", "", "",   // continuousUpdate ... comboLegsDescrip
+                           "0", "0", "0",                  // legs, order legs, params
+                           "2147483647", "2147483647", "", // scale
+                           "",                             // hedgeType
+                           "0", "", "IB", "0", "0",        // optOut, clearing, notHeld, dnc
+                           "",                             // algoStrategy
+                           "0", what_if ? "1" : "0", "PreSubmitted",
+                           "0.0", "0.0", "1033147.92", "115.03", "104.57", "114.01", "115.03", "104.57", "1033261.93",
+                           "", "0.010003", "0.013003", "USD", "", "0", "0",
+                           QByteArray::number(n_conditions)};
+    if (n_conditions == 0)
+        f += QList<QByteArray>{"None", "1.7976931348623157E308", "2.0", "1.7976931348623157E308", "1.7976931348623157E308",
+                               "1.7976931348623157E308", "1.7976931348623157E308", "0", "", "", "", "0", "1", "0", "0", "0",
+                               "", "", "0", "", "100", "0.02", "", ""};
+    else
+        f += QList<QByteArray>{"3", "x", "y"};  // condition fields we do not decode
+    return f;
+}
+
+}  // namespace
+
+TEST_CASE("order requests are encoded in the layout the server expects", "[ibproto]") {
+    const auto frame = encode_place_order(4, test_stock(), test_limit_buy(), true);
+    REQUIRE(frame);
+    const QList<QByteArray> expected{
+        "3", "4", "111", "TESTA", "STK", "", "0.0", "", "", "SMART", "NASDAQ", "USD", "TESTA", "NMS", "", "",
+        "BUY", "1", "LMT", "1.0", "", "DAY", "", "", "O", "0", "", "1", "0", "0", "0", "0", "0", "0", "0",
+        "", "0.0", "", "", "", "", "", "", "0", "", "-1", "0", "", "", "0", "", "", "0", "0", "", "0", "", "", "", "", "", "0",
+        "", "", "", "", "0", "", "", "", "", "", "", "", "", "", "", "0", "", "", "0", "0", "", "", "1", "", "0", "0", "0", "0",
+        "", "", "", "", "", "", "0", "", "", "", "", "", "", "", "", "0", "0", "0", "0", "", "", "0", "", ""};
+    CHECK(fields_of(*frame).size() == 114);
+    CHECK(fields_of(*frame) == expected);
+    CHECK(fields_of(*frame).value(84) == "1");  // whatIf
+
+    auto live = fields_of(*encode_place_order(7, test_stock(), test_limit_buy(), false));
+    CHECK(live.value(84) == "0");
+    CHECK(live.value(1) == "7");
+
+    OrderParams mkt;
+    mkt.action = "SELL";
+    mkt.quantity = 3;
+    mkt.order_type = "MKT";
+    mkt.tif = "DAY";
+    mkt.account = "DU0000001";
+    mkt.order_ref = "abc";
+    mkt.outside_rth = true;
+    const auto m = fields_of(*encode_place_order(8, test_stock(), mkt, false));
+    CHECK(m.value(16) == "SELL");
+    CHECK(m.value(17) == "3");
+    CHECK(m.value(18) == "MKT");
+    CHECK(m.value(19) == "");   // no limit price
+    CHECK(m.value(23) == "DU0000001");
+    CHECK(m.value(26) == "abc");
+    CHECK(m.value(33) == "1");  // outsideRth
+
+    Contract bag = test_stock();
+    bag.sec_type = "BAG";
+    CHECK_FALSE(encode_place_order(9, bag, test_limit_buy(), false));
+
+    CHECK(fields_of(encode_cancel_order(7)) == QList<QByteArray>{"4", "1", "7", ""});
+    CHECK(fields_of(encode_req_ids()) == QList<QByteArray>{"8", "1", "1"});
+    CHECK(fields_of(encode_req_all_open_orders()) == QList<QByteArray>{"16", "1"});
+    CHECK(fields_of(encode_req_completed_orders(false)) == QList<QByteArray>{"99", "0"});
+    ExecutionFilter ef;
+    ef.account = "DU0000001";
+    CHECK(fields_of(encode_req_executions(5, ef)) == QList<QByteArray>{"7", "3", "5", "0", "DU0000001", "", "", "", "", ""});
+}
+
+TEST_CASE("an open order frame decodes in full, including the margin preview", "[ibproto]") {
+    SECTION("a what-if preview") {
+        const auto f = open_order_fields(true);
+        CHECK(f.size() == 134);  // the 135-field frame minus the message id
+        FieldReader r = reader_of(f);
+        OpenOrder o;
+        REQUIRE(decode_open_order(r, o));
+        CHECK(r.at_end());
+        CHECK(o.order.order_id == 4);
+        CHECK(o.order.contract.con_id == 111);
+        CHECK(o.order.action == "BUY");
+        CHECK(o.order.quantity == Catch::Approx(1));
+        CHECK(o.order.order_type == "LMT");
+        REQUIRE(o.order.lmt_price);
+        CHECK(*o.order.lmt_price == Catch::Approx(1.0));
+        CHECK(o.order.tif == "DAY");
+        CHECK(o.order.account == "DU0000001");
+        CHECK(o.order.client_id == 92);
+        CHECK(o.order.perm_id == 5551234);
+        CHECK(o.order.what_if);
+        CHECK_FALSE(o.order.has_conditions);
+        CHECK(o.state.status == "PreSubmitted");
+        REQUIRE(o.state.init_margin_change);
+        CHECK(*o.state.init_margin_change == Catch::Approx(115.03));
+        CHECK_FALSE(o.state.commission);  // unset
+        REQUIRE(o.state.min_commission);
+        CHECK(o.state.commission_currency == "USD");
+    }
+    SECTION("an order that is really live") {
+        FieldReader r = reader_of(open_order_fields(false));
+        OpenOrder o;
+        REQUIRE(decode_open_order(r, o));
+        CHECK_FALSE(o.order.what_if);
+    }
+    SECTION("an empty delta-neutral type carries no extra fields") {
+        FieldReader r = reader_of([] {
+            auto f = open_order_fields(false, false);
+            f[61 - 1] = "";  // the order type field (index 61 in the frame, 60 without the message id)
+            return f;
+        }());
+        OpenOrder o;
+        REQUIRE(decode_open_order(r, o));
+        CHECK(r.at_end());
+    }
+    SECTION("an order with conditions keeps its state and flags the rest") {
+        FieldReader r = reader_of(open_order_fields(false, true, 2));
+        OpenOrder o;
+        REQUIRE(decode_open_order(r, o));
+        CHECK(o.order.has_conditions);
+        CHECK(o.state.status == "PreSubmitted");
+        CHECK(r.at_end());
+    }
+    SECTION("a frame that is a field short is refused") {
+        auto f = open_order_fields(true);
+        f.removeLast();
+        FieldReader r = reader_of(f);
+        OpenOrder o;
+        CHECK_FALSE(decode_open_order(r, o));
+    }
+    SECTION("a frame with an extra field is left unread, so the connection will refuse it") {
+        auto f = open_order_fields(true);
+        f.push_back("extra");
+        FieldReader r = reader_of(f);
+        OpenOrder o;
+        REQUIRE(decode_open_order(r, o));
+        CHECK_FALSE(r.at_end());
+    }
+}
+
+TEST_CASE("order status, executions, commissions and completed orders decode", "[ibproto]") {
+    SECTION("order status") {
+        FieldReader r = reader_of({"7", "Filled", "10", "0", "11.25", "5551234", "0", "11.25", "92", "", "0.0"});
+        OrderStatus s;
+        REQUIRE(decode_order_status(r, s));
+        CHECK(r.at_end());
+        CHECK(s.order_id == 7);
+        CHECK(s.status == "Filled");
+        CHECK(s.filled == Catch::Approx(10));
+        CHECK(s.avg_fill_price == Catch::Approx(11.25));
+        CHECK(s.perm_id == 5551234);
+    }
+    SECTION("execution") {
+        FieldReader r = reader_of({"5", "7", "111", "TESTA", "STK", "", "0", "?", "", "SMART", "USD", "TESTA", "NMS",
+                                   "0001.01.01", "20261209  10:15:00", "DU0000001", "NASDAQ", "BOT", "10", "11.25",
+                                   "5551234", "92", "0", "10", "11.25", "ref", "", "", "", "1", ""});
+        Execution e;
+        REQUIRE(decode_exec_details(r, e));
+        CHECK(r.at_end());
+        CHECK(e.order_id == 7);
+        CHECK(e.exec_id == "0001.01.01");
+        CHECK(e.side == "BOT");
+        CHECK(e.shares == Catch::Approx(10));
+        CHECK(e.cum_qty == Catch::Approx(10));
+        CHECK(e.last_liquidity == 1);
+        FieldReader end = reader_of({"1", "5"});
+        int id = 0;
+        REQUIRE(decode_exec_details_end(end, id));
+        CHECK(id == 5);
+    }
+    SECTION("commission report") {
+        FieldReader r = reader_of({"1", "0001.01.01", "1.05", "USD", "1.7976931348623157E308", "1.7976931348623157E308", "0"});
+        CommissionReport c;
+        REQUIRE(decode_commission_report(r, c));
+        CHECK(r.at_end());
+        CHECK(c.commission == Catch::Approx(1.05));
+        CHECK_FALSE(c.realized_pnl);
+    }
+    SECTION("completed order") {
+        FieldReader r = reader_of({"111", "TESTA", "STK", "", "0", "?", "", "SMART", "USD", "TESTA", "NMS",
+                                   "BUY", "10", "LMT", "11.5", "0.0", "DAY", "", "DU0000001", "", "0", "", "5551234",
+                                   "0", "0", "0", "",              // outsideRth, hidden, discretionary, goodAfterTime
+                                   "", "", "",                     // fa*
+                                   "", "", "", "", "", "0", "", "-1",  // modelCode, goodTillDate, rule80A, percentOffset, settlingFirm, slot, loc, exempt
+                                   "", "", "", "", "",             // startingPrice ... stockRangeUpper
+                                   "2147483647", "0", "0", "", "3", "0", "", "0",  // displaySize, sweep, allOrNone, minQty, ocaType, trigger, vol, volType
+                                   "", "",                         // delta-neutral type, aux (none)
+                                   "0", "0", "", "",               // continuousUpdate, referencePriceType, trailStopPrice, trailingPercent
+                                   "",                             // comboLegsDescrip
+                                   "0", "0", "0",                  // legs
+                                   "2147483647", "2147483647", "", // scale
+                                   "",                             // hedge
+                                   "", "IB", "0", "0",             // clearingAccount, clearingIntent, notHeld, dnc
+                                   "",                             // algo
+                                   "0", "Filled", "0", "0",        // solicited, status, randomizeSize, randomizePrice
+                                   "0",                            // conditions
+                                   "", "", "", "0", "0", "", "10", "", "0", "", "0", "0", "", "20261209 10:15:00 UTC", "Filled",
+                                   "", "100", "0.02", "", ""});
+        OpenOrder o;
+        REQUIRE(decode_completed_order(r, o));
+        CHECK(r.at_end());
+        CHECK(o.order.action == "BUY");
+        CHECK(o.order.perm_id == 5551234);
+        CHECK(o.order.filled_quantity == Catch::Approx(10));
+        CHECK(o.state.status == "Filled");
+        CHECK(o.state.completed_status == "Filled");
+    }
+}
+
+// Hidden: a what-if order preview and the order/execution queries on a real paper TWS. Needs
+// SWA_IB_LIVE_PORT. It refuses a non-paper account, sends the order only after checking that the encoded
+// frame has the what-if flag set, and checks that no order is open afterwards.
+TEST_CASE("a real paper TWS previews an order and answers the order queries", "[.ib-live]") {
+    const int port = qEnvironmentVariableIntValue("SWA_IB_LIVE_PORT");
+    if (port <= 0) SKIP("SWA_IB_LIVE_PORT is not set");
+    Connection conn;
+    bool is_ready = false;
+    QString why;
+    QObject::connect(&conn, &Connection::ready, &conn, [&] { is_ready = true; });
+    QObject::connect(&conn, &Connection::closed, &conn, [&](const QString& r, bool) { why = r; });
+    ContractDetails stock;
+    int details_end = 0, open_end = 0, completed_end = 0, exec_end = 0, open_orders = 0, previews = 0;
+    OpenOrder preview;
+    conn.on(msg_in::ContractData, [&](FieldReader& r) { decode_contract_data(r, stock); });
+    conn.on(msg_in::ContractDataEnd, [&](FieldReader& r) {
+        int id = 0;
+        if (decode_contract_data_end(r, id)) ++details_end;
+    });
+    conn.on(msg_in::OpenOrder, [&](FieldReader& r) {
+        OpenOrder o;
+        if (!decode_open_order(r, o)) return;
+        if (o.order.what_if) {
+            preview = o;
+            ++previews;
+        } else {
+            ++open_orders;
+        }
+    });
+    conn.on(msg_in::OpenOrderEnd, [&](FieldReader& r) {
+        if (decode_open_order_end(r)) ++open_end;
+    });
+    conn.on(msg_in::OrderStatus, [&](FieldReader& r) {
+        OrderStatus s;
+        decode_order_status(r, s);
+    });
+    conn.on(msg_in::CompletedOrder, [&](FieldReader& r) {
+        OpenOrder o;
+        decode_completed_order(r, o);
+    });
+    conn.on(msg_in::CompletedOrdersEnd, [&](FieldReader& r) {
+        if (decode_completed_orders_end(r)) ++completed_end;
+    });
+    conn.on(msg_in::ExecDetails, [&](FieldReader& r) {
+        Execution e;
+        decode_exec_details(r, e);
+    });
+    conn.on(msg_in::ExecDetailsEnd, [&](FieldReader& r) {
+        int id;
+        if (decode_exec_details_end(r, id)) ++exec_end;
+    });
+    conn.on(msg_in::CommissionReport, [&](FieldReader& r) {
+        CommissionReport c;
+        decode_commission_report(r, c);
+    });
+    Connection::Options o;
+    o.client_id = 98;
+    conn.open("127.0.0.1", quint16(port), o);
+    for (int i = 0; i < 100 && !is_ready && why.isEmpty(); ++i) swa_test::spin(100);
+    REQUIRE(is_ready);
+    REQUIRE_FALSE(conn.accounts().isEmpty());
+    for (const QString& a : conn.accounts()) REQUIRE(a.startsWith("DU"));
+
+    Contract aapl;
+    aapl.symbol = "AAPL";
+    aapl.sec_type = "STK";
+    aapl.exchange = "SMART";
+    aapl.currency = "USD";
+    conn.send(encode_req_contract_data(conn.next_request_id(), aapl));
+    conn.send(encode_req_all_open_orders());
+    conn.send(encode_req_completed_orders(false));
+    ExecutionFilter filter;
+    conn.send(encode_req_executions(conn.next_request_id(), filter));
+    for (int i = 0; i < 100 && (details_end == 0 || open_end == 0 || completed_end == 0 || exec_end == 0) && why.isEmpty(); ++i)
+        swa_test::spin(100);
+    INFO("closed: " << why.toStdString());
+    REQUIRE(why.isEmpty());
+    REQUIRE(stock.contract.con_id > 0);
+    const int open_before = open_orders;
+
+    OrderParams p = test_limit_buy();  // a limit far from the market, DAY
+    p.lmt_price = 1.0;
+    const auto frame = encode_place_order(conn.next_request_id(), stock.contract, p, true);
+    REQUIRE(frame);
+    REQUIRE(fields_of(*frame).value(84) == "1");  // the what-if flag: this is a preview, not an order
+    conn.send(*frame);
+    for (int i = 0; i < 100 && previews == 0 && why.isEmpty(); ++i) swa_test::spin(100);
+    CHECK(why.isEmpty());
+    REQUIRE(previews > 0);
+    CHECK(preview.order.what_if);
+    CHECK(preview.order.action == "BUY");
+    CHECK(preview.state.init_margin_change.has_value());
+
+    open_orders = 0;
+    open_end = 0;
+    conn.send(encode_req_all_open_orders());
+    for (int i = 0; i < 50 && open_end == 0 && why.isEmpty(); ++i) swa_test::spin(100);
+    CHECK(open_orders == open_before);  // the preview left nothing open
+    conn.close();
+}

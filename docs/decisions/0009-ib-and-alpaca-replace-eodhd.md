@@ -280,6 +280,38 @@ version 178. Still to do: the macOS Gateway/TWS handshake, a TWS (not Gateway) b
 matrix. The decision on the supported range (a single version, 178, is the candidate) is made when
 `swa_ibproto` is written.
 
+### Phase 4 message inventory in `swa_ibproto`: what was confirmed how (server version 178)
+
+Every message in the plan's inventory has an encoder or decoder. Each decoder reads every field and the
+connection closes on any leftover (fail closed), so a clean live run against paper confirms a layout.
+
+| Group | Messages | Confirmed |
+|---|---|---|
+| Connection | startApi, nextValidId, managedAccounts, error | Wire capture and live run |
+| Reference data | reqContractDetails/contractDetails(+End), reqCurrentTime, reqHeadTimestamp, reqMatchingSymbols, reqSecDefOptParams/(+End), reqMarketRule | Wire capture and live run |
+| History | reqHistoricalData/historicalData, cancelHistoricalData | Wire capture and live run |
+| History | historicalDataUpdate (keepUpToDate) | `ib_async` only. Confirm in Phase 5 |
+| Market data | reqMktData, cancelMktData, reqMarketDataType, tickPrice, tickSize, tickString, tickGeneric, tickOptionComputation, marketDataType, tickReqParams | Wire capture (delayed data) and live run |
+| Market data | tickSnapshotEnd, reqTickByTickData/cancel, tickByTick | `ib_async` only (the paper account has no tick-by-tick entitlement). Confirm in Phase 5 |
+| Account | reqAccountUpdates, updateAccountValue, updateAccountTime, accountDownloadEnd, reqAccountSummary/accountSummary(+End), reqPositions, positionEnd | Wire capture and live run |
+| Account | position, updatePortfolio, reqPnL, pnl, reqPnLSingle, pnlSingle | `ib_async` only (no positions; no P&L reply seen). Confirm in Phase 7 |
+| Orders | placeOrder (plain single-leg), openOrder (a what-if preview) | Wire capture and live run. No order was placed |
+| Orders | cancelOrder, reqIds, reqAllOpenOrders, reqCompletedOrders, reqExecutions and their end markers | Requests sent live and answered with the end markers; the encoded layouts match `ib_async`. Confirm in Phase 8 with real paper orders |
+| Orders | orderStatus, execDetails, commissionReport, completedOrder | `ib_async` only (no orders or fills on the paper account). Confirm in Phase 8 with the first paper fills |
+
+Findings worth keeping:
+
+- The server sends the literal `None` as an `openOrder` delta-neutral order type, followed by the eight
+  delta-neutral fields: any non-empty type means they are present.
+- `openOrder` is 135 fields for a plain order; `placeOrder` is 114.
+- Greeks use markers for "not computed" (-1 for implied volatility, option price and underlying price; -2 for
+  delta, gamma, vega and theta). A real put delta can be -1.
+- The paper account has delayed market data for the API only: live ticks need the market-data subscription
+  and an API-enabled entitlement (errors 10089, 10091, 10189 appeared).
+- Orders with conditions are decoded only up to the condition count (`OrderInfo::has_conditions`): the
+  adapter must not modify such an order.
+- IB error codes outside 2100-2169 and 10349 are classified from the plan, not yet checked against IB's list.
+
 ## Limitations
 
 - IB has no history for expired option contracts; Alpaca option bars start in February 2024.

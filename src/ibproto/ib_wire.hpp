@@ -29,6 +29,7 @@ public:
     FieldWriter& put_int(int v);
     FieldWriter& put_i64(qint64 v);
     FieldWriter& put_double(double v);  // shortest round-trip text; a whole number keeps ".0"
+    FieldWriter& put_decimal(double v);  // a quantity: shortest text, no ".0" on whole numbers
     FieldWriter& put_bool(bool v);      // "1" / "0"
     FieldWriter& put_str(const QString& v);  // UTF-8
     FieldWriter& put_empty();                // an unset field
