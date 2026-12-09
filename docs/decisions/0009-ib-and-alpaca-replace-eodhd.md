@@ -265,7 +265,7 @@ folder, not the repository, and the account id is masked in anything recorded.
 
 | Check | Result |
 |---|---|
-| Handshake | Client sends `API ` then a 4-byte big-endian length and `v157..178`. The server replies with a length-prefixed frame holding `178` and its time string. The client then sends `startApi` (id 71: version, client id, optional capabilities) |
+| Handshake | Client sends `API\0` then a 4-byte big-endian length and `v157..178`. The server replies with a length-prefixed frame holding `178` and its time string. The client then sends `startApi` (id 71: version, client id, optional capabilities) |
 | Framing | After the handshake every frame is a 4-byte big-endian length followed by NUL-terminated ASCII fields. This is the **text protocol**: no protobuf appeared in a session negotiated at 157..178. What the server does above 178, and whether it requires protobuf later, is unknown |
 | On connect | The server sends `nextValidId` (9) and `managedAccounts` (15) first, then a stream of info errors (2104, 2106, 2107, 2158 are informational) |
 | Contract details | `reqContractDetails` (out id 9) answered by `contractDetails` (in id 10) and an end marker (in id 52). One AAPL/SMART/USD request, one result |
