@@ -35,3 +35,13 @@ own symbol search; it is not redistributed.
 The code was written for this project, from public documentation only (Alpaca's API and
 WebSocket docs, the MessagePack specification, the Nasdaq Trader file definitions). No code was copied from the projects surveyed in
 `open_source_market_apps_analysis.md` (several are AGPL-3.0, GPL or EPL).
+
+### Interactive Brokers wire protocol (Phase 4)
+
+The IB client is our own C++ over `QTcpSocket`. No IB SDK code is used. IB's public pages do not document
+the wire format, so message layouts were taken from two sources (decision 0009, "Phase 4 Step 0"):
+(1) loopback observation of the owner's own application talking to their paper TWS, and
+(2) `ib_async` 2.1.0, a reference only (not linked or vendored): BSD 2-Clause, Copyright (c) 2019-2023
+Ewald de Wit, Copyright (c) 2024 Matt Stancliff. Its licence text is reproduced in
+`docs/licenses/ib_async-BSD-2-Clause.txt`.
+

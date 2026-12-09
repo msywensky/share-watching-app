@@ -74,9 +74,22 @@ swa_module(swa_market SOURCES market/market.cpp market/market.hpp market/provide
   market/msgpack.cpp market/msgpack.hpp market/sip.cpp market/sip.hpp market/registry.cpp market/registry.hpp market/nasdaq.cpp market/nasdaq.hpp
   DEPS swa_hub swa_store Qt6::Network Qt6::Concurrent)
 swa_module(swa_demo SOURCES demo/demo.cpp demo/demo.hpp DEPS swa_market Qt6::Concurrent)
+# L3.5: IB adapters (client, pacer, contracts, providers) on the protocol core
+swa_module(swa_ib SOURCES ib/ib.hpp ib/ib_client.hpp ib/ib_client.cpp ib/ib_entry.cpp ib/ib_pacer.hpp ib/ib_pacer.cpp ib/ib_contracts.hpp ib/ib_contracts.cpp DEPS swa_market swa_ibproto Qt6::Network)
 # L3.5: Alpaca market data (REST + WebSocket stream)
 swa_module(swa_alpaca SOURCES alpaca/alpaca.hpp alpaca/alpaca_providers.hpp alpaca/alpaca_rest.cpp alpaca/alpaca_history.cpp
   alpaca/alpaca_live.cpp alpaca/alpaca_options.cpp alpaca/alpaca_entry.cpp DEPS swa_market Qt6::WebSockets Qt6::Concurrent)
+# L3.5: IB protocol core (decision 0010). Qt only: it links neither swa_base nor swa_market, so it can
+# be moved to its own repository later. The check below keeps it that way.
+swa_module(swa_ibproto SOURCES ibproto/ib_wire.cpp ibproto/ib_wire.hpp ibproto/ib_messages.cpp ibproto/ib_messages.hpp
+  ibproto/ib_messages_ref.cpp ibproto/ib_messages_market.cpp ibproto/ib_messages_account.cpp ibproto/ib_messages_orders.cpp ibproto/ib_errors.cpp ibproto/ib_errors.hpp ibproto/ib_connection.cpp ibproto/ib_connection.hpp
+  DEPS Qt6::Core Qt6::Network)
+get_target_property(_ibproto_deps swa_ibproto LINK_LIBRARIES)
+foreach(_dep IN LISTS _ibproto_deps)
+  if(NOT _dep MATCHES "^Qt6::")
+    message(FATAL_ERROR "swa_ibproto may link Qt only, but it links ${_dep} (decision 0010)")
+  endif()
+endforeach()
 # L4
 swa_module(swa_history SOURCES history/history.cpp history/transforms.cpp history/history.hpp history/transforms.hpp
   DEPS swa_market Qt6::Concurrent)
@@ -99,7 +112,7 @@ swa_module(swa_ui SOURCES ui/dialogs.cpp ui/panels.cpp ui/chart_window.cpp ui/sc
 # L8: composition root
 add_library(swa_app_lib STATIC app/live.cpp app/live.hpp)
 target_include_directories(swa_app_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(swa_app_lib PUBLIC swa_ui swa_demo swa_alpaca)
+target_link_libraries(swa_app_lib PUBLIC swa_ui swa_demo swa_alpaca swa_ib)
 
 add_executable(swa app/main.cpp)
 target_link_libraries(swa PRIVATE swa_app_lib)

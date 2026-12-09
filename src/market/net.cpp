@@ -127,26 +127,40 @@ void RequestScheduler::process() {
     }
     const double reserve = std::clamp(rules_.interactive_reserve, 0.0, 0.9) * rules_.burst;
     bool reserved_wait = false;
+    int admit_wait = -1;  // the shortest wait among requests the provider's pacing rule held back
     while (active_ < rules_.max_in_flight && tokens_ >= 1.0) {
         Request r;
+        bool found = false;
         {
             std::lock_guard lock(m_);
-            auto it = std::find_if(queue_.begin(), queue_.end(), [](const auto& kv) { return !kv.second.empty(); });
-            if (it == queue_.end()) break;
-            // Background work leaves the reserve for interactive requests.
-            if (it->first > Interactive && tokens_ < 1.0 + reserve) {
-                reserved_wait = true;
-                break;
+            for (auto& [priority, q] : queue_) {
+                if (q.empty()) continue;
+                // Background work leaves the reserve for interactive requests.
+                if (priority > Interactive && tokens_ < 1.0 + reserve) {
+                    reserved_wait = true;
+                    break;
+                }
+                for (auto it = q.begin(); it != q.end(); ++it) {
+                    const int wait = admission_ ? admission_(*it) : 0;
+                    if (wait <= 0) {
+                        r = std::move(*it);
+                        q.erase(it);
+                        found = true;
+                        break;
+                    }
+                    admit_wait = admit_wait < 0 ? wait : std::min(admit_wait, wait);
+                }
+                if (found) break;
             }
-            r = std::move(it->second.front());
-            it->second.pop_front();
         }
+        if (!found) break;
         tokens_ -= 1.0;
         dispatch(std::move(r));
     }
     if (queued() > 0 && !timer_.isActive() && active_ < rules_.max_in_flight) {
         const double need = reserved_wait ? 1.0 + reserve : 1.0;
-        const int wait = tokens_ >= need || per_ms <= 0 ? 50 : static_cast<int>((need - tokens_) / per_ms) + 1;
+        int wait = tokens_ >= need || per_ms <= 0 ? 50 : static_cast<int>((need - tokens_) / per_ms) + 1;
+        if (tokens_ >= need && admit_wait > 0) wait = admit_wait;
         timer_.start(std::max(10, wait));
     }
     Q_EMIT queue_changed();

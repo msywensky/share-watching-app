@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: Apache-2.0
+// swa_ib: one connection to TWS or IB Gateway. Runs an ibproto::Connection on a market::FeedThread, reconnects
+// through market::ReconnectPolicy, sends a heartbeat (reqCurrentTime) and publishes BrokerStatusTopic{"ib"}.
+//
+// Handlers and ready-callbacks run on the feed thread: they hand work to services through the hub or queued
+// calls, so order and account handlers still run on the GUI thread. Register them before start().
+#pragma once
+
+#include <QObject>
+#include <QStringList>
+
+#include <atomic>
+#include <functional>
+#include <mutex>
+#include <vector>
+
+#include "ib/ib.hpp"
+#include "ibproto/ib_connection.hpp"
+
+namespace swa::ib {
+
+class IbClient {
+public:
+    enum class State { Off, Connecting, Connected, Disconnected, Refused };
+
+    IbClient(Config cfg, hub::DataHub& hub);
+    ~IbClient();
+
+    void on_message(int message_id, ibproto::Connection::Handler handler);           // before start()
+    void on_ready(std::function<void(ibproto::Connection&)> fn);                     // each (re)connect, before start()
+    void on_lost(std::function<void()> fn);                                          // each time a connection is lost, before start()
+    void on_error(std::function<void(const ibproto::ErrorMsg&)> fn);                 // every error frame, before start()
+    void start();
+    void stop();
+    // Runs `fn` on the feed thread, only if the connection is ready then; otherwise `unavailable` runs there instead
+    // (also when the queue is full, on the calling thread). Always exactly one of the two runs.
+    void post(std::function<void(ibproto::Connection&)> fn, std::function<void()> unavailable = nullptr);
+
+    State state() const { return state_; }
+    bool running() const { return running_; }
+    int server_version() const { return server_version_; }
+    QStringList accounts() const;
+    const Config& config() const { return cfg_; }
+    bool trading_allowed() const { return cfg_.trading_allowed(); }
+    quint64 connections() const { return connections_; }  // completed connections since start
+
+private:
+    void open_connection();
+    void on_connection_ready();
+    void on_closed(const QString& reason, bool protocol_error);
+    void lost(const QString& reason, bool protocol_error);
+    void schedule_reconnect();
+    void publish(const QString& state, const QString& message);
+
+    Config cfg_;
+    hub::DataHub& hub_;
+    market::FeedThread feed_{"ib"};
+    std::vector<std::pair<int, ibproto::Connection::Handler>> handlers_;
+    std::vector<std::function<void(ibproto::Connection&)>> ready_callbacks_;
+    std::vector<std::function<void()>> lost_callbacks_;
+    std::vector<std::function<void(const ibproto::ErrorMsg&)>> error_callbacks_;
+
+    // Feed-thread state.
+    ibproto::Connection* conn_{nullptr};
+    QTimer* reconnect_timer_{nullptr};
+    QTimer* heartbeat_timer_{nullptr};
+    QTimer* heartbeat_timeout_{nullptr};
+    std::unique_ptr<market::ReconnectPolicy> reconnect_;
+
+    std::atomic<State> state_{State::Off};
+    std::atomic<bool> running_{false};
+    std::atomic<int> server_version_{0};
+    std::atomic<quint64> connections_{0};
+    mutable std::mutex m_;
+    QStringList accounts_;
+};
+
+}  // namespace swa::ib

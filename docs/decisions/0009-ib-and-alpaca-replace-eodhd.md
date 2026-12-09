@@ -208,6 +208,147 @@ These exit criteria need hardware or accounts CI doesn't have and are not yet ve
 - The Nasdaq Trader symbol files' terms of use (public files, downloaded once a day for the user's
   own symbol list, never redistributed).
 
+## Phase 4 Step 0 (go/no-go spike): status
+
+Result of the documentation check: **IB's public pages don't document the wire format**, so the plan's
+stop-and-re-scope rule applied. The owner then decided how to proceed (next section). **The spike then
+passed on 2026-12-09 on Windows against paper** ("Step 0 results" below). Nothing under `src/ib/` or
+`src/ibproto/` has been written yet.
+
+| Source | Checked | What it documents |
+|---|---|---|
+| `interactivebrokers.github.io/tws-api/connection.html` | 2026-12-09 | The handshake only conceptually (a negotiated common version; `startApi`; `nextValidId`, `managedAccounts`). No bytes, no framing, no field layouts |
+| Same site, `EClientSocket` reference | 2026-12-09 | Method signatures such as `reqHistoricalData(...)`: SDK API, not wire order. Marked deprecated in favour of IBKR Campus |
+| IBKR Campus, "TWS API Architecture" (pasted by the owner) | 2026-12-09 | The protocol is "end-line-delimited" and requests "typically follow a pattern of indicating a message identifier, request identifier, and then directly relevant content". That is all: no handshake bytes, no length prefix, no terminator byte, no field order. It does not say "NUL", which the plan assumed, so the terminator and the length prefix are unconfirmed |
+| IBKR Campus, other pages | 2026-12-09 | Automated fetch refused (HTTP 403). Only pages the owner pastes can be used |
+
+Not found in any page read: the handshake bytes, framing, per-message field order, the protobuf transition
+versions, and when `Decimal` sizes arrived. Those details exist in IB's SDK source, which the clean-room
+rule excludes. No layout has been taken from memory of the SDK either.
+
+The local TWS (`ntws.exe`) was running during the check but its API socket was not listening, so no
+connection was attempted.
+
+Options for the owner: (a) read IBKR Campus by hand and supply only the public wire-protocol pages;
+(b) allow a narrow, recorded exception for wire layouts; (c) re-scope IB to a different route. See the
+Phase 4 plan.
+
+### Owner decision, 2026-12-09: sources allowed for the wire layouts
+
+Public documentation alone does not cover the layouts, so the owner approved two sources in place of
+"public documentation only" for IB's wire protocol:
+
+1. **Loopback capture of the owner's own Python app** (using `ib_async`) against the owner's own **paper**
+   TWS. A small local TCP relay logs the bytes. Captures hold account data: they stay outside the
+   repository (scratch folder), are never committed, and no test fixture is made from them. Tests keep
+   using synthetic, hand-written frames (`FakeIbServer`).
+2. **`ib_async` 2.1.0 as a reference for message layouts and field order.** Licence: BSD-2-Clause,
+   Copyright (c) 2019-2023 Ewald de Wit, (c) 2024 Matt Stancliff. It is read, not linked or vendored. Our
+   C++ is written fresh; where a layout is taken from it, the code carries a comment naming the message,
+   and `THIRD_PARTY_NOTICES.md` carries the notice. **The owner instructed that the lineage of `ib_async`
+   (it descends from IB's own client library) is not to be assessed.** That decision is recorded here and not
+   reopened by the implementation.
+
+Still excluded: IB's SDK source (GPL per the owner), and the SDK-derived third-party page
+`qe.jiucheng-zang.ca/ibkr-tws-protocol` (it says it mirrors the SDK field for field). A summary of that
+page's headline facts was read second-hand by the assistant before this decision, and is not used as a
+source: every layout below must come from a capture or from `ib_async`, and be confirmed by a capture.
+
+Safeguards: paper account only; read-only requests plus one `whatIf` order preview (no order is placed);
+Step 0 results record the server version negotiated, and the TWS build.
+
+### Step 0 results (Windows, paper, 2026-12-09)
+
+Run with the owner's Python app stack (`ib_async` 2.1.0) through a logging loopback relay against paper
+**IB Gateway 10.50** (the `ibgateway/1050` install; the port was 4002). Captures are kept in the scratch
+folder, not the repository, and the account id is masked in anything recorded.
+
+| Check | Result |
+|---|---|
+| Handshake | Client sends `API\0` then a 4-byte big-endian length and `v157..178`. The server replies with a length-prefixed frame holding `178` and its time string. The client then sends `startApi` (id 71: version, client id, optional capabilities) |
+| Framing | After the handshake every frame is a 4-byte big-endian length followed by NUL-terminated ASCII fields. This is the **text protocol**: no protobuf appeared in a session negotiated at 157..178. What the server does above 178, and whether it requires protobuf later, is unknown |
+| On connect | The server sends `nextValidId` (9) and `managedAccounts` (15) first, then a stream of info errors (2104, 2106, 2107, 2158 are informational) |
+| Contract details | `reqContractDetails` (out id 9) answered by `contractDetails` (in id 10) and an end marker (in id 52). One AAPL/SMART/USD request, one result |
+| Historical data | `reqHistoricalData` (out id 20) answered by `historicalData` (in id 17): 41 hourly TRADES bars for `2 D`, `useRTH=0`, `formatDate=2`, with an empty end time |
+| `whatIf` preview | `placeOrder` (out id 3, 114 fields at v178) with the what-if flag set returned `openOrder` (in id 5, 135 fields) carrying the margin changes. **No order was placed**: open orders were 0 before and after |
+| Traps seen | A first `whatIf` call returned nothing while error 10349 ("Order TIF was set to DAY based on order preset") arrived with the order id: that error is a warning, not a rejection. Setting TIF explicitly gave the preview |
+| Security note | The Gateway listened on `0.0.0.0:4002`, not loopback only. Restrict it in the Gateway settings (the plan's loopback default) |
+
+Provenance of each layout used: observed on the wire in the capture and cross-read against `ib_async` 2.1.0
+(`client.py`, `decoder.py`). **Step 0 passes**, with the limits: Windows only, one Gateway build, server
+version 178. Still to do: the macOS Gateway/TWS handshake, a TWS (not Gateway) build, and the version
+matrix. The decision on the supported range (a single version, 178, is the candidate) is made when
+`swa_ibproto` is written.
+
+### Phase 4 message inventory in `swa_ibproto`: what was confirmed how (server version 178)
+
+Every message in the plan's inventory has an encoder or decoder. Each decoder reads every field and the
+connection closes on any leftover (fail closed), so a clean live run against paper confirms a layout.
+
+| Group | Messages | Confirmed |
+|---|---|---|
+| Connection | startApi, nextValidId, managedAccounts, error | Wire capture and live run |
+| Reference data | reqContractDetails/contractDetails(+End), reqCurrentTime, reqHeadTimestamp, reqMatchingSymbols, reqSecDefOptParams/(+End), reqMarketRule | Wire capture and live run |
+| History | reqHistoricalData/historicalData, cancelHistoricalData | Wire capture and live run |
+| History | historicalDataUpdate (keepUpToDate) | `ib_async` only. Confirm in Phase 5 |
+| Market data | reqMktData, cancelMktData, reqMarketDataType, tickPrice, tickSize, tickString, tickGeneric, tickOptionComputation, marketDataType, tickReqParams | Wire capture (delayed data) and live run |
+| Market data | tickSnapshotEnd, reqTickByTickData/cancel, tickByTick | `ib_async` only (the paper account has no tick-by-tick entitlement). Confirm in Phase 5 |
+| Account | reqAccountUpdates, updateAccountValue, updateAccountTime, accountDownloadEnd, reqAccountSummary/accountSummary(+End), reqPositions, positionEnd | Wire capture and live run |
+| Account | position, updatePortfolio, reqPnL, pnl, reqPnLSingle, pnlSingle | `ib_async` only (no positions; no P&L reply seen). Confirm in Phase 7 |
+| Orders | placeOrder (plain single-leg), openOrder (a what-if preview) | Wire capture and live run. No order was placed |
+| Orders | cancelOrder, reqIds, reqAllOpenOrders, reqCompletedOrders, reqExecutions and their end markers | Requests sent live and answered with the end markers; the encoded layouts match `ib_async`. Confirm in Phase 8 with real paper orders |
+| Orders | orderStatus, execDetails, commissionReport, completedOrder | `ib_async` only (no orders or fills on the paper account). Confirm in Phase 8 with the first paper fills |
+
+Findings worth keeping:
+
+- The server sends the literal `None` as an `openOrder` delta-neutral order type, followed by the eight
+  delta-neutral fields: any non-empty type means they are present.
+- `openOrder` is 135 fields for a plain order; `placeOrder` is 114.
+- Greeks use markers for "not computed" (-1 for implied volatility, option price and underlying price; -2 for
+  delta, gamma, vega and theta). A real put delta can be -1.
+- The paper account has delayed market data for the API only: live ticks need the market-data subscription
+  and an API-enabled entitlement (errors 10089, 10091, 10189 appeared).
+- Orders with conditions are decoded only up to the condition count (`OrderInfo::has_conditions`): the
+  adapter must not modify such an order.
+- IB error codes outside 2100-2169 and 10349 are classified from the plan, not yet checked against IB's list.
+
+## Phase 4 as built
+
+- **Two targets** (decision 0010): `swa_ibproto` (Qt only, enforced by a CMake check) and `swa_ib`.
+- **Server version**: exactly 178. The handshake offers `v178..178`, and any other answer is refused with a clear
+  message and retried every 60 s (Step 0 showed 178 is what a current Gateway 10.50 accepts).
+- **Connection**: `IbClient` runs a `Connection` on a `FeedThread`. Reconnect is `ReconnectPolicy` with
+  1, 2, 4, 8, 16 s and then every 30 s (the plan said 1, 2, 5, 10, 30; `ReconnectPolicy` has a fixed factor).
+  The heartbeat is `reqCurrentTime` every 30 s; no answer in 10 s drops the connection and reconnects.
+- **Loopback only by default**: a host that is not this computer is refused unless "Allow a remote host" is set,
+  and a remote connection reports that trading is disabled (`IbClient::trading_allowed()`).
+- **Account kind**: `DU…` is paper, `U` followed by digits is live, anything else is unknown (never trades). The
+  live pattern comes from IB's account numbering as the owner knows it; it has not been checked against an IB
+  document, so only the `DU` prefix is confirmed (on the wire).
+- **Pacing**: `IbPacer` is an admission hook on the shared `RequestScheduler` (new in this phase: a request that
+  must wait is skipped while others go ahead). Rules: 45 messages a second, 40 open, no identical historical
+  request in 15 s, 5 per contract in 2 s, 60 in 10 minutes. A pacing refusal (error 162) is to be mapped by the
+  IB transport to status 429, which the scheduler already pauses for 60 s and re-queues (Phase 5).
+- **Contracts**: `IbContracts` asks `reqContractDetails` and caches the answer in `broker_contract` (broker `ib`)
+  for a day; concurrent callers of one symbol share one request. A stock is STK/SMART/USD with the primary
+  exchange when it is a known IB venue; an option is OPT with the padded OCC symbol as `localSymbol`. No answer,
+  or answers that cannot be told apart, resolve to nothing and are not cached. `liquidHours` and `timeZoneId` are
+  kept in the row; copying them to the instrument row is done by Phase 5 when history needs them.
+- **Status bar**: `Interactive Brokers: connected · paper DU•••468`.
+- **Registry**: the entry provides no feature yet (`features = 0`); `--ib` or "Connect at start" starts only the
+  connection until Phase 5 adds history and live data.
+
+### Version matrix (tested on paper)
+
+| Host | Build | OS | Server version | Result |
+|---|---|---|---|---|
+| IB Gateway | 10.50 | Windows 11 | 178 | Handshake, reference data, history, market data (delayed), account queries, a what-if order preview and contract resolution all pass (`[.ib-live]`) |
+| TWS | not tested | Windows | | The owner runs IBKR Desktop, which does not host the API socket. Gateway is the tested host; it serves the same API |
+| IB Gateway or TWS | | macOS (Mac mini) | | To do: the owner runs `[.ib-live]` and `--ib` after merging, then this row is filled in |
+
+Still to confirm on the owner's machines: the macOS run above. The Gateway listened on all interfaces
+(`0.0.0.0`), not only loopback; the owner may restrict it in the Gateway settings.
+
 ## Limitations
 
 - IB has no history for expired option contracts; Alpaca option bars start in February 2024.
