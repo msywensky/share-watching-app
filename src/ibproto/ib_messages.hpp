@@ -4,6 +4,9 @@
 // holds the connection-level messages; each later message is added with the phase that needs it.
 #pragma once
 
+#include <QList>
+#include <QMetaType>
+#include <QPair>
 #include <QString>
 #include <QStringList>
 
@@ -16,6 +19,15 @@ namespace ibproto {
 inline constexpr int kServerVersion = 178;
 
 namespace msg_out {
+inline constexpr int ReqContractData = 9;
+inline constexpr int ReqCurrentTime = 49;
+inline constexpr int ReqHistoricalData = 20;
+inline constexpr int CancelHistoricalData = 25;
+inline constexpr int ReqHeadTimestamp = 87;
+inline constexpr int CancelHeadTimestamp = 90;
+inline constexpr int ReqMatchingSymbols = 81;
+inline constexpr int ReqSecDefOptParams = 78;
+inline constexpr int ReqMarketRule = 91;
 inline constexpr int StartApi = 71;
 }
 
@@ -23,6 +35,16 @@ namespace msg_in {
 inline constexpr int Error = 4;
 inline constexpr int NextValidId = 9;
 inline constexpr int ManagedAccounts = 15;
+inline constexpr int ContractData = 10;
+inline constexpr int ContractDataEnd = 52;
+inline constexpr int CurrentTime = 49;
+inline constexpr int HistoricalData = 17;
+inline constexpr int HistoricalDataUpdate = 90;
+inline constexpr int HeadTimestamp = 88;
+inline constexpr int SymbolSamples = 79;
+inline constexpr int SecDefOptParam = 75;
+inline constexpr int SecDefOptParamEnd = 76;
+inline constexpr int MarketRule = 93;
 }  // namespace msg_in
 
 // startApi: message id, version (2), client id, optional capabilities (empty).
@@ -43,4 +65,134 @@ bool decode_error(FieldReader& r, ErrorMsg& out);
 bool decode_next_valid_id(FieldReader& r, int& out_id);
 bool decode_managed_accounts(FieldReader& r, QStringList& out_accounts);
 
+// ---------------------------------------------------------------- reference data and history
+// Layouts: observed in the Step 0 captures at v178 and cross-read against ib_async 2.1.0. Messages whose
+// layout was not seen on the wire say so; they are confirmed when a later phase first uses them.
+
+// The fields that identify a contract in a request or a result.
+struct Contract {
+    qint64 con_id{0};
+    QString symbol;
+    QString sec_type;               // STK, OPT, ...
+    QString last_trade_or_month;    // "20261211" or "202612"; empty for stocks
+    double strike{0};
+    QString right;                  // "C", "P" or empty
+    QString multiplier;
+    QString exchange;               // SMART, ...
+    QString primary_exchange;
+    QString currency;
+    QString local_symbol;
+    QString trading_class;
+};
+
+struct ContractDetails {
+    Contract contract;
+    QString market_name;
+    double min_tick{0};
+    QString order_types;
+    QString valid_exchanges;
+    int price_magnifier{1};
+    qint64 under_con_id{0};
+    QString long_name;
+    QString contract_month;
+    QString industry, category, subcategory;
+    QString time_zone_id;
+    QString trading_hours;
+    QString liquid_hours;
+    QString ev_rule;
+    double ev_multiplier{0};
+    QList<QPair<QString, QString>> sec_ids;
+    int agg_group{0};
+    QString under_symbol, under_sec_type;
+    QString market_rule_ids;        // comma-separated, one per valid exchange
+    QString real_expiration_date;
+    QString stock_type;
+    double min_size{0}, size_increment{0}, suggested_size_increment{0};
+    QString last_trade_date, last_trade_time;
+    int req_id{0};
+};
+
+struct HistoricalBar {
+    QString time;       // epoch seconds as text for intraday (formatDate 2), or "yyyyMMdd" for daily bars
+    double open{0}, high{0}, low{0}, close{0};
+    double volume{0};   // -1 where the source has none
+    double wap{0};      // -1 where the source has none
+    int count{0};       // -1 where the source has none
+};
+
+struct HistoricalData {
+    int req_id{0};
+    QString start, end;
+    QList<HistoricalBar> bars;
+};
+
+struct HistoricalUpdate {   // keepUpToDate stream. Layout from ib_async only: not seen on the wire
+    int req_id{0};
+    HistoricalBar bar;
+};
+
+struct HeadTimestamp {
+    int req_id{0};
+    QString time;       // epoch seconds as text when asked with formatDate 2
+};
+
+struct SymbolMatch {
+    Contract contract;  // con_id, symbol, sec_type, primary_exchange, currency
+    QStringList derivative_sec_types;
+    QString description, issuer_id;
+};
+struct SymbolSamples {
+    int req_id{0};
+    QList<SymbolMatch> matches;
+};
+
+struct OptionParams {       // one message per exchange
+    int req_id{0};
+    QString exchange;
+    qint64 underlying_con_id{0};
+    QString trading_class, multiplier;
+    QStringList expirations;    // "yyyyMMdd"
+    QList<double> strikes;
+};
+
+struct PriceIncrement {
+    double low_edge{0}, increment{0};
+};
+struct MarketRule {
+    int rule_id{0};
+    QList<PriceIncrement> increments;
+};
+
+// Requests. Each returns the frame to pass to Connection::send().
+FieldWriter encode_req_contract_data(int req_id, const Contract& c, bool include_expired = false);
+FieldWriter encode_req_current_time();
+// end_time: "" for now / keepUpToDate, otherwise UTC "yyyyMMdd-HH:mm:ss" (plan, Phase 5).
+FieldWriter encode_req_historical_data(int req_id, const Contract& c, const QString& end_time,
+                                       const QString& duration, const QString& bar_size,
+                                       const QString& what_to_show, bool use_rth, int format_date,
+                                       bool keep_up_to_date);
+FieldWriter encode_cancel_historical_data(int req_id);
+FieldWriter encode_req_head_timestamp(int req_id, const Contract& c, const QString& what_to_show, bool use_rth,
+                                      int format_date);
+FieldWriter encode_cancel_head_timestamp(int req_id);
+FieldWriter encode_req_matching_symbols(int req_id, const QString& pattern);
+FieldWriter encode_req_sec_def_opt_params(int req_id, const QString& underlying_symbol,
+                                          const QString& fut_fop_exchange, const QString& underlying_sec_type,
+                                          qint64 underlying_con_id);
+FieldWriter encode_req_market_rule(int market_rule_id);
+
+// Decoders (after the message id).
+bool decode_contract_data(FieldReader& r, ContractDetails& out);
+bool decode_contract_data_end(FieldReader& r, int& req_id);
+bool decode_current_time(FieldReader& r, qint64& epoch_seconds);
+bool decode_historical_data(FieldReader& r, HistoricalData& out);
+bool decode_historical_update(FieldReader& r, HistoricalUpdate& out);
+bool decode_head_timestamp(FieldReader& r, HeadTimestamp& out);
+bool decode_symbol_samples(FieldReader& r, SymbolSamples& out);
+bool decode_sec_def_opt_param(FieldReader& r, OptionParams& out);
+bool decode_sec_def_opt_param_end(FieldReader& r, int& req_id);
+bool decode_market_rule(FieldReader& r, MarketRule& out);
+
 }  // namespace ibproto
+
+Q_DECLARE_METATYPE(ibproto::ErrorMsg)

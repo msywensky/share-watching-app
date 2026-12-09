@@ -361,3 +361,275 @@ TEST_CASE("a real paper TWS accepts the single-version handshake", "[.ib-live]")
     CHECK(conn.next_request_id() >= 0);
     conn.close();
 }
+
+// ---------------------------------------------------------------- reference data and history
+
+namespace {
+
+QList<QByteArray> fields_of(const FieldWriter& w) {
+    const QByteArray b = w.body();
+    return b.left(b.size() - 1).split('\0');
+}
+
+// A reader over hand-written fields (the message id is already consumed, as in a handler).
+FieldReader reader_of(const QList<QByteArray>& fields) {
+    FieldWriter w;
+    for (const QByteArray& f : fields) w.put_str(QString::fromLatin1(f));
+    return FieldReader(w.body());
+}
+
+Contract test_stock() {
+    Contract c;
+    c.con_id = 111;
+    c.symbol = "TESTA";
+    c.sec_type = "STK";
+    c.exchange = "SMART";
+    c.primary_exchange = "NASDAQ";
+    c.currency = "USD";
+    c.local_symbol = "TESTA";
+    c.trading_class = "NMS";
+    return c;
+}
+
+}  // namespace
+
+TEST_CASE("reference-data requests are encoded in the layout the server expects", "[ibproto]") {
+    Contract by_symbol;
+    by_symbol.symbol = "TESTA";
+    by_symbol.sec_type = "STK";
+    by_symbol.exchange = "SMART";
+    by_symbol.currency = "USD";
+    CHECK(fields_of(encode_req_contract_data(3, by_symbol)) ==
+          QList<QByteArray>{"9", "8", "3", "0", "TESTA", "STK", "", "0.0", "", "", "SMART", "", "USD", "", "", "0", "", "", ""});
+
+    Contract opt;
+    opt.symbol = "TESTA";
+    opt.sec_type = "OPT";
+    opt.last_trade_or_month = "20261211";
+    opt.strike = 200;
+    opt.right = "C";
+    opt.exchange = "SMART";
+    CHECK(fields_of(encode_req_contract_data(15, opt)) ==
+          QList<QByteArray>{"9", "8", "15", "0", "TESTA", "OPT", "20261211", "200.0", "C", "", "SMART", "", "", "", "", "0", "", "", ""});
+
+    CHECK(fields_of(encode_req_current_time()) == QList<QByteArray>{"49", "1"});
+    CHECK(fields_of(encode_req_historical_data(4, test_stock(), "", "2 D", "1 hour", "TRADES", false, 2, false)) ==
+          QList<QByteArray>{"20", "4", "111", "TESTA", "STK", "", "0.0", "", "", "SMART", "NASDAQ", "USD", "TESTA", "NMS",
+                            "0", "", "1 hour", "2 D", "0", "TRADES", "2", "0", ""});
+    CHECK(fields_of(encode_req_historical_data(5, test_stock(), "", "1 D", "5 mins", "TRADES", true, 2, true)).mid(14) ==
+          QList<QByteArray>{"0", "", "5 mins", "1 D", "1", "TRADES", "2", "1", ""});
+    CHECK(fields_of(encode_cancel_historical_data(14)) == QList<QByteArray>{"25", "1", "14"});
+    CHECK(fields_of(encode_req_head_timestamp(4, test_stock(), "TRADES", false, 2)) ==
+          QList<QByteArray>{"87", "4", "111", "TESTA", "STK", "", "0.0", "", "", "SMART", "NASDAQ", "USD", "TESTA", "NMS",
+                            "0", "0", "TRADES", "2"});
+    CHECK(fields_of(encode_cancel_head_timestamp(4)) == QList<QByteArray>{"90", "4"});
+    CHECK(fields_of(encode_req_matching_symbols(5, "TES")) == QList<QByteArray>{"81", "5", "TES"});
+    CHECK(fields_of(encode_req_sec_def_opt_params(6, "TESTA", "", "STK", 111)) ==
+          QList<QByteArray>{"78", "6", "TESTA", "", "STK", "111"});
+    CHECK(fields_of(encode_req_market_rule(4563)) == QList<QByteArray>{"91", "4563"});
+}
+
+TEST_CASE("contract details decode, including the option expiry string and security ids", "[ibproto]") {
+    QList<QByteArray> f{"3", "TESTA", "OPT", "20261211 16:15:00 US/Eastern", "200", "C", "SMART", "USD",
+                        "TESTA  261211C00200000", "TESTA", "TESTA", "777", "0.01", "100", "LMT,MKT", "SMART,BOX",
+                        "1", "111", "Test Company Inc", "", "202612", "", "", "", "US/Eastern", "tradinghours",
+                        "liquidhours", "", "", "1", "ISIN", "XX0000000001", "2", "TESTA", "STK", "32,109",
+                        "20261211", "", "1", "1", "1"};
+    FieldReader r = reader_of(f);
+    ContractDetails d;
+    REQUIRE(decode_contract_data(r, d));
+    CHECK(r.at_end());
+    CHECK(d.req_id == 3);
+    CHECK(d.contract.con_id == 777);
+    CHECK(d.contract.sec_type == "OPT");
+    CHECK(d.contract.strike == Catch::Approx(200));
+    CHECK(d.contract.right == "C");
+    CHECK(d.contract.multiplier == "100");
+    CHECK(d.contract.trading_class == "TESTA");
+    CHECK(d.contract.last_trade_or_month == "20261211");
+    CHECK(d.last_trade_time == "16:15:00");
+    CHECK(d.time_zone_id == "US/Eastern");
+    CHECK(d.min_tick == Catch::Approx(0.01));
+    CHECK(d.under_con_id == 111);
+    CHECK(d.market_rule_ids == "32,109");
+    REQUIRE(d.sec_ids.size() == 1);
+    CHECK(d.sec_ids[0].first == "ISIN");
+    CHECK(d.under_symbol == "TESTA");
+    CHECK(d.agg_group == 2);
+
+    FieldReader short_r = reader_of(f.mid(0, 20));
+    ContractDetails d2;
+    CHECK_FALSE(decode_contract_data(short_r, d2));
+}
+
+TEST_CASE("historical bars, head timestamp, symbol samples, option parameters and market rules decode", "[ibproto]") {
+    SECTION("bars") {
+        FieldReader r = reader_of({"14", "20261208 10:00:00 US/Eastern", "20261209 10:00:00 US/Eastern", "2",
+                                   "1796781600", "10.5", "11", "10", "10.75", "6430", "10.6", "69",
+                                   "1796785200", "10.75", "11.25", "10.5", "11", "-1", "-1", "-1"});
+        HistoricalData h;
+        REQUIRE(decode_historical_data(r, h));
+        CHECK(r.at_end());
+        CHECK(h.req_id == 14);
+        REQUIRE(h.bars.size() == 2);
+        CHECK(h.bars[0].time == "1796781600");
+        CHECK(h.bars[0].high == Catch::Approx(11));
+        CHECK(h.bars[0].volume == Catch::Approx(6430));
+        CHECK(h.bars[0].count == 69);
+        CHECK(h.bars[1].volume == Catch::Approx(-1));
+        FieldReader bad = reader_of({"14", "a", "b", "2", "1796781600", "10.5"});
+        HistoricalData h2;
+        CHECK_FALSE(decode_historical_data(bad, h2));
+        FieldReader huge = reader_of({"14", "a", "b", "99999999"});
+        CHECK_FALSE(decode_historical_data(huge, h2));
+    }
+    SECTION("head timestamp") {
+        FieldReader r = reader_of({"4", "345479400"});
+        HeadTimestamp h;
+        REQUIRE(decode_head_timestamp(r, h));
+        CHECK(h.req_id == 4);
+        CHECK(h.time == "345479400");
+    }
+    SECTION("symbol samples") {
+        FieldReader r = reader_of({"5", "2", "111", "TESTA", "STK", "NASDAQ", "USD", "2", "OPT", "WAR", "Test A Inc", "",
+                                   "222", "TESTB", "STK", "NYSE", "USD", "0", "Test B Corp", "ISS"});
+        SymbolSamples s;
+        REQUIRE(decode_symbol_samples(r, s));
+        CHECK(r.at_end());
+        REQUIRE(s.matches.size() == 2);
+        CHECK(s.matches[0].contract.symbol == "TESTA");
+        CHECK(s.matches[0].derivative_sec_types == QStringList{"OPT", "WAR"});
+        CHECK(s.matches[1].description == "Test B Corp");
+        CHECK(s.matches[1].derivative_sec_types.isEmpty());
+    }
+    SECTION("option parameters") {
+        FieldReader r = reader_of({"6", "SMART", "111", "TESTA", "100", "2", "20261211", "20261218", "3", "90", "95.5", "100"});
+        OptionParams p;
+        REQUIRE(decode_sec_def_opt_param(r, p));
+        CHECK(r.at_end());
+        CHECK(p.exchange == "SMART");
+        CHECK(p.underlying_con_id == 111);
+        CHECK(p.expirations == QStringList{"20261211", "20261218"});
+        CHECK(p.strikes == QList<double>{90, 95.5, 100});
+    }
+    SECTION("market rule") {
+        FieldReader r = reader_of({"4563", "2", "0", "0.0001", "1", "0.01"});
+        MarketRule m;
+        REQUIRE(decode_market_rule(r, m));
+        CHECK(m.rule_id == 4563);
+        REQUIRE(m.increments.size() == 2);
+        CHECK(m.increments[1].low_edge == Catch::Approx(1));
+        CHECK(m.increments[1].increment == Catch::Approx(0.01));
+    }
+    SECTION("current time and end markers") {
+        FieldReader r = reader_of({"1", "1796845358"});
+        qint64 t = 0;
+        REQUIRE(decode_current_time(r, t));
+        CHECK(t == 1796845358);
+        FieldReader e = reader_of({"1", "3"});
+        int id = 0;
+        REQUIRE(decode_contract_data_end(e, id));
+        CHECK(id == 3);
+    }
+}
+
+TEST_CASE("a frame the connection routes to these decoders reaches them whole", "[ibproto]") {
+    Rig rig;
+    rig.open();
+    swa_test::spin(150);
+    REQUIRE(rig.ready.count() == 1);
+    HistoricalData got;
+    rig.conn.on(msg_in::HistoricalData, [&](FieldReader& r) { decode_historical_data(r, got); });
+    rig.server.send_frame({"17", "14", "a", "b", "1", "1796781600", "10", "11", "9", "10.5", "100", "10.2", "7"});
+    swa_test::spin(100);
+    CHECK(got.bars.size() == 1);
+    CHECK(rig.closed_list.size() == 0);
+    // The same message with a field missing is a malformed layout: the connection closes.
+    rig.server.send_frame({"17", "14", "a", "b", "1", "1796781600", "10", "11", "9", "10.5", "100", "10.2"});
+    swa_test::spin(100);
+    CHECK(rig.closed_list.size() == 1);
+}
+
+// Hidden: every request in this group against a real paper TWS or Gateway. The connection fails closed on
+// a layout mismatch, so a clean run also confirms the layouts. Needs SWA_IB_LIVE_PORT; places no order.
+TEST_CASE("a real paper TWS answers the reference-data and history requests", "[.ib-live]") {
+    const int port = qEnvironmentVariableIntValue("SWA_IB_LIVE_PORT");
+    if (port <= 0) SKIP("SWA_IB_LIVE_PORT is not set");
+    Connection conn;
+    bool is_ready = false;
+    QString why;
+    QObject::connect(&conn, &Connection::ready, &conn, [&] { is_ready = true; });
+    QObject::connect(&conn, &Connection::closed, &conn, [&](const QString& r, bool) { why = r; });
+    ContractDetails details;
+    int details_end = 0, opt_end = 0, bars = 0, opt_exchanges = 0, matches = 0, rule_incs = 0;
+    qint64 now_s = 0;
+    QString head;
+    conn.on(msg_in::ContractData, [&](FieldReader& r) { decode_contract_data(r, details); });
+    conn.on(msg_in::ContractDataEnd, [&](FieldReader& r) { decode_contract_data_end(r, details_end); });
+    conn.on(msg_in::CurrentTime, [&](FieldReader& r) { decode_current_time(r, now_s); });
+    conn.on(msg_in::HistoricalData, [&](FieldReader& r) {
+        HistoricalData h;
+        if (decode_historical_data(r, h)) bars = int(h.bars.size());
+    });
+    conn.on(msg_in::HeadTimestamp, [&](FieldReader& r) {
+        HeadTimestamp h;
+        if (decode_head_timestamp(r, h)) head = h.time;
+    });
+    conn.on(msg_in::SymbolSamples, [&](FieldReader& r) {
+        SymbolSamples s;
+        if (decode_symbol_samples(r, s)) matches = int(s.matches.size());
+    });
+    conn.on(msg_in::SecDefOptParam, [&](FieldReader& r) {
+        OptionParams p;
+        if (decode_sec_def_opt_param(r, p) && !p.expirations.isEmpty() && !p.strikes.isEmpty()) ++opt_exchanges;
+    });
+    conn.on(msg_in::SecDefOptParamEnd, [&](FieldReader& r) { decode_sec_def_opt_param_end(r, opt_end); });
+    conn.on(msg_in::MarketRule, [&](FieldReader& r) {
+        MarketRule m;
+        if (decode_market_rule(r, m)) rule_incs = int(m.increments.size());
+    });
+    Connection::Options o;
+    o.client_id = 95;
+    conn.open("127.0.0.1", quint16(port), o);
+    for (int i = 0; i < 100 && !is_ready && why.isEmpty(); ++i) swa_test::spin(100);
+    REQUIRE(is_ready);
+    for (const QString& a : conn.accounts()) REQUIRE(a.startsWith("DU"));
+
+    Contract aapl;
+    aapl.symbol = "AAPL";
+    aapl.sec_type = "STK";
+    aapl.exchange = "SMART";
+    aapl.currency = "USD";
+    const int id_details = conn.next_request_id();
+    conn.send(encode_req_contract_data(id_details, aapl));
+    conn.send(encode_req_current_time());
+    for (int i = 0; i < 100 && (details_end == 0 || now_s == 0) && why.isEmpty(); ++i) swa_test::spin(100);
+    INFO("closed: " << why.toStdString());
+    REQUIRE(why.isEmpty());
+    REQUIRE(details.contract.con_id > 0);
+    CHECK(details.contract.symbol == "AAPL");
+    CHECK(details.min_tick > 0);
+    CHECK_FALSE(details.market_rule_ids.isEmpty());
+    CHECK(qAbs(now_s - QDateTime::currentSecsSinceEpoch()) < 300);
+
+    const Contract c = details.contract;
+    const int id_hist = conn.next_request_id();
+    conn.send(encode_req_historical_data(id_hist, c, "", "2 D", "1 hour", "TRADES", false, 2, false));
+    const int id_head = conn.next_request_id();
+    conn.send(encode_req_head_timestamp(id_head, c, "TRADES", false, 2));
+    const int id_sym = conn.next_request_id();
+    conn.send(encode_req_matching_symbols(id_sym, "AAP"));
+    const int id_opt = conn.next_request_id();
+    conn.send(encode_req_sec_def_opt_params(id_opt, "AAPL", "", "STK", c.con_id));
+    conn.send(encode_req_market_rule(details.market_rule_ids.split(',').value(0).toInt()));
+    for (int i = 0; i < 150 && (bars == 0 || head.isEmpty() || matches == 0 || opt_end == 0 || rule_incs == 0) && why.isEmpty(); ++i)
+        swa_test::spin(100);
+    INFO("closed: " << why.toStdString());
+    CHECK(why.isEmpty());
+    CHECK(bars > 0);
+    CHECK_FALSE(head.isEmpty());
+    CHECK(matches > 0);
+    CHECK(opt_exchanges > 0);
+    CHECK(rule_incs > 0);
+    conn.close();
+}

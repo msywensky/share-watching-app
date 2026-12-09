@@ -81,5 +81,3 @@ private:
 };
 
 }  // namespace ibproto
-
-Q_DECLARE_METATYPE(ibproto::ErrorMsg)

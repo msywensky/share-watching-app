@@ -80,7 +80,7 @@ swa_module(swa_alpaca SOURCES alpaca/alpaca.hpp alpaca/alpaca_providers.hpp alpa
 # L3.5: IB protocol core (decision 0010). Qt only: it links neither swa_base nor swa_market, so it can
 # be moved to its own repository later. The check below keeps it that way.
 swa_module(swa_ibproto SOURCES ibproto/ib_wire.cpp ibproto/ib_wire.hpp ibproto/ib_messages.cpp ibproto/ib_messages.hpp
-  ibproto/ib_errors.cpp ibproto/ib_errors.hpp ibproto/ib_connection.cpp ibproto/ib_connection.hpp
+  ibproto/ib_messages_ref.cpp ibproto/ib_errors.cpp ibproto/ib_errors.hpp ibproto/ib_connection.cpp ibproto/ib_connection.hpp
   DEPS Qt6::Core Qt6::Network)
 get_target_property(_ibproto_deps swa_ibproto LINK_LIBRARIES)
 foreach(_dep IN LISTS _ibproto_deps)
