@@ -117,6 +117,8 @@ public:
     trading::data::SymbolInfo symbol_info(const Instrument& in) const;
     const trading::time::TzDatabase& tzdb() const { return tzdb_; }
     void invalidate();
+    // Replaces the rules for one calendar key. For tests that must not depend on the time of day.
+    void override_sessions(const QString& exchange, const ExchangeSessions& s);
     // Observed hours from a provider (Alpaca /v2/calendar, IB liquidHours): days that disagree with
     // the UsCalendar rules are written to calendar_day and logged; agreeing days are not written.
     // Returns how many days were written. `source` is "alpaca" or "ib".
@@ -128,6 +130,7 @@ private:
     trading::time::TzDatabase tzdb_;
     mutable std::mutex m_;
     mutable QHash<QString, ExchangeSessions> cache_;
+    QHash<QString, ExchangeSessions> replaced_;  // override_sessions
 };
 
 ExchangeSessions builtin_sessions(const QString& exchange);  // the rules only, no overrides

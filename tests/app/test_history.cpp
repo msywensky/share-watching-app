@@ -555,20 +555,27 @@ struct InProgressHistory final : market::IHistoryProvider {
         done(std::move(r));
     }
 };
+
+// Stocks always read back from the store as "US", so the tests that follow the wall clock replace
+// those hours: every day, all day (UTC).
+void trade_all_day(market::MarketCalendar& cal) {
+    market::ExchangeSessions s = market::builtin_sessions("TEST");
+    s.regular.day_mask = 0x7F;
+    s.extended = s.regular;
+    cal.override_sessions("US", s);
+}
 }  // namespace
 
 TEST_CASE("live minutes move the bar still forming on charts above 1 minute", "[history][live]") {
-    const QDate today = QDateTime::currentDateTimeUtc().date();
-    if (today.dayOfWeek() > 5) SKIP("the test exchange trades on weekdays");
     const int minute_of_day = QDateTime::currentDateTimeUtc().time().hour() * 60 + QDateTime::currentDateTimeUtc().time().minute();
-    if (minute_of_day < 5 || minute_of_day > 1430) SKIP("too close to the test exchange's day boundary");
+    if (minute_of_day < 5 || minute_of_day > 1430) SKIP("too close to the UTC day boundary");
     TempStores ts;
     hub::DataHub hub;
     market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    trade_all_day(cal);
     market::InstrumentMaster master(*ts.market);
     Instrument in;
     in.code = "LIVE5";
-    in.exchange = "TEST";  // trades all day (UTC), so the test runs at any hour
     in.id = master.ensure(in);
     InProgressHistory src;
     history::HistoryService hist(*ts.market, cal, master, hub);
@@ -609,17 +616,15 @@ TEST_CASE("live minutes move the bar still forming on charts above 1 minute", "[
 }
 
 TEST_CASE("a late final bar corrects its own minute instead of appending another bar", "[history][live]") {
-    const QDate today = QDateTime::currentDateTimeUtc().date();
-    if (today.dayOfWeek() > 5) SKIP("the test exchange trades on weekdays");
     const int minute_of_day = QDateTime::currentDateTimeUtc().time().hour() * 60 + QDateTime::currentDateTimeUtc().time().minute();
-    if (minute_of_day < 5 || minute_of_day > 1420) SKIP("too close to the test exchange's day boundary");
+    if (minute_of_day < 5 || minute_of_day > 1420) SKIP("too close to the UTC day boundary");
     TempStores ts;
     hub::DataHub hub;
     market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    trade_all_day(cal);
     market::InstrumentMaster master(*ts.market);
     Instrument in;
     in.code = "LATE1";
-    in.exchange = "TEST";
     in.id = master.ensure(in);
     InProgressHistory src;
     history::HistoryService hist(*ts.market, cal, master, hub);
@@ -664,19 +669,17 @@ TEST_CASE("a late final bar corrects its own minute instead of appending another
 }
 
 TEST_CASE("indicators line up with the chart's bars, with the forming bar left to the live feed", "[history][live][indicators]") {
-    const QDate today = QDateTime::currentDateTimeUtc().date();
-    if (today.dayOfWeek() > 5) SKIP("the test exchange trades on weekdays");
     const QTime now_t = QDateTime::currentDateTimeUtc().time();
     const int minute_of_day = now_t.hour() * 60 + now_t.minute();
-    if (minute_of_day < 65 || minute_of_day > 1420) SKIP("too close to the test exchange's day boundary");
+    if (minute_of_day < 65 || minute_of_day > 1420) SKIP("too close to the UTC day boundary");
     if (now_t.second() > 50) spin((61 - now_t.second()) * 1000);  // keep the test inside one minute
     TempStores ts;
     hub::DataHub hub;
     market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    trade_all_day(cal);
     market::InstrumentMaster master(*ts.market);
     Instrument in;
     in.code = "IND1";
-    in.exchange = "TEST";
     in.id = master.ensure(in);
     InProgressHistory src;
     history::HistoryService hist(*ts.market, cal, master, hub);
@@ -713,6 +716,7 @@ TEST_CASE("indicators line up with the chart's bars, with the forming bar left t
             REQUIRE(s);
             // History holds every bar but the forming one, which the live feed opens: the study then
             // has exactly the chart's bars, so its values sit under the right ones.
+            REQUIRE(s->count() >= 2);
             const BarRec forming = s->at(s->count() - 1);
             CHECK(forming.t <= minute);
             CHECK(forming.t_end > minute);
@@ -728,19 +732,17 @@ TEST_CASE("indicators line up with the chart's bars, with the forming bar left t
 }
 
 TEST_CASE("a chart reopened from the cache keeps every bar when the next bucket's live minutes arrive", "[history][live]") {
-    const QDate today = QDateTime::currentDateTimeUtc().date();
-    if (today.dayOfWeek() > 5) SKIP("the test exchange trades on weekdays");
     const QTime now_t = QDateTime::currentDateTimeUtc().time();
     const int minute_of_day = now_t.hour() * 60 + now_t.minute();
-    if (minute_of_day < 65 || minute_of_day > 1410) SKIP("too close to the test exchange's day boundary");
+    if (minute_of_day < 65 || minute_of_day > 1410) SKIP("too close to the UTC day boundary");
     if (now_t.second() > 50) spin((61 - now_t.second()) * 1000);
     TempStores ts;
     hub::DataHub hub;
     market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    trade_all_day(cal);
     market::InstrumentMaster master(*ts.market);
     Instrument in;
     in.code = "REOPEN1";
-    in.exchange = "TEST";
     in.id = master.ensure(in);
     InProgressHistory src;
     history::HistoryService hist(*ts.market, cal, master, hub);
@@ -759,12 +761,13 @@ TEST_CASE("a chart reopened from the cache keeps every bar when the next bucket'
         spin(50);
     };
     const Millis minute = QDateTime::currentMSecsSinceEpoch() / 60000 * 60000;
-    const Millis bucket = minute / 300000 * 300000;  // the test exchange's 5m buckets are clock-aligned (UTC)
+    const Millis bucket = minute / 300000 * 300000;  // all-day UTC trading: 5m buckets are clock-aligned
     hist.open(key);
     wait_loaded();
     REQUIRE(hist.snapshot(key));
     send(minute, 30);  // merges into the history's newest bucket
     const int before = hist.snapshot(key)->count();
+    REQUIRE(before > 0);
     CHECK(hist.snapshot(key)->at(before - 1).t == bucket);
     hist.close(key);
     // Reopened (e.g. from the watchlist), then the next bucket's first live minute arrives.
@@ -779,6 +782,7 @@ TEST_CASE("a chart reopened from the cache keeps every bar when the next bucket'
     const auto s = hist.snapshot(key);
     REQUIRE(s);
     const int n = s->count();
+    REQUIRE(n >= 2);
     CHECK(s->at(n - 1).t == bucket + 300000);
     CHECK(s->at(n - 2).t == bucket);  // the bucket before it is still there
     for (int i = 1; i < n; ++i) CHECK(s->at(i).t > s->at(i - 1).t);

@@ -185,6 +185,7 @@ ExchangeSessions MarketCalendar::sessions(const QString& exchange) const {
     const QString key = exchange.isEmpty() ? QString("US") : exchange.toUpper();
     {
         std::lock_guard lock(m_);
+        if (auto r = replaced_.find(key); r != replaced_.end()) return *r;
         auto it = cache_.find(key);
         if (it != cache_.end()) return *it;
     }
@@ -192,6 +193,11 @@ ExchangeSessions MarketCalendar::sessions(const QString& exchange) const {
     std::lock_guard lock(m_);
     cache_[key] = s;
     return s;
+}
+
+void MarketCalendar::override_sessions(const QString& exchange, const ExchangeSessions& s) {
+    std::lock_guard lock(m_);
+    replaced_[exchange.toUpper()] = s;
 }
 
 void MarketCalendar::invalidate() {
