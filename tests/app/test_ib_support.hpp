@@ -33,6 +33,8 @@ public:
     int reply_version{178};            // the version it answers the handshake with; 0 = don't answer
     QByteArray reply_time{"20261209 10:00:00 EST"};
     bool auto_start{true};             // after startApi, send nextValidId and managedAccounts
+    bool answer_heartbeat{false};      // reply to reqCurrentTime (49)
+    int heartbeats{0};
     int first_valid_id{100};
     QByteArray accounts{"DU0000001"};  // synthetic
 
@@ -82,6 +84,10 @@ private:
             QByteArray body = *f;
             QList<QByteArray> fields = body.left(body.size() - 1).split('\0');
             received.push_back(fields);
+            if (fields.value(0) == "49") {
+                ++heartbeats;
+                if (answer_heartbeat) send_frame({"49", "1", "1796845358"});
+            }
             if (fields.value(0) == "71" && auto_start) {
                 send_frame({"9", "1", QByteArray::number(first_valid_id)});
                 send_frame({"15", "1", accounts});

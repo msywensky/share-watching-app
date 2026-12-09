@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: Apache-2.0
+// swa_ib: the Interactive Brokers adapters (docs/ib-alpaca-trading-plan.md, Phase 4; decision 0010). They sit
+// on swa_ibproto (the wire protocol) and swa_market (the shared components), and convert between the two.
+#pragma once
+
+#include <QHash>
+#include <QString>
+#include <QVariant>
+
+#include "hub/hub.hpp"
+#include "market/live_alloc.hpp"
+#include "market/reconnect.hpp"
+#include "market/registry.hpp"
+
+namespace swa::ib {
+
+inline constexpr const char* kId = "ib";
+
+struct Config {
+    QString host{"127.0.0.1"};
+    quint16 port{7497};  // TWS paper; 7496 TWS live; 4002 Gateway paper; 4001 Gateway live
+    int client_id{17};   // each app instance needs its own
+    bool allow_remote{false};
+    int heartbeat_ms{30000};          // reqCurrentTime every 30 s
+    int heartbeat_timeout_ms{10000};  // no answer for 10 s: reconnect
+    market::ReconnectPolicy::Rules reconnect{1000, 30000, 2.0, 250, 60000};  // 1, 2, 4, 8, 16, 30 s; a refusal retries every 60 s
+
+    bool is_remote() const;
+    // Trading needs a loopback connection: the IB API is unencrypted, so an order must never cross a network
+    // unless the owner has approved a protected transport for trading (not offered yet).
+    bool trading_allowed() const { return !is_remote(); }
+};
+
+// Settings fields of the registry entry (names are the BrokerField keys).
+Config config_from(const QHash<QString, QVariant>& values);
+
+bool is_loopback(const QString& host);
+
+// "DU…" is a paper account, "U" and digits a live one; anything else is Unknown and never trades.
+hub::BrokerPaper classify_account(const QString& account);
+
+market::BrokerEntry registry_entry();
+
+}  // namespace swa::ib

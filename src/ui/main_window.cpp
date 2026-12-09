@@ -117,7 +117,10 @@ QString MainWindow::broker_status_text(const QString& name, const hub::BrokerSta
     if (!st.feed.isEmpty()) t += " · " + st.feed;
     if (st.lines_capacity > 0) t += QString(" · %1/%2").arg(st.lines_used).arg(st.lines_capacity);
     else if (st.lines_used > 0) t += QString(" · %1 streaming").arg(st.lines_used);
-    for (const auto& a : st.accounts) t += " · " + base::mask_account(a.account);
+    for (const auto& a : st.accounts) {
+        const char* kind = a.paper == hub::BrokerPaper::Paper ? "paper " : a.paper == hub::BrokerPaper::Live ? "live " : "";
+        t += QString(" · ") + kind + base::mask_account(a.account);
+    }
     return t;
 }
 

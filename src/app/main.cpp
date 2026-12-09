@@ -20,6 +20,7 @@
 #include "app/live.hpp"
 #include "base/base.hpp"
 #include "alpaca/alpaca.hpp"
+#include "ib/ib.hpp"
 #include "demo/demo.hpp"
 #include "history/history.hpp"
 #include "hub/hub.hpp"
@@ -50,8 +51,9 @@ int main(int argc, char** argv) {
     QCommandLineOption demo_opt("demo", "Run in demo mode (synthetic offline data, no key).");
     QCommandLineOption alpaca_opt("alpaca", "Use Alpaca for stock history and live data (keys from Settings → Brokers or "
                                             "APCA_API_KEY_ID / APCA_API_SECRET_KEY).");
-    // Placeholder: Phase 4 adds the IB client.
-    QCommandLineOption ib_opt("ib", "Use Interactive Brokers (not available yet).");
+    // Phase 4: the IB connection (status, accounts, heartbeat). IB data, chains and orders come in Phases 5 to 8.
+    QCommandLineOption ib_opt("ib", "Connect to Interactive Brokers (TWS or IB Gateway on this computer) and show its status.");
+    QCommandLineOption ib_port_opt("ib-port", "Port of TWS or IB Gateway for this run (default: Settings → Brokers, 7497).", "port");
     QCommandLineOption data_opt("data-dir", "Data directory (default: the per-user app data folder).", "dir");
     QCommandLineOption shot_opt("screenshot", "Save a screenshot of the main window to this PNG after --screenshot-delay ms.", "file");
     QCommandLineOption delay_opt("screenshot-delay", "Delay before the screenshot (ms).", "ms", "8000");
@@ -67,7 +69,7 @@ int main(int argc, char** argv) {
                                     "Do not use a C++ toolchain: built-in indicators load the modules shipped with the app "
                                     "(as on a PC without a compiler); user scripts are not built.");
     QCommandLineOption type_opt("chart-type", "Chart type key for the active window (candles, heikin_ashi, renko, ...).", "type");
-    cli.addOptions({demo_opt, alpaca_opt, ib_opt, data_opt, shot_opt, delay_opt, exit_opt, build_opt, symbol_opt, interval_opt,
+    cli.addOptions({demo_opt, alpaca_opt, ib_opt, ib_port_opt, data_opt, shot_opt, delay_opt, exit_opt, build_opt, symbol_opt, interval_opt,
                     layout_opt, ind_opt, fresh_opt, type_opt, prebuilt_opt, chain_opt});
     cli.process(app);
 
@@ -97,7 +99,7 @@ int main(int argc, char** argv) {
     market::BrokerRegistry registry;
     registry.add(demo::registry_entry());
     registry.add(alpaca::registry_entry());
-    if (cli.isSet(ib_opt)) qWarning().noquote() << "Interactive Brokers is not available yet (Phase 4)";
+    registry.add(ib::registry_entry());
     QString history_id = registry.selected(market::History, *user);
     QString live_id = registry.selected(market::Live, *user);
     QString forced_note;
@@ -142,13 +144,18 @@ int main(int argc, char** argv) {
         if (it != instances.end()) return it->second.get();
         const auto* e = registry.entry(id);
         if (!e || !e->create) return nullptr;
-        auto inst = e->create(registry.settings(id, *user), broker_ctx);
+        auto settings = registry.settings(id, *user);
+        if (id == ib::kId && cli.isSet(ib_port_opt)) settings.values["port"] = cli.value(ib_port_opt).toInt();
+        auto inst = e->create(settings, broker_ctx);
         auto* raw = inst.get();
         instances.emplace(id, std::move(inst));
         for (const auto& in : raw->builtin_instruments()) master.ensure(in);
         raw->start();
         return raw;
     };
+    // IB: --ib, or "Connect at start" in Settings → Brokers. Until Phase 5 it provides no data, only the connection.
+    if (cli.isSet(ib_opt) || (registry.configured(ib::kId, *user) && registry.settings(ib::kId, *user).value("auto_connect").toBool()))
+        instance(ib::kId);
     market::BrokerInstance* history_inst = instance(history_id);
     market::BrokerInstance* live_inst = instance(live_id);
     history.set_provider(history_inst ? history_inst->history() : nullptr);

@@ -74,6 +74,8 @@ swa_module(swa_market SOURCES market/market.cpp market/market.hpp market/provide
   market/msgpack.cpp market/msgpack.hpp market/sip.cpp market/sip.hpp market/registry.cpp market/registry.hpp market/nasdaq.cpp market/nasdaq.hpp
   DEPS swa_hub swa_store Qt6::Network Qt6::Concurrent)
 swa_module(swa_demo SOURCES demo/demo.cpp demo/demo.hpp DEPS swa_market Qt6::Concurrent)
+# L3.5: IB adapters (client, pacer, contracts, providers) on the protocol core
+swa_module(swa_ib SOURCES ib/ib.hpp ib/ib_client.hpp ib/ib_client.cpp ib/ib_entry.cpp DEPS swa_market swa_ibproto Qt6::Network)
 # L3.5: Alpaca market data (REST + WebSocket stream)
 swa_module(swa_alpaca SOURCES alpaca/alpaca.hpp alpaca/alpaca_providers.hpp alpaca/alpaca_rest.cpp alpaca/alpaca_history.cpp
   alpaca/alpaca_live.cpp alpaca/alpaca_options.cpp alpaca/alpaca_entry.cpp DEPS swa_market Qt6::WebSockets Qt6::Concurrent)
@@ -110,7 +112,7 @@ swa_module(swa_ui SOURCES ui/dialogs.cpp ui/panels.cpp ui/chart_window.cpp ui/sc
 # L8: composition root
 add_library(swa_app_lib STATIC app/live.cpp app/live.hpp)
 target_include_directories(swa_app_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(swa_app_lib PUBLIC swa_ui swa_demo swa_alpaca)
+target_link_libraries(swa_app_lib PUBLIC swa_ui swa_demo swa_alpaca swa_ib)
 
 add_executable(swa app/main.cpp)
 target_link_libraries(swa PRIVATE swa_app_lib)
