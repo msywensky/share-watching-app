@@ -6,6 +6,9 @@ CMakeUserPresets.json
 .vs/
 .vscode/
 compile_commands.json
+.cache/
+.DS_Store
+.claude/settings.local.json
 
 # Never commit market data, user data, logs or keys (design §18)
 *.db
@@ -22,3 +25,9 @@ logs/
 *.pem
 *.key
 secrets*.json
+# Apple signing material and notarization keys
+*.p8
+*.p12
+*.cer
+*.certSigningRequest
+*.provisionprofile

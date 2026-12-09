@@ -134,9 +134,11 @@ void Paths::init(const QString& data_dir_override) {
     g_data_dir = data_dir_override.isEmpty() ? QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
                                              : data_dir_override;
     // Logs go beside the executable (<bin>/logs) so they travel with a copied bin folder and are
-    // easy to find; if that folder is read-only they go to the data directory instead.
+    // easy to find; if that folder is read-only they go to the data directory instead. Inside a
+    // macOS .app they always go to the data directory: writing into the bundle breaks its signature.
     const QString bin_logs = QCoreApplication::applicationDirPath() + "/logs";
-    g_logs_dir = writable_dir(bin_logs) ? bin_logs : g_data_dir + "/logs";
+    const bool in_app_bundle = QCoreApplication::applicationDirPath().endsWith(".app/Contents/MacOS");
+    g_logs_dir = !in_app_bundle && writable_dir(bin_logs) ? bin_logs : g_data_dir + "/logs";
     for (const QString& d : {g_data_dir, scripts_dir(), builds_dir(), plugin_cache_dir(), logs_dir()}) QDir().mkpath(d);
 }
 
@@ -150,7 +152,8 @@ QString Paths::logs_dir() { return g_logs_dir.isEmpty() ? g_data_dir + "/logs" :
 // directory can be copied to another machine and run as it is:
 //   <bin>/share/swa/{tzdata, aliases.json, indicators, templates, plugins}   and   <bin>/sdk
 // The build fills these in after linking. A `cmake --install` layout (<prefix>/bin beside
-// <prefix>/share/swa and <prefix>/sdk) is accepted too. The source tree is never consulted.
+// <prefix>/share/swa and <prefix>/sdk) is accepted too, as is a macOS .app, which keeps both trees
+// in Contents/Resources (packaging/macos). The source tree is never consulted.
 namespace {
 QString first_existing(const QStringList& candidates, const QString& marker) {
     for (const QString& c : candidates)
@@ -158,28 +161,31 @@ QString first_existing(const QStringList& candidates, const QString& marker) {
     return QDir::cleanPath(candidates.front());  // missing: callers report this path
 }
 QString app_dir() { return QCoreApplication::applicationDirPath(); }
+QStringList beside_app(const QString& sub) {
+    return {app_dir() + "/" + sub, app_dir() + "/../" + sub, app_dir() + "/../Resources/" + sub};
+}
 }  // namespace
 
 QString Paths::resources_dir() {
-    return first_existing({app_dir() + "/share/swa", app_dir() + "/../share/swa"}, "/tzdata/America/New_York");
+    return first_existing(beside_app("share/swa"), "/tzdata/America/New_York");
 }
 
 QString Paths::tzdata_dir() { return resources_dir() + "/tzdata"; }
 
 QString Paths::builtin_indicators_dir() {
-    return first_existing({app_dir() + "/share/swa/indicators", app_dir() + "/../share/swa/indicators"}, "/swa_ma/study.hpp");
+    return first_existing(beside_app("share/swa/indicators"), "/swa_ma/study.hpp");
 }
 
 QString Paths::prebuilt_plugins_dir() {
-    return first_existing({app_dir() + "/share/swa/plugins", app_dir() + "/../share/swa/plugins"}, "");
+    return first_existing(beside_app("share/swa/plugins"), "");
 }
 
 QString Paths::sdk_dir() {
-    return first_existing({app_dir() + "/sdk", app_dir() + "/../sdk"}, "/lib/cmake/TradingFramework/TradingFrameworkConfig.cmake");
+    return first_existing(beside_app("sdk"), "/lib/cmake/TradingFramework/TradingFrameworkConfig.cmake");
 }
 
 QString Paths::templates_dir() {
-    return first_existing({app_dir() + "/share/swa/templates", app_dir() + "/../share/swa/templates"}, "");
+    return first_existing(beside_app("share/swa/templates"), "");
 }
 
 // ---------------------------------------------------------------- secrets
