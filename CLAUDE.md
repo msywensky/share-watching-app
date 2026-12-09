@@ -79,7 +79,8 @@ build\bin\ShareWatchingApp.exe --demo --symbol DEMO1 --interval 5m --indicators 
 build\bin\ShareWatchingApp.exe --build-indicators --demo   # build and load every indicator script, then exit
 ```
 
-Other options: `--option-chain` (open the Option Chain window), `--data-dir`, `--layout 2x2`, `--chart-type`, `--fresh-workspace`, `--prebuilt-indicators`
+Other options: `--ib` / `--ib-port <port>` (connect to TWS or IB Gateway on this computer and show its status),
+`--option-chain` (open the Option Chain window), `--data-dir`, `--layout 2x2`, `--chart-type`, `--fresh-workspace`, `--prebuilt-indicators`
 (no compiler), `--screenshot-delay`. `--screenshot` is the standard smoke test for UI changes. Log:
 `bin/logs/swa.log` (keys redacted by `base::redact()`).
 

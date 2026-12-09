@@ -6,6 +6,14 @@
 #include "ib/ib_pacer.hpp"
 #include "test_ib_support.hpp"
 #include "test_support.hpp"
+#include <QCheckBox>
+#include <QLabel>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QSpinBox>
+
+#include "ui/app_context.hpp"
+#include "ui/dialogs.hpp"
 #include "ui/main_window.hpp"
 
 using namespace swa;
@@ -556,4 +564,36 @@ TEST_CASE("a real paper TWS resolves a stock and an option", "[.ib-live]") {
         WARN("the option contract AAPL 261211 200 C is not available now (expired or not listed)");
     }
     client.stop();
+}
+
+TEST_CASE("Settings → Brokers offers the IB fields and saves them", "[ib][ui][brokers]") {
+    swa_test::TempStores ts;
+    market::BrokerRegistry reg;
+    reg.add(ib::registry_entry());
+    ui::AppContext ctx;
+    ctx.user = ts.user.get();
+    ctx.brokers = &reg;
+    ctx.history_provider = ctx.live_provider = "demo";
+    ctx.brokers_changed = [] { return QString(); };
+    ui::BrokersPage page(ctx);
+    auto* host = qobject_cast<QLineEdit*>(page.field("ib", "host"));
+    REQUIRE(host);
+    REQUIRE(page.field("ib", "port"));
+    REQUIRE(page.field("ib", "client_id"));
+    auto* auto_connect = qobject_cast<QCheckBox*>(page.field("ib", "auto_connect"));
+    auto* allow_remote = qobject_cast<QCheckBox*>(page.field("ib", "allow_remote"));
+    REQUIRE(auto_connect);
+    REQUIRE(allow_remote);
+    CHECK_FALSE(auto_connect->isChecked());
+    CHECK_FALSE(allow_remote->isChecked());
+    CHECK(page.test_button("ib"));
+    CHECK(host->text() == "127.0.0.1");
+    if (auto* port = qobject_cast<QSpinBox*>(page.field("ib", "port"))) port->setValue(4002);
+    auto_connect->setChecked(true);
+    page.save();
+    const auto s = reg.settings("ib", *ts.user);
+    CHECK(s.value("port").toInt() == 4002);
+    CHECK(s.value("auto_connect").toBool());
+    CHECK(ib::config_from(s.values).port == 4002);
+    CHECK(reg.configured("ib", *ts.user));
 }

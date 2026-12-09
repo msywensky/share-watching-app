@@ -312,6 +312,35 @@ Findings worth keeping:
   adapter must not modify such an order.
 - IB error codes outside 2100-2169 and 10349 are classified from the plan, not yet checked against IB's list.
 
+## Phase 4 as built
+
+- **Two targets** (decision 0010): `swa_ibproto` (Qt only, enforced by a CMake check) and `swa_ib`.
+- **Server version**: exactly 178. The handshake offers `v178..178`, and any other answer is refused with a clear
+  message and retried every 60 s (Step 0 showed 178 is what a current Gateway 10.50 accepts).
+- **Connection**: `IbClient` runs a `Connection` on a `FeedThread`. Reconnect is `ReconnectPolicy` with
+  1, 2, 4, 8, 16 s and then every 30 s (the plan said 1, 2, 5, 10, 30; `ReconnectPolicy` has a fixed factor).
+  The heartbeat is `reqCurrentTime` every 30 s; no answer in 10 s drops the connection and reconnects.
+- **Loopback only by default**: a host that is not this computer is refused unless "Allow a remote host" is set,
+  and a remote connection reports that trading is disabled (`IbClient::trading_allowed()`).
+- **Account kind**: `DU…` is paper, `U` followed by digits is live, anything else is unknown (never trades). The
+  live pattern comes from IB's account numbering as the owner knows it; it has not been checked against an IB
+  document, so only the `DU` prefix is confirmed (on the wire).
+- **Pacing**: `IbPacer` is an admission hook on the shared `RequestScheduler` (new in this phase: a request that
+  must wait is skipped while others go ahead). Rules: 45 messages a second, 40 open, no identical historical
+  request in 15 s, 5 per contract in 2 s, 60 in 10 minutes. A pacing refusal (error 162) is to be mapped by the
+  IB transport to status 429, which the scheduler already pauses for 60 s and re-queues (Phase 5).
+- **Contracts**: `IbContracts` asks `reqContractDetails` and caches the answer in `broker_contract` (broker `ib`)
+  for a day; concurrent callers of one symbol share one request. A stock is STK/SMART/USD with the primary
+  exchange when it is a known IB venue; an option is OPT with the padded OCC symbol as `localSymbol`. No answer,
+  or answers that cannot be told apart, resolve to nothing and are not cached. `liquidHours` and `timeZoneId` are
+  kept in the row; copying them to the instrument row is done by Phase 5 when history needs them.
+- **Status bar**: `Interactive Brokers: connected · paper DU•••468`.
+- **Registry**: the entry provides no feature yet (`features = 0`); `--ib` or "Connect at start" starts only the
+  connection until Phase 5 adds history and live data.
+
+Still to confirm on the owner's machines: the same handshake against TWS (not only Gateway) on Windows, and on
+the Mac mini (macOS build); the version matrix is then final.
+
 ## Limitations
 
 - IB has no history for expired option contracts; Alpaca option bars start in February 2024.
