@@ -11,6 +11,9 @@
 #                      "-" signs ad hoc, for testing the packaging without a certificate)
 #   NOTARY_PROFILE     notarytool keychain profile; without it notarization is skipped. Create once:
 #                        xcrun notarytool store-credentials <profile> --apple-id <id> --team-id <team>
+#   NOTARY_KEY_PATH    App Store Connect API key (.p8) for notarytool, used instead of NOTARY_PROFILE
+#   NOTARY_KEY_ID      key ID for NOTARY_KEY_PATH (required with it)
+#   NOTARY_ISSUER_ID   issuer ID for a team key (optional, for individual keys)
 #   SWA_BUNDLE_ID      default com.neuralpulselabs.ShareWatchingApp
 #   SWA_ARCHS          default "arm64;x86_64"
 #
@@ -44,8 +47,17 @@ if [[ -z $identity ]]; then
   (( $#found == 1 )) && [[ -n $found[1] ]] || die "expected exactly one Developer ID Application identity; set SWA_SIGN_IDENTITY"
   identity=$found[1]
 fi
+# Credentials for notarytool: a keychain profile, or an API key file (CI), or neither (no notarization).
 notary=${NOTARY_PROFILE:-}
-[[ $identity == - && -n $notary ]] && die "an ad hoc signature cannot be notarized"
+notary_auth=()
+if [[ -n $notary ]]; then
+  notary_auth=(--keychain-profile "$notary")
+elif [[ -n ${NOTARY_KEY_PATH:-} ]]; then
+  [[ -n ${NOTARY_KEY_ID:-} ]] || die "NOTARY_KEY_PATH needs NOTARY_KEY_ID"
+  notary_auth=(--key "$NOTARY_KEY_PATH" --key-id "$NOTARY_KEY_ID")
+  if [[ -n ${NOTARY_ISSUER_ID:-} ]]; then notary_auth+=(--issuer "$NOTARY_ISSUER_ID"); fi
+fi
+[[ $identity == - && $#notary_auth -gt 0 ]] && die "an ad hoc signature cannot be notarized"
 
 # The app needs at least the macOS version Qt was built for.
 min_macos=$(otool -l "$qt/lib/QtCore.framework/QtCore" | awk '$1 == "minos" { print $2; exit }')
@@ -109,7 +121,7 @@ codesign --verify --deep --strict "$app"
 
 notarize() {
   local out id try
-  out=$(xcrun notarytool submit "$1" --keychain-profile "$notary" --wait 2>&1) || true
+  out=$(xcrun notarytool submit "$1" "${notary_auth[@]}" --wait 2>&1) || true
   print -r -- "$out"
   id=$(print -r -- "$out" | awk '$1 == "id:" { print $2; exit }')
   # Apple's service can fail while we wait for an upload it already has: wait again, don't resubmit.
@@ -117,14 +129,14 @@ notarize() {
     [[ -z $id || $out == *"status: "(Accepted|Invalid|Rejected)* ]] && break
     print "No result for $id yet; waiting again ($try/3)"
     sleep 60
-    out=$(xcrun notarytool wait "$id" --keychain-profile "$notary" 2>&1) || true
+    out=$(xcrun notarytool wait "$id" "${notary_auth[@]}" 2>&1) || true
     print -r -- "$out"
   done
   [[ $out == *"status: Accepted"* ]] ||
-    die "notarization not accepted; see: xcrun notarytool info (or log) ${id:-<id>} --keychain-profile $notary"
+    die "notarization not accepted; see: xcrun notarytool log ${id:-<id>} (same credentials)"
 }
 
-if [[ -n $notary ]]; then
+if (( $#notary_auth )); then
   step "Notarizing the app"
   ditto -c -k --keepParent "$app" "$work/notarize.zip"
   notarize "$work/notarize.zip"
@@ -143,13 +155,13 @@ hdiutil create -quiet -volname "Share Watching App" -srcfolder "$staging" -forma
 rm -rf "$staging"
 [[ $identity == - ]] || codesign --force --timestamp --sign "$identity" "$dmg"
 
-if [[ -n $notary ]]; then
+if (( $#notary_auth )); then
   step "Notarizing the disk image"
   notarize "$dmg"
   xcrun stapler staple "$dmg"
   spctl --assess --type execute --verbose "$app"
 else
-  print "\nNOTARY_PROFILE not set: signed but NOT notarized; other Macs will block it."
+  print "\nNo notary credentials (NOTARY_PROFILE or NOTARY_KEY_PATH): signed but NOT notarized; other Macs will block it."
 fi
 
 step "Done: $dmg"

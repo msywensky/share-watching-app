@@ -155,6 +155,10 @@ NOTARY_PROFILE=swa-notary packaging/macos/package.sh
 
 The script's header lists the other settings. Inside the app, logs go to the data directory's `logs/`.
 
+Each GitHub release gets the notarized `.dmg` from the `macos-package` job in `.github/workflows/release.yml`.
+That job needs the repository secrets `MACOS_CERT_P12` (base64 of the exported Developer ID `.p12`),
+`MACOS_CERT_PASSWORD`, `NOTARY_API_KEY` (the App Store Connect `.p8`), `NOTARY_KEY_ID` and `NOTARY_ISSUER_ID`.
+
 ## Running
 
 ```powershell
