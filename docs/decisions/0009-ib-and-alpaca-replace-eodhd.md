@@ -210,8 +210,9 @@ These exit criteria need hardware or accounts CI doesn't have and are not yet ve
 
 ## Phase 4 Step 0 (go/no-go spike): status
 
-Result so far: **blocked on provenance, stopped per the plan's re-scope rule.** Nothing under `src/ib/` or
-`src/ibproto/` has been written.
+Result of the documentation check: **IB's public pages don't document the wire format**, so the plan's
+stop-and-re-scope rule applied. The owner then decided how to proceed (next section). Nothing under
+`src/ib/` or `src/ibproto/` has been written yet.
 
 | Source | Checked | What it documents |
 |---|---|---|
@@ -230,6 +231,30 @@ connection was attempted.
 Options for the owner: (a) read IBKR Campus by hand and supply only the public wire-protocol pages;
 (b) allow a narrow, recorded exception for wire layouts; (c) re-scope IB to a different route. See the
 Phase 4 plan.
+
+### Owner decision, 2026-12-09: sources allowed for the wire layouts
+
+Public documentation alone does not cover the layouts, so the owner approved two sources in place of
+"public documentation only" for IB's wire protocol:
+
+1. **Loopback capture of the owner's own Python app** (using `ib_async`) against the owner's own **paper**
+   TWS. A small local TCP relay logs the bytes. Captures hold account data: they stay outside the
+   repository (scratch folder), are never committed, and no test fixture is made from them. Tests keep
+   using synthetic, hand-written frames (`FakeIbServer`).
+2. **`ib_async` 2.1.0 as a reference for message layouts and field order.** Licence: BSD-2-Clause,
+   Copyright (c) 2019-2023 Ewald de Wit, (c) 2024 Matt Stancliff. It is read, not linked or vendored. Our
+   C++ is written fresh; where a layout is taken from it, the code carries a comment naming the message,
+   and `THIRD_PARTY_NOTICES.md` carries the notice. **The owner instructed that the lineage of `ib_async`
+   (it descends from IB's own client library) is not to be assessed.** That decision is recorded here and not
+   reopened by the implementation.
+
+Still excluded: IB's SDK source (GPL per the owner), and the SDK-derived third-party page
+`qe.jiucheng-zang.ca/ibkr-tws-protocol` (it says it mirrors the SDK field for field). A summary of that
+page's headline facts was read second-hand by the assistant before this decision, and is not used as a
+source: every layout below must come from a capture or from `ib_async`, and be confirmed by a capture.
+
+Safeguards: paper account only; read-only requests plus one `whatIf` order preview (no order is placed);
+Step 0 results record the server version negotiated, and the TWS build.
 
 ## Limitations
 

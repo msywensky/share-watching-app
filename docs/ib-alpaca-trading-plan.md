@@ -673,8 +673,10 @@ Phase 6. Trading actions in the chain are added in Phase 8.
 
 ## Phase 4: Clean-room IB client (`src/ib/`)
 
-All of it is written from IB's public documentation (TWS API reference, message and error tables).
-Nothing is copied from IB's SDK. Unit tests use a scripted fake server; no recorded IB traffic.
+Written fresh in C++. IB's public pages do not document the wire format, so message layouts come from a
+loopback capture of the owner's own Python app against paper TWS and from `ib_async` (BSD-2-Clause) as a
+reference, as the owner decided on 2026-12-09 (0009, "Phase 4 Step 0"). Nothing is copied from IB's SDK.
+Unit tests use a scripted fake server with hand-written frames; no recorded IB traffic is committed.
 
 **Two targets, one boundary (decision 0010).** The protocol is split from the adapters so the protocol core
 can be extracted into its own repository and released independently if that ever pays off. We don't extract
