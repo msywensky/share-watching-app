@@ -499,9 +499,13 @@ TEST_CASE("a connection limit refusal moves the watchlist to snapshots", "[alpac
     REQUIRE(stock != pools.end());
     CHECK(stock->capacity == 0);
     spin(400);  // the coordinator re-allocates: nothing streams
+    // A symbol may have had a snapshot before the refusal arrived and not be due yet: make it due.
+    for (int priority = 0; priority < 8; ++priority) coord.rotator().set_target_age(priority, 0);
     rig.http_log->requests.clear();
-    coord.rotator().tick();
-    REQUIRE(wait_until([&] { return rig.http_log->count_path("/v2/stocks/snapshots") > 0; }));
+    REQUIRE(wait_until([&] {
+        coord.rotator().tick();
+        return rig.http_log->count_path("/v2/stocks/snapshots") > 0;
+    }));
     const auto rows = rig.hub.last(hub::LiveSymbolsTopic{});
     REQUIRE(rows);
     for (const auto& r : *rows) CHECK(r.state == "snapshot");
