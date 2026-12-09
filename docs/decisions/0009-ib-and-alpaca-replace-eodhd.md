@@ -338,8 +338,16 @@ Findings worth keeping:
 - **Registry**: the entry provides no feature yet (`features = 0`); `--ib` or "Connect at start" starts only the
   connection until Phase 5 adds history and live data.
 
-Still to confirm on the owner's machines: the same handshake against TWS (not only Gateway) on Windows, and on
-the Mac mini (macOS build); the version matrix is then final.
+### Version matrix (tested on paper)
+
+| Host | Build | OS | Server version | Result |
+|---|---|---|---|---|
+| IB Gateway | 10.50 | Windows 11 | 178 | Handshake, reference data, history, market data (delayed), account queries, a what-if order preview and contract resolution all pass (`[.ib-live]`) |
+| TWS | not tested | Windows | | The owner runs IBKR Desktop, which does not host the API socket. Gateway is the tested host; it serves the same API |
+| IB Gateway or TWS | | macOS (Mac mini) | | To do: the owner runs `[.ib-live]` and `--ib` after merging, then this row is filled in |
+
+Still to confirm on the owner's machines: the macOS run above. The Gateway listened on all interfaces
+(`0.0.0.0`), not only loopback; the owner may restrict it in the Gateway settings.
 
 ## Limitations
 

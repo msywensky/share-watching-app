@@ -695,7 +695,7 @@ release pipelines. Revisit after Step 0 and Phase 5.
   types. Nothing in `swa_market` or above includes an `ibproto` header except through `swa_ib`.
 - A CMake check fails the build if `swa_ibproto` links anything other than Qt.
 
-**Step 0: go/no-go spike, before the adapter design is committed.** *Status: passed on Windows against paper IB Gateway 10.50 on 2026-12-09 (server version 178, text protocol); results and provenance in 0009. macOS and a TWS build are still to run.* A fake server only confirms the
+**Step 0: go/no-go spike, before the adapter design is committed.** *Status: passed on Windows against paper IB Gateway 10.50 on 2026-12-09 (server version 178, text protocol); results and provenance in 0009. TWS itself was not tested (the owner uses IBKR Desktop). The macOS run is still to do.* A fake server only confirms the
 client's own assumptions, not compatibility with current TWS/Gateway. So first, on a supported **paper**
 TWS or Gateway build, prove that the permitted public references are enough for the chosen protocol
 version and messages: the handshake, one contract-details request, one historical-data request, and one
