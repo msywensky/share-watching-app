@@ -515,3 +515,34 @@ TEST_CASE("the reconnect policy backs off, resets on connect and stops when refu
     slow.on_refused();
     CHECK(slow.next_delay_ms() == 30000);
 }
+
+TEST_CASE("the request scheduler skips a request its provider's pacing rule holds back", "[scheduler]") {
+    auto t = std::make_unique<ManualTransport>();
+    auto* tp = t.get();
+    market::SchedulerRules rules;
+    rules.max_in_flight = 10;
+    rules.rate_per_minute = 60000;
+    rules.burst = 100;
+    qint64 clock = 1'000'000;
+    market::RequestScheduler s(std::move(t), rules, [&clock] { return clock; });
+    qint64 blocked_until = clock + 5000;
+    s.set_admission([&](const market::RequestScheduler::Request& r) {
+        return r.dedupe == "slow" && clock < blocked_until ? int(blocked_until - clock) : 0;
+    });
+    int done_slow = 0, done_fast = 0;
+    s.submit(sched_req("slow"), [&](const market::HttpResponse&) { ++done_slow; });
+    s.submit(sched_req("fast"), [&](const market::HttpResponse&) { ++done_fast; });
+    spin(10);
+    REQUIRE(tp->open.size() == 1);
+    CHECK(tp->open[0].req.url.path() == "/fast");  // the held request does not block the one behind it
+    tp->answer(0, 200);
+    CHECK(done_fast == 1);
+    CHECK(s.queued() == 1);
+    clock += 5000;
+    s.process();
+    REQUIRE(tp->open.size() == 1);
+    CHECK(tp->open[0].req.url.path() == "/slow");
+    tp->answer(0, 200);
+    CHECK(done_slow == 1);
+    CHECK(s.queued() == 0);
+}

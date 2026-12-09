@@ -3,6 +3,7 @@
 // a made-up account id, no recorded IB traffic.
 #include "ib/ib.hpp"
 #include "ib/ib_client.hpp"
+#include "ib/ib_pacer.hpp"
 #include "test_ib_support.hpp"
 #include "test_support.hpp"
 #include "ui/main_window.hpp"
@@ -222,4 +223,82 @@ TEST_CASE("Test connection reports the version and the account kind, or why it c
     });
     REQUIRE(finished);  // refused at once, without a connection attempt
     CHECK_FALSE(ok);
+}
+
+// ---------------------------------------------------------------- pacing
+
+namespace {
+
+market::RequestScheduler::Request paced(const QString& key, const QString& contract) {
+    market::RequestScheduler::Request r;
+    r.dedupe = key;
+    r.group = contract;
+    r.kind = ib::kPacedHistorical;
+    return r;
+}
+
+}  // namespace
+
+TEST_CASE("the IB scheduler rules are 45 messages a second and 40 open requests", "[ib]") {
+    const auto r = ib::IbPacer::scheduler_rules();
+    CHECK(r.rate_per_minute == 2700);
+    CHECK(r.burst == Catch::Approx(45));
+    CHECK(r.max_in_flight == 40);
+    CHECK(r.default_pause_s == 60);
+}
+
+TEST_CASE("an identical historical request waits 15 seconds", "[ib]") {
+    qint64 clock = 1'000'000;
+    ib::IbPacer pacer({}, [&clock] { return clock; });
+    const auto a = paced("AAPL|1h|2d", "AAPL");
+    CHECK(pacer.admission(a) == 0);
+    pacer.on_sent(a);
+    CHECK(pacer.admission(a) == 15000);
+    clock += 14000;
+    CHECK(pacer.admission(a) == 1000);
+    clock += 1000;
+    CHECK(pacer.admission(a) == 0);
+    CHECK(pacer.admission(paced("AAPL|1h|3d", "AAPL")) == 0);  // a different request is not identical
+}
+
+TEST_CASE("no more than five requests for one contract in two seconds", "[ib]") {
+    qint64 clock = 1'000'000;
+    ib::IbPacer pacer({}, [&clock] { return clock; });
+    for (int i = 0; i < 5; ++i) {
+        const auto r = paced(QString("AAPL|%1").arg(i), "AAPL");
+        REQUIRE(pacer.admission(r) == 0);
+        pacer.on_sent(r);
+        clock += 100;
+    }
+    const auto sixth = paced("AAPL|5", "AAPL");
+    CHECK(pacer.admission(sixth) == 1500);  // the first of the five was 500 ms ago: wait out its two seconds
+    CHECK(pacer.admission(paced("MSFT|0", "MSFT")) == 0);  // another contract is free
+    clock += 1500;
+    CHECK(pacer.admission(sixth) == 0);
+}
+
+TEST_CASE("no more than sixty historical requests in ten minutes", "[ib]") {
+    qint64 clock = 1'000'000;
+    ib::IbPacer::Limits lim;
+    ib::IbPacer pacer(lim, [&clock] { return clock; });
+    for (int i = 0; i < 60; ++i) {
+        const auto r = paced(QString("S%1|x").arg(i), QString("S%1").arg(i));  // all different, so only the rolling rule counts
+        REQUIRE(pacer.admission(r) == 0);
+        pacer.on_sent(r);
+        clock += 1000;
+    }
+    const auto next = paced("S60|x", "S60");
+    CHECK(pacer.admission(next) == 600000 - 60000);  // the first request is 60 s old
+    clock += 540000;
+    CHECK(pacer.admission(next) == 0);
+}
+
+TEST_CASE("requests that are not paced historical requests are never held", "[ib]") {
+    ib::IbPacer pacer;
+    market::RequestScheduler::Request r;
+    r.dedupe = "x";
+    for (int i = 0; i < 100; ++i) {
+        CHECK(pacer.admission(r) == 0);
+        pacer.on_sent(r);
+    }
 }

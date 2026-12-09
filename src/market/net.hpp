@@ -89,6 +89,8 @@ public:
         int cost{1};               // provider units (e.g. API calls); informational for hooks
         int attempts{0};
         QString label;             // for logs; never contains secrets
+        QString group;             // what a pacing rule counts against (e.g. a contract); empty = none
+        QString kind;              // what a pacing rule applies to (e.g. "historical"); empty = none
         // Builds the HTTP request at dispatch time, so credentials and auth mode are current.
         std::function<HttpRequest(const Request&)> build;
     };
@@ -106,6 +108,10 @@ public:
 
     // Thread-safe: the request is queued on the scheduler's thread. `done` runs on that thread.
     void submit(Request r, Done done);
+    // A provider's extra pacing rule: 0 to send the request now, otherwise the milliseconds to wait before it is
+    // asked again. A request that must wait is skipped, so one paced request does not hold up the others.
+    // Called on the scheduler's thread with its lock held: it must not call back into the scheduler.
+    void set_admission(std::function<int(const Request&)> f) { admission_ = std::move(f); }
     // Called on the scheduler's thread just before each request is sent (counting, logging).
     void set_before_send(std::function<void(const Request&)> f) { before_send_ = std::move(f); }
     // Called on the scheduler's thread with every response before the default rules apply.
@@ -140,6 +146,7 @@ private:
     SchedulerRules rules_;
     std::function<qint64()> clock_;
     std::function<void(const Request&)> before_send_;
+    std::function<int(const Request&)> admission_;
     std::function<Outcome(Request&, const HttpResponse&)> hook_;
     mutable std::mutex m_;
     std::map<int, std::deque<Request>> queue_;
