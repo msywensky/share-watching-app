@@ -36,7 +36,8 @@ public:
         int rolling_max{60};
     };
 
-    explicit IbPacer(Limits limits = {}, std::function<qint64()> clock = nullptr);
+    IbPacer();  // the default Limits (GCC rejects `Limits limits = {}` as a default argument of a nested type)
+    explicit IbPacer(Limits limits, std::function<qint64()> clock = nullptr);
 
     // 45 messages a second, 40 open requests, a 60 s pause after a pacing refusal.
     static market::SchedulerRules scheduler_rules();

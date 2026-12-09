@@ -7,6 +7,8 @@
 
 namespace swa::ib {
 
+IbPacer::IbPacer() : IbPacer(Limits{}) {}
+
 IbPacer::IbPacer(Limits limits, std::function<qint64()> clock) : limits_(limits), clock_(std::move(clock)) {}
 
 market::SchedulerRules IbPacer::scheduler_rules() {
