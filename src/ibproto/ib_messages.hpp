@@ -10,6 +10,8 @@
 #include <QString>
 #include <QStringList>
 
+#include <optional>
+
 #include "ibproto/ib_wire.hpp"
 
 namespace ibproto {
@@ -29,6 +31,11 @@ inline constexpr int ReqMatchingSymbols = 81;
 inline constexpr int ReqSecDefOptParams = 78;
 inline constexpr int ReqMarketRule = 91;
 inline constexpr int StartApi = 71;
+inline constexpr int ReqMktData = 1;
+inline constexpr int CancelMktData = 2;
+inline constexpr int ReqMarketDataType = 59;
+inline constexpr int ReqTickByTickData = 97;
+inline constexpr int CancelTickByTickData = 98;
 }
 
 namespace msg_in {
@@ -45,6 +52,15 @@ inline constexpr int SymbolSamples = 79;
 inline constexpr int SecDefOptParam = 75;
 inline constexpr int SecDefOptParamEnd = 76;
 inline constexpr int MarketRule = 93;
+inline constexpr int TickPrice = 1;
+inline constexpr int TickSize = 2;
+inline constexpr int TickOptionComputation = 21;
+inline constexpr int TickGeneric = 45;
+inline constexpr int TickString = 46;
+inline constexpr int TickSnapshotEnd = 57;
+inline constexpr int MarketDataType = 58;
+inline constexpr int TickReqParams = 81;
+inline constexpr int TickByTick = 99;
 }  // namespace msg_in
 
 // startApi: message id, version (2), client id, optional capabilities (empty).
@@ -163,6 +179,10 @@ struct MarketRule {
     QList<PriceIncrement> increments;
 };
 
+// Appends the 12 fields that identify a contract in a request (conId, symbol, secType, lastTradeDate,
+// strike, right, multiplier, exchange, primaryExchange, currency, localSymbol, tradingClass).
+void put_contract_fields(FieldWriter& w, const Contract& c);
+
 // Requests. Each returns the frame to pass to Connection::send().
 FieldWriter encode_req_contract_data(int req_id, const Contract& c, bool include_expired = false);
 FieldWriter encode_req_current_time();
@@ -192,6 +212,85 @@ bool decode_symbol_samples(FieldReader& r, SymbolSamples& out);
 bool decode_sec_def_opt_param(FieldReader& r, OptionParams& out);
 bool decode_sec_def_opt_param_end(FieldReader& r, int& req_id);
 bool decode_market_rule(FieldReader& r, MarketRule& out);
+
+// ---------------------------------------------------------------- market data
+// Observed at v178 on a paper account that has delayed data only for the API (tickPrice, tickSize,
+// tickString, tickGeneric, tickOptionComputation, marketDataType, tickReqParams). tickSnapshotEnd and
+// tickByTick were not seen on the wire (the account has no tick-by-tick entitlement): their layouts come
+// from ib_async only and are confirmed when Phase 5 first uses them. Tick type numbers are not defined
+// here: they come from IB's public tick-type table when the adapter needs them.
+
+struct TickPrice {
+    int req_id{0};
+    int tick_type{0};
+    double price{0};
+    double size{0};
+    int attrib_mask{0};
+};
+struct TickSize {
+    int req_id{0};
+    int tick_type{0};
+    double size{0};
+};
+struct TickGeneric {
+    int req_id{0};
+    int tick_type{0};
+    double value{0};
+};
+struct TickString {
+    int req_id{0};
+    int tick_type{0};
+    QString value;
+};
+// Option greeks. The server sends -1 or -2 for a value it has not computed (seen on the wire: implied
+// volatility -1; delta, gamma, vega and theta -2; option price and underlying price -1). A real put delta
+// can be -1, so each field is checked against its own marker only. A missing value is nullopt.
+struct OptionComputation {
+    int req_id{0};
+    int tick_type{0};
+    int attrib{0};
+    std::optional<double> implied_vol, delta, opt_price, pv_dividend, gamma, vega, theta, und_price;
+};
+struct MarketDataType {
+    int req_id{0};
+    int type{0};  // 1 live, 2 frozen, 3 delayed, 4 delayed frozen
+};
+struct TickReqParams {
+    int req_id{0};
+    double min_tick{0};
+    QString bbo_exchange;
+    int snapshot_permissions{0};
+};
+struct TickByTick {
+    enum class Kind { Last, AllLast, BidAsk, MidPoint };
+    int req_id{0};
+    Kind kind{Kind::Last};
+    qint64 time{0};  // epoch seconds
+    double price{0}, size{0};          // Last and AllLast
+    int attrib_mask{0};                // all kinds
+    QString exchange, special_conditions;
+    double bid{0}, ask{0}, bid_size{0}, ask_size{0};  // BidAsk
+    double mid{0};                     // MidPoint
+};
+
+// tick_list: comma-separated generic tick ids ("233,236"); empty for the default set.
+FieldWriter encode_req_mkt_data(int req_id, const Contract& c, const QString& tick_list, bool snapshot);
+FieldWriter encode_cancel_mkt_data(int req_id);
+FieldWriter encode_req_market_data_type(int type);
+// tick_type: "Last", "AllLast", "BidAsk" or "MidPoint".
+FieldWriter encode_req_tick_by_tick(int req_id, const Contract& c, const QString& tick_type, int number_of_ticks,
+                                    bool ignore_size);
+FieldWriter encode_cancel_tick_by_tick(int req_id);
+
+bool decode_tick_price(FieldReader& r, TickPrice& out);
+bool decode_tick_size(FieldReader& r, TickSize& out);
+bool decode_tick_generic(FieldReader& r, TickGeneric& out);
+bool decode_tick_string(FieldReader& r, TickString& out);
+bool decode_tick_option_computation(FieldReader& r, OptionComputation& out);
+bool decode_tick_snapshot_end(FieldReader& r, int& req_id);
+bool decode_market_data_type(FieldReader& r, MarketDataType& out);
+bool decode_tick_req_params(FieldReader& r, TickReqParams& out);
+bool decode_tick_by_tick(FieldReader& r, TickByTick& out);
 
 }  // namespace ibproto
 

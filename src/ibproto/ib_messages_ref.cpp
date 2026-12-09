@@ -8,23 +8,6 @@ namespace {
 
 constexpr int kMaxItems = 1000000;  // a count beyond this is a corrupt frame, not data
 
-// The 12 fields that identify a contract in a request: conId, symbol, secType, lastTradeDateOrContractMonth,
-// strike, right, multiplier, exchange, primaryExchange, currency, localSymbol, tradingClass.
-void put_contract(FieldWriter& w, const Contract& c) {
-    w.put_i64(c.con_id)
-        .put_str(c.symbol)
-        .put_str(c.sec_type)
-        .put_str(c.last_trade_or_month)
-        .put_double(c.strike)
-        .put_str(c.right)
-        .put_str(c.multiplier)
-        .put_str(c.exchange)
-        .put_str(c.primary_exchange)
-        .put_str(c.currency)
-        .put_str(c.local_symbol)
-        .put_str(c.trading_class);
-}
-
 bool count_ok(int n) {
     return n >= 0 && n <= kMaxItems;
 }
@@ -44,12 +27,29 @@ HistoricalBar read_bar_8(FieldReader& r) {
 
 }  // namespace
 
+// The 12 fields that identify a contract in a request: conId, symbol, secType, lastTradeDateOrContractMonth,
+// strike, right, multiplier, exchange, primaryExchange, currency, localSymbol, tradingClass.
+void put_contract_fields(FieldWriter& w, const Contract& c) {
+    w.put_i64(c.con_id)
+        .put_str(c.symbol)
+        .put_str(c.sec_type)
+        .put_str(c.last_trade_or_month)
+        .put_double(c.strike)
+        .put_str(c.right)
+        .put_str(c.multiplier)
+        .put_str(c.exchange)
+        .put_str(c.primary_exchange)
+        .put_str(c.currency)
+        .put_str(c.local_symbol)
+        .put_str(c.trading_class);
+}
+
 // ---- requests
 
 FieldWriter encode_req_contract_data(int req_id, const Contract& c, bool include_expired) {
     FieldWriter w;
     w.put_int(msg_out::ReqContractData).put_int(8).put_int(req_id);
-    put_contract(w, c);
+    put_contract_fields(w, c);
     w.put_bool(include_expired).put_empty().put_empty().put_empty();  // secIdType, secId, issuerId
     return w;
 }
@@ -66,7 +66,7 @@ FieldWriter encode_req_historical_data(int req_id, const Contract& c, const QStr
                                        bool keep_up_to_date) {
     FieldWriter w;
     w.put_int(msg_out::ReqHistoricalData).put_int(req_id);
-    put_contract(w, c);
+    put_contract_fields(w, c);
     w.put_bool(false)  // includeExpired
         .put_str(end_time)
         .put_str(bar_size)
@@ -89,7 +89,7 @@ FieldWriter encode_req_head_timestamp(int req_id, const Contract& c, const QStri
                                       int format_date) {
     FieldWriter w;
     w.put_int(msg_out::ReqHeadTimestamp).put_int(req_id);
-    put_contract(w, c);
+    put_contract_fields(w, c);
     w.put_bool(false).put_bool(use_rth).put_str(what_to_show).put_int(format_date);  // includeExpired first
     return w;
 }

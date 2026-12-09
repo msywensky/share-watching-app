@@ -633,3 +633,206 @@ TEST_CASE("a real paper TWS answers the reference-data and history requests", "[
     CHECK(rule_incs > 0);
     conn.close();
 }
+
+// ---------------------------------------------------------------- market data
+
+TEST_CASE("market-data requests are encoded in the layout the server expects", "[ibproto]") {
+    CHECK(fields_of(encode_req_mkt_data(11, test_stock(), "233,236", false)) ==
+          QList<QByteArray>{"1", "11", "11", "111", "TESTA", "STK", "", "0.0", "", "", "SMART", "NASDAQ", "USD", "TESTA", "NMS",
+                            "0", "233,236", "0", "0", ""});
+    CHECK(fields_of(encode_req_mkt_data(12, test_stock(), "", true)).mid(15) ==
+          QList<QByteArray>{"0", "", "1", "0", ""});
+    CHECK(fields_of(encode_cancel_mkt_data(11)) == QList<QByteArray>{"2", "2", "11"});
+    CHECK(fields_of(encode_req_market_data_type(3)) == QList<QByteArray>{"59", "1", "3"});
+    CHECK(fields_of(encode_req_tick_by_tick(12, test_stock(), "Last", 0, false)) ==
+          QList<QByteArray>{"97", "12", "111", "TESTA", "STK", "", "0.0", "", "", "SMART", "NASDAQ", "USD", "TESTA", "NMS",
+                            "Last", "0", "0"});
+    CHECK(fields_of(encode_cancel_tick_by_tick(12)) == QList<QByteArray>{"98", "12"});
+}
+
+TEST_CASE("ticks decode, and greeks the server did not compute read as missing", "[ibproto]") {
+    SECTION("price, size, generic, string") {
+        FieldReader p = reader_of({"6", "11", "72", "353.85", "0", "0"});
+        TickPrice tp;
+        REQUIRE(decode_tick_price(p, tp));
+        CHECK(p.at_end());
+        CHECK(tp.req_id == 11);
+        CHECK(tp.tick_type == 72);
+        CHECK(tp.price == Catch::Approx(353.85));
+        FieldReader s = reader_of({"6", "11", "74", "13511321.064443"});
+        TickSize ts;
+        REQUIRE(decode_tick_size(s, ts));
+        CHECK(ts.size == Catch::Approx(13511321.064443));
+        FieldReader g = reader_of({"6", "16", "24", "3.1657"});
+        TickGeneric tg;
+        REQUIRE(decode_tick_generic(g, tg));
+        CHECK(tg.value == Catch::Approx(3.1657));
+        FieldReader st = reader_of({"6", "11", "88", "1796844459"});
+        TickString tstr;
+        REQUIRE(decode_tick_string(st, tstr));
+        CHECK(tstr.value == "1796844459");
+    }
+    SECTION("greeks with real values, with the E exponent form") {
+        FieldReader r = reader_of({"16", "13", "0", "0.68", "1.0000013607", "149.002", "-1", "0.0", "1.42E-13", "-0.0247", "-1"});
+        OptionComputation o;
+        REQUIRE(decode_tick_option_computation(r, o));
+        CHECK(r.at_end());
+        CHECK(o.tick_type == 13);
+        REQUIRE(o.implied_vol);
+        CHECK(*o.implied_vol == Catch::Approx(0.68));
+        CHECK(*o.delta == Catch::Approx(1.0000013607));
+        CHECK(*o.vega == Catch::Approx(1.42e-13));
+        CHECK(*o.theta == Catch::Approx(-0.0247));
+        CHECK_FALSE(o.und_price);   // -1: not given
+        CHECK(*o.opt_price == Catch::Approx(149.002));
+    }
+    SECTION("a quote tick with nothing computed") {
+        FieldReader r = reader_of({"16", "10", "0", "-1", "-2", "148.05", "0.0", "-2", "-2", "-2", "-1"});
+        OptionComputation o;
+        REQUIRE(decode_tick_option_computation(r, o));
+        CHECK_FALSE(o.implied_vol);
+        CHECK_FALSE(o.delta);
+        CHECK_FALSE(o.gamma);
+        CHECK_FALSE(o.vega);
+        CHECK_FALSE(o.theta);
+        CHECK_FALSE(o.und_price);
+        REQUIRE(o.opt_price);
+    }
+    SECTION("a real put delta of -1 is a value, not a marker") {
+        FieldReader r = reader_of({"16", "13", "0", "0.5", "-1", "10.0", "0.0", "0.01", "0.02", "-0.03", "100"});
+        OptionComputation o;
+        REQUIRE(decode_tick_option_computation(r, o));
+        REQUIRE(o.delta);
+        CHECK(*o.delta == Catch::Approx(-1));
+    }
+    SECTION("market data type, request parameters, snapshot end") {
+        FieldReader m = reader_of({"1", "11", "3"});
+        MarketDataType mt;
+        REQUIRE(decode_market_data_type(m, mt));
+        CHECK(mt.type == 3);
+        FieldReader q = reader_of({"16", "0.01", "c70003", "3"});
+        TickReqParams tp;
+        REQUIRE(decode_tick_req_params(q, tp));
+        CHECK(tp.min_tick == Catch::Approx(0.01));
+        CHECK(tp.bbo_exchange == "c70003");
+        FieldReader e = reader_of({"1", "11"});
+        int id = 0;
+        REQUIRE(decode_tick_snapshot_end(e, id));
+        CHECK(id == 11);
+    }
+    SECTION("tick by tick: last, bid/ask, mid; an unknown kind is refused") {
+        FieldReader l = reader_of({"12", "2", "1796844459", "353.5", "100", "2", "NSDQ", "T"});
+        TickByTick t;
+        REQUIRE(decode_tick_by_tick(l, t));
+        CHECK(l.at_end());
+        CHECK(t.kind == TickByTick::Kind::AllLast);
+        CHECK(t.price == Catch::Approx(353.5));
+        CHECK(t.exchange == "NSDQ");
+        FieldReader b = reader_of({"13", "3", "1796844459", "353.4", "353.6", "200", "300", "1"});
+        REQUIRE(decode_tick_by_tick(b, t));
+        CHECK(t.kind == TickByTick::Kind::BidAsk);
+        CHECK(t.ask_size == Catch::Approx(300));
+        FieldReader m = reader_of({"14", "4", "1796844459", "353.5"});
+        REQUIRE(decode_tick_by_tick(m, t));
+        CHECK(t.mid == Catch::Approx(353.5));
+        FieldReader bad = reader_of({"15", "9", "1796844459", "1"});
+        CHECK_FALSE(decode_tick_by_tick(bad, t));
+    }
+}
+
+// Hidden: live market data (delayed is enough). Needs SWA_IB_LIVE_PORT; places no order.
+TEST_CASE("a real paper TWS streams and cancels market data", "[.ib-live]") {
+    const int port = qEnvironmentVariableIntValue("SWA_IB_LIVE_PORT");
+    if (port <= 0) SKIP("SWA_IB_LIVE_PORT is not set");
+    Connection conn;
+    bool is_ready = false;
+    QString why;
+    QObject::connect(&conn, &Connection::ready, &conn, [&] { is_ready = true; });
+    QObject::connect(&conn, &Connection::closed, &conn, [&](const QString& r, bool) { why = r; });
+    int price_ticks = 0, size_ticks = 0, types = 0, greeks = 0, params = 0;
+    conn.on(msg_in::TickPrice, [&](FieldReader& r) {
+        TickPrice t;
+        if (decode_tick_price(r, t)) ++price_ticks;
+    });
+    conn.on(msg_in::TickSize, [&](FieldReader& r) {
+        TickSize t;
+        if (decode_tick_size(r, t)) ++size_ticks;
+    });
+    conn.on(msg_in::TickGeneric, [&](FieldReader& r) {
+        TickGeneric t;
+        decode_tick_generic(r, t);
+    });
+    conn.on(msg_in::TickString, [&](FieldReader& r) {
+        TickString t;
+        decode_tick_string(r, t);
+    });
+    conn.on(msg_in::MarketDataType, [&](FieldReader& r) {
+        MarketDataType t;
+        if (decode_market_data_type(r, t)) ++types;
+    });
+    conn.on(msg_in::TickReqParams, [&](FieldReader& r) {
+        TickReqParams t;
+        if (decode_tick_req_params(r, t)) ++params;
+    });
+    conn.on(msg_in::TickOptionComputation, [&](FieldReader& r) {
+        OptionComputation t;
+        if (decode_tick_option_computation(r, t)) ++greeks;
+    });
+    ContractDetails stock, option;
+    int ends = 0;
+    conn.on(msg_in::ContractData, [&](FieldReader& r) {
+        ContractDetails d;
+        if (!decode_contract_data(r, d)) return;
+        (d.contract.sec_type == "OPT" ? option : stock) = d;
+    });
+    conn.on(msg_in::ContractDataEnd, [&](FieldReader& r) {
+        int id = 0;
+        if (decode_contract_data_end(r, id)) ++ends;
+    });
+    Connection::Options o;
+    o.client_id = 96;
+    conn.open("127.0.0.1", quint16(port), o);
+    for (int i = 0; i < 100 && !is_ready && why.isEmpty(); ++i) swa_test::spin(100);
+    REQUIRE(is_ready);
+    for (const QString& a : conn.accounts()) REQUIRE(a.startsWith("DU"));
+
+    Contract aapl;
+    aapl.symbol = "AAPL";
+    aapl.sec_type = "STK";
+    aapl.exchange = "SMART";
+    aapl.currency = "USD";
+    conn.send(encode_req_contract_data(conn.next_request_id(), aapl));
+    for (int i = 0; i < 100 && ends < 1 && why.isEmpty(); ++i) swa_test::spin(100);
+    REQUIRE(stock.contract.con_id > 0);
+    // The nearest weekly option near a round strike: ask the server by symbol, expiry, strike and right.
+    Contract opt;
+    opt.symbol = "AAPL";
+    opt.sec_type = "OPT";
+    opt.exchange = "SMART";
+    opt.currency = "USD";
+    opt.right = "C";
+    opt.strike = 200;
+    opt.last_trade_or_month = QDate::currentDate().addDays(10).toString("yyyyMM");
+    conn.send(encode_req_contract_data(conn.next_request_id(), opt));
+    for (int i = 0; i < 100 && ends < 2 && why.isEmpty(); ++i) swa_test::spin(100);
+
+    conn.send(encode_req_market_data_type(3));  // delayed: the paper account has no live API data
+    const int id_stock = conn.next_request_id();
+    conn.send(encode_req_mkt_data(id_stock, stock.contract, "233,236", false));
+    int id_opt = -1;
+    if (option.contract.con_id > 0) {
+        id_opt = conn.next_request_id();
+        conn.send(encode_req_mkt_data(id_opt, option.contract, "101,106", false));
+    }
+    for (int i = 0; i < 80 && why.isEmpty(); ++i) swa_test::spin(100);
+    conn.send(encode_cancel_mkt_data(id_stock));
+    if (id_opt >= 0) conn.send(encode_cancel_mkt_data(id_opt));
+    swa_test::spin(300);
+    INFO("closed: " << why.toStdString());
+    CHECK(why.isEmpty());
+    CHECK(price_ticks + size_ticks > 0);
+    CHECK(types > 0);
+    CHECK(params > 0);
+    if (id_opt >= 0) CHECK(greeks > 0);
+    conn.close();
+}
