@@ -302,3 +302,258 @@ TEST_CASE("requests that are not paced historical requests are never held", "[ib
         pacer.on_sent(r);
     }
 }
+
+// ---------------------------------------------------------------- contract resolution
+
+#include "ib/ib_contracts.hpp"
+#include "market/symbology.hpp"
+
+namespace {
+
+// A contractDetails frame (the layout seen at v178), synthetic values.
+QList<QByteArray> details_frame(int req_id, const QString& symbol, const QString& sec_type, const QString& local,
+                                qint64 con_id, const QString& last_times = {}, const QString& strike = "0",
+                                const QString& right = {}, const QString& multiplier = {}) {
+    auto b = [](const QString& s) { return s.toLatin1(); };
+    return {"10", b(QString::number(req_id)), b(symbol), b(sec_type), b(last_times), b(strike), b(right), "SMART", "USD", b(local),
+            "MKT", b(symbol), b(QString::number(con_id)), "0.01", b(multiplier), "LMT,MKT", "SMART,NYSE", "1", "0", "Synthetic Inc",
+            sec_type == "STK" ? "NYSE" : "", "", "", "", "", "US/Eastern", "tradinghours", "20261210:0930-20261210:1600", "", "",
+            "0", "0", symbol.toLatin1(), "STK", "4563,4563", "", "COMMON", "0.0001", "0.0001", "1"};
+}
+
+struct ContractRig {
+    swa_test::FakeIbServer server;
+    hub::DataHub hub;
+    swa_test::TempStores stores;
+    market::BrokerContractCache cache{*stores.user};
+    ib::IbClient client;
+    std::unique_ptr<ib::IbContracts> contracts;
+    QList<QList<QByteArray>> requests;
+    ContractRig() : client(fast_config(listen_port()), hub) {
+        contracts = std::make_unique<ib::IbContracts>(client, cache);
+        server.on_frame = [this](const QList<QByteArray>& f) {
+            if (f.value(0) == "9") requests.push_back(f);
+        };
+        client.start();
+        REQUIRE(wait_for([&] { return client.state() == ib::IbClient::State::Connected; }));
+    }
+    quint16 listen_port() {
+        REQUIRE(server.listen());
+        return server.port();
+    }
+    ~ContractRig() { client.stop(); }
+};
+
+Instrument stock_instrument(const QString& code, const QString& venue = "NASDAQ") {
+    Instrument in;
+    in.id = 1;
+    in.code = code;
+    in.primary_exchange = venue;
+    return in;
+}
+
+}  // namespace
+
+TEST_CASE("an instrument becomes the contract IB is asked for", "[ib]") {
+    const auto s = ib::IbContracts::request_for(stock_instrument("AAPL"));
+    REQUIRE(s);
+    CHECK(s->sec_type == "STK");
+    CHECK(s->symbol == "AAPL");
+    CHECK(s->exchange == "SMART");
+    CHECK(s->currency == "USD");
+    CHECK(s->primary_exchange == "NASDAQ");
+    CHECK(ib::IbContracts::request_for(stock_instrument("BRK.B", "NYSE"))->symbol == "BRK B");  // IB writes a share class with a space
+    CHECK(ib::IbContracts::request_for(stock_instrument("AAPL", "SOMEWHERE"))->primary_exchange.isEmpty());
+    CHECK(ib::IbContracts::request_for(stock_instrument("ABC-P")) == std::nullopt);  // a form we do not convert
+    Instrument opt = stock_instrument("AAPL261218C00250000");
+    opt.kind = InstrumentKind::Option;
+    const auto o = ib::IbContracts::request_for(opt);
+    REQUIRE(o);
+    CHECK(o->sec_type == "OPT");
+    CHECK(o->local_symbol == "AAPL  261218C00250000");
+    opt.code = "not an option";
+    CHECK(ib::IbContracts::request_for(opt) == std::nullopt);
+}
+
+TEST_CASE("a contract is resolved once, cached for the day, and concurrent callers share the request", "[ib]") {
+    ContractRig rig;
+    rig.server.on_frame = [&rig](const QList<QByteArray>& f) {
+        if (f.value(0) != "9") return;
+        rig.requests.push_back(f);
+        const int id = f.value(2).toInt();
+        rig.server.send_frame(details_frame(id, "TESTA", "STK", "TESTA", 7771));
+        rig.server.send_frame({"52", "1", QByteArray::number(id)});
+    };
+    std::optional<ib::ResolvedContract> a, b;
+    bool a_done = false, b_done = false;
+    const Instrument in = stock_instrument("TESTA", "NYSE");
+    rig.contracts->resolve(in, [&](auto rc) { a = rc; a_done = true; });
+    rig.contracts->resolve(in, [&](auto rc) { b = rc; b_done = true; });
+    REQUIRE(wait_for([&] { return a_done && b_done; }));
+    REQUIRE(a);
+    REQUIRE(b);
+    CHECK(rig.requests.size() == 1);  // merged
+    CHECK(a->contract.con_id == 7771);
+    CHECK(a->contract.exchange == "SMART");
+    CHECK(a->min_tick == Catch::Approx(0.01));
+    CHECK(a->market_rule_ids == "4563,4563");
+    CHECK(a->time_zone_id == "US/Eastern");
+    CHECK(a->liquid_hours.startsWith("20261210"));
+    // The request carried the symbol, SMART, USD and the primary exchange.
+    const auto& f = rig.requests[0];
+    CHECK(f.value(4) == "TESTA");
+    CHECK(f.value(5) == "STK");
+    CHECK(f.value(10) == "SMART");
+    CHECK(f.value(11) == "NYSE");
+    CHECK(f.value(12) == "USD");
+
+    // Stored in broker_contract.
+    const auto row = rig.stores.user->broker_contract("ib", "TESTA");
+    REQUIRE(row);
+    CHECK(row->ref == "7771");
+    CHECK(row->tradable);
+
+    // Asked again: served from the cache, nothing is sent.
+    std::optional<ib::ResolvedContract> c;
+    bool c_done = false;
+    rig.contracts->resolve(in, [&](auto rc) { c = rc; c_done = true; });
+    REQUIRE(wait_for([&] { return c_done; }));
+    REQUIRE(c);
+    CHECK(c->contract.con_id == 7771);
+    CHECK(rig.requests.size() == 1);
+}
+
+TEST_CASE("an option is asked for by its padded OCC symbol and the exact local symbol picks the answer", "[ib]") {
+    ContractRig rig;
+    rig.server.on_frame = [&rig](const QList<QByteArray>& f) {
+        if (f.value(0) != "9") return;
+        rig.requests.push_back(f);
+        const int id = f.value(2).toInt();
+        // Two answers; only one has the local symbol that was asked for.
+        rig.server.send_frame(details_frame(id, "TESTA", "OPT", "TESTA 261218C00250000", 9001, "20261218 16:15:00 US/Eastern", "250", "C", "100"));
+        rig.server.send_frame(details_frame(id, "TESTA", "OPT", "TESTA1261218C00250000", 9002, "20261218 16:15:00 US/Eastern", "250", "C", "10"));
+        rig.server.send_frame({"52", "1", QByteArray::number(id)});
+    };
+    Instrument opt = stock_instrument("TESTA261218C00250000");
+    opt.kind = InstrumentKind::Option;
+    std::optional<ib::ResolvedContract> rc;
+    bool done = false;
+    rig.contracts->resolve(opt, [&](auto r) { rc = r; done = true; });
+    REQUIRE(wait_for([&] { return done; }));
+    REQUIRE(rc);
+    CHECK(rc->contract.con_id == 9001);
+    CHECK(rc->contract.multiplier == "100");
+    CHECK(rc->contract.local_symbol == "TESTA 261218C00250000");
+    REQUIRE(rig.requests.size() == 1);
+    CHECK(rig.requests[0].value(5) == "OPT");
+    CHECK(rig.requests[0].value(13) == "TESTA 261218C00250000");  // localSymbol
+}
+
+TEST_CASE("an unknown contract, an ambiguous one and a lost connection resolve to nothing and are not cached", "[ib]") {
+    ContractRig rig;
+    SECTION("no security definition") {
+        rig.server.on_frame = [&rig](const QList<QByteArray>& f) {
+            if (f.value(0) == "9") rig.server.send_frame({"4", "2", f.value(2), "200", "No security definition has been found for the request", ""});
+        };
+        std::optional<ib::ResolvedContract> rc = ib::ResolvedContract{};
+        bool done = false;
+        rig.contracts->resolve(stock_instrument("NOPE"), [&](auto r) { rc = r; done = true; });
+        REQUIRE(wait_for([&] { return done; }));
+        CHECK_FALSE(rc);
+        CHECK_FALSE(rig.stores.user->broker_contract("ib", "NOPE"));
+    }
+    SECTION("two answers that cannot be told apart") {
+        rig.server.on_frame = [&rig](const QList<QByteArray>& f) {
+            if (f.value(0) != "9") return;
+            const int id = f.value(2).toInt();
+            rig.server.send_frame(details_frame(id, "TWIN", "STK", "TWIN", 1));
+            rig.server.send_frame(details_frame(id, "TWIN", "STK", "TWIN", 2));
+            rig.server.send_frame({"52", "1", QByteArray::number(id)});
+        };
+        std::optional<ib::ResolvedContract> rc = ib::ResolvedContract{};
+        bool done = false;
+        rig.contracts->resolve(stock_instrument("TWIN"), [&](auto r) { rc = r; done = true; });
+        REQUIRE(wait_for([&] { return done; }));
+        CHECK_FALSE(rc);
+        CHECK_FALSE(rig.stores.user->broker_contract("ib", "TWIN"));
+    }
+    SECTION("the connection drops while waiting") {
+        rig.server.on_frame = [&rig](const QList<QByteArray>& f) {
+            if (f.value(0) == "9") rig.server.drop();
+        };
+        std::optional<ib::ResolvedContract> rc = ib::ResolvedContract{};
+        bool done = false;
+        rig.contracts->resolve(stock_instrument("GONE"), [&](auto r) { rc = r; done = true; });
+        REQUIRE(wait_for([&] { return done; }));
+        CHECK_FALSE(rc);
+    }
+}
+
+TEST_CASE("resolving without a connection answers nothing at once", "[ib]") {
+    hub::DataHub hub;
+    swa_test::TempStores stores;
+    market::BrokerContractCache cache(*stores.user);
+    ib::IbClient client(fast_config(1), hub);  // never started
+    ib::IbContracts contracts(client, cache);
+    std::optional<ib::ResolvedContract> rc = ib::ResolvedContract{};
+    bool done = false;
+    contracts.resolve(stock_instrument("AAPL"), [&](auto r) { rc = r; done = true; });
+    REQUIRE(wait_for([&] { return done; }));
+    CHECK_FALSE(rc);
+    CHECK(contracts.requests_sent() == 0);
+}
+
+TEST_CASE("an instrument IB cannot be asked for resolves to nothing without a request", "[ib]") {
+    ContractRig rig;
+    bool done = false;
+    std::optional<ib::ResolvedContract> rc = ib::ResolvedContract{};
+    rig.contracts->resolve(stock_instrument("ABC-P"), [&](auto r) { rc = r; done = true; });
+    REQUIRE(done);
+    CHECK_FALSE(rc);
+    CHECK(rig.contracts->requests_sent() == 0);
+}
+
+// Hidden: resolve real contracts through IbContracts on a paper TWS. Needs SWA_IB_LIVE_PORT; read-only.
+TEST_CASE("a real paper TWS resolves a stock and an option", "[.ib-live]") {
+    const int port = qEnvironmentVariableIntValue("SWA_IB_LIVE_PORT");
+    if (port <= 0) SKIP("SWA_IB_LIVE_PORT is not set");
+    hub::DataHub hub;
+    swa_test::TempStores stores;
+    market::BrokerContractCache cache(*stores.user);
+    ib::Config cfg;
+    cfg.port = quint16(port);
+    cfg.client_id = 99;
+    ib::IbClient client(cfg, hub);
+    ib::IbContracts contracts(client, cache);
+    client.start();
+    REQUIRE(wait_for([&] { return client.state() == ib::IbClient::State::Connected; }, 10000));
+    for (const QString& a : client.accounts()) REQUIRE(a.startsWith("DU"));
+
+    std::optional<ib::ResolvedContract> aapl;
+    bool done = false;
+    contracts.resolve(stock_instrument("AAPL"), [&](auto r) { aapl = r; done = true; });
+    REQUIRE(wait_for([&] { return done; }, 15000));
+    REQUIRE(aapl);
+    CHECK(aapl->contract.con_id > 0);
+    CHECK(aapl->contract.sec_type == "STK");
+    CHECK(aapl->min_tick > 0);
+    CHECK_FALSE(aapl->liquid_hours.isEmpty());
+    CHECK_FALSE(aapl->time_zone_id.isEmpty());
+
+    // An option by its padded OCC symbol: the first Friday more than a week out, at a strike near the money
+    // is unknown here, so ask for a round strike and accept "no such contract" without failing.
+    Instrument opt = stock_instrument("AAPL261211C00200000");
+    opt.kind = InstrumentKind::Option;
+    std::optional<ib::ResolvedContract> o;
+    done = false;
+    contracts.resolve(opt, [&](auto r) { o = r; done = true; });
+    REQUIRE(wait_for([&] { return done; }, 15000));
+    if (o) {
+        CHECK(o->contract.sec_type == "OPT");
+        CHECK(o->contract.local_symbol == "AAPL  261211C00200000");
+        CHECK(o->contract.multiplier == "100");
+    } else {
+        WARN("the option contract AAPL 261211 200 C is not available now (expired or not listed)");
+    }
+    client.stop();
+}

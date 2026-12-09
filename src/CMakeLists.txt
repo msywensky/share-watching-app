@@ -75,7 +75,7 @@ swa_module(swa_market SOURCES market/market.cpp market/market.hpp market/provide
   DEPS swa_hub swa_store Qt6::Network Qt6::Concurrent)
 swa_module(swa_demo SOURCES demo/demo.cpp demo/demo.hpp DEPS swa_market Qt6::Concurrent)
 # L3.5: IB adapters (client, pacer, contracts, providers) on the protocol core
-swa_module(swa_ib SOURCES ib/ib.hpp ib/ib_client.hpp ib/ib_client.cpp ib/ib_entry.cpp ib/ib_pacer.hpp ib/ib_pacer.cpp DEPS swa_market swa_ibproto Qt6::Network)
+swa_module(swa_ib SOURCES ib/ib.hpp ib/ib_client.hpp ib/ib_client.cpp ib/ib_entry.cpp ib/ib_pacer.hpp ib/ib_pacer.cpp ib/ib_contracts.hpp ib/ib_contracts.cpp DEPS swa_market swa_ibproto Qt6::Network)
 # L3.5: Alpaca market data (REST + WebSocket stream)
 swa_module(swa_alpaca SOURCES alpaca/alpaca.hpp alpaca/alpaca_providers.hpp alpaca/alpaca_rest.cpp alpaca/alpaca_history.cpp
   alpaca/alpaca_live.cpp alpaca/alpaca_options.cpp alpaca/alpaca_entry.cpp DEPS swa_market Qt6::WebSockets Qt6::Concurrent)

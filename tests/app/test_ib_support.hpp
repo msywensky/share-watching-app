@@ -3,6 +3,8 @@
 // replies (synthetic: made-up account id, made-up time). Qt Core and Network only.
 #pragma once
 
+#include <functional>
+
 #include <QByteArray>
 #include <QList>
 #include <QStringList>
@@ -41,6 +43,7 @@ public:
     // What it saw.
     QByteArray handshake;                       // the bytes after "API\0", length prefix removed
     QList<QList<QByteArray>> received;          // client frames after the handshake, as field lists
+    std::function<void(const QList<QByteArray>&)> on_frame;  // called for every client frame after the handshake
     int connections{0};
     int disconnects{0};
 
@@ -84,6 +87,7 @@ private:
             QByteArray body = *f;
             QList<QByteArray> fields = body.left(body.size() - 1).split('\0');
             received.push_back(fields);
+            if (on_frame) on_frame(fields);
             if (fields.value(0) == "49") {
                 ++heartbeats;
                 if (answer_heartbeat) send_frame({"49", "1", "1796845358"});

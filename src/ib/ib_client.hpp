@@ -28,10 +28,13 @@ public:
 
     void on_message(int message_id, ibproto::Connection::Handler handler);           // before start()
     void on_ready(std::function<void(ibproto::Connection&)> fn);                     // each (re)connect, before start()
+    void on_lost(std::function<void()> fn);                                          // each time a connection is lost, before start()
+    void on_error(std::function<void(const ibproto::ErrorMsg&)> fn);                 // every error frame, before start()
     void start();
     void stop();
-    // Runs `fn` on the feed thread, only if the connection is ready then. False if the queue is full.
-    bool post(std::function<void(ibproto::Connection&)> fn);
+    // Runs `fn` on the feed thread, only if the connection is ready then; otherwise `unavailable` runs there instead
+    // (also when the queue is full, on the calling thread). Always exactly one of the two runs.
+    void post(std::function<void(ibproto::Connection&)> fn, std::function<void()> unavailable = nullptr);
 
     State state() const { return state_; }
     bool running() const { return running_; }
@@ -54,6 +57,8 @@ private:
     market::FeedThread feed_{"ib"};
     std::vector<std::pair<int, ibproto::Connection::Handler>> handlers_;
     std::vector<std::function<void(ibproto::Connection&)>> ready_callbacks_;
+    std::vector<std::function<void()>> lost_callbacks_;
+    std::vector<std::function<void(const ibproto::ErrorMsg&)>> error_callbacks_;
 
     // Feed-thread state.
     ibproto::Connection* conn_{nullptr};

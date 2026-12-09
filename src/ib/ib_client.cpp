@@ -42,6 +42,14 @@ void IbClient::on_ready(std::function<void(ibproto::Connection&)> fn) {
     ready_callbacks_.push_back(std::move(fn));
 }
 
+void IbClient::on_lost(std::function<void()> fn) {
+    lost_callbacks_.push_back(std::move(fn));
+}
+
+void IbClient::on_error(std::function<void(const ibproto::ErrorMsg&)> fn) {
+    error_callbacks_.push_back(std::move(fn));
+}
+
 QStringList IbClient::accounts() const {
     std::lock_guard l(m_);
     return accounts_;
@@ -81,7 +89,8 @@ void IbClient::start() {
             QObject::connect(conn_, &ibproto::Connection::ready, ctx, [this] { on_connection_ready(); });
             QObject::connect(conn_, &ibproto::Connection::closed, ctx,
                              [this](const QString& why, bool protocol) { on_closed(why, protocol); });
-            QObject::connect(conn_, &ibproto::Connection::error_received, ctx, [](const ibproto::ErrorMsg& e) {
+            QObject::connect(conn_, &ibproto::Connection::error_received, ctx, [this](const ibproto::ErrorMsg& e) {
+                for (const auto& fn : error_callbacks_) fn(e);
                 const auto cls = ibproto::classify_error(e.code, e.text);
                 if (cls == ibproto::ErrorClass::Informational)
                     qInfo().noquote() << "IB:" << e.code << base::redact(e.text);
@@ -124,6 +133,7 @@ void IbClient::stop() {
     if (!running_) return;
     running_ = false;
     feed_.stop();
+    for (const auto& fn : lost_callbacks_) fn();  // requests still waiting for an answer will never get one
     {
         std::lock_guard l(m_);
         accounts_.clear();
@@ -133,10 +143,14 @@ void IbClient::stop() {
     publish("off", {});
 }
 
-bool IbClient::post(std::function<void(ibproto::Connection&)> fn) {
-    return feed_.post([this, fn = std::move(fn)] {
-        if (conn_ && conn_->state() == ibproto::Connection::State::Ready) fn(*conn_);
+void IbClient::post(std::function<void(ibproto::Connection&)> fn, std::function<void()> unavailable) {
+    const bool queued = feed_.post([this, fn, unavailable] {
+        if (conn_ && conn_->state() == ibproto::Connection::State::Ready)
+            fn(*conn_);
+        else if (unavailable)
+            unavailable();
     });
+    if (!queued && unavailable) unavailable();
 }
 
 void IbClient::open_connection() {
@@ -175,6 +189,7 @@ void IbClient::lost(const QString& reason, bool protocol_error) {
     if (!running_) return;
     heartbeat_timer_->stop();
     heartbeat_timeout_->stop();
+    for (const auto& fn : lost_callbacks_) fn();
     if (protocol_error) {
         reconnect_->on_refused();
         state_ = State::Refused;
