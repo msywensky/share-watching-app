@@ -211,8 +211,9 @@ These exit criteria need hardware or accounts CI doesn't have and are not yet ve
 ## Phase 4 Step 0 (go/no-go spike): status
 
 Result of the documentation check: **IB's public pages don't document the wire format**, so the plan's
-stop-and-re-scope rule applied. The owner then decided how to proceed (next section). Nothing under
-`src/ib/` or `src/ibproto/` has been written yet.
+stop-and-re-scope rule applied. The owner then decided how to proceed (next section). **The spike then
+passed on 2026-12-09 on Windows against paper** ("Step 0 results" below). Nothing under `src/ib/` or
+`src/ibproto/` has been written yet.
 
 | Source | Checked | What it documents |
 |---|---|---|
@@ -255,6 +256,29 @@ source: every layout below must come from a capture or from `ib_async`, and be c
 
 Safeguards: paper account only; read-only requests plus one `whatIf` order preview (no order is placed);
 Step 0 results record the server version negotiated, and the TWS build.
+
+### Step 0 results (Windows, paper, 2026-12-09)
+
+Run with the owner's Python app stack (`ib_async` 2.1.0) through a logging loopback relay against paper
+**IB Gateway 10.50** (the `ibgateway/1050` install; the port was 4002). Captures are kept in the scratch
+folder, not the repository, and the account id is masked in anything recorded.
+
+| Check | Result |
+|---|---|
+| Handshake | Client sends `API ` then a 4-byte big-endian length and `v157..178`. The server replies with a length-prefixed frame holding `178` and its time string. The client then sends `startApi` (id 71: version, client id, optional capabilities) |
+| Framing | After the handshake every frame is a 4-byte big-endian length followed by NUL-terminated ASCII fields. This is the **text protocol**: no protobuf appeared in a session negotiated at 157..178. What the server does above 178, and whether it requires protobuf later, is unknown |
+| On connect | The server sends `nextValidId` (9) and `managedAccounts` (15) first, then a stream of info errors (2104, 2106, 2107, 2158 are informational) |
+| Contract details | `reqContractDetails` (out id 9) answered by `contractDetails` (in id 10) and an end marker (in id 52). One AAPL/SMART/USD request, one result |
+| Historical data | `reqHistoricalData` (out id 20) answered by `historicalData` (in id 17): 41 hourly TRADES bars for `2 D`, `useRTH=0`, `formatDate=2`, with an empty end time |
+| `whatIf` preview | `placeOrder` (out id 3, 114 fields at v178) with the what-if flag set returned `openOrder` (in id 5, 135 fields) carrying the margin changes. **No order was placed**: open orders were 0 before and after |
+| Traps seen | A first `whatIf` call returned nothing while error 10349 ("Order TIF was set to DAY based on order preset") arrived with the order id: that error is a warning, not a rejection. Setting TIF explicitly gave the preview |
+| Security note | The Gateway listened on `0.0.0.0:4002`, not loopback only. Restrict it in the Gateway settings (the plan's loopback default) |
+
+Provenance of each layout used: observed on the wire in the capture and cross-read against `ib_async` 2.1.0
+(`client.py`, `decoder.py`). **Step 0 passes**, with the limits: Windows only, one Gateway build, server
+version 178. Still to do: the macOS Gateway/TWS handshake, a TWS (not Gateway) build, and the version
+matrix. The decision on the supported range (a single version, 178, is the candidate) is made when
+`swa_ibproto` is written.
 
 ## Limitations
 
