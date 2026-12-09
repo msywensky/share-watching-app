@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ibproto/ib_wire.hpp"
 
-#include <charconv>
+#include <QLocale>
+
 #include <cmath>
 
 namespace ibproto {
 
 namespace {
+
+// The shortest text that reads back as the same double (std::to_chars for doubles is not available on every
+// supported macOS version).
+QByteArray shortest(double v) {
+    return QByteArray::number(v, 'g', QLocale::FloatingPointShortest);
+}
 
 QByteArray be32(quint32 v) {
     QByteArray b(4, '\0');
@@ -43,20 +50,15 @@ FieldWriter& FieldWriter::put_i64(qint64 v) {
 }
 
 FieldWriter& FieldWriter::put_double(double v) {
-    char buf[64];
-    const auto res = std::to_chars(buf, buf + sizeof buf, v);
-    QByteArray text(buf, int(res.ptr - buf));
-    if (std::isfinite(v) && !text.contains('.') && !text.contains('e') && !text.contains('E'))
-        text += ".0";
+    QByteArray text = shortest(v);
+    if (std::isfinite(v) && !text.contains('.') && !text.contains('e') && !text.contains('E')) text += ".0";
     body_ += text;
     body_.append('\0');
     return *this;
 }
 
 FieldWriter& FieldWriter::put_decimal(double v) {
-    char buf[64];
-    const auto res = std::to_chars(buf, buf + sizeof buf, v);
-    body_ += QByteArray(buf, int(res.ptr - buf));
+    body_ += shortest(v);
     body_.append('\0');
     return *this;
 }
