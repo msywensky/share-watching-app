@@ -836,3 +836,169 @@ TEST_CASE("a real paper TWS streams and cancels market data", "[.ib-live]") {
     if (id_opt >= 0) CHECK(greeks > 0);
     conn.close();
 }
+
+// ---------------------------------------------------------------- account, positions and P&L
+
+TEST_CASE("account requests are encoded in the layout the server expects", "[ibproto]") {
+    CHECK(fields_of(encode_req_positions()) == QList<QByteArray>{"61", "1"});
+    CHECK(fields_of(encode_cancel_positions()) == QList<QByteArray>{"64", "1"});
+    CHECK(fields_of(encode_req_account_updates(true, "DU0000001")) == QList<QByteArray>{"6", "2", "1", "DU0000001"});
+    CHECK(fields_of(encode_req_account_updates(false, "DU0000001")) == QList<QByteArray>{"6", "2", "0", "DU0000001"});
+    CHECK(fields_of(encode_req_account_summary(7, "All", "NetLiquidation,TotalCashValue")) ==
+          QList<QByteArray>{"62", "1", "7", "All", "NetLiquidation,TotalCashValue"});
+    CHECK(fields_of(encode_cancel_account_summary(7)) == QList<QByteArray>{"63", "1", "7"});
+    CHECK(fields_of(encode_req_pnl(8, "DU0000001")) == QList<QByteArray>{"92", "8", "DU0000001", ""});
+    CHECK(fields_of(encode_cancel_pnl(8)) == QList<QByteArray>{"93", "8"});
+    CHECK(fields_of(encode_req_pnl_single(9, "DU0000001", "", 111)) == QList<QByteArray>{"94", "9", "DU0000001", "", "111"});
+    CHECK(fields_of(encode_cancel_pnl_single(9)) == QList<QByteArray>{"95", "9"});
+}
+
+TEST_CASE("account values, summaries, positions, portfolio lines and P&L decode", "[ibproto]") {
+    SECTION("account value, time, download end") {
+        FieldReader v = reader_of({"2", "NetLiquidation", "1000.5", "USD", "DU0000001"});
+        AccountValue a;
+        REQUIRE(decode_account_value(v, a));
+        CHECK(v.at_end());
+        CHECK(a.key == "NetLiquidation");
+        CHECK(a.value == "1000.5");
+        CHECK(a.currency == "USD");
+        FieldReader t = reader_of({"1", "13:08"});
+        QString time;
+        REQUIRE(decode_account_time(t, time));
+        CHECK(time == "13:08");
+        FieldReader e = reader_of({"1", "DU0000001"});
+        QString acct;
+        REQUIRE(decode_account_download_end(e, acct));
+        CHECK(acct == "DU0000001");
+    }
+    SECTION("account summary") {
+        FieldReader r = reader_of({"1", "7", "DU0000001", "Cushion", "1", ""});
+        AccountSummaryRow row;
+        REQUIRE(decode_account_summary(r, row));
+        CHECK(r.at_end());
+        CHECK(row.req_id == 7);
+        CHECK(row.tag == "Cushion");
+        FieldReader e = reader_of({"1", "7"});
+        int id = 0;
+        REQUIRE(decode_account_summary_end(e, id));
+        CHECK(id == 7);
+    }
+    SECTION("position") {
+        FieldReader r = reader_of({"3", "DU0000001", "777", "TESTA", "OPT", "20261211", "200", "C", "100", "SMART", "USD",
+                                   "TESTA  261211C00200000", "TESTA", "-2", "1234.5"});
+        Position p;
+        REQUIRE(decode_position(r, p));
+        CHECK(r.at_end());
+        CHECK(p.contract.con_id == 777);
+        CHECK(p.contract.right == "C");
+        CHECK(p.quantity == Catch::Approx(-2));
+        CHECK(p.avg_cost == Catch::Approx(1234.5));
+        FieldReader e = reader_of({"1"});
+        CHECK(decode_position_end(e));
+        CHECK(e.at_end());
+    }
+    SECTION("portfolio line") {
+        FieldReader r = reader_of({"8", "111", "TESTA", "STK", "", "0", "", "", "NASDAQ", "USD", "TESTA", "NMS", "10", "11.5",
+                                   "115", "10.2", "13", "5", "DU0000001"});
+        PortfolioItem p;
+        REQUIRE(decode_portfolio_value(r, p));
+        CHECK(r.at_end());
+        CHECK(p.contract.primary_exchange == "NASDAQ");
+        CHECK(p.quantity == Catch::Approx(10));
+        CHECK(p.market_value == Catch::Approx(115));
+        CHECK(p.unrealized_pnl == Catch::Approx(13));
+        CHECK(p.account == "DU0000001");
+    }
+    SECTION("P&L, with the unset marker read as missing") {
+        FieldReader r = reader_of({"8", "12.5", "1.7976931348623157E308", "-3"});
+        Pnl p;
+        REQUIRE(decode_pnl(r, p));
+        CHECK(r.at_end());
+        REQUIRE(p.daily);
+        CHECK(*p.daily == Catch::Approx(12.5));
+        CHECK_FALSE(p.unrealized);
+        CHECK(*p.realized == Catch::Approx(-3));
+        FieldReader s = reader_of({"9", "5", "1", "2", "3", "500"});
+        PnlSingle ps;
+        REQUIRE(decode_pnl_single(s, ps));
+        CHECK(s.at_end());
+        CHECK(ps.position == Catch::Approx(5));
+        CHECK(ps.value == Catch::Approx(500));
+    }
+}
+
+// Hidden: account data from a real paper TWS. Needs SWA_IB_LIVE_PORT; read-only; prints no account data.
+TEST_CASE("a real paper TWS answers the account requests", "[.ib-live]") {
+    const int port = qEnvironmentVariableIntValue("SWA_IB_LIVE_PORT");
+    if (port <= 0) SKIP("SWA_IB_LIVE_PORT is not set");
+    Connection conn;
+    bool is_ready = false;
+    QString why;
+    QObject::connect(&conn, &Connection::ready, &conn, [&] { is_ready = true; });
+    QObject::connect(&conn, &Connection::closed, &conn, [&](const QString& r, bool) { why = r; });
+    int values = 0, summary_rows = 0, summary_end = 0, pos_end = 0, dl_end = 0, positions = 0, portfolio = 0, pnls = 0;
+    conn.on(msg_in::AccountValue, [&](FieldReader& r) {
+        AccountValue a;
+        if (decode_account_value(r, a)) ++values;
+    });
+    conn.on(msg_in::AccountTime, [&](FieldReader& r) {
+        QString t;
+        decode_account_time(r, t);
+    });
+    conn.on(msg_in::AccountDownloadEnd, [&](FieldReader& r) {
+        QString a;
+        if (decode_account_download_end(r, a)) ++dl_end;
+    });
+    conn.on(msg_in::AccountSummary, [&](FieldReader& r) {
+        AccountSummaryRow a;
+        if (decode_account_summary(r, a)) ++summary_rows;
+    });
+    conn.on(msg_in::AccountSummaryEnd, [&](FieldReader& r) {
+        int id;
+        if (decode_account_summary_end(r, id)) ++summary_end;
+    });
+    conn.on(msg_in::Position, [&](FieldReader& r) {
+        Position p;
+        if (decode_position(r, p)) ++positions;
+    });
+    conn.on(msg_in::PositionEnd, [&](FieldReader& r) {
+        if (decode_position_end(r)) ++pos_end;
+    });
+    conn.on(msg_in::PortfolioValue, [&](FieldReader& r) {
+        PortfolioItem p;
+        if (decode_portfolio_value(r, p)) ++portfolio;
+    });
+    conn.on(msg_in::Pnl, [&](FieldReader& r) {
+        Pnl p;
+        if (decode_pnl(r, p)) ++pnls;
+    });
+    Connection::Options o;
+    o.client_id = 97;
+    conn.open("127.0.0.1", quint16(port), o);
+    for (int i = 0; i < 100 && !is_ready && why.isEmpty(); ++i) swa_test::spin(100);
+    REQUIRE(is_ready);
+    REQUIRE_FALSE(conn.accounts().isEmpty());
+    const QString acct = conn.accounts().first();
+    REQUIRE(acct.startsWith("DU"));
+
+    conn.send(encode_req_positions());
+    const int id_sum = conn.next_request_id();
+    conn.send(encode_req_account_summary(id_sum, "All", "NetLiquidation,TotalCashValue,Cushion"));
+    conn.send(encode_req_account_updates(true, acct));
+    const int id_pnl = conn.next_request_id();
+    conn.send(encode_req_pnl(id_pnl, acct));
+    for (int i = 0; i < 80 && (pos_end == 0 || summary_end == 0 || dl_end == 0) && why.isEmpty(); ++i) swa_test::spin(100);
+    conn.send(encode_cancel_positions());
+    conn.send(encode_cancel_account_summary(id_sum));
+    conn.send(encode_req_account_updates(false, acct));
+    conn.send(encode_cancel_pnl(id_pnl));
+    swa_test::spin(300);
+    INFO("closed: " << why.toStdString());
+    CHECK(why.isEmpty());
+    CHECK(pos_end > 0);
+    CHECK(summary_end > 0);
+    CHECK(dl_end > 0);
+    CHECK(values > 0);
+    CHECK(summary_rows > 0);
+    conn.close();
+}

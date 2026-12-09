@@ -34,6 +34,15 @@ inline constexpr int StartApi = 71;
 inline constexpr int ReqMktData = 1;
 inline constexpr int CancelMktData = 2;
 inline constexpr int ReqMarketDataType = 59;
+inline constexpr int ReqPositions = 61;
+inline constexpr int CancelPositions = 64;
+inline constexpr int ReqAccountUpdates = 6;
+inline constexpr int ReqAccountSummary = 62;
+inline constexpr int CancelAccountSummary = 63;
+inline constexpr int ReqPnl = 92;
+inline constexpr int CancelPnl = 93;
+inline constexpr int ReqPnlSingle = 94;
+inline constexpr int CancelPnlSingle = 95;
 inline constexpr int ReqTickByTickData = 97;
 inline constexpr int CancelTickByTickData = 98;
 }
@@ -61,6 +70,16 @@ inline constexpr int TickSnapshotEnd = 57;
 inline constexpr int MarketDataType = 58;
 inline constexpr int TickReqParams = 81;
 inline constexpr int TickByTick = 99;
+inline constexpr int Position = 61;
+inline constexpr int PositionEnd = 62;
+inline constexpr int AccountValue = 6;
+inline constexpr int PortfolioValue = 7;
+inline constexpr int AccountTime = 8;
+inline constexpr int AccountDownloadEnd = 54;
+inline constexpr int AccountSummary = 63;
+inline constexpr int AccountSummaryEnd = 64;
+inline constexpr int Pnl = 94;
+inline constexpr int PnlSingle = 95;
 }  // namespace msg_in
 
 // startApi: message id, version (2), client id, optional capabilities (empty).
@@ -291,6 +310,65 @@ bool decode_tick_snapshot_end(FieldReader& r, int& req_id);
 bool decode_market_data_type(FieldReader& r, MarketDataType& out);
 bool decode_tick_req_params(FieldReader& r, TickReqParams& out);
 bool decode_tick_by_tick(FieldReader& r, TickByTick& out);
+
+// ---------------------------------------------------------------- account, positions and P&L
+// Observed at v178 on a paper account with no positions: updateAccountValue, updateAccountTime,
+// accountDownloadEnd, accountSummary(+End), positionEnd. Not seen on the wire (no positions, and P&L
+// answers did not arrive in the capture): position, updatePortfolio, pnl and pnlSingle. Their layouts come
+// from ib_async only and are confirmed when Phase 7 first uses them.
+
+struct AccountValue {   // from reqAccountUpdates
+    QString key, value, currency, account;
+};
+struct AccountSummaryRow {
+    int req_id{0};
+    QString account, tag, value, currency;
+};
+struct Position {
+    QString account;
+    Contract contract;  // con_id, symbol, sec_type, last_trade_or_month, strike, right, multiplier, exchange,
+                        // currency, local_symbol, trading_class
+    double quantity{0}; // signed; may be fractional
+    double avg_cost{0};
+};
+struct PortfolioItem {  // from reqAccountUpdates
+    Contract contract;  // con_id, symbol, sec_type, last_trade_or_month, strike, right, multiplier,
+                        // primary_exchange, currency, local_symbol, trading_class
+    double quantity{0}, market_price{0}, market_value{0}, average_cost{0};
+    double unrealized_pnl{0}, realized_pnl{0};
+    QString account;
+};
+struct Pnl {
+    int req_id{0};
+    std::optional<double> daily, unrealized, realized;  // unset sentinels read as nullopt
+};
+struct PnlSingle {
+    int req_id{0};
+    double position{0};
+    std::optional<double> daily, unrealized, realized;
+    double value{0};
+};
+
+FieldWriter encode_req_positions();
+FieldWriter encode_cancel_positions();
+FieldWriter encode_req_account_updates(bool subscribe, const QString& account);
+FieldWriter encode_req_account_summary(int req_id, const QString& group, const QString& tags);
+FieldWriter encode_cancel_account_summary(int req_id);
+FieldWriter encode_req_pnl(int req_id, const QString& account, const QString& model_code = {});
+FieldWriter encode_cancel_pnl(int req_id);
+FieldWriter encode_req_pnl_single(int req_id, const QString& account, const QString& model_code, qint64 con_id);
+FieldWriter encode_cancel_pnl_single(int req_id);
+
+bool decode_account_value(FieldReader& r, AccountValue& out);
+bool decode_account_time(FieldReader& r, QString& time);
+bool decode_account_download_end(FieldReader& r, QString& account);
+bool decode_account_summary(FieldReader& r, AccountSummaryRow& out);
+bool decode_account_summary_end(FieldReader& r, int& req_id);
+bool decode_position(FieldReader& r, Position& out);
+bool decode_position_end(FieldReader& r);  // [62, 1]: only the version
+bool decode_portfolio_value(FieldReader& r, PortfolioItem& out);
+bool decode_pnl(FieldReader& r, Pnl& out);
+bool decode_pnl_single(FieldReader& r, PnlSingle& out);
 
 }  // namespace ibproto
 
