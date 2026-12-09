@@ -208,6 +208,28 @@ These exit criteria need hardware or accounts CI doesn't have and are not yet ve
 - The Nasdaq Trader symbol files' terms of use (public files, downloaded once a day for the user's
   own symbol list, never redistributed).
 
+## Phase 4 Step 0 (go/no-go spike): status
+
+Result so far: **blocked on provenance, stopped per the plan's re-scope rule.** Nothing under `src/ib/` or
+`src/ibproto/` has been written.
+
+| Source | Checked | What it documents |
+|---|---|---|
+| `interactivebrokers.github.io/tws-api/connection.html` | 2026-12-09 | The handshake only conceptually (a negotiated common version; `startApi`; `nextValidId`, `managedAccounts`). No bytes, no framing, no field layouts |
+| Same site, `EClientSocket` reference | 2026-12-09 | Method signatures such as `reqHistoricalData(...)`: SDK API, not wire order. Marked deprecated in favour of IBKR Campus |
+| IBKR Campus (`interactivebrokers.com/campus/...`) | 2026-12-09 | Refused automated fetch (HTTP 403), so not read. Not yet checked by hand |
+
+Not found in any page read: the handshake bytes, framing, per-message field order, the protobuf transition
+versions, and when `Decimal` sizes arrived. Those details exist in IB's SDK source, which the clean-room
+rule excludes. No layout has been taken from memory of the SDK either.
+
+The local TWS (`ntws.exe`) was running during the check but its API socket was not listening, so no
+connection was attempted.
+
+Options for the owner: (a) read IBKR Campus by hand and supply only the public wire-protocol pages;
+(b) allow a narrow, recorded exception for wire layouts; (c) re-scope IB to a different route. See the
+Phase 4 plan.
+
 ## Limitations
 
 - IB has no history for expired option contracts; Alpaca option bars start in February 2024.
