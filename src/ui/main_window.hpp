@@ -4,6 +4,7 @@
 
 #include <QHash>
 #include <QMap>
+#include <optional>
 #include <vector>
 #include <QMainWindow>
 #include <QPointer>
@@ -35,6 +36,11 @@ public:
     // "Alpaca: connected · sip · 12/30" (account numbers masked).
     static QString broker_status_text(const QString& name, const hub::BrokerStatus& st);
     static constexpr int kMaxWindows = 20;  // design §8 said 8; see decision 0002
+    // False on native Wayland (QT_QPA_PLATFORM=wayland): windows cannot be floated there, they stay docked,
+    // because the docking library's floating windows misbehave and once froze the desktop. The app normally
+    // runs through XWayland instead (app/platform.hpp). `set_floating_supported` overrides it for tests.
+    static bool floating_supported();
+    static void set_floating_supported(std::optional<bool> v);
     explicit MainWindow(AppContext& ctx, QWidget* parent = nullptr);
     ~MainWindow() override;
 
@@ -64,6 +70,7 @@ public:
     // Sends a symbol chosen in a panel to the charts in `group` (0: the last-focused chart; a group
     // with no chart opens a new one in it). `new_window`: a new chart, joining the group.
     void send_to_charts(int group, const Instrument& in, bool new_window);
+    static constexpr QSize kChainFloatMin{720, 420};  // a floating Option Chain is at least this big
     static constexpr int kDefaultLinkGroup = 1;  // Red: a new workspace's chart, watchlist and portfolio
     WatchlistPanel* watchlist() const { return watchlist_; }
     PortfolioPanel* portfolio() const { return portfolio_; }

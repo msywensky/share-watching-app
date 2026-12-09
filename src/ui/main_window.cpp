@@ -9,6 +9,8 @@
 #include <DockWidget.h>
 
 #include <QApplication>
+#include <QGuiApplication>
+#include <QScreen>
 #include <QCloseEvent>
 #include <QDesktopServices>
 #include <QFileInfo>
@@ -46,6 +48,22 @@
 #include "ui/script_editor.hpp"
 
 namespace swa::ui {
+
+namespace {
+std::optional<bool> g_floating_override;
+
+// No floating on native Wayland: the window could not be placed and could freeze the desktop.
+void keep_docked_if_needed(ads::CDockWidget* d) {
+    if (!MainWindow::floating_supported()) d->setFeature(ads::CDockWidget::DockWidgetFloatable, false);
+}
+}  // namespace
+
+bool MainWindow::floating_supported() {
+    if (g_floating_override) return *g_floating_override;
+    return !QGuiApplication::platformName().startsWith("wayland");
+}
+
+void MainWindow::set_floating_supported(std::optional<bool> v) { g_floating_override = v; }
 
 MainWindow::MainWindow(AppContext& ctx, QWidget* parent) : QMainWindow(parent), ctx_(ctx) {
     setWindowTitle(QString("Share Watching App%1").arg(ctx_.demo ? " — DEMO MODE (synthetic data)" : ""));
@@ -190,6 +208,7 @@ void MainWindow::build_panels() {
         auto* d = new ads::CDockWidget(title);
         d->setObjectName(name);
         d->setWidget(w, ads::CDockWidget::ForceNoScrollArea);
+        keep_docked_if_needed(d);
         return d;
     };
     watchlist_dock_ = make("Watchlist", "watchlist-panel", watchlist_);
@@ -523,6 +542,7 @@ ChartWindow* MainWindow::new_chart_window(const QString& symbol, const QString& 
     // so the price axis always stays on screen.
     dock->setWidget(w, ads::CDockWidget::ForceNoScrollArea);
     dock->setFeature(ads::CDockWidget::DockWidgetDeleteOnClose, true);
+    keep_docked_if_needed(dock);
     charts_[id] = w;
     chart_docks_[id] = dock;
     ads::CDockAreaWidget* area = beside;
@@ -610,9 +630,24 @@ void MainWindow::chain_colour_chosen(int group) {
 
 void MainWindow::open_option_chain() {
     const ChartPrefs prefs = load_chart_prefs(*ctx_.user);
-    if (prefs.chain_floating) {
+    if (prefs.chain_floating && floating_supported()) {
         chain_dock_->toggleView(true);
-        if (!chain_dock_->isFloating()) chain_dock_->setFloating();
+        if (!chain_dock_->isFloating()) {
+            chain_dock_->setFloating();
+            // The docking library sizes a new floating window like the area it left, which can be a thin
+            // strip. Give it a usable size, centred on this window and kept on its screen.
+            if (auto* f = chain_dock_->floatingDockContainer()) {
+                const QRect main = frameGeometry();
+                const QRect avail = (screen() ? screen()->availableGeometry() : main);
+                QSize s(std::max(kChainFloatMin.width(), main.width() * 55 / 100), std::max(kChainFloatMin.height(), main.height() * 55 / 100));
+                s = s.boundedTo(avail.size());
+                QRect r(QPoint(0, 0), s);
+                r.moveCenter(main.center());
+                r.moveLeft(std::clamp(r.left(), avail.left(), std::max(avail.left(), avail.right() - s.width())));
+                r.moveTop(std::clamp(r.top(), avail.top(), std::max(avail.top(), avail.bottom() - s.height())));
+                f->setGeometry(r);
+            }
+        }
     } else {
         if (chain_dock_->isFloating() || !chain_placed_) dock_chain_below_charts();
         chain_dock_->toggleView(true);
@@ -832,6 +867,7 @@ ScriptEditor* MainWindow::script_editor() {
         editor_dock_ = new ads::CDockWidget("Script editor");
         editor_dock_->setObjectName("script-editor");
         editor_dock_->setWidget(editor_);
+        keep_docked_if_needed(editor_dock_);
         docks_->addDockWidget(ads::BottomDockWidgetArea, editor_dock_);
         connect(ctx_.builds, &scripting::BuildService::finished, editor_, &ScriptEditor::build_finished);
         connect(ctx_.builds, &scripting::BuildService::output, editor_, &ScriptEditor::build_output);
@@ -908,6 +944,18 @@ void MainWindow::restore_workspace(const QString& name) {
     chain_placed_ = !ads_state.isEmpty() && ads_state.contains(chain_dock_->objectName().toLatin1());
     if (!ads_state.isEmpty() && !chain_placed_) docks_->removeDockWidget(chain_dock_);
     if (!ads_state.isEmpty()) docks_->restoreState(ads_state);
+    if (!floating_supported()) {  // a layout saved with floating windows, opened on native Wayland: dock them
+        for (auto* f : docks_->floatingWidgets())
+            for (auto* d : f->dockWidgets()) {
+                const bool closed = d->isClosed();
+                if (d == chain_dock_) {
+                    dock_chain_below_charts();
+                } else {
+                    docks_->addDockWidget(ads::RightDockWidgetArea, d);
+                }
+                if (closed) d->toggleView(false);
+            }
+    }
     if (!ads_state.isEmpty() && !chain_placed_) {
         docks_->addDockWidget(ads::BottomDockWidgetArea, chain_dock_);
         chain_dock_->toggleView(false);

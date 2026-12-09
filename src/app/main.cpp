@@ -18,6 +18,7 @@
 #include <iostream>
 
 #include "app/live.hpp"
+#include "app/platform.hpp"
 #include "base/base.hpp"
 #include "alpaca/alpaca.hpp"
 #include "ib/ib.hpp"
@@ -39,6 +40,12 @@
 using namespace swa;
 
 int main(int argc, char** argv) {
+    QByteArray platform_override;  // logged once logging is set up
+#ifdef Q_OS_LINUX
+    platform_override = app::linux_platform_override(qgetenv("QT_QPA_PLATFORM"), qgetenv("XDG_SESSION_TYPE"),
+                                                     qgetenv("WAYLAND_DISPLAY"), qgetenv("DISPLAY"));
+    if (!platform_override.isEmpty()) qputenv("QT_QPA_PLATFORM", platform_override);
+#endif
     QApplication app(argc, argv);
     QApplication::setApplicationName("ShareWatchingApp");
     QApplication::setOrganizationName("ShareWatchingApp");
@@ -79,6 +86,11 @@ int main(int argc, char** argv) {
     qInfo().noquote() << "Log file" << base::log_file_path() << "| program" << QCoreApplication::applicationFilePath();
     qInfo().noquote() << "System:" << QSysInfo::prettyProductName() << QSysInfo::currentCpuArchitecture() << "| Qt" << qVersion()
                       << "| arguments" << QCoreApplication::arguments().mid(1).join(' ');
+    if (!platform_override.isEmpty())
+        qInfo().noquote() << "Wayland session: running through XWayland (" + QString::fromLatin1(platform_override) +
+                                 ") so floating windows work. Set QT_QPA_PLATFORM=wayland to use Wayland itself.";
+    else
+        qInfo().noquote() << "Qt platform:" << QGuiApplication::platformName();
     int ib_port = 0;  // --ib-port, checked here so a typo fails instead of silently using the settings' port
     if (cli.isSet(ib_port_opt)) {
         bool ok = false;

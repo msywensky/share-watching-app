@@ -35,7 +35,8 @@ scripts\build-msvc.bat clean      # rebuild from scratch
 ```
 
 - macOS: `buildmac.sh` (Homebrew Qt). Linux: `buildlinux.sh [test]` (Qt 6.8 with Qt WebSockets,
-  `libsecret-1-dev`). QtKeychain (non-Windows secrets) comes from the system or is fetched at
+  `libsecret-1-dev`). On a Wayland session the app runs through XWayland (`app/platform.hpp`; `QT_QPA_PLATFORM=wayland`
+  overrides it, and then windows cannot float). QtKeychain (non-Windows secrets) comes from the system or is fetched at
   configure time (`-DSWA_QTKEYCHAIN=AUTO|FETCH|OFF`).
 - Presets: `cmake --preset default` (Ninja Release into `build/`), `cmake --preset framework-only`
   (NTF framework and its tests only, no Qt; same as `-DSWA_BUILD_APP=OFF`).
