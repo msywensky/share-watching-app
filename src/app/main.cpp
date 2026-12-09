@@ -79,6 +79,17 @@ int main(int argc, char** argv) {
     qInfo().noquote() << "Log file" << base::log_file_path() << "| program" << QCoreApplication::applicationFilePath();
     qInfo().noquote() << "System:" << QSysInfo::prettyProductName() << QSysInfo::currentCpuArchitecture() << "| Qt" << qVersion()
                       << "| arguments" << QCoreApplication::arguments().mid(1).join(' ');
+    int ib_port = 0;  // --ib-port, checked here so a typo fails instead of silently using the settings' port
+    if (cli.isSet(ib_port_opt)) {
+        bool ok = false;
+        ib_port = cli.value(ib_port_opt).toInt(&ok);
+        if (!ok || ib_port < 1 || ib_port > 65535) {
+            const QString msg = QString("--ib-port: \"%1\" is not a port (1 to 65535).").arg(cli.value(ib_port_opt));
+            qCritical().noquote() << msg;
+            QMessageBox::critical(nullptr, "Share Watching App", msg);
+            return 2;
+        }
+    }
     if (!QFileInfo::exists(base::Paths::tzdata_dir() + "/America/New_York")) {
         const QString msg = "The app's resources are missing. Expected the time-zone database at\n" + base::Paths::tzdata_dir() +
                             "\n\nCopy the whole bin folder, including its share and sdk subfolders.";
@@ -145,7 +156,7 @@ int main(int argc, char** argv) {
         const auto* e = registry.entry(id);
         if (!e || !e->create) return nullptr;
         auto settings = registry.settings(id, *user);
-        if (id == ib::kId && cli.isSet(ib_port_opt)) settings.values["port"] = cli.value(ib_port_opt).toInt();
+        if (id == ib::kId && ib_port > 0) settings.values["port"] = ib_port;
         auto inst = e->create(settings, broker_ctx);
         auto* raw = inst.get();
         instances.emplace(id, std::move(inst));

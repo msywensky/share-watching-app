@@ -104,6 +104,8 @@ void IbClient::start() {
             heartbeat_timer_->setInterval(cfg_.heartbeat_ms);
             QObject::connect(heartbeat_timer_, &QTimer::timeout, ctx, [this] {
                 if (!conn_ || conn_->state() != ibproto::Connection::State::Ready) return;
+                // One heartbeat at a time: while one is unanswered, its timeout is running and is not restarted.
+                if (heartbeat_timeout_->isActive()) return;
                 conn_->send(ibproto::encode_req_current_time());
                 heartbeat_timeout_->start(cfg_.heartbeat_timeout_ms);
             });

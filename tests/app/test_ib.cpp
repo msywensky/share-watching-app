@@ -203,6 +203,16 @@ TEST_CASE("Test connection reports the version and the account kind, or why it c
     CHECK(msg.contains("server version 178"));
     CHECK(msg.contains("paper"));
     CHECK_FALSE(msg.contains("DU0000001"));  // masked
+    // Not the configured client id: IB would drop the app's own session on that id.
+    bool saw_start = false;
+    for (const auto& f : server.received)
+        if (f.value(0) == "71") {
+            saw_start = true;
+            CHECK(f.value(2).toInt() == ib::kTestClientId);
+        }
+    CHECK(saw_start);
+    CHECK(ib::test_client_id(40) == ib::kTestClientId);
+    CHECK(ib::test_client_id(ib::kTestClientId) != ib::kTestClientId);
 
     // Nothing listens here.
     quint16 dead = 0;
@@ -425,6 +435,7 @@ TEST_CASE("a contract is resolved once, cached for the day, and concurrent calle
     std::optional<ib::ResolvedContract> c;
     bool c_done = false;
     rig.contracts->resolve(in, [&](auto rc) { c = rc; c_done = true; });
+    CHECK_FALSE(c_done);  // a cache hit is delivered later on the GUI thread too, like an answer from IB
     REQUIRE(wait_for([&] { return c_done; }));
     REQUIRE(c);
     CHECK(c->contract.con_id == 7771);
@@ -516,7 +527,8 @@ TEST_CASE("an instrument IB cannot be asked for resolves to nothing without a re
     bool done = false;
     std::optional<ib::ResolvedContract> rc = ib::ResolvedContract{};
     rig.contracts->resolve(stock_instrument("ABC-P"), [&](auto r) { rc = r; done = true; });
-    REQUIRE(done);
+    CHECK_FALSE(done);  // never completes inside resolve()
+    REQUIRE(wait_for([&] { return done; }));
     CHECK_FALSE(rc);
     CHECK(rig.contracts->requests_sent() == 0);
 }

@@ -161,9 +161,13 @@ void IbContracts::fail_all() {
 }
 
 void IbContracts::resolve(const Instrument& in, std::function<void(std::optional<ResolvedContract>)> done, qint64 max_age_ms) {
+    // One completion path for a cache hit, an answer from IB and nothing: queued to the GUI thread.
+    auto deliver = [done = std::move(done)](std::optional<ResolvedContract> rc) {
+        QMetaObject::invokeMethod(qApp, [done, rc = std::move(rc)] { done(rc); }, Qt::QueuedConnection);
+    };
     const auto asked = request_for(in);
     if (!asked) {
-        done(std::nullopt);
+        deliver(std::nullopt);
         return;
     }
     cache_.resolve(
@@ -188,8 +192,8 @@ void IbContracts::resolve(const Instrument& in, std::function<void(std::optional
                     QMetaObject::invokeMethod(qApp, [finish_once] { finish_once(std::nullopt); }, Qt::QueuedConnection);
                 });
         },
-        [done](std::optional<store::BrokerContractRow> row) {
-            done(row ? from_row(*row) : std::nullopt);
+        [deliver](std::optional<store::BrokerContractRow> row) {
+            deliver(row ? from_row(*row) : std::nullopt);
         });
 }
 

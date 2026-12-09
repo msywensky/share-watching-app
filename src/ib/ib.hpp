@@ -31,6 +31,11 @@ struct Config {
     bool trading_allowed() const { return !is_remote(); }
 };
 
+// Test connection uses its own client id: IB allows one connection per client id, so testing with the configured
+// id would make TWS or the Gateway drop the app's running session.
+inline constexpr int kTestClientId = 9999;
+inline int test_client_id(int configured) { return configured == kTestClientId ? kTestClientId - 1 : kTestClientId; }
+
 // Settings fields of the registry entry (names are the BrokerField keys).
 Config config_from(const QHash<QString, QVariant>& values);
 
