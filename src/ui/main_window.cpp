@@ -1050,6 +1050,16 @@ void MainWindow::restore_workspace(const QString& name) {
         docks_->addDockWidget(ads::BottomDockWidgetArea, chain_dock_);
         chain_dock_->toggleView(false);
     }
+    // A saved layout keeps where the docked chain was, and an earlier build could leave it under the side
+    // panels. Docked, it goes back below the charts (opening it does not move it again).
+    if (chain_placed_) {
+        auto* container = chain_dock_->dockContainer();
+        const bool floating = chain_dock_->isFloating() || (container && container->isFloating());
+        if (!floating && !chart_docks_.isEmpty() && !chain_below_charts()) {
+            auto* area = chain_dock_->dockAreaWidget();
+            restack_chain(!chain_dock_->isClosed() && area ? area->height() : 0);
+        }
+    }
     restoreGeometry(QByteArray::fromBase64(ws->value("geometry").toString().toLatin1()));
     if (!unplaced.isEmpty()) {
         dock_panels_default(unplaced);
