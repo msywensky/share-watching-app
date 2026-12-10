@@ -294,6 +294,51 @@ TEST_CASE("a failed request leaves the range unfetched, so it is asked for again
 }
 
 
+TEST_CASE("a chart that failed because the provider was not connected loads again when it connects", "[history]") {
+    HistRig rig;
+    const SeriesKey key{rig.in.id, Interval::D1, SessionMode::Regular};
+    ScriptedHistory src;  // not connected yet (IB at start: TWS or IB Gateway still starting)
+    history::HistoryService hist(*rig.s.market, rig.cal, rig.master, rig.hub);
+    hist.set_provider(&src);
+    int failures = 0;
+    QObject::connect(&hist, &history::HistoryService::fetch_failed, [&](SeriesKey, QString) { ++failures; });
+    auto status = [&](const char* state) {
+        hub::BrokerStatus st;
+        st.broker = "test";
+        st.state = state;
+        rig.hub.publish(hub::BrokerStatusTopic{"test"}, st);
+    };
+    hist.open(key);
+    wait_for([&] { return failures == 1; });
+    REQUIRE(src.calls == 1);
+    status("connecting");
+    swa_test::spin(100);
+    CHECK(src.calls == 1);  // still not connected: nothing asked
+    src.error = market::FetchError::None;
+    status("connected");
+    wait_for([&] { return hist.snapshot(key) && !hist.snapshot(key)->bars.isEmpty(); });
+    CHECK(src.calls == 2);
+    REQUIRE(hist.snapshot(key));
+    CHECK_FALSE(hist.snapshot(key)->bars.isEmpty());
+    // Already connected, and nothing waiting: a repeated status asks nothing.
+    status("connected");
+    swa_test::spin(100);
+    CHECK(src.calls == 2);
+    // Another kind of failure (not entitled) is not retried on a reconnect.
+    Instrument other;
+    other.code = "SYNTH2";
+    other.id = rig.master.ensure(other);
+    const SeriesKey refused{other.id, Interval::D1, SessionMode::Regular};
+    src.error = market::FetchError::NotEntitled;
+    hist.open(refused);
+    wait_for([&] { return failures == 2; });
+    const int before = src.calls;
+    status("disconnected");
+    status("connected");
+    swa_test::spin(100);
+    CHECK(src.calls == before);
+}
+
 TEST_CASE("nothing in a range is stored as empty coverage and not asked for again", "[history]") {
     HistRig rig;
     ScriptedHistory src;

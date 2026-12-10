@@ -130,6 +130,7 @@ private:
         Millis last_refresh{0};
         Millis reconcile_from{0}, reconcile_to{0};  // a range to fetch again regardless of coverage
         QDate reconciled_day;                       // session-end reconciliation done for this trading day
+        bool waiting_for_provider{false};           // the last load failed because the provider was not connected
         // Live merging state.
         Millis history_cutoff{0};
         QVector<BarRec> live_bars;  // chart-interval live bars (provisional), ascending
@@ -182,6 +183,10 @@ private:
     };
     std::map<InstrumentId, StreamState> stream_;
     hub::Subscription generation_sub_;
+    // The provider's connection (BrokerStatusTopic): series that failed while it was down load again when it connects.
+    hub::Subscription provider_sub_;
+    bool provider_connected_{false};
+    void on_provider_status(const hub::BrokerStatus& st);
     std::atomic<quint64> live_generation_{0};
     QHash<InstrumentId, Instrument> instruments_;
     QTimer refresh_;

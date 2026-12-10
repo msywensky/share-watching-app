@@ -298,7 +298,35 @@ HistoryService::~HistoryService() {
     for (int i = 0; active_.load() > 0 && i < 3000; ++i) QThread::msleep(5);
 }
 
-void HistoryService::set_provider(market::IHistoryProvider* p) { provider_ = p; }
+void HistoryService::set_provider(market::IHistoryProvider* p) {
+    provider_ = p;
+    provider_connected_ = false;
+    provider_sub_ = {};
+    if (p)
+        provider_sub_ = hub_.subscribe(hub::BrokerStatusTopic{p->id()}, this, [this](const hub::BrokerStatus& st) { on_provider_status(st); },
+                                       hub::Throttle::ordered());
+}
+
+void HistoryService::on_provider_status(const hub::BrokerStatus& st) {
+    // A chart opened before the provider connected (IB at start: TWS or IB Gateway still starting) failed
+    // with "not connected". Load those series again once it connects, instead of leaving them empty until
+    // the chart is reopened.
+    const bool connected = st.state == "connected";
+    const bool came_up = connected && !provider_connected_;
+    provider_connected_ = connected;
+    if (!came_up) return;
+    QVector<SeriesKey> keys;
+    {
+        std::lock_guard lock(m_);
+        for (auto& e : entries_)
+            if (e.waiting_for_provider) {
+                e.waiting_for_provider = false;
+                if (e.refs > 0) keys.push_back(e.key);
+            }
+    }
+    if (!keys.isEmpty()) qInfo().noquote() << "History provider" << st.broker << "connected: loading" << keys.size() << "series again";
+    for (const auto& k : keys) schedule_load(k, 1);  // interactive: a chart is waiting
+}
 
 store::SeriesSpec HistoryService::series_spec(const Instrument& in, SourceInterval src) const {
     store::SeriesSpec sp;
@@ -973,6 +1001,7 @@ void HistoryService::load(const SeriesKey& key, int priority) {
                 {
                     std::lock_guard lock(m_);
                     auto& e = entries_[key.str()];
+                    e.waiting_for_provider = last_error->load() == int(FetchError::Disconnected);
                     e.loading = false;
                     e.last_refresh = t_now;
                     again = again || e.reload_pending;
