@@ -125,6 +125,8 @@ void NasdaqSymbolSource::refresh_master(std::function<void(QVector<Instrument>)>
     auto get = [this, st, finish](const char* url, bool listed) {
         HttpRequest rq;
         rq.url = QUrl(url);
+        // The files are plain text: the transport's default "Accept: application/json" gets HTTP 406.
+        rq.headers.push_back({"Accept", "text/plain, */*"});
         transport_->get(rq, [st, finish, listed, url](HttpResponse r) {
             if (r.status == 200) {
                 const auto p = listed ? parse_nasdaq_listed(r.body) : parse_other_listed(r.body);
