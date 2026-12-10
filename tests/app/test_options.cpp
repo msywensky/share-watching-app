@@ -4,6 +4,7 @@
 #include <QTableView>
 
 #include <DockAreaWidget.h>
+#include <DockManager.h>
 #include <DockWidget.h>
 #include <FloatingDockContainer.h>
 #include <QScreen>
@@ -698,6 +699,71 @@ TEST_CASE("the chain opens docked below the charts by default, or floating", "[o
     REQUIRE(f);
     CHECK(f->width() >= std::min(ui::MainWindow::kChainFloatMin.width(), f->screen()->availableGeometry().width()));
     CHECK(f->height() >= std::min(ui::MainWindow::kChainFloatMin.height(), f->screen()->availableGeometry().height()));
+}
+
+TEST_CASE("a chain docked below the charts stays below all of them through every layout preset", "[options][ui][integration]") {
+    MainUi u;
+    auto& mw = *u.owner;
+    mw.resize(1600, 1000);
+    mw.show();
+    mw.restore_workspace("no-such-workspace");
+    spin(50);
+    mw.open_option_chain();
+    spin(50);
+    auto* chain = mw.chain_dock();
+    REQUIRE_FALSE(chain->isFloating());
+    auto rect_of = [&](QWidget* w) { return QRect(w->mapTo(&mw, QPoint(0, 0)), w->size()); };
+    // The chain spans the chart area only: under every chart, as wide as all of them, left of the panels.
+    auto check_below = [&](const QString& preset) {
+        INFO(preset.toStdString());
+        REQUIRE(chain->dockAreaWidget());
+        const QRect c = rect_of(chain->dockAreaWidget());
+        int left = INT_MAX, right = INT_MIN, bottom = INT_MIN;
+        for (auto* w : mw.chart_windows()) {
+            auto* d = mw.chart_dock(w);
+            if (!d->isVisible()) continue;  // a tab behind another
+            const QRect r = rect_of(d->dockAreaWidget());
+            left = std::min(left, r.left());
+            right = std::max(right, r.right());
+            bottom = std::max(bottom, r.bottom());
+        }
+        CHECK(c.top() > bottom);
+        CHECK(std::abs(c.left() - left) <= 8);
+        CHECK(std::abs(c.right() - right) <= 8);
+        CHECK(c.right() < rect_of(mw.watchlist()).left());
+        CHECK(rect_of(mw.watchlist()).top() < c.top());  // the panel column keeps its full height
+    };
+    check_below("opened");
+    const int height = chain->dockAreaWidget()->height();
+    for (const QString p : {"2 side by side", "2x2", "2 stacked", "1+2", "1+3", "2x3", "2x4", "1"}) {
+        mw.apply_layout_preset(p);
+        spin(80);
+        CHECK_FALSE(chain->isClosed());
+        check_below(p);
+        CHECK(std::abs(chain->dockAreaWidget()->height() - height) <= 12);  // keeps its height
+    }
+    // Closed while the layout changes: it reopens below the new grid.
+    chain->toggleView(false);
+    mw.apply_layout_preset("2x2");
+    spin(80);
+    CHECK(chain->isClosed());
+    mw.open_option_chain();
+    spin(80);
+    check_below("2x2, reopened");
+    // Every chart closed, then a new one: it opens above the chain, not beside it.
+    for (auto* w : mw.chart_windows()) mw.chart_dock(w)->closeDockWidget();
+    spin(80);
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    REQUIRE(mw.chart_windows().isEmpty());
+    REQUIRE(mw.new_chart_window());
+    spin(80);
+    check_below("first chart after closing all");
+    // A chain moved by hand (a tab beside the watchlist) is left where it was put.
+    chain->dockManager()->addDockWidgetTabToArea(chain, mw.panel_docks()[0]->dockAreaWidget());
+    spin(50);
+    mw.apply_layout_preset("1+2");
+    spin(80);
+    CHECK(chain->dockAreaWidget() == mw.panel_docks()[0]->dockAreaWidget());
 }
 
 TEST_CASE("where windows cannot float (native Wayland) the chain opens docked and windows stay docked", "[options][ui][integration]") {

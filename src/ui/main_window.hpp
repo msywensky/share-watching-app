@@ -102,6 +102,13 @@ private:
     void link_symbol(ChartWindow* from, int group, const Instrument& in);
     // Docks the chain in its own area under the chart windows (not under the side-panel column).
     void dock_chain_below_charts();
+    // True when the docked chain is the bottom row under the chart windows (open or closed): the place
+    // layout presets and a first chart window keep it in. A chain moved elsewhere by hand is left there.
+    bool chain_below_charts() const;
+    // Docks the chain under every chart window again (as it was: open or closed), `height` px tall when > 0.
+    void restack_chain(int height);
+    void set_chain_height(int height);
+    bool holds_chart(QWidget* w) const;  // `w` is, or contains, a dock area with a chart window
     void chain_colour_chosen(int group);
 
     AppContext& ctx_;
