@@ -766,6 +766,64 @@ TEST_CASE("a chain docked below the charts stays below all of them through every
     CHECK(chain->dockAreaWidget() == mw.panel_docks()[0]->dockAreaWidget());
 }
 
+TEST_CASE("the chain reopens where Settings says and at a usable size, after a restart or closed while floating", "[options][ui][integration]") {
+    MainUi u;
+    auto make = [&] {
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        u.owner.reset();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        u.owner = std::make_unique<ui::MainWindow>(u.ctx);
+        u.owner->resize(1600, 1000);
+        u.owner->show();
+        u.owner->restore_workspace();
+        spin(80);
+        return u.owner.get();
+    };
+    auto* mw = make();
+    auto usable = [&](const char* when) {
+        INFO(when);
+        auto* chain = mw->chain_dock();
+        REQUIRE_FALSE(chain->isClosed());
+        CHECK_FALSE(chain->isFloating());
+        auto* area = chain->dockAreaWidget();
+        REQUIRE(area);
+        auto* column = qobject_cast<QSplitter*>(area->parentWidget());
+        REQUIRE(column);
+        CHECK(column->orientation() == Qt::Vertical);
+        CHECK(column->isAncestorOf(mw->chart_dock(mw->chart_windows()[0])));
+        CHECK(area->height() >= std::min(ui::MainWindow::kChainDockedMin, column->height() / 2));
+    };
+    mw->open_option_chain();
+    spin(80);
+    usable("first opened");
+    // Closed, then a restart: the layout keeps it at height 0, and reopening must not show only its title bar.
+    mw->chain_dock()->toggleView(false);
+    mw->save_workspace();
+    mw = make();
+    REQUIRE(mw->chain_dock()->isClosed());
+    mw->open_option_chain();
+    spin(80);
+    usable("reopened after a restart");
+    // Floated by hand and closed: docked is the default, so it reopens docked, at a usable size.
+    mw->chain_dock()->setFloating();
+    spin(80);
+    REQUIRE(mw->chain_dock()->isFloating());
+    mw->chain_dock()->toggleView(false);
+    spin(50);
+    mw->open_option_chain();
+    spin(80);
+    usable("reopened after closing it floating");
+    // The same across a restart.
+    mw->chain_dock()->setFloating();
+    spin(50);
+    mw->chain_dock()->toggleView(false);
+    mw->save_workspace();
+    mw = make();
+    mw->open_option_chain();
+    spin(80);
+    usable("reopened after closing it floating, then a restart");
+}
+
 TEST_CASE("where windows cannot float (native Wayland) the chain opens docked and windows stay docked", "[options][ui][integration]") {
     ui::MainWindow::set_floating_supported(false);
     struct Reset { ~Reset() { ui::MainWindow::set_floating_supported(std::nullopt); } } reset;

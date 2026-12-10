@@ -643,27 +643,58 @@ void MainWindow::open_option_chain() {
         chain_dock_->toggleView(true);
         if (!chain_dock_->isFloating()) {
             chain_dock_->setFloating();
-            // The docking library sizes a new floating window like the area it left, which can be a thin
-            // strip. Give it a usable size, centred on this window and kept on its screen.
-            if (auto* f = chain_dock_->floatingDockContainer()) {
-                const QRect main = frameGeometry();
-                const QRect avail = (screen() ? screen()->availableGeometry() : main);
-                QSize s(std::max(kChainFloatMin.width(), main.width() * 55 / 100), std::max(kChainFloatMin.height(), main.height() * 55 / 100));
-                s = s.boundedTo(avail.size());
-                QRect r(QPoint(0, 0), s);
-                r.moveCenter(main.center());
-                r.moveLeft(std::clamp(r.left(), avail.left(), std::max(avail.left(), avail.right() - s.width())));
-                r.moveTop(std::clamp(r.top(), avail.top(), std::max(avail.top(), avail.bottom() - s.height())));
-                f->setGeometry(r);
-            }
+            // The docking library sizes a new floating window like the area it left, which can be a thin strip.
+            place_floating_chain();
         }
     } else {
-        if (chain_dock_->isFloating() || !chain_placed_) dock_chain_below_charts();
+        // Docked by default: a chain last left in a floating window comes back below the charts. Ask its
+        // container: a closed floating dock widget no longer reports isFloating().
+        auto* container = chain_dock_->dockContainer();
+        const bool in_floating_window = container && container->isFloating();
+        if (in_floating_window || !chain_placed_) dock_chain_below_charts();
         chain_dock_->toggleView(true);
     }
     chain_placed_ = true;
     chain_dock_->raise();
+    QTimer::singleShot(0, this, [this] { ensure_chain_usable(); });  // once the docks have their geometry
     schedule_save();
+}
+
+void MainWindow::place_floating_chain() {
+    auto* f = chain_dock_->floatingDockContainer();
+    if (!f) return;
+    const QRect main = frameGeometry();
+    const QRect avail = (screen() ? screen()->availableGeometry() : main);
+    QSize s(std::max(kChainFloatMin.width(), main.width() * 55 / 100), std::max(kChainFloatMin.height(), main.height() * 55 / 100));
+    s = s.boundedTo(avail.size());
+    QRect r(QPoint(0, 0), s);
+    r.moveCenter(main.center());
+    r.moveLeft(std::clamp(r.left(), avail.left(), std::max(avail.left(), avail.right() - s.width())));
+    r.moveTop(std::clamp(r.top(), avail.top(), std::max(avail.top(), avail.bottom() - s.height())));
+    f->setGeometry(r);
+}
+
+void MainWindow::ensure_chain_usable() {
+    if (!chain_dock_ || chain_dock_->isClosed()) return;
+    auto* container = chain_dock_->dockContainer();
+    if (container && container->isFloating()) {
+        // A floating window saved as a thin strip (or moved off every screen) comes back usable and visible.
+        auto* f = chain_dock_->floatingDockContainer();
+        if (!f) return;
+        const QSize min = kChainFloatMin.boundedTo(screen() ? screen()->availableGeometry().size() : kChainFloatMin);
+        bool on_screen = false;
+        for (auto* sc : QGuiApplication::screens()) on_screen = on_screen || sc->availableGeometry().intersects(f->frameGeometry());
+        if (f->width() < min.width() || f->height() < min.height() || !on_screen) place_floating_chain();
+        return;
+    }
+    auto* area = chain_dock_->dockAreaWidget();
+    auto* s = area ? qobject_cast<ads::CDockSplitter*>(area->parentWidget()) : nullptr;
+    if (!s || s->orientation() != Qt::Vertical || s->count() < 2) return;
+    int total = 0;
+    for (int v : s->sizes()) total += v;
+    if (total <= 0) return;
+    // A chain saved closed comes back at height 0, and showing it again gives it only its title bar.
+    if (area->height() < std::min(kChainDockedMin, total / 2)) set_chain_height(total * kChainDockedShare / 100);
 }
 
 void MainWindow::dock_chain_below_charts() {
@@ -751,7 +782,7 @@ void MainWindow::set_chain_height(int height) {
     int total = 0;
     for (int v : sizes) total += v;
     if (total <= 0 || at < 0) return;
-    const int chain = std::clamp(height, std::min(120, total / 2), total / 2);
+    const int chain = std::clamp(height, std::min(kChainDockedMin, total / 2), total / 2);
     const int rest = total - sizes[at];
     for (int i = 0; i < sizes.size(); ++i)
         if (i != at) sizes[i] = rest > 0 ? int(qint64(sizes[i]) * (total - chain) / rest) : (total - chain) / (sizes.size() - 1);
@@ -1028,6 +1059,7 @@ void MainWindow::restore_workspace(const QString& name) {
     watchlist_->restore(ws->value("watchlist").toObject());
     portfolio_->restore(ws->value("portfolio").toObject());
     chain_->restore(ws->value("chain").toObject());
+    QTimer::singleShot(0, this, [this] { ensure_chain_usable(); });  // a chain restored open at an unusable size
     if (auto* w = charts_.value(ws->value("active").toString())) active_ = w;
     restoring_ = false;
 }
