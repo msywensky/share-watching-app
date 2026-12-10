@@ -44,7 +44,12 @@ int main(int argc, char** argv) {
 #ifdef Q_OS_LINUX
     platform_override = app::linux_platform_override(qgetenv("QT_QPA_PLATFORM"), qgetenv("XDG_SESSION_TYPE"),
                                                      qgetenv("WAYLAND_DISPLAY"), qgetenv("DISPLAY"));
-    if (!platform_override.isEmpty()) qputenv("QT_QPA_PLATFORM", platform_override);
+    if (!platform_override.isEmpty()) {
+        qputenv("QT_QPA_PLATFORM", platform_override);
+        // We are on X11 now. The docking library keys its floating-window kind off XDG_SESSION_TYPE and,
+        // seeing "wayland", picks a frameless window with no resize borders. Native frames resize.
+        qputenv("XDG_SESSION_TYPE", "x11");
+    }
 #endif
     QApplication app(argc, argv);
     QApplication::setApplicationName("ShareWatchingApp");
