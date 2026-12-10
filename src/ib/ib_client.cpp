@@ -5,6 +5,8 @@
 #include <QHostAddress>
 #include <QTimer>
 
+#include <map>
+
 #include "base/base.hpp"
 #include "ibproto/ib_errors.hpp"
 
@@ -56,13 +58,37 @@ QStringList IbClient::accounts() const {
 }
 
 void IbClient::publish(const QString& state, const QString& message) {
+    {
+        std::lock_guard l(m_);
+        last_state_ = state;
+        last_message_ = message;
+    }
     hub::BrokerStatus st;
     st.broker = kId;
     st.state = state;
     st.message = message;
     st.server_version = server_version_ > 0 ? QString::number(server_version_) : QString();
+    st.lines_used = lines_used_;
+    st.lines_capacity = lines_capacity_;
     for (const QString& a : accounts()) st.accounts.push_back({a, classify_account(a)});
     hub_.publish(hub::BrokerStatusTopic{kId}, st);
+}
+
+void IbClient::set_lines(int used, int capacity) {
+    const bool same_used = lines_used_.exchange(used) == used;
+    const bool same_capacity = lines_capacity_.exchange(capacity) == capacity;
+    if (same_used && same_capacity) return;
+    republish();
+}
+
+void IbClient::republish() {
+    QString state, message;
+    {
+        std::lock_guard l(m_);
+        state = last_state_;
+        message = last_message_;
+    }
+    if (!state.isEmpty()) publish(state, message);
 }
 
 void IbClient::start() {
@@ -81,7 +107,25 @@ void IbClient::start() {
         [this](QObject* ctx) {
             reconnect_ = std::make_unique<market::ReconnectPolicy>(cfg_.reconnect);
             conn_ = new ibproto::Connection(ctx);
-            for (const auto& [id, h] : handlers_) conn_->on(id, h);
+            // One connection handler per message id; several adapters may read the same message (e.g. historicalData
+            // answers both history requests and keepUpToDate streams), each from its own copy of the frame.
+            std::map<int, std::vector<ibproto::Connection::Handler>> by_id;
+            for (const auto& [id, h] : handlers_) by_id[id].push_back(h);
+            for (auto& [id, hs] : by_id) {
+                if (hs.size() == 1) {
+                    conn_->on(id, hs.front());
+                    continue;
+                }
+                conn_->on(id, [hs](ibproto::FieldReader& r) {
+                    ibproto::FieldReader first = r;
+                    hs.front()(first);
+                    for (std::size_t k = 1; k < hs.size(); ++k) {
+                        ibproto::FieldReader copy = r;
+                        hs[k](copy);
+                    }
+                    r = first;  // the connection checks the first reader: failed, or fields left unread
+                });
+            }
             conn_->on(ibproto::msg_in::CurrentTime, [this](ibproto::FieldReader& r) {
                 qint64 t = 0;
                 if (ibproto::decode_current_time(r, t) && heartbeat_timeout_) heartbeat_timeout_->stop();

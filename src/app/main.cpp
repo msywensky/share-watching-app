@@ -64,7 +64,7 @@ int main(int argc, char** argv) {
     QCommandLineOption alpaca_opt("alpaca", "Use Alpaca for stock history and live data (keys from Settings → Brokers or "
                                             "APCA_API_KEY_ID / APCA_API_SECRET_KEY).");
     // Phase 4: the IB connection (status, accounts, heartbeat). IB data, chains and orders come in Phases 5 to 8.
-    QCommandLineOption ib_opt("ib", "Connect to Interactive Brokers (TWS or IB Gateway on this computer) and show its status.");
+    QCommandLineOption ib_opt("ib", "Use Interactive Brokers (TWS or IB Gateway on this computer) for stock history and live data.");
     QCommandLineOption ib_port_opt("ib-port", "Port of TWS or IB Gateway for this run (default: Settings → Brokers, 7497).", "port");
     QCommandLineOption data_opt("data-dir", "Data directory (default: the per-user app data folder).", "dir");
     QCommandLineOption shot_opt("screenshot", "Save a screenshot of the main window to this PNG after --screenshot-delay ms.", "file");
@@ -133,6 +133,8 @@ int main(int argc, char** argv) {
     QString forced_note;
     if (cli.isSet(demo_opt)) {
         history_id = live_id = "demo";
+    } else if (cli.isSet(ib_opt)) {
+        history_id = live_id = ib::kId;  // for this run, whatever "Connect at start" says
     } else if (cli.isSet(alpaca_opt)) {
         if (registry.configured("alpaca", *user)) {
             history_id = live_id = "alpaca";
@@ -144,12 +146,14 @@ int main(int argc, char** argv) {
     }
     // A provider that isn't configured can't serve anything: fall back to the demo.
     for (QString* id : {&history_id, &live_id})
-        if (!registry.configured(*id, *user)) *id = "demo";
+        if (!registry.configured(*id, *user) && !(*id == ib::kId && cli.isSet(ib_opt))) *id = "demo";
     const bool demo = history_id == "demo";
     qInfo().noquote() << "Providers: history" << history_id << "| live" << live_id << (demo ? "(DEMO: synthetic data)" : "");
     // One market cache per history provider: data from two providers never mixes in one file. The
     // legacy files (user.db, market.db, market-demo.db) are left untouched.
-    const QString market_file = history_id == "alpaca" ? store::kAlpacaMarketDbFile : store::kDemoMarketDbFile;
+    const QString market_file = history_id == "alpaca" ? store::kAlpacaMarketDbFile
+                                : history_id == ib::kId ? store::kIbMarketDbFile
+                                                        : store::kDemoMarketDbFile;
     auto market_db = store::MarketStore::open(base::Paths::data_dir() + "/" + market_file, &err);
     if (!market_db) {
         QMessageBox::critical(nullptr, "Share Watching App", "Cannot open the market cache: " + err);
@@ -165,7 +169,7 @@ int main(int argc, char** argv) {
     live_bars.set_series([&history](InstrumentId id) { return history.live_series(id); });
     history::LocalApi local_api(*market_db, calendar, master);
     // Providers --------------------------------------------------------------------------
-    market::BrokerContext broker_ctx{&hub, &calendar, user.get(), &app};
+    market::BrokerContext broker_ctx{&hub, &calendar, user.get(), &app, market_db.get()};
     std::map<QString, std::unique_ptr<market::BrokerInstance>> instances;
     auto instance = [&](const QString& id) -> market::BrokerInstance* {
         auto it = instances.find(id);
@@ -228,7 +232,7 @@ int main(int argc, char** argv) {
     auto apply_brokers = [&]() -> QString {
         QString next = registry.selected(market::Live, *user);
         if (!registry.configured(next, *user)) next = "demo";
-        if (cli.isSet(demo_opt) || cli.isSet(alpaca_opt) || next == live_id) return {};
+        if (cli.isSet(demo_opt) || cli.isSet(alpaca_opt) || cli.isSet(ib_opt) || next == live_id) return {};
         auto* inst = instance(next);
         if (!inst || !inst->live()) return {};
         live.set_provider(inst->live());

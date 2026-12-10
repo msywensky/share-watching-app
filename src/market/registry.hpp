@@ -83,6 +83,7 @@ struct BrokerContext {
     MarketCalendar* calendar{nullptr};
     store::UserStore* user{nullptr};
     QObject* parent{nullptr};
+    store::MarketStore* market{nullptr};  // the market cache of this run (instrument rows, e.g. IB head timestamps)
 };
 
 struct BrokerEntry {

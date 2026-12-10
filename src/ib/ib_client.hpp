@@ -26,7 +26,8 @@ public:
     IbClient(Config cfg, hub::DataHub& hub);
     ~IbClient();
 
-    void on_message(int message_id, ibproto::Connection::Handler handler);           // before start()
+    // Before start(). Several handlers may take one message id: each reads its own copy of the frame.
+    void on_message(int message_id, ibproto::Connection::Handler handler);
     void on_ready(std::function<void(ibproto::Connection&)> fn);                     // each (re)connect, before start()
     void on_lost(std::function<void()> fn);                                          // each time a connection is lost, before start()
     void on_error(std::function<void(const ibproto::ErrorMsg&)> fn);                 // every error frame, before start()
@@ -37,6 +38,10 @@ public:
     void post(std::function<void(ibproto::Connection&)> fn, std::function<void()> unavailable = nullptr);
 
     State state() const { return state_; }
+    bool connected() const { return state_ == State::Connected; }
+    // Market data lines in use and their capacity (-1 = not reported), shown in BrokerStatusTopic as "lines 64/100".
+    void set_lines(int used, int capacity);
+    void republish();  // publishes BrokerStatusTopic{"ib"} again with the current state
     bool running() const { return running_; }
     int server_version() const { return server_version_; }
     QStringList accounts() const;
@@ -71,8 +76,10 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<int> server_version_{0};
     std::atomic<quint64> connections_{0};
+    std::atomic<int> lines_used_{0}, lines_capacity_{-1};
     mutable std::mutex m_;
     QStringList accounts_;
+    QString last_state_, last_message_;  // what publish() last sent, for republish()
 };
 
 }  // namespace swa::ib

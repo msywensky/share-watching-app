@@ -741,6 +741,8 @@ trading), 127.0.0.1 trusted.
 
 ## Phase 5: IB stock data (history, live, symbols, calendar)
 
+*Status: implemented on `feat/phase-5` (2026-12-10) and tested against the scripted fake server; the measurements in item 7 and the exit criteria against paper TWS/Gateway (Windows and the Mac mini) are still to do. As built, provisional choices and open measurements: 0009, "Phase 5 as built".*
+
 1. **`IbHistoryProvider : IHistoryProvider`**
    - `fetch(in, iv, from, to)` becomes `reqHistoricalData(end=to, duration, barSize, whatToShow, useRTH=0 for stocks / 1 for options, formatDate=2)`. Bars outside `[from, to)` are trimmed.
    - `endDateTime` is sent as **UTC `yyyyMMdd-HH:mm:ss`**, with one documented exception: `keepUpToDate=true` requests must leave it **empty**.

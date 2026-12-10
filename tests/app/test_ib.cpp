@@ -74,19 +74,29 @@ TEST_CASE("the IB settings become a connection config", "[ib]") {
     CHECK(ib::config_from({{"port", 99999}}).port == 7497);  // out of range: the default
 }
 
-TEST_CASE("the IB registry entry declares its fields and no data features yet", "[ib]") {
+TEST_CASE("the IB registry entry declares its fields and provides stock history and live data", "[ib]") {
     const auto e = ib::registry_entry();
     CHECK(e.id == "ib");
     CHECK(e.name == "Interactive Brokers");
-    CHECK(e.features == 0);
+    CHECK(e.features == (market::History | market::Live));
+    CHECK(e.default_rank == 0);
     QStringList keys;
     for (const auto& f : e.fields) keys << f.key;
-    CHECK(keys == QStringList{"host", "port", "client_id", "auto_connect", "allow_remote"});
+    CHECK(keys == QStringList{"host", "port", "client_id", "auto_connect", "market_data_lines", "delayed_data", "allow_remote"});
+    // The defaults always fill in an address, so IB counts as configured only once it connects at start.
     market::BrokerSettings s;
-    s.values = {{"host", "127.0.0.1"}, {"port", 7497}};
+    s.values = {{"host", "127.0.0.1"}, {"port", 7497}, {"auto_connect", false}};
+    CHECK_FALSE(e.configured(s));
+    s.values["auto_connect"] = true;
     CHECK(e.configured(s));
     s.values["port"] = 0;
     CHECK_FALSE(e.configured(s));
+    // Lines and delayed data reach the config.
+    const auto cfg = ib::config_from({{"market_data_lines", 300}, {"delayed_data", false}});
+    CHECK(cfg.market_data_lines == 300);
+    CHECK_FALSE(cfg.delayed_data);
+    CHECK(ib::config_from({}).market_data_lines == 100);
+    CHECK(ib::config_from({}).delayed_data);
 }
 
 TEST_CASE("the client connects, publishes its status and masks nothing it was not asked to", "[ib]") {

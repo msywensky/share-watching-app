@@ -589,6 +589,21 @@ void MarketStore::set_earliest(SeriesId series, Millis t) {
     });
 }
 
+void MarketStore::set_instrument_earliest(InstrumentId id, Millis t) {
+    writer_->run([&](Db& db) {
+        auto s = db.prepare("UPDATE instrument SET earliest_t = ?2 WHERE id = ?1");
+        s.bind(1, id).bind(2, t).run();
+    });
+}
+
+std::optional<Millis> MarketStore::instrument_earliest(InstrumentId id) {
+    std::lock_guard lock(m_);
+    auto s = db_->prepare("SELECT earliest_t FROM instrument WHERE id = ?1");
+    s.bind(1, id);
+    if (!s.step() || s.is_null(0)) return std::nullopt;
+    return s.i64(0);
+}
+
 std::optional<Millis> MarketStore::earliest(SeriesId series) {
     std::lock_guard lock(m_);
     auto s = db_->prepare("SELECT earliest_t FROM series WHERE id = ?1");
