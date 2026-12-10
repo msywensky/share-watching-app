@@ -744,6 +744,7 @@ void ChartWindow::build_toolbar(QWidget* bar) {
     connect(session_btn_, &QToolButton::toggled, this, [this](bool ext) {
         session_ = ext ? SessionMode::Extended : SessionMode::Regular;
         session_btn_->setText(ext ? "ETH" : "RTH");
+        view_->auto_scale_all();  // extended-hours prices can fall outside a range set on regular hours
         close_series();
         open_series();
         attach_studies();
@@ -999,7 +1000,9 @@ bool ChartWindow::set_instrument(const Instrument& sent, bool load_setup) {
 }
 
 void ChartWindow::set_interval(Interval iv) {
-    if (iv == iv_ && series_open_) return;
+    if (iv == iv_ && (series_open_ || load_pending_)) return;
+    // A price range set by hand fits the old interval's bars (a 1-minute range clips daily bars).
+    if (iv != iv_) view_->auto_scale_all();
     iv_ = iv;
     interval_->blockSignals(true);
     interval_->setCurrentIndex(interval_->findData(int(iv)));

@@ -1011,7 +1011,7 @@ TEST_CASE("visibility drives demand: a hidden watchlist and a hidden chart windo
     CHECK(hub.demand_priority("trade", QString::number(aapl.id)) == hub::NoDemand);
 }
 
-TEST_CASE("changing a chart's symbol scales the price axis to the new symbol", "[ui][integration]") {
+TEST_CASE("changing a chart's symbol, interval or session scales the price axis to the new bars", "[ui][integration]") {
     TempStores s;
     hub::DataHub hub;
     market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
@@ -1076,6 +1076,19 @@ TEST_CASE("changing a chart's symbol scales the price axis to the new symbol", "
     CHECK_FALSE(unresolved.instrument().valid());
     unresolved.set_instrument(aaa);
     CHECK(unresolved.view()->y_auto(0));
+
+    // Another interval or session: a range set on the old bars would clip the new ones.
+    w.view()->restore_view_state(manual);
+    w.set_interval(Interval::D1 == w.interval() ? Interval::H1 : Interval::D1);
+    CHECK(w.view()->y_auto(0));
+    w.view()->restore_view_state(manual);
+    w.set_interval(w.interval());  // the same interval changes nothing
+    CHECK_FALSE(w.view()->y_auto(0));
+    w.set_interval(Interval::M5);
+    REQUIRE(w.toolbar_button("session")->isEnabled());
+    w.view()->restore_view_state(manual);
+    w.toolbar_button("session")->toggle();
+    CHECK(w.view()->y_auto(0));
 }
 
 TEST_CASE("Settings -> Display sets the interface font and size, per machine", "[ui][settings]") {
