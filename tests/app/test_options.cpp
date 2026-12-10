@@ -5,8 +5,11 @@
 
 #include <DockAreaWidget.h>
 #include <DockWidget.h>
+#include <FloatingDockContainer.h>
+#include <QScreen>
 #include <QSplitter>
 
+#include "app/platform.hpp"
 #include "market/symbology.hpp"
 #include "options/options.hpp"
 #include "test_support.hpp"
@@ -690,6 +693,42 @@ TEST_CASE("the chain opens docked below the charts by default, or floating", "[o
     spin(50);
     CHECK(d->isFloating());
     CHECK_FALSE(d->isClosed());
+    // A usable size, not the size of the area it left (it was once a thin strip across the charts).
+    auto* f = d->floatingDockContainer();
+    REQUIRE(f);
+    CHECK(f->width() >= std::min(ui::MainWindow::kChainFloatMin.width(), f->screen()->availableGeometry().width()));
+    CHECK(f->height() >= std::min(ui::MainWindow::kChainFloatMin.height(), f->screen()->availableGeometry().height()));
+}
+
+TEST_CASE("where windows cannot float (native Wayland) the chain opens docked and windows stay docked", "[options][ui][integration]") {
+    ui::MainWindow::set_floating_supported(false);
+    struct Reset { ~Reset() { ui::MainWindow::set_floating_supported(std::nullopt); } } reset;
+    MainUi u;
+    auto& mw = *u.owner;
+    mw.resize(1400, 900);
+    mw.show();
+    mw.restore_workspace("no-such-workspace");
+    spin(50);
+    auto prefs = ui::load_chart_prefs(*u.s.user);
+    prefs.chain_floating = true;
+    ui::save_chart_prefs(*u.s.user, prefs);
+    mw.open_option_chain();
+    spin(50);
+    auto* d = mw.chain_dock();
+    CHECK_FALSE(d->isClosed());
+    CHECK_FALSE(d->isFloating());
+    CHECK_FALSE(d->features().testFlag(ads::CDockWidget::DockWidgetFloatable));
+    for (auto* p : mw.panel_docks()) CHECK_FALSE(p->features().testFlag(ads::CDockWidget::DockWidgetFloatable));
+    CHECK_FALSE(mw.chart_dock(mw.chart_windows()[0])->features().testFlag(ads::CDockWidget::DockWidgetFloatable));
+}
+
+TEST_CASE("on a Wayland desktop the app runs through XWayland unless the platform is chosen", "[ui]") {
+    CHECK(app::linux_platform_override("", "wayland", "wayland-0", ":0") == "xcb");
+    CHECK(app::linux_platform_override("", "", "wayland-0", ":0") == "xcb");
+    CHECK(app::linux_platform_override("", "Wayland", "", ":1") == "xcb");
+    CHECK(app::linux_platform_override("wayland", "wayland", "wayland-0", ":0").isEmpty());  // the user's choice
+    CHECK(app::linux_platform_override("", "wayland", "wayland-0", "").isEmpty());          // no XWayland
+    CHECK(app::linux_platform_override("", "x11", "", ":0").isEmpty());
 }
 
 TEST_CASE("the demo lists a synthetic chain and models option quotes with local greeks", "[options][demo]") {

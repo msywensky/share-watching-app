@@ -5,6 +5,10 @@
 
 int main(int argc, char** argv) {
     qputenv("QT_QPA_PLATFORM", "offscreen");
+    // The docking library picks its floating-window kind from XDG_SESSION_TYPE, whatever the Qt platform.
+    // Under "offscreen" its Wayland kind closes the window it floats, so a run on a Wayland desktop failed
+    // where CI passed. The app runs through XWayland on Wayland (app/platform.hpp); test the same path.
+    qunsetenv("XDG_SESSION_TYPE");
     QApplication app(argc, argv);
     // Secrets stay in memory: tests never touch the OS keychain (headless CI can't answer a
     // Keychain prompt, and the developer's own entries must not be changed).
