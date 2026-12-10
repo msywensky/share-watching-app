@@ -14,6 +14,7 @@ add_executable(swa_tests
   test_ibproto.cpp
   test_ib.cpp
   test_ib_data.cpp
+  test_ib_measure.cpp
   test_ib_support.hpp
   test_perf.cpp)
 target_compile_definitions(swa_tests PRIVATE QT_NO_KEYWORDS SWA_TEST_MODULE_SUFFIX="${CMAKE_SHARED_MODULE_SUFFIX}")

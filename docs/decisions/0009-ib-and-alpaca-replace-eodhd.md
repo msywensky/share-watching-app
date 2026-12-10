@@ -403,6 +403,12 @@ Code in `swa_ib`: `ib_history` (`IbTransport`, `IbHistoryProvider`), `ib_live` (
 
 ### Phase 5 measurements still to make (paper TWS or Gateway; owner)
 
+`tests/app/test_ib_measure.cpp` answers these from one run and prints a markdown report:
+`SWA_IB_LIVE_PORT=4002 swa_tests "[.ib-measure]"`, optionally with `SWA_IB_MEASURE_OUT=<file>`. Close the app first
+(market data lines are shared by every client of the account) and run it during US regular hours if possible. It is
+read-only and places no order. It also lists the tick types an AAPL option sends when streaming (generic ticks
+100,101,106) and as a snapshot, for Phase 6.
+
 | Question | Provisional choice in the code | Result |
 |---|---|---|
 | Does IB omit empty intraday bars? | Treated like Alpaca (gaps are quiet) | |
