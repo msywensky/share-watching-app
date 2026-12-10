@@ -166,6 +166,9 @@ public:
     QVector<Coverage> coverage(SeriesId series);  // merged per status, ascending
     void clear_coverage(SeriesId series, Millis from, Millis to);
     void set_earliest(SeriesId series, Millis t);  // availability bound (IB head timestamp, ...)
+    // The instrument's first available trade time (IB head timestamp): ranges before it are never requested.
+    void set_instrument_earliest(InstrumentId id, Millis t);
+    std::optional<Millis> instrument_earliest(InstrumentId id);
     std::optional<Millis> earliest(SeriesId series);
 
     // Calendar overrides ----------------------------------------------------

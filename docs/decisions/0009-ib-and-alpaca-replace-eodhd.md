@@ -335,8 +335,7 @@ Findings worth keeping:
   or answers that cannot be told apart, resolve to nothing and are not cached. `liquidHours` and `timeZoneId` are
   kept in the row; copying them to the instrument row is done by Phase 5 when history needs them.
 - **Status bar**: `Interactive Brokers: connected · paper DU•••468`.
-- **Registry**: the entry provides no feature yet (`features = 0`); `--ib` or "Connect at start" starts only the
-  connection until Phase 5 adds history and live data.
+- **Registry**: the entry provided no feature in Phase 4 (`features = 0`); Phase 5 adds history and live data.
 
 ### Version matrix (tested on paper)
 
@@ -348,6 +347,73 @@ Findings worth keeping:
 
 Still to confirm on the owner's machines: the macOS run above. The Gateway listened on all interfaces
 (`0.0.0.0`), not only loopback; the owner may restrict it in the Gateway settings.
+
+## Phase 5 as built (IB stock data; in progress)
+
+Code in `swa_ib`: `ib_history` (`IbTransport`, `IbHistoryProvider`), `ib_live` (`IbLiveProvider`), `ib_symbols`
+(`IbSymbolProvider`, `parse_liquid_hours`); tests in `tests/app/test_ib_data.cpp` (`[ib]` with `[history]`,
+`[live]`, `[symbols]`, `[calendar]`, `[brokers]`). No message was added to `swa_ibproto`: Phase 4 had them all.
+
+- **History through the shared scheduler.** `IbTransport` is a `market::HttpTransport` whose "requests" are IB
+  requests: a URL names a prepared job, the job sends with a fresh request id on the feed thread, and answers use
+  HTTP-like statuses (200 data, 204 nothing, 403 not entitled, 404 unknown contract, 413 too large, 429 pacing,
+  0 not connected or no answer within 60 s). So `RequestScheduler` and `IbPacer` apply unchanged: error 162 with
+  a pacing message is a 429 (60 s pause, re-queued), identical requests share one answer.
+- **Requests**: TRADES, `useRTH=0`, `formatDate=2`, `endDateTime` UTC `yyyyMMdd-HH:mm:ss` (capped at now), asked
+  by contract id. Duration: seconds up to a day for intraday bars, then days, then years beyond 365 days (IB's
+  rule), always covering `[from, to)`; the bars are trimmed to it. "Time length exceed max" (162) halves the range
+  and lowers `max_range_days` for that interval for the session.
+- **Head timestamp**: `reqHeadTimestamp` (TRADES, extended hours) once per instrument, stored in
+  `instrument.earliest_t`; a range wholly before it is answered empty without a request (HistoryService records it
+  as empty coverage), a range across it is asked from it.
+- **At start**: a fetch made before the connection is ready waits up to 20 s for it, then fails `disconnected`.
+  A chart that failed this way loads again when it is reopened (no automatic reload when IB connects later).
+- **Option history** is answered `unavailable` (deferred by the plan).
+- **Live**: one `reqMktData` line per granted stock with generic tick 233, never a regulatory snapshot; ticks
+  1/2/0/3 quotes, 14/6/7/9/8/4 session; trades from RTVolume, or from tick 4/68 (price only, no volume) where no
+  RTVolume comes (delayed data). Charts and an open ticket with trades get `reqTickByTickData(AllLast)` while the
+  tick-by-tick pool has room (3 until measured; error 10190 lowers it); their RTVolume trades are then ignored.
+  `apply()` cancels only changed lines and sends new requests 200 ms after a cancel. After a reconnect the market
+  data type and every granted line are requested again.
+- **FinalBars**: `reqHistoricalData(keepUpToDate)` with an empty end time, 1-minute TRADES; the first answer's
+  last bar is the forming one; an update for a later minute publishes the forming bar as final; an update for a
+  finished minute is ignored; an error ending the stream (or a reconnect) publishes a `refetch` for the minutes
+  since the last finished bar and restarts the stream after 5 s (paced by `IbPacer`).
+- **Snapshots**: per contract, `reqMktData` with snapshot on and an **empty** generic tick list, at most 4 at a
+  time (the lines kept for them), cancelled and failed at their deadline (at most 11 s).
+- **Lines**: the "lines" pool is the configured "Market data lines" (Settings → Brokers, default 100) less 4 for
+  snapshots. Until measured, a keepUpToDate stream counts as a line (an intraday chart costs 2). Error 101 lowers
+  the capacity for the session to the lines held; the value is kept (user setting `ib_learned_lines`,
+  "configured:learned") only when no line was cancelled in the second before and it is at least 10, and only for
+  the same configured number. `BrokerStatusTopic{"ib"}` carries lines used and capacity.
+- **Entitlement (provisional)**: by default the session asks `reqMarketDataType(3)` (setting "Delayed data where
+  not subscribed", on), since IB documents that real-time data still comes wherever there is a subscription.
+  Delayed instruments show the feed state "delayed". 354 / 10089 mark an instrument not entitled (line freed, not
+  asked again this session). To confirm by measurement, below.
+- **Symbols**: the Nasdaq Trader master as before; a search with few local results asks `reqMatchingSymbols` at
+  most once a second (a newer search replaces one waiting for its turn); only US STK in USD on NASDAQ, NYSE, ARCA,
+  AMEX, BATS or IEX is kept, `BRK B` becomes `BRK.B`.
+- **Calendar**: SPY's `liquidHours` (contract at most 12 hours old, New York time zone only) become `CalendarDay`s
+  for `apply_overrides("ib")`; a request made before the connection is ready runs when it is.
+- **Defaults**: the IB entry provides History and Live. Because its defaults (127.0.0.1:7497) are always filled
+  in, IB counts as configured only when "Connect at start" is on; then it is the default for both (rank 0), and
+  an explicit "Use for" choice is kept. `--ib` uses IB for history and live data for one run, with its own cache
+  `market-ib.db`.
+
+### Phase 5 measurements still to make (paper TWS or Gateway; owner)
+
+| Question | Provisional choice in the code | Result |
+|---|---|---|
+| Does IB omit empty intraday bars? | Treated like Alpaca (gaps are quiet) | |
+| Volume units (tick 8 and history vs a known day; size multiplier) | Raw values, no scaling | |
+| Maximum duration per bar size | M1 7 d, M5 30 d, H1 180 d, D1 3650 d; halved on "too large" | |
+| Tick-by-tick limit, and whether it uses a line | 3, no line | |
+| Does keepUpToDate hold a market data line? | Yes (counted) | |
+| Does a snapshot hold a line until tickSnapshotEnd? | Yes (4 lines kept for snapshots) | |
+| Split adjustment of TRADES history | Assumed adjusted; the provider-neutral daily check applies | |
+| Effect of `reqMarketDataType(3)` on real-time subscriptions | Real-time kept (IB's documentation) | |
+| Daily bars with formatDate 2: `yyyyMMdd` or epoch seconds | Both read | |
+| `historicalDataUpdate` time format (layout from `ib_async` only) | Epoch seconds | |
 
 ## Limitations
 

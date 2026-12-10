@@ -11,6 +11,16 @@ IbPacer::IbPacer() : IbPacer(Limits{}) {}
 
 IbPacer::IbPacer(Limits limits, std::function<qint64()> clock) : limits_(limits), clock_(std::move(clock)) {}
 
+IbPacer::Limits IbPacer::limits() const {
+    std::lock_guard l(m_);
+    return limits_;
+}
+
+void IbPacer::set_limits(const Limits& limits) {
+    std::lock_guard l(m_);
+    limits_ = limits;
+}
+
 market::SchedulerRules IbPacer::scheduler_rules() {
     market::SchedulerRules r;
     r.rate_per_minute = 45 * 60;

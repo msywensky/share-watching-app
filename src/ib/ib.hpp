@@ -21,6 +21,8 @@ struct Config {
     quint16 port{7497};  // TWS paper; 7496 TWS live; 4002 Gateway paper; 4001 Gateway live
     int client_id{17};   // each app instance needs its own
     bool allow_remote{false};
+    int market_data_lines{100};  // Settings → Brokers; more with Quote Booster packs
+    bool delayed_data{true};     // reqMarketDataType(3): delayed data where there is no real-time subscription
     int heartbeat_ms{30000};          // reqCurrentTime every 30 s
     int heartbeat_timeout_ms{10000};  // no answer for 10 s: reconnect
     market::ReconnectPolicy::Rules reconnect{1000, 30000, 2.0, 250, 60000};  // 1, 2, 4, 8, 16, 30 s; a refusal retries every 60 s

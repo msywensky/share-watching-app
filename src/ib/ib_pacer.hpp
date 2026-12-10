@@ -49,7 +49,8 @@ public:
     // Sets the scheduler's admission rule and before-send hook to this pacer.
     void attach(market::RequestScheduler& scheduler);
 
-    const Limits& limits() const { return limits_; }
+    Limits limits() const;
+    void set_limits(const Limits& l);  // tests: shorter windows
 
 private:
     qint64 now() const;
