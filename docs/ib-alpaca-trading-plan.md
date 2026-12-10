@@ -802,6 +802,9 @@ trading), 127.0.0.1 trusted.
 
 Goal: the Phase 3 chain window runs on IB, streaming within the line capacity.
 
+_Status: built against the fake server (decision 0009, "Phase 6 as built"); the exit criteria on TWS paper, Windows
+and the Mac mini, are the owner's. The chain provider now follows "Use for: option chain" and switches at once._
+
 1. **`IbOptionChainProvider : IOptionChainProvider`**
    - `expiries()` uses `reqSecDefOptParams(underlying conId)`, filtered to exchange SMART, returning every trading class as an option root. The default class comes from the shared `default_root()` (Phase 3).
    - `contracts(expiry)` sends one `reqContractDetails` with `OPT`, the expiry, and strike and right left blank. That returns every contract for the expiry (300–600 on SPY, QQQ or NVDA, taking seconds). It returns them as `QVector<Instrument>` (OCC symbol, multiplier, `option_root`, `session_regular`) and puts the IB details in `BrokerContractCache`. Storage, the per-day cache, merging, debounce and stale-response drop are `OptionChainService`'s (Phase 3).

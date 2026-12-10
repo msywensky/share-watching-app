@@ -1092,10 +1092,11 @@ BrokersPage::BrokersPage(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
         uf->addRow(market::feature_label(f), combo);
         use_for_.insert(int(f), combo);
     }
-    uf->addRow(new QLabel(QString("In use: history <b>%1</b>, live <b>%2</b>. A history change takes effect after a restart "
-                                  "(each provider has its own market cache); a live change takes effect at once.")
-                              .arg(reg.entry(ctx_.history_provider) ? reg.entry(ctx_.history_provider)->name : ctx_.history_provider,
-                                   reg.entry(ctx_.live_provider) ? reg.entry(ctx_.live_provider)->name : ctx_.live_provider),
+    auto name_of = [&reg](const QString& id) { return reg.entry(id) ? reg.entry(id)->name : id.isEmpty() ? QString("none") : id; };
+    uf->addRow(new QLabel(QString("In use: history <b>%1</b>, live <b>%2</b>, option chain <b>%3</b>. A history change takes effect "
+                                  "after a restart (each provider has its own market cache); live and option chain changes take "
+                                  "effect at once.")
+                              .arg(name_of(ctx_.history_provider), name_of(ctx_.live_provider), name_of(ctx_.chain_provider)),
                           use));
     v->addWidget(use);
     // One group per entry with fields, built from the declarations.

@@ -422,6 +422,42 @@ read-only and places no order. It also lists the tick types an AAPL option sends
 | Daily bars with formatDate 2: `yyyyMMdd` or epoch seconds | Both read | |
 | `historicalDataUpdate` time format (layout from `ib_async` only) | Epoch seconds | |
 
+## Phase 6 as built (IB option chain; exit criteria on TWS still to run)
+
+Code in `swa_ib`: `ib_options` (`IbOptionChainProvider`), option quotes in `ib_live`, and
+`IbContracts::details()` (every answer to one request); tests in `tests/app/test_ib_options.cpp`
+(`[ib][options]`, with `[live]` and `[service]`). No message was added to `swa_ibproto`.
+
+- **Expiries**: the underlying resolves through `IbContracts` (cached), then `reqSecDefOptParams(symbol, "", STK,
+  conId)`. Only the SMART answers count; their expiries (from today), strikes and every trading class become the
+  `ChainSpec`. A class is standard when its multiplier is 100 and its name has no digit (`2AAPL`, `AAPL1` are not);
+  `default_root()` picks the class. Errors are typed (200 unknown, 502/504 not connected, others "other"); no answer
+  in 60 s fails the request.
+- **Contracts**: one `reqContractDetails` per expiry and class (OPT, SMART, the expiry, the trading class, strike 0
+  and right blank). Each answer becomes an `Instrument` from its OCC local symbol (compact code, expiry, strike,
+  right, multiplier, trading class as `option_root`); answers without an OCC local symbol are skipped. Every
+  contract's IB details go to `BrokerContractCache`, so streaming a row needs no further contract request. IB
+  lists no open interest here.
+- **Streaming rows** (`IbLiveProvider`): options are no longer suspended. A row is one `reqMktData` line with
+  generic ticks `100,101,106`, publishing `OptionTickTopic` only (no quote or session topics): bid (0 is a value),
+  ask, last, previous close (tick 9), volume, open interest (tick 22, or 27 for a call / 28 for a put), and IV and
+  greeks from the model computation (tick 13, delayed 83) with origin `BrokerModel`, so the chain shows
+  "IV/greeks: broker". Each update publishes the row's **accumulated** fields: IB sends one field per message and
+  the chain's subscription keeps only the newest payload per 100 ms, so publishing single fields would lose most of
+  them.
+- **Snapshots**: options go through the Phase 5 snapshot path (no generic ticks); the fields arrive together as one
+  `OptionTick` marked snapshot, without open interest ("—").
+- **Capacity**: option rows use the `lines` pool like stocks (one line each); the chain's strikes menu reads that
+  pool when the live provider has no `option_quotes` pool.
+- **Choosing the provider**: the chain now follows Settings → Brokers "Use for: option chain" (IB, Alpaca or the
+  demo), and a change takes effect at once (`OptionChainService::set_provider`, generations drop late answers).
+  `--demo`, `--alpaca` and `--ib` force their provider for the run; demo mode always uses the demo chain. Contracts
+  are stored in the run's market cache keyed by provider, and rows stream through the live provider (OCC codes for
+  every provider). An instance no feature uses any more is stopped.
+
+To confirm on TWS (the `[.ib-measure]` report lists the option tick types): that generic 101 sends tick 27/28 (or
+22) on the option itself, and that a snapshot carries the model computation (tick 13).
+
 ## Limitations
 
 - IB has no history for expired option contracts; Alpaca option bars start in February 2024.

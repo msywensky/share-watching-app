@@ -823,7 +823,8 @@ TEST_CASE("a typed search asks reqMatchingSymbols at most once a second; a newer
     CHECK(symbols.requests_sent() == 2);
 }
 
-TEST_CASE("the IB instance provides history, live data and symbols, and its calendar waits for the connection", "[ib][calendar]") {
+TEST_CASE("the IB instance provides history, live data, symbols and the option chain; its calendar waits for the connection",
+          "[ib][calendar]") {
     swa_test::FakeIbServer server;
     REQUIRE(server.listen());
     server.on_frame = [&server](const QList<QByteArray>& f) {
@@ -844,6 +845,9 @@ TEST_CASE("the IB instance provides history, live data and symbols, and its cale
     CHECK(inst->history());
     CHECK(inst->live());
     CHECK(inst->symbols());
+    REQUIRE(inst->chain());  // Phase 6
+    CHECK(e.provides(market::OptionChain));
+    CHECK(inst->chain()->id() == "ib");
     CHECK(inst->history()->id() == "ib");
     std::optional<QVector<store::CalendarDay>> days;
     inst->fetch_calendar(QDate(2026, 12, 1), QDate(2026, 12, 11), [&](QVector<store::CalendarDay> d) { days = d; });
