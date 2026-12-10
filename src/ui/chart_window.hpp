@@ -228,6 +228,8 @@ private:
     QString last_fetch_error_;
     // A window restored while hidden (a background tab) loads its history when first shown.
     bool defer_load_{false};
+    // The symbol a restored window's saved view (a manual price range) belongs to; any other symbol rescales.
+    InstrumentId view_for_{0};
     bool load_pending_{false};
     QString feed_state_;
     QTimer repaint_;

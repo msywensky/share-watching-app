@@ -744,6 +744,7 @@ void ChartWindow::build_toolbar(QWidget* bar) {
     connect(session_btn_, &QToolButton::toggled, this, [this](bool ext) {
         session_ = ext ? SessionMode::Extended : SessionMode::Regular;
         session_btn_->setText(ext ? "ETH" : "RTH");
+        view_->auto_scale_all();  // extended-hours prices can fall outside a range set on regular hours
         close_series();
         open_series();
         attach_studies();
@@ -975,7 +976,7 @@ bool ChartWindow::set_instrument(const Instrument& sent, bool load_setup) {
         if (!u) return false;
         in = *u;
     }
-    if (in.id == in_.id && series_open_) return true;
+    if (in.id == in_.id && (series_open_ || load_pending_)) return true;  // already showing it (or loading when shown)
     if (load_setup && !confirm_discard(in)) {
         symbol_->setText(in_.symbol());
         return false;
@@ -983,8 +984,10 @@ bool ChartWindow::set_instrument(const Instrument& sent, bool load_setup) {
     close_series();
     if (load_setup) detach_studies();
     // A price range set by hand belongs to the old symbol: the new one is scaled to its own prices.
-    // (A restored window sets its saved view first and starts from no symbol, so it keeps it.)
-    if (in_.valid()) view_->auto_scale_all();
+    // Only a restored window opening the symbol its view was saved with keeps it; a restored window
+    // without a symbol (or whose symbol did not resolve) rescales for whatever it is sent.
+    if (in.id != view_for_) view_->auto_scale_all();
+    view_for_ = 0;
     in_ = in;
     symbol_->setText(in.symbol());
     trigger_seen_.clear();
@@ -997,7 +1000,9 @@ bool ChartWindow::set_instrument(const Instrument& sent, bool load_setup) {
 }
 
 void ChartWindow::set_interval(Interval iv) {
-    if (iv == iv_ && series_open_) return;
+    if (iv == iv_ && (series_open_ || load_pending_)) return;
+    // A price range set by hand fits the old interval's bars (a 1-minute range clips daily bars).
+    if (iv != iv_) view_->auto_scale_all();
     iv_ = iv;
     interval_->blockSignals(true);
     interval_->setCurrentIndex(interval_->findData(int(iv)));
@@ -2005,11 +2010,13 @@ void ChartWindow::restore(const QJsonObject& o) {
     }
     apply_layers(false);
     view_->restore_view_state(o["view"].toObject());
+    view_for_ = 0;
     layers_btn_->setChecked(o["layers_panel"].toBool(false));
     undo_.clear();
     redo_.clear();
     if (auto in = ctx_.master->resolve(o["symbol"].toString())) {
         in_ = Instrument{};
+        view_for_ = in->id;
         defer_load_ = !isVisible();  // a background tab loads when first shown
         set_instrument(*in, false);  // a restored window keeps its own layers
     }

@@ -1011,7 +1011,7 @@ TEST_CASE("visibility drives demand: a hidden watchlist and a hidden chart windo
     CHECK(hub.demand_priority("trade", QString::number(aapl.id)) == hub::NoDemand);
 }
 
-TEST_CASE("changing a chart's symbol scales the price axis to the new symbol", "[ui][integration]") {
+TEST_CASE("changing a chart's symbol, interval or session scales the price axis to the new bars", "[ui][integration]") {
     TempStores s;
     hub::DataHub hub;
     market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
@@ -1038,9 +1038,12 @@ TEST_CASE("changing a chart's symbol scales the price axis to the new symbol", "
     const Instrument aaa = make("AAA"), bbb = make("BBB");
     const QJsonObject manual{{"panes", QJsonArray{QJsonObject{{"id", 0}, {"auto", false}, {"min", 400.0}, {"max", 420.0}}}}};
     ui::ChartWindow w(ctx, "chart-scale");
-    // A chart opening with a saved view keeps its manual range.
-    w.view()->restore_view_state(manual);
-    w.set_instrument(aaa);
+    // A chart restored with its saved view keeps its manual range.
+    QJsonObject first = w.state();
+    first["symbol"] = "AAA";
+    first["view"] = manual;
+    w.restore(first);
+    REQUIRE(w.instrument().id == aaa.id);
     CHECK_FALSE(w.view()->y_auto(0));
     // Another symbol: the old symbol's range would hide the new one's bars.
     w.set_instrument(bbb);
@@ -1049,6 +1052,43 @@ TEST_CASE("changing a chart's symbol scales the price axis to the new symbol", "
     w.view()->restore_view_state(manual);
     w.set_instrument(bbb);
     CHECK_FALSE(w.view()->y_auto(0));
+
+    // A restored window keeps its saved range for its own symbol only. One saved without a symbol (or whose
+    // symbol no longer resolves) shows "M" while empty; a symbol sent from the watchlist rescales it.
+    auto saved = [&](const QString& symbol) {
+        QJsonObject o = w.state();
+        o["symbol"] = symbol;
+        o["view"] = manual;
+        return o;
+    };
+    ui::ChartWindow restored(ctx, "chart-restored");
+    restored.restore(saved("AAA"));
+    CHECK(restored.instrument().id == aaa.id);
+    CHECK_FALSE(restored.view()->y_auto(0));
+    ui::ChartWindow empty(ctx, "chart-empty");
+    empty.restore(saved(""));
+    CHECK_FALSE(empty.instrument().valid());
+    CHECK_FALSE(empty.view()->y_auto(0));
+    empty.set_instrument(bbb);
+    CHECK(empty.view()->y_auto(0));
+    ui::ChartWindow unresolved(ctx, "chart-unresolved");
+    unresolved.restore(saved("ZZZNOTHERE"));
+    CHECK_FALSE(unresolved.instrument().valid());
+    unresolved.set_instrument(aaa);
+    CHECK(unresolved.view()->y_auto(0));
+
+    // Another interval or session: a range set on the old bars would clip the new ones.
+    w.view()->restore_view_state(manual);
+    w.set_interval(Interval::D1 == w.interval() ? Interval::H1 : Interval::D1);
+    CHECK(w.view()->y_auto(0));
+    w.view()->restore_view_state(manual);
+    w.set_interval(w.interval());  // the same interval changes nothing
+    CHECK_FALSE(w.view()->y_auto(0));
+    w.set_interval(Interval::M5);
+    REQUIRE(w.toolbar_button("session")->isEnabled());
+    w.view()->restore_view_state(manual);
+    w.toolbar_button("session")->toggle();
+    CHECK(w.view()->y_auto(0));
 }
 
 TEST_CASE("Settings -> Display sets the interface font and size, per machine", "[ui][settings]") {
