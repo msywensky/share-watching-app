@@ -367,7 +367,8 @@ Code in `swa_ib`: `ib_history` (`IbTransport`, `IbHistoryProvider`), `ib_live` (
   `instrument.earliest_t`; a range wholly before it is answered empty without a request (HistoryService records it
   as empty coverage), a range across it is asked from it.
 - **At start**: a fetch made before the connection is ready waits up to 20 s for it, then fails `disconnected`.
-  A chart that failed this way loads again when it is reopened (no automatic reload when IB connects later).
+  A chart that failed this way loads again by itself when IB connects (`HistoryService` watches the provider's
+  `BrokerStatusTopic`); other failures, such as not entitled, are not retried.
 - **Option history** is answered `unavailable` (deferred by the plan).
 - **Live**: one `reqMktData` line per granted stock with generic tick 233, never a regulatory snapshot; ticks
   1/2/0/3 quotes, 14/6/7/9/8/4 session; trades from RTVolume, or from tick 4/68 (price only, no volume) where no

@@ -1023,6 +1023,11 @@ void ChartWindow::on_series(const SeriesKey& k, bool revised) {
     if (!series_open_ || !(k == open_key_)) return;
     auto snap = ctx_.history->snapshot(k);
     view_->set_series(shown(snap), true);
+    if (!last_fetch_error_.isEmpty() && snap && last_real(snap->bars)) {  // loaded after all (e.g. the provider connected)
+        last_fetch_error_.clear();
+        update_empty_hint();
+        update_badges();  // puts the status line back
+    }
     if (snap && !snap->bars.isEmpty())
         view_->set_header(header_title(), in_.currency, iv_,
                           auto_decimals(last_real(snap->bars) ? last_real(snap->bars)->c : 1.0));
