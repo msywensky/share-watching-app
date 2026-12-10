@@ -812,6 +812,36 @@ TEST_CASE("the Nasdaq Trader symbol files parse; test issues are skipped", "[mar
     CHECK_FALSE(market::parse_nasdaq_listed("garbage").ok);
 }
 
+TEST_CASE("the Nasdaq Trader symbol files are asked for as plain text and fill the master", "[market][nasdaq]") {
+    auto http = std::make_unique<swa_test::FakeHttp>();
+    auto shared = http->shared;
+    shared->handler = [](const market::HttpRequest& rq) {
+        market::HttpResponse r;
+        // Like the real server: a request that only accepts JSON is refused.
+        if (!rq.header("Accept").contains("text/plain") && !rq.header("Accept").contains("*/*")) {
+            r.status = 406;
+            return r;
+        }
+        r.status = 200;
+        r.body = rq.url.toString().contains("nasdaqlisted")
+                     ? "Symbol|Security Name|Market Category|Test Issue|Financial Status|Round Lot Size|ETF|NextShares\n"
+                       "SYNA|Synthetic A Inc. - Common Stock|Q|N|N|100|N|N\n"
+                       "File Creation Time: 1124202517:01|||||||\n"
+                     : "ACT Symbol|Security Name|Exchange|CQS Symbol|ETF|Round Lot Size|Test Issue|NASDAQ Symbol\n"
+                       "SYNB|Synthetic B Corp Common Stock|N|SYNB|N|100|N|SYNB\n"
+                       "File Creation Time: 1124202517:01|||||||\n";
+        return r;
+    };
+    market::NasdaqSymbolSource src(std::move(http));
+    std::optional<QVector<Instrument>> got;
+    src.refresh_master([&](QVector<Instrument> v) { got = std::move(v); });
+    for (int i = 0; i < 100 && !got; ++i) swa_test::spin(20);
+    REQUIRE(got);
+    CHECK(got->size() == 2);
+    REQUIRE(shared->count() == 2);
+    for (const auto& rq : shared->all()) CHECK(rq.header("Accept").startsWith("text/plain"));
+}
+
 TEST_CASE("the status bar shows each broker's state, feed and lines", "[ui][brokers]") {
     hub::BrokerStatus st;
     st.state = "connected";
