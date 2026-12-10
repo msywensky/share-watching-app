@@ -1038,9 +1038,12 @@ TEST_CASE("changing a chart's symbol scales the price axis to the new symbol", "
     const Instrument aaa = make("AAA"), bbb = make("BBB");
     const QJsonObject manual{{"panes", QJsonArray{QJsonObject{{"id", 0}, {"auto", false}, {"min", 400.0}, {"max", 420.0}}}}};
     ui::ChartWindow w(ctx, "chart-scale");
-    // A chart opening with a saved view keeps its manual range.
-    w.view()->restore_view_state(manual);
-    w.set_instrument(aaa);
+    // A chart restored with its saved view keeps its manual range.
+    QJsonObject first = w.state();
+    first["symbol"] = "AAA";
+    first["view"] = manual;
+    w.restore(first);
+    REQUIRE(w.instrument().id == aaa.id);
     CHECK_FALSE(w.view()->y_auto(0));
     // Another symbol: the old symbol's range would hide the new one's bars.
     w.set_instrument(bbb);
@@ -1049,6 +1052,30 @@ TEST_CASE("changing a chart's symbol scales the price axis to the new symbol", "
     w.view()->restore_view_state(manual);
     w.set_instrument(bbb);
     CHECK_FALSE(w.view()->y_auto(0));
+
+    // A restored window keeps its saved range for its own symbol only. One saved without a symbol (or whose
+    // symbol no longer resolves) shows "M" while empty; a symbol sent from the watchlist rescales it.
+    auto saved = [&](const QString& symbol) {
+        QJsonObject o = w.state();
+        o["symbol"] = symbol;
+        o["view"] = manual;
+        return o;
+    };
+    ui::ChartWindow restored(ctx, "chart-restored");
+    restored.restore(saved("AAA"));
+    CHECK(restored.instrument().id == aaa.id);
+    CHECK_FALSE(restored.view()->y_auto(0));
+    ui::ChartWindow empty(ctx, "chart-empty");
+    empty.restore(saved(""));
+    CHECK_FALSE(empty.instrument().valid());
+    CHECK_FALSE(empty.view()->y_auto(0));
+    empty.set_instrument(bbb);
+    CHECK(empty.view()->y_auto(0));
+    ui::ChartWindow unresolved(ctx, "chart-unresolved");
+    unresolved.restore(saved("ZZZNOTHERE"));
+    CHECK_FALSE(unresolved.instrument().valid());
+    unresolved.set_instrument(aaa);
+    CHECK(unresolved.view()->y_auto(0));
 }
 
 TEST_CASE("Settings -> Display sets the interface font and size, per machine", "[ui][settings]") {
