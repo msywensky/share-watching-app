@@ -554,7 +554,16 @@ ChartWindow* MainWindow::new_chart_window(const QString& symbol, const QString& 
             }
     if (area && split && beside) docks_->addDockWidget(ads::RightDockWidgetArea, dock, area);
     else if (area) docks_->addDockWidgetTabToArea(dock, area);
-    else docks_->addDockWidget(ads::LeftDockWidgetArea, dock);
+    else {
+        // The first chart window goes to the left edge of the whole window. A chain docked below the
+        // charts (now none) belongs under it.
+        const bool restack = !restoring_ && chain_placed_ && !chain_dock_->isFloating() && chain_dock_->dockAreaWidget() &&
+                             chain_dock_->dockAreaWidget()->dockWidgets() == QList<ads::CDockWidget*>{chain_dock_} &&
+                             !load_chart_prefs(*ctx_.user).chain_floating;
+        const int height = restack && !chain_dock_->isClosed() ? chain_dock_->dockAreaWidget()->height() : 0;
+        docks_->addDockWidget(ads::LeftDockWidgetArea, dock);
+        if (restack) restack_chain(height);
+    }
     connect(w, &ChartWindow::title_changed, dock, [dock](const QString& t) { dock->setWindowTitle(t); });
     connect(w, &ChartWindow::focused, this, [this](ChartWindow* cw) { active_ = cw; });
     connect(w, &ChartWindow::new_chart_requested, this, [this](ChartWindow* from) { new_chart_beside(from); });
@@ -634,27 +643,58 @@ void MainWindow::open_option_chain() {
         chain_dock_->toggleView(true);
         if (!chain_dock_->isFloating()) {
             chain_dock_->setFloating();
-            // The docking library sizes a new floating window like the area it left, which can be a thin
-            // strip. Give it a usable size, centred on this window and kept on its screen.
-            if (auto* f = chain_dock_->floatingDockContainer()) {
-                const QRect main = frameGeometry();
-                const QRect avail = (screen() ? screen()->availableGeometry() : main);
-                QSize s(std::max(kChainFloatMin.width(), main.width() * 55 / 100), std::max(kChainFloatMin.height(), main.height() * 55 / 100));
-                s = s.boundedTo(avail.size());
-                QRect r(QPoint(0, 0), s);
-                r.moveCenter(main.center());
-                r.moveLeft(std::clamp(r.left(), avail.left(), std::max(avail.left(), avail.right() - s.width())));
-                r.moveTop(std::clamp(r.top(), avail.top(), std::max(avail.top(), avail.bottom() - s.height())));
-                f->setGeometry(r);
-            }
+            // The docking library sizes a new floating window like the area it left, which can be a thin strip.
+            place_floating_chain();
         }
     } else {
-        if (chain_dock_->isFloating() || !chain_placed_) dock_chain_below_charts();
+        // Docked by default: a chain last left in a floating window comes back below the charts. Ask its
+        // container: a closed floating dock widget no longer reports isFloating().
+        auto* container = chain_dock_->dockContainer();
+        const bool in_floating_window = container && container->isFloating();
+        if (in_floating_window || !chain_placed_) dock_chain_below_charts();
         chain_dock_->toggleView(true);
     }
     chain_placed_ = true;
     chain_dock_->raise();
+    QTimer::singleShot(0, this, [this] { ensure_chain_usable(); });  // once the docks have their geometry
     schedule_save();
+}
+
+void MainWindow::place_floating_chain() {
+    auto* f = chain_dock_->floatingDockContainer();
+    if (!f) return;
+    const QRect main = frameGeometry();
+    const QRect avail = (screen() ? screen()->availableGeometry() : main);
+    QSize s(std::max(kChainFloatMin.width(), main.width() * 55 / 100), std::max(kChainFloatMin.height(), main.height() * 55 / 100));
+    s = s.boundedTo(avail.size());
+    QRect r(QPoint(0, 0), s);
+    r.moveCenter(main.center());
+    r.moveLeft(std::clamp(r.left(), avail.left(), std::max(avail.left(), avail.right() - s.width())));
+    r.moveTop(std::clamp(r.top(), avail.top(), std::max(avail.top(), avail.bottom() - s.height())));
+    f->setGeometry(r);
+}
+
+void MainWindow::ensure_chain_usable() {
+    if (!chain_dock_ || chain_dock_->isClosed()) return;
+    auto* container = chain_dock_->dockContainer();
+    if (container && container->isFloating()) {
+        // A floating window saved as a thin strip (or moved off every screen) comes back usable and visible.
+        auto* f = chain_dock_->floatingDockContainer();
+        if (!f) return;
+        const QSize min = kChainFloatMin.boundedTo(screen() ? screen()->availableGeometry().size() : kChainFloatMin);
+        bool on_screen = false;
+        for (auto* sc : QGuiApplication::screens()) on_screen = on_screen || sc->availableGeometry().intersects(f->frameGeometry());
+        if (f->width() < min.width() || f->height() < min.height() || !on_screen) place_floating_chain();
+        return;
+    }
+    auto* area = chain_dock_->dockAreaWidget();
+    auto* s = area ? qobject_cast<ads::CDockSplitter*>(area->parentWidget()) : nullptr;
+    if (!s || s->orientation() != Qt::Vertical || s->count() < 2) return;
+    int total = 0;
+    for (int v : s->sizes()) total += v;
+    if (total <= 0) return;
+    // A chain saved closed comes back at height 0, and showing it again gives it only its title bar.
+    if (area->height() < std::min(kChainDockedMin, total / 2)) set_chain_height(total * kChainDockedShare / 100);
 }
 
 void MainWindow::dock_chain_below_charts() {
@@ -665,14 +705,6 @@ void MainWindow::dock_chain_below_charts() {
     if (!area) return;
     ads::CDockAreaWidget* panel_area = watchlist_dock_ && !watchlist_dock_->isClosed() ? watchlist_dock_->dockAreaWidget() : nullptr;
     if (!panel_area || panel_area == area) return;
-    auto holds_chart = [this](QWidget* w) {
-        QList<ads::CDockAreaWidget*> areas = w->findChildren<ads::CDockAreaWidget*>();
-        if (auto* self = qobject_cast<ads::CDockAreaWidget*>(w)) areas.append(self);
-        for (auto* a : std::as_const(areas))
-            for (auto* d : a->dockWidgets())
-                if (chart_docks_.value(d->objectName()) == d) return true;
-        return false;
-    };
     QWidget* child = panel_area;
     for (QWidget* w = panel_area->parentWidget(); w; child = w, w = w->parentWidget()) {
         auto* h = qobject_cast<ads::CDockSplitter*>(w);
@@ -712,6 +744,52 @@ void MainWindow::dock_chain_below_charts() {
     }
 }
 
+bool MainWindow::holds_chart(QWidget* w) const {
+    QList<ads::CDockAreaWidget*> areas = w->findChildren<ads::CDockAreaWidget*>();
+    if (auto* self = qobject_cast<ads::CDockAreaWidget*>(w)) areas.append(self);
+    for (auto* a : std::as_const(areas))
+        for (auto* d : a->dockWidgets())
+            if (chart_docks_.value(d->objectName()) == d) return true;
+    return false;
+}
+
+bool MainWindow::chain_below_charts() const {
+    if (!chain_placed_ || chain_dock_->isFloating()) return false;
+    auto* area = chain_dock_->dockAreaWidget();
+    if (!area || area->dockWidgets() != QList<ads::CDockWidget*>{chain_dock_}) return false;  // tabbed with another window
+    auto* s = qobject_cast<ads::CDockSplitter*>(area->parentWidget());
+    if (!s || s->orientation() != Qt::Vertical || s->indexOf(area) != s->count() - 1) return false;
+    for (int i = 0; i < s->count() - 1; ++i)
+        if (holds_chart(s->widget(i))) return true;
+    return false;
+}
+
+void MainWindow::restack_chain(int height) {
+    const bool open = !chain_dock_->isClosed();
+    docks_->removeDockWidget(chain_dock_);
+    dock_chain_below_charts();
+    chain_dock_->toggleView(open);
+    if (height > 0) QTimer::singleShot(0, this, [this, height] { set_chain_height(height); });
+}
+
+void MainWindow::set_chain_height(int height) {
+    // The chain keeps its height; the charts above it always keep at least half the column.
+    auto* area = chain_dock_->dockAreaWidget();
+    auto* s = area ? qobject_cast<ads::CDockSplitter*>(area->parentWidget()) : nullptr;
+    if (!s || s->orientation() != Qt::Vertical || s->count() < 2) return;
+    QList<int> sizes = s->sizes();
+    const int at = s->indexOf(area);
+    int total = 0;
+    for (int v : sizes) total += v;
+    if (total <= 0 || at < 0) return;
+    const int chain = std::clamp(height, std::min(kChainDockedMin, total / 2), total / 2);
+    const int rest = total - sizes[at];
+    for (int i = 0; i < sizes.size(); ++i)
+        if (i != at) sizes[i] = rest > 0 ? int(qint64(sizes[i]) * (total - chain) / rest) : (total - chain) / (sizes.size() - 1);
+    sizes[at] = chain;
+    s->setSizes(sizes);
+}
+
 void MainWindow::apply_layout_preset(const QString& preset) {
     static const QHash<QString, int> counts = {{"1", 1}, {"2 side by side", 2}, {"2 stacked", 2}, {"2x2", 4}, {"1+2", 3},
                                                {"1+3", 4}, {"2x3", 6}, {"2x4", 8}};
@@ -726,6 +804,12 @@ void MainWindow::apply_layout_preset(const QString& preset) {
         if (!w) break;
         ds << chart_docks_.value(w->id());
     }
+    // A chain docked under the charts stays under all of them: it leaves while they are rebuilt and
+    // comes back below the new grid at the same height.
+    const bool restack = chain_below_charts();
+    const bool chain_was_open = !chain_dock_->isClosed();
+    const int chain_height = restack && !chain_dock_->isClosed() ? chain_dock_->dockAreaWidget()->height() : 0;
+    if (restack) docks_->removeDockWidget(chain_dock_);
     for (auto* d : ds) docks_->removeDockWidget(d);
     QVector<ads::CDockAreaWidget*> areas;
     auto add = [&](int i, ads::DockWidgetArea where, ads::CDockAreaWidget* rel) {
@@ -766,11 +850,17 @@ void MainWindow::apply_layout_preset(const QString& preset) {
         add(7, ads::BottomDockWidgetArea, a3);
     }
     for (int i = n; i < ds.size(); ++i) docks_->addDockWidgetTabToArea(ds[i], a0);
+    if (restack) {
+        const bool open = chain_was_open;
+        dock_chain_below_charts();
+        chain_dock_->toggleView(open);
+    }
     // Every window in the preset gets the same size, and the side panels (watchlist, portfolio...)
     // a narrow column; done once the docks have their geometry.
-    QTimer::singleShot(0, this, [this] {
+    QTimer::singleShot(0, this, [this, chain_height] {
         size_side_panels(kSidePanelShare);
         equalise_chart_splitters();
+        if (chain_height > 0) set_chain_height(chain_height);
     });
     schedule_save();
 }
@@ -969,6 +1059,7 @@ void MainWindow::restore_workspace(const QString& name) {
     watchlist_->restore(ws->value("watchlist").toObject());
     portfolio_->restore(ws->value("portfolio").toObject());
     chain_->restore(ws->value("chain").toObject());
+    QTimer::singleShot(0, this, [this] { ensure_chain_usable(); });  // a chain restored open at an unusable size
     if (auto* w = charts_.value(ws->value("active").toString())) active_ = w;
     restoring_ = false;
 }

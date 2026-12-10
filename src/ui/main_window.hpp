@@ -71,6 +71,8 @@ public:
     // with no chart opens a new one in it). `new_window`: a new chart, joining the group.
     void send_to_charts(int group, const Instrument& in, bool new_window);
     static constexpr QSize kChainFloatMin{720, 420};  // a floating Option Chain is at least this big
+    static constexpr int kChainDockedMin = 220;       // a docked Option Chain shorter than this gets the default share
+    static constexpr int kChainDockedShare = 38;      // percent of the chart column a docked chain gets by default
     static constexpr int kDefaultLinkGroup = 1;  // Red: a new workspace's chart, watchlist and portfolio
     WatchlistPanel* watchlist() const { return watchlist_; }
     PortfolioPanel* portfolio() const { return portfolio_; }
@@ -102,6 +104,16 @@ private:
     void link_symbol(ChartWindow* from, int group, const Instrument& in);
     // Docks the chain in its own area under the chart windows (not under the side-panel column).
     void dock_chain_below_charts();
+    // True when the docked chain is the bottom row under the chart windows (open or closed): the place
+    // layout presets and a first chart window keep it in. A chain moved elsewhere by hand is left there.
+    bool chain_below_charts() const;
+    // Docks the chain under every chart window again (as it was: open or closed), `height` px tall when > 0.
+    void restack_chain(int height);
+    void set_chain_height(int height);
+    // A chain shown at a size nobody could use (saved closed at height 0, or a thin floating strip) gets a usable one.
+    void ensure_chain_usable();
+    void place_floating_chain();  // a usable floating size, centred on this window and kept on its screen
+    bool holds_chart(QWidget* w) const;  // `w` is, or contains, a dock area with a chart window
     void chain_colour_chosen(int group);
 
     AppContext& ctx_;
