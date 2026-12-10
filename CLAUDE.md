@@ -53,6 +53,7 @@ $env:QT_QPA_PLATFORM = "offscreen"; build\bin\swa_tests.exe   # app: everything 
 ctest --test-dir build --output-on-failure -LE perf   # both (ctest sets offscreen for swa_tests)
 ctest --test-dir build -L perf                # the [perf] load test: 5,000 msg/s for 60 s (hidden tag)
 $env:SWA_IB_LIVE_PORT = "4002"; build\bin\swa_tests.exe "[.ib-live]"       # optional: one handshake against a real paper Gateway/TWS (no order)
+$env:SWA_IB_LIVE_PORT = "4002"; build\bin\swa_tests.exe "[.ib-measure]"    # optional: the 0009 measurements on paper (app closed; prints a report)
 
 build\bin\swa_tests.exe "[history]"                                     # one tag
 build\bin\swa_tests.exe "coverage subtraction and range splitting"      # one test case by name
@@ -60,7 +61,7 @@ build\bin\swa_tests.exe --list-tests
 ```
 
 - App tests are split by area: `tests/app/test_<area>.cpp` (`base`, `market`, `history`, `live`,
-  `portfolio`, `scripting`, `ui`, `alpaca`, `options`, `ibproto`, `ib`, `ib_data`, `perf`), with `test_main.cpp` (entry point, offscreen `QApplication`).
+  `portfolio`, `scripting`, `ui`, `alpaca`, `options`, `ibproto`, `ib`, `ib_data`, `ib_measure`, `perf`), with `test_main.cpp` (entry point, offscreen `QApplication`).
   Sentence-style names and `[tag]`s. Shared fixtures are in `tests/app/test_support.hpp` (namespace
   `swa_test`, inline): `TempStores` (temp SQLite stores), `spin(ms)` (pump the Qt event loop), scripted
   history providers (`ScriptedHistory`, `NoMinuteHistory`, ...), `FakeLive` (an `ILiveProvider` that
