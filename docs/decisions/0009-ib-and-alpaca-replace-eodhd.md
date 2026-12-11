@@ -512,6 +512,76 @@ reports whether `position`, `updatePortfolio`, `pnl`, `pnlSingle`, `execDetails`
 these layouts, whether an option's average cost is per contract, the execution time format, and whether a fill from
 TWS arrives live. Then the exit criteria (positions and summary match TWS's Portfolio window; fills appear).
 
+## Phase 8 as built (single-leg trading; paper exit criteria on TWS still to run)
+
+Code: the `swa_trading` module (L6, `src/trading/`: `OrderJournal`, `OrderService`), `DemoBroker` in `swa_demo`,
+`IbOrderRouter` in `swa_ib` (`ib_orders`), `market::MessageBucket` in `swa_market`, the ticket and the Orders window in
+`swa_ui` (`order_ticket`, `orders_panel`, Settings → Trading in `dialogs`), wired in `main.cpp`. Tests:
+`test_trading.cpp` (`[trading]`: OrderService, the journal, the dispatch and crash gates), `test_trading_ui.cpp`
+(`[trading][ui]`), `test_ib_orders.cpp` (`[ib][orders]`) and the conformance suite (`broker_conformance.hpp`, run by
+`test_broker_conformance.cpp`, `[conformance]`). No message was added to `swa_ibproto`; `Connection` gained an
+outgoing hook (so the rate limit stays out of the protocol layer) and `raise_next_id`.
+
+- **Namespace**: the module's namespace is `swa::orders`, not `swa::trading` as the plan wrote: inside `swa`,
+  `trading::` then named the module instead of NTF's global `trading` namespace, and broke every header that uses NTF
+  types once both were visible.
+- **Journal** (user database version 2): `order_event` gains `account`, `broker_order_id`, `perm_ref` and
+  `corrects`; `order_current` leaves out executions a correction replaced. An op is committed (`StoreWriter::run`
+  now reports whether the batch committed) before it is handed to the router; a failed commit sends nothing.
+- **OrderService**: the only validator, for places and amends, re-run at submit against the current state. A
+  confirmation is bound to the payload hash, the connection generation, the account and its `PaperFlag`, and expires
+  after 30 s. No acknowledgement within 10 s makes the order Unknown; a reconciliation runs once per connection
+  generation when the broker reports "connected", and on Refresh. Unknown orders survive restarts and block a duplicate
+  of themselves until resolved; Mark resolved is a `local` event. Orders from outside the app get the ref
+  `ext:<broker>:<perm or id>` and are read-only. Settings keys: `trading_enabled` (per broker/account),
+  `trading_accounts_seen`, `trading_max_contracts` / `_shares` / `_notional`.
+- **IB**:
+  - Order ids come from the request counter, raised above every id of this client in open orders, statuses and
+    executions. Other clients' ids show as `c<client>:<id>`.
+  - Capabilities: LMT and MKT, DAY, preview, whole shares, options, modify keeps the id, commission reported.
+  - `resolve` sends to SMART with the SMART market rule as the tick ladder (`reqMarketRule`, cached per rule; the
+    contract's minimum tick if TWS doesn't answer within 5 s). The contract cache rows now keep `validExchanges` to
+    pair each exchange with its rule; older rows use a rule shared by every exchange, else the minimum tick. An option
+    is standard when its multiplier is 100 and its symbol is the OCC root; anything else is declined.
+  - Preview is `whatIf` (minimum and maximum commission, initial margin change, equity with loan after; DBL_MAX is
+    unset).
+  - Dispatch refuses an op from an earlier generation (a reconnect, or TWS's own link to IB restored after 1101/1102)
+    and reports "sent" only after the socket write.
+  - Every outgoing message goes through `market::MessageBucket` at 45 a second, orders first. Queued orders are
+    dropped, never replayed, when the connection ends.
+  - Statuses: PendingSubmit/ApiPending → Submitting; PreSubmitted/Submitted → Working, or PartiallyFilled once
+    something has filled; Inactive → Rejected.
+  - Errors: 201 → Rejected; 202 → Cancelled; 399, 10349, 161, 10147-10149 and 21xx leave the order as it was (a
+    warning). 321 with "read-only" blocks trading until the next connection. 1100 blocks it until 1101/1102.
+  - Reconcile is `reqAllOpenOrders`, `reqCompletedOrders(false)` and `reqExecutions`, with a 15 s limit; `IbAccount`
+    publishes the executions and recognises corrections.
+  - Test connection now says that orders need Read-Only API unticked.
+- **Demo broker**: paper fills against the synthetic bid/ask (limit orders when crossed, market orders at the
+  estimate), positions, summary and fills; a replace mode (new id on amend, no preview, no commission); faults for
+  tests (dropped acknowledgements, duplicate and delayed events, refused dispatch).
+- **UI**:
+  - The ticket opens through the account's router (`resolve`) and shows the quote with each field's age, the provider,
+    and "snapshot" or "DELAYED" when they apply.
+  - It lists `validate()`'s results: refusals, warnings with acknowledge boxes, notices, and passes in green. A
+    refusal caused by a setting links to Settings → Trading.
+  - The limit box steps along the ladder; Mid rounds to the passive side.
+  - The confirmation counts the 30 s down on the wall clock. Its default button is Cancel, so Enter never places an
+    order.
+  - Amend opens the ticket in amend mode (quantity and price only).
+  - The Orders window is registered closed below the charts (View → Orders) and is built only when an order router
+    exists, like every trading entry point.
+- **Live sign-off**: `trading.ini` in the data folder, `[trading] live_signed_off=true`, read at start and never written.
+- **Conformance suite**: the shared suite checks the router contract (resolve, place, amend under the broker's model,
+  cancel, partial and full fills as executions, corrections, refusal of an earlier generation, reconcile) for the demo
+  broker in both modes and for IB over the fake server. The dispatch and crash gates, duplicate and late events and the
+  `PaperFlag::Unknown` refusal are OrderService behaviour, tested in `test_trading.cpp` over the demo broker; IB's
+  status and error mapping, the message limit and the id floor are in `test_ib_orders.cpp`.
+
+Still to run on TWS paper (owner), on Windows and the Mac mini: the exit criteria (buy one option contract with a
+limit order, amend, cancel, buy at market in regular hours, close), the crash gate's kill-and-restart run, and the Mac
+sleep test. The first paper orders confirm the `orderStatus` and `completedOrder` layouts (table above), and whether
+`reqAllOpenOrders` lists TWS's own orders without the Master API client ID.
+
 ## Limitations
 
 - IB has no history for expired option contracts; Alpaca option bars start in February 2024.

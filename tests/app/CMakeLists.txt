@@ -17,7 +17,7 @@ add_executable(swa_tests
   test_ib_options.cpp
   test_ib_account.cpp
   test_ib_measure.cpp
-  test_trading.cpp test_trading_ui.cpp test_ib_orders.cpp
+  test_trading.cpp test_trading_ui.cpp test_broker_conformance.cpp test_ib_orders.cpp
   test_ib_support.hpp
   test_perf.cpp)
 target_compile_definitions(swa_tests PRIVATE QT_NO_KEYWORDS SWA_TEST_MODULE_SUFFIX="${CMAKE_SHARED_MODULE_SUFFIX}")

@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: Apache-2.0
+// SWA tests: the broker conformance suite (docs/ib-alpaca-trading-plan.md, "Adding a broker later" and Phase 8
+// item 8). What every IOrderRouter must do for OrderService to work with it unchanged, checked through the neutral
+// types only: resolve, place, amend (keeping the id or replacing, as its capabilities say), cancel, fills as
+// executions (corrections naming what they correct), refusal of an op confirmed on an earlier connection, and
+// reconcile. A new broker adds a BrokerTarget over its own fake and calls broker_conformance() from a TEST_CASE.
+#pragma once
+
+#include <QObject>
+#include <QUuid>
+
+#include <functional>
+#include <optional>
+#include <vector>
+
+#include "catch_amalgamated.hpp"
+#include "hub/hub.hpp"
+#include "market/broker.hpp"
+#include "test_support.hpp"
+
+namespace swa_test {
+
+struct BrokerTarget {
+    swa::hub::DataHub* hub{nullptr};
+    swa::market::IOrderRouter* router{nullptr};
+    QString account;
+    swa::Instrument stock;    // a stock the router resolves
+    double working_price{0};  // a limit buy price on the ladder that works without filling
+    // Makes the broker report a fill of `qty` at `price` for an order it acknowledged.
+    std::function<void(const QString& broker_order_id, const QString& order_ref, double qty, double price)> fill;
+    // Makes the broker correct an execution it reported; empty when the broker never corrects executions.
+    std::function<void(const QString& exec_id, double qty)> correct;
+};
+
+namespace conformance {
+
+inline bool wait(const std::function<bool()>& cond, int ms = 4000) {
+    for (int waited = 0; waited < ms && !cond(); waited += 10) spin(10);
+    return cond();
+}
+
+// Everything the router's broker publishes about orders and executions.
+struct Recorder {
+    QObject ctx;
+    std::vector<swa::market::OrderUpdate> updates;
+    std::vector<swa::market::Execution> execs;
+    swa::hub::Subscription a, b;
+    Recorder(swa::hub::DataHub& hub, const QString& broker) {
+        a = hub.subscribe(swa::market::OrdersTopic{broker}, &ctx, [this](const swa::market::OrderUpdate& u) { updates.push_back(u); },
+                          swa::hub::Throttle::ordered());
+        b = hub.subscribe(swa::market::ExecutionsTopic{broker}, &ctx, [this](const swa::market::Execution& x) { execs.push_back(x); },
+                          swa::hub::Throttle::ordered());
+    }
+    std::optional<swa::market::OrderState> state(const QString& ref) const {
+        for (auto it = updates.rbegin(); it != updates.rend(); ++it)
+            if (it->handle.order_ref == ref && !it->warning_only && it->state != swa::market::OrderState::Unknown) return it->state;
+        return std::nullopt;
+    }
+    const swa::market::Execution* exec_for(const QString& ref, const QString& id) const {
+        for (const auto& x : execs)
+            if ((!ref.isEmpty() && x.order_ref == ref) || (!id.isEmpty() && x.broker_order_id == id)) return &x;
+        return nullptr;
+    }
+};
+
+inline swa::market::BrokerContract resolve(BrokerTarget& t) {
+    std::optional<swa::market::BrokerContract> got;
+    t.router->resolve(t.stock, [&](swa::market::BrokerContract bc) { got = bc; });
+    REQUIRE(wait([&] { return got.has_value(); }));
+    return *got;
+}
+
+inline swa::market::OrderOp place_op(BrokerTarget& t, const swa::market::BrokerContract& bc, double qty, double price) {
+    swa::market::OrderOp op;
+    op.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    op.kind = swa::market::OrderOp::Place;
+    auto& r = op.request;
+    r.broker = t.router->broker_id();
+    r.account = t.account;
+    r.instrument = t.stock;
+    r.contract = bc;
+    r.side = swa::market::Side::Buy;
+    r.quantity = qty;
+    r.type = swa::market::OrderType::Limit;
+    r.limit_price = price;
+    r.tif = swa::market::Tif::Day;
+    r.order_ref = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    op.account = t.account;
+    op.connection_generation = t.router->connection_generation();
+    return op;
+}
+
+inline swa::market::DispatchResult dispatch(BrokerTarget& t, const swa::market::OrderOp& op) {
+    std::optional<swa::market::DispatchResult> r;
+    int calls = 0;
+    t.router->dispatch(op, [&](swa::market::DispatchResult d) {
+        r = d;
+        ++calls;
+    });
+    REQUIRE(wait([&] { return r.has_value(); }));
+    spin(20);
+    CHECK(calls == 1);  // `done` runs once
+    return *r;
+}
+
+inline bool working(std::optional<swa::market::OrderState> s) {
+    return s == swa::market::OrderState::Working || s == swa::market::OrderState::Submitting;
+}
+
+}  // namespace conformance
+
+inline void broker_conformance(BrokerTarget& t) {
+    using namespace swa::market;
+    namespace cf = conformance;
+    REQUIRE(t.router);
+    cf::Recorder rec(*t.hub, t.router->broker_id());
+    const auto caps = t.router->capabilities();
+    REQUIRE(t.router->trading_blocked().isEmpty());
+
+    SECTION("capabilities offer limit DAY orders") {
+        CHECK(caps.order_types.contains(OrderType::Limit));
+        CHECK(caps.tifs.contains(Tif::Day));
+        CHECK_FALSE(caps.multi_leg);
+    }
+    SECTION("resolve gives an exact, tradable contract with a tick ladder") {
+        const auto bc = cf::resolve(t);
+        CHECK(bc.tradable);
+        CHECK(bc.standard);
+        CHECK_FALSE(bc.ref.isEmpty());
+        CHECK_FALSE(bc.ladder.tiers.isEmpty());
+        CHECK(bc.ladder.on_ladder(t.working_price));
+    }
+    SECTION("an op confirmed on an earlier connection is refused untransmitted") {
+        auto op = cf::place_op(t, cf::resolve(t), 1, t.working_price);
+        op.connection_generation += 1000;
+        const auto r = cf::dispatch(t, op);
+        CHECK_FALSE(r.sent);
+        spin(50);
+        CHECK_FALSE(rec.state(op.request.order_ref).has_value());
+    }
+
+    const auto bc = cf::resolve(t);
+    const auto op = cf::place_op(t, bc, 2, t.working_price);
+    const QString ref = op.request.order_ref;
+    const auto placed = cf::dispatch(t, op);
+    REQUIRE(placed.sent);
+    REQUIRE_FALSE(placed.broker_order_id.isEmpty());
+    REQUIRE(cf::wait([&] { return rec.state(ref) == OrderState::Working; }));
+
+    SECTION("a place is acknowledged under the app's order ref") {
+        bool matched = false;
+        for (const auto& u : rec.updates)
+            if (u.handle.order_ref == ref) matched = matched || u.handle.broker_order_id == placed.broker_order_id;
+        CHECK(matched);
+        CHECK(rec.execs.empty());
+    }
+    SECTION("an amend keeps the order or replaces it, as the capabilities say") {
+        OrderOp amend = op;
+        amend.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        amend.kind = OrderOp::Amend;
+        amend.broker_order_id = placed.broker_order_id;
+        amend.request.limit_price = bc.ladder.step(t.working_price, 1);
+        if (!caps.modify_keeps_id) {
+            amend.replaces_ref = ref;
+            amend.request.order_ref = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        }
+        const auto r = cf::dispatch(t, amend);
+        REQUIRE(r.sent);
+        if (caps.modify_keeps_id) {
+            CHECK(r.broker_order_id == placed.broker_order_id);
+            REQUIRE(cf::wait([&] { return cf::working(rec.state(ref)); }));
+        } else {
+            CHECK(r.broker_order_id != placed.broker_order_id);
+            REQUIRE(cf::wait([&] { return cf::working(rec.state(amend.request.order_ref)); }));
+            REQUIRE(cf::wait([&] { return rec.state(ref) == OrderState::Replaced; }));
+        }
+    }
+    SECTION("a cancel ends as Cancelled") {
+        OrderOp cancel = op;
+        cancel.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        cancel.kind = OrderOp::Cancel;
+        cancel.broker_order_id = placed.broker_order_id;
+        REQUIRE(cf::dispatch(t, cancel).sent);
+        REQUIRE(cf::wait([&] { return rec.state(ref) == OrderState::Cancelled; }));
+    }
+    SECTION("fills arrive as executions: partly filled, then Filled") {
+        t.fill(placed.broker_order_id, ref, 1, t.working_price);
+        REQUIRE(cf::wait([&] { return rec.exec_for(ref, placed.broker_order_id) != nullptr; }));
+        const auto* x = rec.exec_for(ref, placed.broker_order_id);
+        CHECK(x->qty == Catch::Approx(1));
+        CHECK(x->price == Catch::Approx(t.working_price));
+        CHECK(x->side == Side::Buy);
+        CHECK_FALSE(x->exec_id.isEmpty());
+        CHECK(x->corrects.isEmpty());
+        const QString first = x->exec_id;
+        REQUIRE(cf::wait([&] { return rec.state(ref) == OrderState::PartiallyFilled; }));
+        t.fill(placed.broker_order_id, ref, 1, t.working_price);
+        REQUIRE(cf::wait([&] { return rec.state(ref) == OrderState::Filled; }));
+        CHECK(std::count_if(rec.execs.begin(), rec.execs.end(), [&](const Execution& e) {
+                  return e.exec_id != first && (e.order_ref == ref || e.broker_order_id == placed.broker_order_id);
+              }) >= 1);
+        if (t.correct) {
+            t.correct(first, 1);
+            REQUIRE(cf::wait([&] {
+                return std::any_of(rec.execs.begin(), rec.execs.end(), [&](const Execution& e) { return e.corrects == first; });
+            }));
+        }
+    }
+    SECTION("reconcile reports what it checked") {
+        std::optional<ReconcileResult> r;
+        t.router->reconcile([&](ReconcileResult res) { r = res; });
+        REQUIRE(cf::wait([&] { return r.has_value(); }));
+        CHECK(r->ok);
+        CHECK_FALSE(r->sources.isEmpty());
+    }
+}
+
+}  // namespace swa_test

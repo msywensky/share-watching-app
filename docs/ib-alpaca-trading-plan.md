@@ -203,7 +203,7 @@ keep a third broker (Alpaca orders, or another broker entirely) to a new module 
 - **Broker rules are decided in the broker module and arrive as neutral fields.** Paper or live (`PaperFlag`, from the module's own account classification), execution corrections (`Execution::corrects`, set by the module from its own id scheme), why trading is unavailable (`IOrderRouter::trading_blocked()`), order status (`OrderState`). `OrderService` and the journal read those fields and never parse a broker's ids or codes.
 - **Shared limits are shared code.** A broker's outgoing message rate goes through `market::MessageBucket` (lanes, with orders first), configured with that broker's limit; no module writes its own limiter.
 - **Capabilities drive the UI.** The ticket and `OrderService` read `BrokerCapabilities`: order types, TIFs, whether Preview is shown, whether fractional quantities are allowed. Nothing assumes IB's feature set.
-- **Conformance tests** (`tests/app/broker_conformance.hpp`, Phase 8). One Catch2 suite, templated over a broker fixture, that every `IOrderRouter` and `IBrokerAccount` must pass:
+- **Conformance tests** (`tests/app/broker_conformance.hpp`, Phase 8). One Catch2 suite over a broker target (the router, its hub, a stock it resolves, and callbacks that make its fake fill or correct), which every `IOrderRouter` and `IBrokerAccount` must pass. As built (0009, "Phase 8 as built"), the shared suite covers the router contract; the items that are `OrderService` behaviour (the gates, duplicate and late events, `PaperFlag::Unknown`) run in `test_trading.cpp`:
   - place → working → filled; partial fill; reject; cancel;
   - amend under both models (`modify_keeps_id` true and false, with `replaced_by`);
   - reconnect, then `reconcile()` resolves by `order_ref` from open orders, completed orders and executions;
@@ -237,7 +237,7 @@ own polling loop, rate limiter, back-off schedule, cache or calendar logic.
 | `market::MessageBucket` | Phase 8 | Outgoing message rate per connection, with lanes (orders ahead of everything else; never de-duplicated or retried). IB's client sends every message through it at its 50-a-second limit; a later socket broker configures its own |
 | `QuoteSnapshot::price_for(side, Strictness)` | Phase 8 | `Strict` (live market orders): the executable side only (ask for a buy, bid for a sell), from a real-time stream, fresh, finite, positive and not crossed; otherwise empty. `Estimate` (display, paper, ticket defaults, demo fills): falls back to last, then mid. Notional is always labelled an estimate, never a fill-price bound |
 | `OrderService::validate(op)` | Phase 8 | The only order validator, for place **and** amend: returns refusals and warnings needing acknowledgement. Run when the ticket changes, and again **immediately before dispatch** against current quotes, positions, working orders, account and connection generation. The ticket displays results; it never checks anything itself |
-| `trading::OrderJournal` | Phase 8 | Append-only `order_op` and `order_event` tables plus the `order_current` view. Intent committed before dispatch (fail closed); idempotent merge of statuses and executions; Unknown survives restarts |
+| `orders::OrderJournal` (module `swa_trading`) | Phase 8 | Append-only `order_op` and `order_event` tables plus the `order_current` view. Intent committed before dispatch (fail closed); idempotent merge of statuses and executions; Unknown survives restarts |
 | `store::StoreWriter` | Phase 1 | One writer per database connection that owns transactions and serialises writes from any thread (queue in, batched transactions out). No pool job writes to a connection directly |
 | `market::SeriesKey` namespace | Phase 1 | The stored identity of a series (see schema): bars, coverage, negative cache and availability bounds all use it |
 | Test fakes: `FakeWsServer` (generalised), `FakeIbServer`, fake `HttpTransport` | Phases 1–4 | Shared by all provider tests |
@@ -890,6 +890,9 @@ reaches one through a protected connection (Alpaca positions are a future phase)
 ---
 
 ## Phase 8: Single-leg trading (limit and market)
+
+_Status: built against the demo broker and the fake server (decision 0009, "Phase 8 as built"); the paper exit
+criteria on TWS, Windows and the Mac mini, and the live sign-off are the owner's._
 
 Paper trading is accepted in this phase. **Live enablement is a separate step** (item 9) that needs
 the crash and dispatch gates below and the owner's explicit sign-off.

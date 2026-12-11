@@ -150,7 +150,8 @@ void test_connection(const market::BrokerSettings& s, std::function<void(bool, Q
             live = live || kind == hub::BrokerPaper::Live;
             parts << base::mask_account(a);
         }
-        finish(true, QString("Connected to %1:%2, server version %3, %4 account %5.")
+        finish(true, QString("Connected to %1:%2, server version %3, %4 account %5. To place orders, untick Read-Only API in "
+                             "TWS or IB Gateway (API → Settings).")
                          .arg(cfg.host).arg(cfg.port).arg(conn->server_version())
                          .arg(paper && !live ? "paper" : live && !paper ? "live" : "unrecognised")
                          .arg(parts.join(", ")));
