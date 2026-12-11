@@ -321,6 +321,18 @@ void AlpacaOptionStream::apply(const QVector<market::LiveDemand>& upserts, const
         });
 }
 
+namespace {
+// Copies the fields `t` carries into `into`. A quote and a trade arrive as separate messages, and the chain keeps
+// only the newest payload per 100 ms, so each update must carry the row's other fields too.
+void keep_fields(hub::OptionTick& into, const hub::OptionTick& t) {
+    for (auto f : {&hub::OptionTick::bid, &hub::OptionTick::ask, &hub::OptionTick::last, &hub::OptionTick::volume,
+                   &hub::OptionTick::open_interest, &hub::OptionTick::iv, &hub::OptionTick::delta, &hub::OptionTick::gamma,
+                   &hub::OptionTick::theta, &hub::OptionTick::vega, &hub::OptionTick::model_price, &hub::OptionTick::und_price,
+                   &hub::OptionTick::previous_close})
+        if ((t.*f).valid()) into.*f = t.*f;
+}
+}  // namespace
+
 bool AlpacaOptionStream::add_greeks(hub::OptionTick& t, const Sub& s, double mid, Millis now, bool force) {
     if (!s.standard || !std::isfinite(mid) || mid <= 0) return false;  // an adjusted deliverable isn't modelled
     {
@@ -580,9 +592,6 @@ void AlpacaOptionStream::handle(const Value& msg) {
             gen = generation_;
         }
         hub::OptionTick t;
-        t.instrument = s.id;
-        t.provider = kId;
-        t.generation = gen;
         const Millis at = stamp(msg.find("t"));
         auto f = [at](double v) { return hub::OptionField{v, at, std::isfinite(v) ? hub::FieldOrigin::Stream : hub::FieldOrigin::None}; };
         if (type == "q") {
@@ -602,6 +611,16 @@ void AlpacaOptionStream::handle(const Value& msg) {
                 t.volume = f(*it);
             }
         }
+        {
+            std::lock_guard l(m_);
+            auto it = subs_.find(s.id);
+            if (it == subs_.end()) return;  // removed meanwhile
+            keep_fields(it->fields, t);
+            t = it->fields;
+        }
+        t.instrument = s.id;
+        t.provider = kId;
+        t.generation = gen;
         hub_.publish(hub::OptionTickTopic{s.id}, t);
     } else if (type == "success") {
         const QString m = text(msg.find("msg"));

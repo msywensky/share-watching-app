@@ -180,6 +180,7 @@ private:
         bool standard{true};
         std::uint8_t channels{0};
         market::SubState state{market::SubState::Desired};
+        hub::OptionTick fields;  // every streamed field so far: each update publishes them all
     };
     void start_feed();
     void connect_socket();
