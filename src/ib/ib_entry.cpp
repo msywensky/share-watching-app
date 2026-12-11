@@ -15,6 +15,7 @@
 #include "ib/ib_history.hpp"
 #include "ib/ib_live.hpp"
 #include "ib/ib_options.hpp"
+#include "ib/ib_orders.hpp"
 #include "ib/ib_symbols.hpp"
 #include "store/stores.hpp"
 
@@ -50,6 +51,7 @@ public:
         live_ = std::make_unique<IbLiveProvider>(client_, *contracts_, *ctx.hub, *ctx.calendar, lo, &history_->pacer(), ctx.user);
         symbols_ = std::make_unique<IbSymbolProvider>(client_, std::make_unique<market::QtHttpTransport>(ctx.parent));
         chain_ = std::make_unique<IbOptionChainProvider>(client_, *contracts_, *cache_, *ctx.calendar);
+        router_ = std::make_unique<IbOrderRouter>(client_, *contracts_, *ctx.hub);
         // A calendar asked for before the connection is ready is fetched once it is.
         client_.on_ready([this](ibproto::Connection&) {
             QMetaObject::invokeMethod(history_.get(), [this] {
@@ -69,6 +71,7 @@ public:
     market::ISymbolProvider* symbols() override { return symbols_.get(); }
     market::IOptionChainProvider* chain() override { return chain_.get(); }
     market::IBrokerAccount* account() override { return account_.get(); }
+    market::IOrderRouter* router() override { return router_.get(); }
     QString feed() const override { return {}; }
     IbClient& client() { return client_; }
 
@@ -116,6 +119,7 @@ private:
     std::unique_ptr<IbSymbolProvider> symbols_;
     std::unique_ptr<IbOptionChainProvider> chain_;
     std::unique_ptr<IbAccount> account_;
+    std::unique_ptr<IbOrderRouter> router_;
     QVector<CalendarRequest> calendar_waiting_;  // GUI thread
 };
 
@@ -169,7 +173,7 @@ market::BrokerEntry registry_entry() {
     market::BrokerEntry e;
     e.id = kId;
     e.name = "Interactive Brokers";
-    e.features = market::History | market::Live | market::OptionChain | market::Account;  // Orders are added by Phase 8
+    e.features = market::History | market::Live | market::OptionChain | market::Account | market::Orders;
     e.default_rank = 0;  // wins over Alpaca when configured
     e.market_db_file = store::kIbMarketDbFile;
     e.connect_hint = QObject::tr("Interactive Brokers: turn on “Connect at start” in Settings → Brokers, with TWS or IB Gateway running.");

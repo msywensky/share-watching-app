@@ -42,10 +42,17 @@ public:
     QString server_time() const { return server_time_; }
     QStringList accounts() const { return accounts_; }
 
-    // The next request or order id, taken from the server's nextValidId. -1 until Ready.
+    // The next request or order id, taken from the server's nextValidId. -1 until Ready. Request and order ids share
+    // this one counter.
     int next_request_id();
-    // Sends one frame. False if the connection is not past the handshake.
+    // Raises the next id to at least `floor` (order ids observed in open orders, statuses and executions).
+    void raise_next_id(int floor);
+    // Sends one frame. False if the connection is not past the handshake. With an outgoing hook, the frame goes to
+    // the hook (the caller's rate limit), which writes it later with write_frame().
     bool send(const FieldWriter& message);
+    using Outgoing = std::function<void(QByteArray frame)>;
+    void set_outgoing(Outgoing hook) { outgoing_ = std::move(hook); }
+    bool write_frame(const QByteArray& frame);  // writes now; false unless Ready
 
     // The handler reads the frame's fields (the message id is already consumed). It must read every field.
     using Handler = std::function<void(FieldReader&)>;
@@ -76,6 +83,7 @@ private:
     QString server_time_;
     QStringList accounts_;
     int next_id_{-1};
+    Outgoing outgoing_;
     bool have_id_{false};
     bool have_accounts_{false};
 };

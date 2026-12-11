@@ -72,10 +72,11 @@ swa_module(swa_market SOURCES market/market.cpp market/market.hpp market/provide
   market/black_scholes.cpp market/black_scholes.hpp market/net.cpp market/net.hpp
   market/reconnect.cpp market/reconnect.hpp market/live_alloc.cpp market/live_alloc.hpp
   market/msgpack.cpp market/msgpack.hpp market/sip.cpp market/sip.hpp market/registry.cpp market/registry.hpp market/nasdaq.cpp market/nasdaq.hpp
+  market/message_bucket.cpp market/message_bucket.hpp
   DEPS swa_hub swa_store Qt6::Network Qt6::Concurrent)
 swa_module(swa_demo SOURCES demo/demo.cpp demo/demo.hpp demo/demo_broker.cpp demo/demo_broker.hpp DEPS swa_market Qt6::Concurrent)
 # L3.5: IB adapters (client, pacer, contracts, providers) on the protocol core
-swa_module(swa_ib SOURCES ib/ib.hpp ib/ib_client.hpp ib/ib_client.cpp ib/ib_entry.cpp ib/ib_pacer.hpp ib/ib_pacer.cpp ib/ib_contracts.hpp ib/ib_contracts.cpp
+swa_module(swa_ib SOURCES ib/ib_orders.hpp ib/ib_orders.cpp ib/ib.hpp ib/ib_client.hpp ib/ib_client.cpp ib/ib_entry.cpp ib/ib_pacer.hpp ib/ib_pacer.cpp ib/ib_contracts.hpp ib/ib_contracts.cpp
   ib/ib_history.hpp ib/ib_history.cpp ib/ib_live.hpp ib/ib_live.cpp ib/ib_symbols.hpp ib/ib_symbols.cpp
   ib/ib_options.hpp ib/ib_options.cpp ib/ib_account.hpp ib/ib_account.cpp DEPS swa_market swa_ibproto Qt6::Network)
 # L3.5: Alpaca market data (REST + WebSocket stream)

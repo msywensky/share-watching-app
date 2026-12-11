@@ -114,6 +114,9 @@ void IbClient::start() {
         [this](QObject* ctx) {
             reconnect_ = std::make_unique<market::ReconnectPolicy>(cfg_.reconnect);
             conn_ = new ibproto::Connection(ctx);
+            // Every outgoing message goes through one limit, under IB's 50 a second; orders first.
+            bucket_ = new market::MessageBucket(cfg_.messages_per_second, [this](const QByteArray& f) { return conn_ && conn_->write_frame(f); }, ctx);
+            conn_->set_outgoing([this](QByteArray f) { bucket_->push(std::move(f)); });
             // One connection handler per message id; several adapters may read the same message (e.g. historicalData
             // answers both history requests and keepUpToDate streams), each from its own copy of the frame.
             std::map<int, std::vector<ibproto::Connection::Handler>> by_id;
@@ -177,7 +180,9 @@ void IbClient::start() {
                 conn_->disconnect();
                 conn_->close();
             }
+            if (bucket_) bucket_->clear();
             conn_ = nullptr;
+            bucket_ = nullptr;
             reconnect_timer_ = heartbeat_timer_ = heartbeat_timeout_ = nullptr;
         });
 }
@@ -204,6 +209,18 @@ void IbClient::post(std::function<void(ibproto::Connection&)> fn, std::function<
             unavailable();
     });
     if (!queued && unavailable) unavailable();
+}
+
+void IbClient::send_order(const ibproto::FieldWriter& message, std::function<void(bool)> written) {
+    if (!bucket_ || !conn_ || conn_->state() != ibproto::Connection::State::Ready) {
+        if (written) written(false);
+        return;
+    }
+    bucket_->push(message.frame(), market::MessageBucket::Orders, std::move(written));
+}
+
+int IbClient::messages_queued() const {
+    return bucket_ ? bucket_->queued(market::MessageBucket::Normal) + bucket_->queued(market::MessageBucket::Orders) : 0;
 }
 
 void IbClient::open_connection() {
@@ -245,6 +262,7 @@ void IbClient::on_closed(const QString& reason, bool protocol_error) {
 
 void IbClient::lost(const QString& reason, bool protocol_error) {
     if (!running_) return;
+    if (bucket_) bucket_->clear();  // nothing queued for this connection is sent on the next one
     heartbeat_timer_->stop();
     heartbeat_timeout_->stop();
     for (const auto& fn : lost_callbacks_) fn();

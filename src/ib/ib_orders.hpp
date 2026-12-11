@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: Apache-2.0
+// swa_ib: IbOrderRouter (docs/ib-alpaca-trading-plan.md, Phase 8 item 3). Places, amends and cancels single-leg
+// limit and market orders through TWS or IB Gateway, previews with whatIf, and reconciles from open orders,
+// completed orders and executions. Everything IB-specific stays here: order ids (shared with request ids, the floor
+// raised above every id seen), status names and error codes mapped to the neutral OrderState, the SMART market rule
+// as the tick ladder, Read-Only API and TWS's own link to IB as reasons trading is blocked.
+//
+// Executions are not published here: IbAccount publishes them (ExecutionsTopic{"ib"}), including the answers to
+// the reconciliation's reqExecutions.
+#pragma once
+
+#include <QHash>
+#include <QObject>
+#include <QTimer>
+
+#include <atomic>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+
+#include "hub/hub.hpp"
+#include "ibproto/ib_messages.hpp"
+#include "market/broker.hpp"
+
+namespace swa::ib {
+
+class IbClient;
+class IbContracts;
+struct ResolvedContract;
+
+class IbOrderRouter final : public QObject, public market::IOrderRouter {
+    Q_OBJECT
+public:
+    // Registers its handlers on `client`: construct it before client.start().
+    IbOrderRouter(IbClient& client, IbContracts& contracts, hub::DataHub& hub, QObject* parent = nullptr);
+    ~IbOrderRouter() override;
+
+    QString broker_id() const override;
+    market::BrokerCapabilities capabilities() const override;
+    void resolve(const Instrument& in, std::function<void(market::BrokerContract)> done) override;
+    void preview(const market::OrderRequest& req, std::function<void(market::OrderPreview)> done) override;
+    quint64 connection_generation() const override;
+    QString trading_blocked() const override;
+    void dispatch(const market::OrderOp& op, std::function<void(market::DispatchResult)> done) override;
+    void reconcile(std::function<void(market::ReconcileResult)> done) override;
+
+    // IB's status names to the neutral state.
+    static market::OrderState map_status(const QString& status, double filled);
+    // An option contract IB describes is standard when it delivers 100 shares of the underlying the OCC root names.
+    static bool standard_option(const ibproto::Contract& c, const QString& occ_symbol);
+    static market::TickLadder ladder_from(const ibproto::MarketRule& rule);
+    void set_timeouts_ms(int preview, int reconcile) { preview_timeout_ms_ = preview, reconcile_timeout_ms_ = reconcile; }  // tests
+
+private:
+    struct Rec {  // one reconciliation
+        int exec_req{-1};
+        bool open{false}, completed{false}, execs{false};
+        std::vector<std::function<void(market::ReconcileResult)>> waiting;
+        std::shared_ptr<QTimer> timer;
+    };
+    // Feed thread handlers; they hand work to the GUI thread.
+    void on_order_status(const ibproto::OrderStatus& s);
+    void on_open_order(const ibproto::OpenOrder& o, bool completed);
+    void on_error(const ibproto::ErrorMsg& e);
+    void on_market_rule(const ibproto::MarketRule& r);
+    // GUI thread.
+    void publish(market::OrderUpdate u);
+    void finish_reconcile(bool ok, const QString& message);
+    void with_contract(const market::OrderRequest& r, std::function<void(std::optional<ibproto::Contract>)> fn);
+    void ladder_for(int rule, double min_tick, std::function<void(market::TickLadder)> fn);
+    QString ref_of(int order_id) const;
+    QString id_text(int order_id, int client_id) const;
+    bool own(int client_id) const;
+    ibproto::OrderParams params_for(const market::OrderRequest& r) const;
+
+    IbClient& client_;
+    IbContracts& contracts_;
+    hub::DataHub& hub_;
+    int client_id_;
+    int preview_timeout_ms_{10000}, reconcile_timeout_ms_{15000};
+    std::atomic<bool> read_only_{false}, link_down_{false};
+    std::atomic<quint64> link_epoch_{0};
+
+    mutable std::mutex m_;
+    QHash<int, QString> refs_;                                        // order id -> the app's order_ref
+    std::map<int, std::function<void(market::OrderPreview)>> previews_;  // whatIf order id -> callback
+
+    // GUI thread.
+    QHash<QString, ibproto::Contract> contracts_by_ref_;              // conId -> the contract orders are sent for
+    QHash<int, market::TickLadder> rules_;                            // market rule id -> ladder
+    QHash<int, std::vector<std::function<void(market::TickLadder)>>> rule_waiting_;
+    std::unique_ptr<Rec> rec_;
+};
+
+}  // namespace swa::ib

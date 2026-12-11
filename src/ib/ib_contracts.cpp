@@ -55,6 +55,7 @@ store::BrokerContractRow IbContracts::to_row(const Instrument& in, const Resolve
     d["tradingClass"] = c.trading_class;
     d["minTick"] = rc.min_tick;
     d["marketRuleIds"] = rc.market_rule_ids;
+    d["validExchanges"] = rc.valid_exchanges;
     d["liquidHours"] = rc.liquid_hours;
     d["tradingHours"] = rc.trading_hours;
     d["timeZoneId"] = rc.time_zone_id;
@@ -82,11 +83,25 @@ std::optional<ResolvedContract> IbContracts::from_row(const store::BrokerContrac
     c.trading_class = d.value("tradingClass").toString();
     rc.min_tick = d.value("minTick").toDouble();
     rc.market_rule_ids = d.value("marketRuleIds").toString();
+    rc.valid_exchanges = d.value("validExchanges").toString();
     rc.liquid_hours = d.value("liquidHours").toString();
     rc.trading_hours = d.value("tradingHours").toString();
     rc.time_zone_id = d.value("timeZoneId").toString();
     rc.under_con_id = qint64(d.value("underConId").toDouble());
     return rc;
+}
+
+int ResolvedContract::market_rule_for(const QString& exchange) const {
+    const QStringList rules = market_rule_ids.split(',', Qt::SkipEmptyParts);
+    const QStringList exchanges = valid_exchanges.split(',', Qt::SkipEmptyParts);
+    if (rules.isEmpty()) return 0;
+    if (rules.size() == exchanges.size())
+        for (int i = 0; i < exchanges.size(); ++i)
+            if (exchanges[i].trimmed().compare(exchange, Qt::CaseInsensitive) == 0) return rules[i].trimmed().toInt();
+    // Every exchange on one rule (common for stocks): that rule.
+    for (const auto& r : rules)
+        if (r.trimmed() != rules.front().trimmed()) return 0;
+    return rules.front().trimmed().toInt();
 }
 
 IbContracts::IbContracts(IbClient& client, market::BrokerContractCache& cache) : client_(client), cache_(cache) {
@@ -151,6 +166,7 @@ ResolvedContract IbContracts::from_details(const ibproto::ContractDetails& d, co
     rc.contract.exchange = asked_exchange;  // the answer carries the routing exchange we asked for
     rc.min_tick = d.min_tick;
     rc.market_rule_ids = d.market_rule_ids;
+    rc.valid_exchanges = d.valid_exchanges;
     rc.liquid_hours = d.liquid_hours;
     rc.trading_hours = d.trading_hours;
     rc.time_zone_id = d.time_zone_id;

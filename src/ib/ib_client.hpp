@@ -16,6 +16,7 @@
 
 #include "ib/ib.hpp"
 #include "ibproto/ib_connection.hpp"
+#include "market/message_bucket.hpp"
 
 namespace swa::ib {
 
@@ -48,6 +49,10 @@ public:
     const Config& config() const { return cfg_; }
     bool trading_allowed() const { return cfg_.trading_allowed(); }
     quint64 connections() const { return connections_; }  // completed connections since start
+    // Feed thread only (inside post()): an order message, ahead of everything else in the outgoing limit. Never
+    // retried or kept for a later connection; `written` runs once on the feed thread (false: not sent).
+    void send_order(const ibproto::FieldWriter& message, std::function<void(bool written)> written);
+    int messages_queued() const;  // feed thread: messages waiting for the outgoing limit
 
 private:
     void open_connection();
@@ -70,6 +75,7 @@ private:
     QTimer* reconnect_timer_{nullptr};
     QTimer* heartbeat_timer_{nullptr};
     QTimer* heartbeat_timeout_{nullptr};
+    market::MessageBucket* bucket_{nullptr};  // the outgoing limit, feed thread
     std::unique_ptr<market::ReconnectPolicy> reconnect_;
 
     std::atomic<State> state_{State::Off};

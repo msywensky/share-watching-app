@@ -78,7 +78,7 @@ TEST_CASE("the IB registry entry declares its fields and provides stock history,
     const auto e = ib::registry_entry();
     CHECK(e.id == "ib");
     CHECK(e.name == "Interactive Brokers");
-    CHECK(e.features == (market::History | market::Live | market::OptionChain | market::Account));
+    CHECK(e.features == (market::History | market::Live | market::OptionChain | market::Account | market::Orders));
     CHECK(e.default_rank == 0);
     QStringList keys;
     for (const auto& f : e.fields) keys << f.key;

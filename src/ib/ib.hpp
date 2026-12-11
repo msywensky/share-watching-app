@@ -25,6 +25,7 @@ struct Config {
     bool delayed_data{true};     // reqMarketDataType(3): delayed data where there is no real-time subscription
     int heartbeat_ms{30000};          // reqCurrentTime every 30 s
     int heartbeat_timeout_ms{10000};  // no answer for 10 s: reconnect
+    int messages_per_second{45};      // every outgoing message (IB's limit is 50 a second); orders go first
     market::ReconnectPolicy::Rules reconnect{1000, 30000, 2.0, 250, 60000};  // 1, 2, 4, 8, 16, 30 s; a refusal retries every 60 s
 
     bool is_remote() const;

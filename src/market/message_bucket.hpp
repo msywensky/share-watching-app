@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: Apache-2.0
+// swa_market: the outgoing message limit of one connection (docs/ib-alpaca-trading-plan.md, "Shared components").
+// Every message a connection sends goes through it, so bursts (a chain refresh, a reconnect) stay under the broker's
+// rate. Two lanes: orders go ahead of everything else, and are never de-duplicated, retried or kept across a
+// connection (clear() drops them, and their callbacks say they were not written). Lives on the thread that owns
+// the connection; not thread-safe.
+#pragma once
+
+#include <QByteArray>
+#include <QObject>
+#include <QTimer>
+
+#include <deque>
+#include <functional>
+
+#include "base/types.hpp"
+
+namespace swa::market {
+
+class MessageBucket : public QObject {
+    Q_OBJECT
+public:
+    enum Lane : int { Normal = 0, Orders = 1 };
+    using Write = std::function<bool(const QByteArray& frame)>;  // false: the connection can't take it (dropped)
+
+    // At most `per_second` messages in any second, with no more than `per_second` at once after a quiet second.
+    MessageBucket(int per_second, Write write, QObject* parent = nullptr);
+
+    // Sends now when the rate allows, else queues. `written` (orders) runs once: true after the write, false when
+    // the message was dropped (the connection closed first, or clear()).
+    void push(QByteArray frame, Lane lane = Normal, std::function<void(bool written)> written = nullptr);
+    void clear();  // a connection ended: nothing queued is sent on the next one
+    int queued(Lane lane) const;
+    int sent() const { return sent_; }
+    void set_clock(std::function<Millis()> now) { now_ = std::move(now); }  // tests
+
+private:
+    struct Item {
+        QByteArray frame;
+        std::function<void(bool)> written;
+    };
+    void drain();
+    Millis now() const;
+    void refill();
+
+    int per_second_;
+    Write write_;
+    std::deque<Item> orders_, normal_;
+    double tokens_;
+    Millis last_{0};
+    int sent_{0};
+    QTimer timer_;
+    std::function<Millis()> now_;
+};
+
+}  // namespace swa::market

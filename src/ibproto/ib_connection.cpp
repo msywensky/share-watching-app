@@ -58,8 +58,22 @@ int Connection::next_request_id() {
 
 bool Connection::send(const FieldWriter& message) {
     if (state_ != State::Ready) return false;
+    if (outgoing_) {
+        outgoing_(message.frame());
+        return true;
+    }
     socket_->write(message.frame());
     return true;
+}
+
+bool Connection::write_frame(const QByteArray& frame) {
+    if (state_ != State::Ready) return false;
+    socket_->write(frame);
+    return true;
+}
+
+void Connection::raise_next_id(int floor) {
+    if (state_ == State::Ready && floor > next_id_) next_id_ = floor;
 }
 
 void Connection::fail(const QString& reason, bool protocol_error) {
