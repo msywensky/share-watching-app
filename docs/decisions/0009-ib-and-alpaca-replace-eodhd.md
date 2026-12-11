@@ -96,9 +96,14 @@ a generation; payloads from an older one are dropped.
   confirmation naming the account (paper/live), side, quantity, contract and price.
 - **Order journal** (`user2.db`): every place, amend or cancel is committed to `order_op` before it
   is dispatched (fail closed); broker statuses, executions and commissions are appended to
-  `order_event` (executions idempotent by `exec_id`); `order_current` derives the state; previews
-  go only to `order_preview`. An order that can't be proven filled, cancelled or rejected stays
-  **Unknown** across restarts and is never resent automatically.
+  `order_event` (executions idempotent by `exec_id`, and a corrected execution, whose id differs
+  only after the last period, replaces the one it corrects); `order_current` derives the state;
+  previews go only to `order_preview`. An order that can't be proven filled, cancelled or rejected
+  stays **Unknown** across restarts and is never resent automatically.
+- Order status comes from IB's order messages **and its errors** (201 rejected, 202 cancelled, 321
+  Read-Only API, 1100 TWS cut off from IB). A delayed quote never satisfies the live market-order
+  check, whether streamed or a snapshot, and a covered close needs positions loaded for the
+  current connection. A remote IB connection never trades.
 
 ## Phase 1 as built
 
