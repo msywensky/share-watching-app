@@ -36,7 +36,8 @@ QByteArray payload_hash(market::OrderOp::Kind kind, const market::OrderRequest& 
 // applies when it replays the events, so a restart derives the state the running app had.
 //  - A final state stays: a late status after Filled is kept in the log and changes nothing.
 //  - Except a Rejected that only came from an error report (source "error"): the broker's own evidence that the order
-//    is working or filled (any event that isn't an error) outranks it. An error can be about something else.
+//    is working or filled (any event that isn't an error), or cancelled (IB's 202, which arrives as an error), outranks
+//    it. Any other error can be about something else.
 //  - Inactive-style statuses arrive as Unknown, which is not final, so working evidence after them applies freely.
 struct StateFold {
     market::OrderState state;

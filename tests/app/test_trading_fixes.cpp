@@ -357,6 +357,34 @@ TEST_CASE("a paper market order still prices from an estimate with the display f
     CHECK_FALSE(has(rig.issues(rig.place(TradeRig::stock(), Side::Buy, 10)), "market.quote", Issue::Refusal));
 }
 
+// ================================================================ C2: a broker cancel over an error's refusal
+TEST_CASE("a broker cancel replaces a Rejected that only an error report said", "[trading][journal]") {
+    using S = OrderState;
+    // IB's 202 ("Order Canceled") arrives as an error, but it is the broker's own word that the order ended.
+    CHECK(orders::fold_state(S::Rejected, true, S::Cancelled, "error").state == S::Cancelled);
+    CHECK(orders::fold_state(S::Rejected, true, S::Cancelled, "broker").state == S::Cancelled);
+    CHECK(orders::fold_state(S::Rejected, true, S::Working, "broker").state == S::Working);
+    // A Rejected the broker itself reported stays final, and so does a Filled.
+    CHECK(orders::fold_state(S::Rejected, false, S::Cancelled, "broker").state == S::Rejected);
+    CHECK(orders::fold_state(S::Filled, false, S::Cancelled, "broker").state == S::Filled);
+}
+
+TEST_CASE("IB's 202 after its 201 refusal leaves the order Cancelled, in the state and the journal", "[trading][journal]") {
+    TradeRig rig;
+    demo::DemoBroker::Faults f;
+    f.drop_acks = true;  // never acknowledged: the errors are about an order that didn't get in
+    rig.broker->set_faults(f);
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(r.sent);
+    publish(rig, update_for(rig, r.order_ref, OrderState::Rejected, "error"));  // 201
+    REQUIRE(rig.order(r.order_ref).state == OrderState::Rejected);
+    publish(rig, update_for(rig, r.order_ref, OrderState::Cancelled, "error"));  // 202
+    CHECK(rig.order(r.order_ref).state == OrderState::Cancelled);
+    const auto cur = rig.journal->current(r.order_ref);
+    REQUIRE(cur.has_value());
+    CHECK(cur->state == "cancelled");
+}
+
 // ================================================================ C3: a quote stamped in the future
 TEST_CASE("a quote time-stamped in the future is not fresh, beyond a small clock allowance", "[trading][quote]") {
     using market::Strictness;

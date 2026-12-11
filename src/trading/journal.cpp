@@ -59,7 +59,11 @@ bool is_working_evidence(OrderState s) {
 
 StateFold fold_state(OrderState cur, bool cur_from_error, OrderState event, const QString& source) {
     if (market::order_state_terminal(cur)) {
-        if (cur == OrderState::Rejected && cur_from_error && source != "error" && is_working_evidence(event)) return {event, false};
+        if (cur == OrderState::Rejected && cur_from_error) {
+            // IB's 202 ("Order Canceled") arrives as an error, but it is the broker's own word that the order ended.
+            if (event == OrderState::Cancelled) return {event, false};
+            if (source != "error" && is_working_evidence(event)) return {event, false};
+        }
         // The app itself putting the order back to something live (a refused change undone, or an error on an
         // acknowledged order set aside as Unknown): what the app decided after the error stands over the error.
         if (cur == OrderState::Rejected && cur_from_error && source == "local" && !market::order_state_terminal(event)) return {event, false};
