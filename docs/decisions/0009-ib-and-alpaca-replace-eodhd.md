@@ -401,7 +401,7 @@ Code in `swa_ib`: `ib_history` (`IbTransport`, `IbHistoryProvider`), `ib_live` (
   an explicit "Use for" choice is kept. `--ib` uses IB for history and live data for one run, with its own cache
   `market-ib.db`.
 
-### Phase 5 measurements still to make (paper TWS or Gateway; owner)
+### Phase 5 measurements (paper TWS or Gateway; owner)
 
 `tests/app/test_ib_measure.cpp` answers these from one run and prints a markdown report:
 `SWA_IB_LIVE_PORT=4002 swa_tests "[.ib-measure]"`, optionally with `SWA_IB_MEASURE_OUT=<file>`. Close the app first
@@ -409,18 +409,23 @@ Code in `swa_ib`: `ib_history` (`IbTransport`, `IbHistoryProvider`), `ib_live` (
 read-only and places no order. It also lists the tick types an AAPL option sends when streaming (generic ticks
 100,101,106) and as a snapshot, for Phase 6.
 
-| Question | Provisional choice in the code | Result |
+| Question | Provisional choice in the code | Result (paper TWS, 10 Dec 2026, 11:39 New York) |
 |---|---|---|
-| Does IB omit empty intraday bars? | Treated like Alpaca (gaps are quiet) | |
-| Volume units (tick 8 and history vs a known day; size multiplier) | Raw values, no scaling | |
-| Maximum duration per bar size | M1 7 d, M5 30 d, H1 180 d, D1 3650 d; halved on "too large" | |
-| Tick-by-tick limit, and whether it uses a line | 3, no line | |
-| Does keepUpToDate hold a market data line? | Yes (counted) | |
-| Does a snapshot hold a line until tickSnapshotEnd? | Yes (4 lines kept for snapshots) | |
-| Split adjustment of TRADES history | Assumed adjusted; the provider-neutral daily check applies | |
-| Effect of `reqMarketDataType(3)` on real-time subscriptions | Real-time kept (IB's documentation) | |
-| Daily bars with formatDate 2: `yyyyMMdd` or epoch seconds | Both read | |
-| `historicalDataUpdate` time format (layout from `ib_async` only) | Epoch seconds | |
+| Does IB omit empty intraday bars? | Treated like Alpaca (gaps are quiet) | **Open.** AAPL traded every minute over 2 days; the one gap (20:00 to 21:00) is the break before the overnight session, and Alpaca's SIP bars have the same gap. Extended-hours history includes overnight bars from 21:00; the session filter leaves them out (counted as outside hours). Kept. |
+| Volume units (tick 8 and history vs a known day; size multiplier) | Raw values, no scaling | **Shares, confirmed.** Daily bar 15,636,739 for 9 Dec (regular hours) against 31,878,207 on Alpaca SIP for the whole day: lower, not 1/100. The daily bar equals the sum of its 390 one-minute bars. Tick 8 was 1.30 times the sum of the day's one-minute bars: IB's TRADES history appears to leave out some trades, so IB and Alpaca volumes are not comparable. Kept. |
+| Maximum duration per bar size | M1 7 d, M5 30 d, H1 180 d, D1 3650 d; halved on "too large" | **Raised** to the longest accepted, none refused: M1 30 d (29,786 bars), M5 180 d, H1 730 d (2 Y), D1 10950 d (30 Y). |
+| Tick-by-tick limit, and whether it uses a line | 3, no line | **Not measured**: refused for lack of permission (10189, no real-time data for ISLAND STK). Kept. |
+| Does keepUpToDate hold a market data line? | Yes (counted) | **Probably no**: the first answer came while all 100 lines were in use, but no update came in 75 s (no real-time stock data). Kept until measured with real-time data. |
+| Does a snapshot hold a line until tickSnapshotEnd? | Yes (4 lines kept for snapshots) | **Probably no**: answered while every line was in use, but as delayed data (10167, 10197). Kept until measured with real-time data. |
+| Market data lines | Configured 100; error 101 lowers it | 100 held when 101 came (the default is right for this account). |
+| Split adjustment of TRADES history | Assumed adjusted; the provider-neutral daily check applies | **Adjusted, confirmed**: NVDA closed at 120.89 on 7 Jun 2024 (10:1 split on 10 Jun). |
+| Effect of `reqMarketDataType(3)` on real-time subscriptions | Real-time kept (IB's documentation) | **Not measured**: the account has no real-time stock data for the API (10089); 10197 "competing live session" also came, which IB sends while the live user is logged in elsewhere. Kept. |
+| Daily bars with formatDate 2: `yyyyMMdd` or epoch seconds | Both read | `yyyyMMdd`. Both are still read. |
+| `historicalDataUpdate` time format (layout from `ib_async` only) | Epoch seconds | **Not seen** in 75 s (no real-time stock data). Kept. |
+
+Still to measure, with real-time stock data for the API: the effect of type 3, tick-by-tick, and the line use of
+keepUpToDate and snapshots. Log the live user out everywhere first (10197), or run on an account with the
+streaming API bundle.
 
 ## Phase 6 as built (IB option chain; exit criteria on TWS still to run)
 
@@ -446,7 +451,7 @@ Code in `swa_ib`: `ib_options` (`IbOptionChainProvider`), option quotes in `ib_l
   the chain's subscription keeps only the newest payload per 100 ms, so publishing single fields would lose most of
   them.
 - **Snapshots**: options go through the Phase 5 snapshot path (no generic ticks); the fields arrive together as one
-  `OptionTick` marked snapshot, without open interest ("—").
+  `OptionTick` marked snapshot, with the model computation (broker IV and greeks) but without open interest ("—").
 - **Capacity**: option rows use the `lines` pool like stocks (one line each); the chain's strikes menu reads that
   pool when the live provider has no `option_quotes` pool.
 - **Choosing the provider**: the chain now follows Settings → Brokers "Use for: option chain" (IB, Alpaca or the
@@ -455,8 +460,11 @@ Code in `swa_ib`: `ib_options` (`IbOptionChainProvider`), option quotes in `ib_l
   are stored in the run's market cache keyed by provider, and rows stream through the live provider (OCC codes for
   every provider). An instance no feature uses any more is stopped.
 
-To confirm on TWS (the `[.ib-measure]` report lists the option tick types): that generic 101 sends tick 27/28 (or
-22) on the option itself, and that a snapshot carries the model computation (tick 13).
+Measured on paper TWS (10 Dec 2026, AAPL 18 Dec 2026 347.5 call, real-time option data): 25 expiries and 149
+strikes on SMART. Streaming, generic 101 sends open interest on the option as tick 27 (674) with tick 28 at 0, and
+no tick 22: the code takes 27 for a call and 28 for a put, so the 0 is never shown. Ticks 1, 2, 4, 6, 7, 9, sizes
+0, 3, 5, 8 and the model computation (13) arrive both streaming and as a snapshot; tick 24 (generic) is ignored,
+IV comes from tick 13.
 
 ## Limitations
 

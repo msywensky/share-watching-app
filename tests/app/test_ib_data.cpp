@@ -174,12 +174,13 @@ TEST_CASE("IB history requests: bar sizes, a UTC end time and a duration that co
     CHECK(H::duration(t - 30 * kDay, t, SourceInterval::H1) == "30 D");
     CHECK(H::duration(t - 400 * kDay, t, SourceInterval::D1) == "2 Y");
     CHECK(H::duration(t - 3650 * kDay, t, SourceInterval::D1) == "10 Y");
-    // Starting maximum ranges per request (plan, Phase 5).
+    CHECK(H::duration(t - 10950 * kDay, t, SourceInterval::D1) == "30 Y");
+    // Starting maximum ranges per request: the longest durations measured on paper TWS (0009).
     IbRig rig({}, false);
-    CHECK(rig.history->max_range_days(SourceInterval::M1) == 7);
-    CHECK(rig.history->max_range_days(SourceInterval::M5) == 30);
-    CHECK(rig.history->max_range_days(SourceInterval::H1) == 180);
-    CHECK(rig.history->max_range_days(SourceInterval::D1) == 3650);
+    CHECK(rig.history->max_range_days(SourceInterval::M1) == 30);
+    CHECK(rig.history->max_range_days(SourceInterval::M5) == 180);
+    CHECK(rig.history->max_range_days(SourceInterval::H1) == 730);
+    CHECK(rig.history->max_range_days(SourceInterval::D1) == 10950);
     CHECK(rig.history->feed(Instrument{}) == "ib");
     CHECK(rig.history->session_scope(rig.stock("TESTA")) == "extended");
 }

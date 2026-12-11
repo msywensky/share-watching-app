@@ -197,11 +197,11 @@ int IbHistoryProvider::max_range_days(SourceInterval iv) const {
         std::lock_guard l(m_);
         if (const auto it = learned_max_days_.constFind(int(iv)); it != learned_max_days_.constEnd()) return *it;
     }
-    switch (iv) {  // starting values (plan, Phase 5): tuned against TWS, halved on a "too large" answer
-    case SourceInterval::M1: return 7;
-    case SourceInterval::M5: return 30;
-    case SourceInterval::H1: return 180;
-    case SourceInterval::D1: return 3650;
+    switch (iv) {  // the longest durations paper TWS accepted (0009 measurements, 2026-12-10); halved on "too large"
+    case SourceInterval::M1: return 30;
+    case SourceInterval::M5: return 180;
+    case SourceInterval::H1: return 730;
+    case SourceInterval::D1: return 10950;
     }
     return 30;
 }

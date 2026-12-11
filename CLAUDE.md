@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Share Watching App (SWA) is a Qt 6 / C++20 desktop charting app being rebuilt around **Alpaca** and
 **Interactive Brokers** (option chains, a broker-only portfolio, single-leg trading):
 `docs/ib-alpaca-trading-plan.md` is the phased plan and the source of truth for that work, recorded in
-`docs/decisions/0009-…` (accepted). **Phases 1 to 5 are built (the Phase 4 macOS Gateway run and the Phase 5 measurements are still to
+`docs/decisions/0009-…` (accepted). **Phases 1 to 5 are built (the Phase 4 macOS Gateway run, and the Phase 5 measurements that need real-time stock data, are still to
 record); Phase 6 (the IB option chain: `IbOptionChainProvider`, option rows in `IbLiveProvider`) is in progress on `feat/phase-6`**: EODHD, the gap filler and FX are gone;
 Alpaca provides stock history, live streams, symbols (with the Nasdaq Trader files) and the calendar;
 providers are chosen through `market::BrokerRegistry` (Demo, Alpaca, IB; IB is the default once "Connect at start" is on). Without Alpaca
