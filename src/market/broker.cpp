@@ -5,6 +5,7 @@
 #include <QObject>
 
 #include <cmath>
+#include <iterator>
 
 namespace swa::market {
 
@@ -59,22 +60,45 @@ double TickLadder::step(double price, int steps) const {
     return p;
 }
 
-QString order_state_name(OrderState s) {
-    switch (s) {
-    case OrderState::Draft: return "Draft";
-    case OrderState::Previewed: return "Previewed";
-    case OrderState::Submitting: return "Submitting";
-    case OrderState::Working: return "Working";
-    case OrderState::PartiallyFilled: return "Part filled";
-    case OrderState::PendingReplace: return "Amending";
-    case OrderState::Replaced: return "Replaced";
-    case OrderState::PendingCancel: return "Cancelling";
-    case OrderState::Filled: return "Filled";
-    case OrderState::Cancelled: return "Cancelled";
-    case OrderState::Rejected: return "Rejected";
-    case OrderState::Unknown: return "Unknown";
-    }
-    return "Unknown";
+namespace {
+
+// One row per state. The key is what the journal stores on disk: never change one. The label is what the UI shows.
+struct StateName {
+    OrderState state;
+    const char* key;
+    const char* label;
+};
+constexpr StateName kStateNames[] = {
+    {OrderState::Draft, "draft", "Draft"},
+    {OrderState::Previewed, "previewed", "Previewed"},
+    {OrderState::Submitting, "submitting", "Submitting"},
+    {OrderState::Working, "working", "Working"},
+    {OrderState::PartiallyFilled, "partially_filled", "Part filled"},
+    {OrderState::PendingReplace, "pending_replace", "Amending"},
+    {OrderState::Replaced, "replaced", "Replaced"},
+    {OrderState::PendingCancel, "pending_cancel", "Cancelling"},
+    {OrderState::Filled, "filled", "Filled"},
+    {OrderState::Cancelled, "cancelled", "Cancelled"},
+    {OrderState::Rejected, "rejected", "Rejected"},
+    {OrderState::Unknown, "unknown", "Unknown"},
+};
+
+const StateName& name_of(OrderState s) {
+    for (const auto& n : kStateNames)
+        if (n.state == s) return n;
+    return kStateNames[std::size(kStateNames) - 1];  // Unknown
+}
+
+}  // namespace
+
+QString order_state_name(OrderState s) { return QString::fromLatin1(name_of(s).label); }
+
+QString order_state_key(OrderState s) { return QString::fromLatin1(name_of(s).key); }
+
+std::optional<OrderState> order_state_from_key(const QString& key) {
+    for (const auto& n : kStateNames)
+        if (key == QLatin1String(n.key)) return n.state;
+    return std::nullopt;
 }
 
 bool order_state_terminal(OrderState s) {

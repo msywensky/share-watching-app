@@ -27,43 +27,22 @@ QString op_kind_name(market::OrderOp::Kind k) {
     return "place";
 }
 
-QString order_state_key(OrderState s) {
-    switch (s) {
-    case OrderState::Draft: return "draft";
-    case OrderState::Previewed: return "previewed";
-    case OrderState::Submitting: return "submitting";
-    case OrderState::Working: return "working";
-    case OrderState::PartiallyFilled: return "partially_filled";
-    case OrderState::PendingReplace: return "pending_replace";
-    case OrderState::Replaced: return "replaced";
-    case OrderState::PendingCancel: return "pending_cancel";
-    case OrderState::Filled: return "filled";
-    case OrderState::Cancelled: return "cancelled";
-    case OrderState::Rejected: return "rejected";
-    case OrderState::Unknown: return "unknown";
-    }
-    return "unknown";
-}
 
-std::optional<OrderState> order_state_from_key(const QString& key) {
-    for (auto s : {OrderState::Draft, OrderState::Previewed, OrderState::Submitting, OrderState::Working,
-                   OrderState::PartiallyFilled, OrderState::PendingReplace, OrderState::Replaced, OrderState::PendingCancel,
-                   OrderState::Filled, OrderState::Cancelled, OrderState::Rejected, OrderState::Unknown})
-        if (order_state_key(s) == key) return s;
-    return std::nullopt;
-}
 
 bool is_working_evidence(OrderState s) {
     return s == OrderState::Working || s == OrderState::PartiallyFilled || s == OrderState::Filled;
 }
 
+bool outranks_error_rejection(OrderState event, bool event_is_error) {
+    // IB's 202 ("Order Canceled") arrives as an error, but it is the broker's own word that the order ended.
+    if (event == OrderState::Cancelled) return true;
+    // Any other error can be about something else; broker evidence that the order exists is not an error.
+    return !event_is_error && is_working_evidence(event);
+}
+
 StateFold fold_state(OrderState cur, bool cur_from_error, OrderState event, const QString& source) {
     if (market::order_state_terminal(cur)) {
-        if (cur == OrderState::Rejected && cur_from_error) {
-            // IB's 202 ("Order Canceled") arrives as an error, but it is the broker's own word that the order ended.
-            if (event == OrderState::Cancelled) return {event, false};
-            if (source != "error" && is_working_evidence(event)) return {event, false};
-        }
+        if (cur == OrderState::Rejected && cur_from_error && outranks_error_rejection(event, source == "error")) return {event, false};
         // The app itself putting the order back to something live (a refused change undone, or an error on an
         // acknowledged order set aside as Unknown): what the app decided after the error stands over the error.
         if (cur == OrderState::Rejected && cur_from_error && source == "local" && !market::order_state_terminal(event)) return {event, false};
@@ -238,7 +217,7 @@ void OrderJournal::append_update(const QString& order_ref, const market::OrderUp
     }
     const QString source = u.source.isEmpty() ? QString("order_status") : u.source;
     const Millis at = u.time ? u.time : QDateTime::currentMSecsSinceEpoch();
-    const QString state = u.warning_only ? QString() : order_state_key(u.state);
+    const QString state = u.warning_only ? QString() : market::order_state_key(u.state);
     user_.writer().post([=](store::Db& db) {
         auto s = db.prepare(
             "INSERT INTO order_event (order_ref, source, state, broker_status, filled, avg_fill, at, raw_json, account, "
@@ -370,7 +349,7 @@ QVector<JournalOrder> OrderJournal::load() {
                 commissions[ref][s.text(4)] = s.f64(7);
             } else {
                 if (!s.is_null(2))
-                    if (auto st = order_state_from_key(s.text(2))) {
+                    if (auto st = market::order_state_from_key(s.text(2))) {
                         const auto f = fold_state(o.state.value_or(OrderState::Submitting), o.state_from_error, *st, source);
                         o.state = f.state;
                         o.state_from_error = f.from_error;
@@ -396,8 +375,8 @@ QVector<JournalOrder> OrderJournal::load() {
             }
             o.filled = qty;
             o.avg_fill = qty > 0 ? value / qty : 0;
-            // An execution is evidence the order exists: it outranks a Rejected that only an error report said.
-            if (qty > 0 && o.state == OrderState::Rejected && o.state_from_error) {
+            // An execution is broker evidence that the order exists: it outranks a Rejected that only an error report said.
+            if (qty > 0 && o.state == OrderState::Rejected && o.state_from_error && outranks_error_rejection(OrderState::PartiallyFilled, false)) {
                 o.state = OrderState::PartiallyFilled;
                 o.state_from_error = false;
             }

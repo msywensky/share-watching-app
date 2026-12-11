@@ -117,7 +117,9 @@ enum class OrderState : std::uint8_t {
     Draft, Previewed, Submitting, Working, PartiallyFilled, PendingReplace, Replaced,
     PendingCancel, Filled, Cancelled, Rejected, Unknown
 };
-QString order_state_name(OrderState s);
+QString order_state_name(OrderState s);  // the label the UI shows
+QString order_state_key(OrderState s);   // the stable name the journal stores ("working", "filled", ...)
+std::optional<OrderState> order_state_from_key(const QString& key);
 bool order_state_terminal(OrderState s);  // Filled, Cancelled, Rejected, Replaced
 
 // An order as the broker describes it (for orders from outside the app and for reconciliation).

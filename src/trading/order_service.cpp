@@ -1169,7 +1169,8 @@ void OrderService::on_execution(const QString& broker_id, const market::Executio
     journal_.append_execution(o->order_ref, e);
     // Fill evidence moves an order forward (never back from a final state; a Rejected that only an error said gives way).
     const double filled = o->filled();
-    if (o->state == OrderState::Rejected && o->final_from_error && filled > 0) {
+    if (o->state == OrderState::Rejected && o->final_from_error && filled > 0 &&
+        outranks_error_rejection(OrderState::PartiallyFilled, false)) {  // an execution is broker evidence
         o->final_from_error = false;
         o->state = OrderState::Unknown;
     }

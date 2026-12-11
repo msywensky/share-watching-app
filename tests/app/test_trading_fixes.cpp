@@ -499,3 +499,33 @@ TEST_CASE("an order's address stays valid while many more orders are added", "[t
     CHECK(first->order_ref == r.order_ref);
     CHECK(first->state == OrderState::Working);
 }
+
+// ================================================================ F1: one state table, one precedence rule
+TEST_CASE("every order state has a journal key that reads back, and a label", "[trading][journal]") {
+    using S = OrderState;
+    const S all[] = {S::Draft,         S::Previewed,      S::Submitting,  S::Working,  S::PartiallyFilled, S::PendingReplace,
+                     S::Replaced,      S::PendingCancel,  S::Filled,      S::Cancelled, S::Rejected,        S::Unknown};
+    for (const S s : all) {
+        CHECK(market::order_state_from_key(market::order_state_key(s)) == s);
+        CHECK_FALSE(market::order_state_name(s).isEmpty());
+    }
+    // The keys are stored in the journal: these must never change.
+    CHECK(market::order_state_key(S::PartiallyFilled) == "partially_filled");
+    CHECK(market::order_state_key(S::PendingReplace) == "pending_replace");
+    CHECK_FALSE(market::order_state_from_key("no-such-state").has_value());
+}
+
+TEST_CASE("only broker evidence outranks a Rejected that an error report said", "[trading][journal]") {
+    using S = OrderState;
+    // IB's 202: the broker's word that the order ended, whether it arrives as an error or not.
+    CHECK(orders::outranks_error_rejection(S::Cancelled, true));
+    CHECK(orders::outranks_error_rejection(S::Cancelled, false));
+    // Evidence that the order exists, from the broker or as an execution.
+    CHECK(orders::outranks_error_rejection(S::Working, false));
+    CHECK(orders::outranks_error_rejection(S::PartiallyFilled, false));
+    CHECK(orders::outranks_error_rejection(S::Filled, false));
+    // Another error can be about something else; a Rejected or an Unknown is not evidence either way.
+    CHECK_FALSE(orders::outranks_error_rejection(S::Working, true));
+    CHECK_FALSE(orders::outranks_error_rejection(S::Rejected, false));
+    CHECK_FALSE(orders::outranks_error_rejection(S::Unknown, false));
+}
