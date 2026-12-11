@@ -827,6 +827,9 @@ and the Mac mini, are the owner's. The chain provider now follows "Use for: opti
 
 ## Phase 7: Broker portfolio (IB)
 
+_Status: built against the fake server (decision 0009, "Phase 7 as built"); the message check and the exit criteria on
+TWS paper, Windows and the Mac mini, are the owner's._
+
 On Windows and the Mac mini, the app connects to TWS or Gateway on loopback. On Linux, the panel stays
 "Connect a broker" unless TWS or Gateway runs on that machine (IB's Linux build, on loopback) or the app
 reaches one through a protected connection (Alpaca positions are a future phase).

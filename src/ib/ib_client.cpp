@@ -30,6 +30,13 @@ hub::BrokerPaper classify_account(const QString& account) {
     return hub::BrokerPaper::Unknown;
 }
 
+hub::BrokerPaper paper_flag(const QString& account, quint16 port) {
+    const auto kind = classify_account(account);
+    const bool paper_port = port == 7497 || port == 4002, live_port = port == 7496 || port == 4001;
+    if ((kind == hub::BrokerPaper::Live && paper_port) || (kind == hub::BrokerPaper::Paper && live_port)) return hub::BrokerPaper::Unknown;
+    return kind;
+}
+
 IbClient::IbClient(Config cfg, hub::DataHub& hub) : cfg_(std::move(cfg)), hub_(hub) {}
 
 IbClient::~IbClient() {
@@ -70,7 +77,7 @@ void IbClient::publish(const QString& state, const QString& message) {
     st.server_version = server_version_ > 0 ? QString::number(server_version_) : QString();
     st.lines_used = lines_used_;
     st.lines_capacity = lines_capacity_;
-    for (const QString& a : accounts()) st.accounts.push_back({a, classify_account(a)});
+    for (const QString& a : accounts()) st.accounts.push_back({a, paper_flag(a, cfg_.port)});
     hub_.publish(hub::BrokerStatusTopic{kId}, st);
 }
 
@@ -223,6 +230,11 @@ void IbClient::on_connection_ready() {
     for (const QString& a : accounts()) masked << base::mask_account(a);
     qInfo().noquote() << "IB: connected, server version" << server_version_.load() << "| accounts" << masked.join(", ")
                       << (cfg_.is_remote() ? "| REMOTE: trading disabled" : "");
+    for (const QString& a : accounts())
+        if (paper_flag(a, cfg_.port) != classify_account(a))
+            qCritical().noquote() << "IB: account" << base::mask_account(a) << "is"
+                                  << (classify_account(a) == hub::BrokerPaper::Live ? "a LIVE account on a paper port" : "a paper account on a live port")
+                                  << cfg_.port << "- treated as Unknown: it can never trade. Check which TWS or Gateway this port reaches.";
     publish("connected", cfg_.is_remote() ? "Remote connection: data only, trading is disabled." : QString());
     for (const auto& fn : ready_callbacks_) fn(*conn_);
 }

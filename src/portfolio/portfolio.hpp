@@ -1,15 +1,169 @@
 // SPDX-License-Identifier: Apache-2.0
-// swa_portfolio: the broker portfolio (docs/ib-alpaca-trading-plan.md). The transaction-based
-// portfolio, its FX valuation and CSV import were removed in Phase 1; Phase 7 adds
-// BrokerPortfolioService (positions, account summary and P&L from the broker). Until then the
-// Portfolio panel asks the user to connect a broker.
+// swa_portfolio: the broker portfolio (docs/ib-alpaca-trading-plan.md, Phase 7).
+//
+// BrokerPortfolioService merges the accounts of every broker that provides one (IB now; Alpaca later). It sees only
+// the neutral types (market::Position, AccountSummary, Execution, BrokerStatus) and never branches on the broker id.
+// It uses each broker's values as reported: no local cost basis, no FX. Every amount keeps its currency; an "All" view
+// over accounts in different currencies shows "mixed currencies" instead of a total.
+//
+// Live marks between the broker's updates (IB values positions about every 3 minutes): while the Portfolio panel is
+// shown (set_live), each stock or option position registers Portfolio demand and is marked from the live stream:
+// - basis: the mid when both sides are fresh, else the last trade if fresh, else no mark;
+// - fresh: from the stream (not a snapshot), within the freshness limit (default 15 s), and not from a delayed feed
+//   (FeedStatusTopic "delayed": delayed quotes arrive on time but are 15-20 minutes old);
+// - signed: value = qty x mark x multiplier, unrealised = (mark - avg cost) x qty x multiplier (shorts negative);
+// - a mark is used only while it is newer than the broker's own values, which replace it when they arrive.
+//
+// GUI thread only.
 #pragma once
 
+#include <QHash>
+#include <QObject>
+#include <QSet>
 #include <QString>
+#include <QTimer>
+#include <QVector>
+
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <vector>
+
+#include "hub/hub.hpp"
+#include "market/broker.hpp"
+
+namespace swa::market {
+class InstrumentMaster;
+}
 
 namespace swa::portfolio {
 
 // The Portfolio panel's text while no broker account is connected.
 QString no_broker_text();
+
+inline constexpr int kDefaultFreshnessMs = 15000;
+
+struct LiveMark {
+    double price{kNaN};
+    QString basis;  // "mid" | "last"
+    Millis time{0}; // of the newest input used
+};
+
+// What a live mark is made from. Times are when each value was observed; *_stream: it came from the stream.
+struct MarkInputs {
+    double bid{kNaN}, ask{kNaN}, last{kNaN};
+    Millis quote_time{0}, last_time{0};
+    bool quote_stream{false}, last_stream{false};
+    bool delayed{false};
+};
+std::optional<LiveMark> mark_from(const MarkInputs& in, Millis now, int freshness_ms);
+
+struct AccountInfo {
+    QString broker, account;
+    hub::BrokerPaper paper{hub::BrokerPaper::Unknown};
+    QString key() const { return broker + "/" + account; }
+};
+
+struct PositionRow {
+    QString broker;
+    market::Position pos;
+    std::optional<Instrument> instrument;  // stocks and options the master resolves; empty for other kinds
+    std::optional<LiveMark> mark;          // the current live mark, if any
+    bool delayed{false};                   // its feed is delayed: never marked
+
+    // The mark when it is newer than the broker's values.
+    bool live() const { return mark && mark->time > pos.time; }
+    std::optional<double> last() const;
+    std::optional<double> market_value() const;
+    std::optional<double> unrealised() const;
+    std::optional<double> unrealised_pct() const;  // of the cost (|avg cost x qty x multiplier|)
+    double cost() const;
+};
+
+// The summary of the selected view: one account's values, or the sum over all accounts when they share a currency.
+struct SummaryView {
+    QString currency;
+    bool mixed_currencies{false};
+    std::optional<double> net_liquidation, cash, buying_power, maintenance_margin, day_pnl, unrealised, realised;
+};
+
+class BrokerPortfolioService : public QObject {
+    Q_OBJECT
+public:
+    BrokerPortfolioService(hub::DataHub& hub, market::InstrumentMaster& master, QObject* parent = nullptr);
+    ~BrokerPortfolioService() override;
+
+    // A broker's account source: subscribes to its topics and starts it.
+    void add_account(market::IBrokerAccount* account);
+    bool has_broker() const { return !brokers_.isEmpty(); }
+    bool connected() const;  // any broker connected with at least one account
+
+    QVector<AccountInfo> accounts() const;
+    // "" = All, else AccountInfo::key(). Tells the account's broker which account to stream details for.
+    void set_selected(const QString& key);
+    QString selected() const { return selected_; }
+    bool all_view() const { return selected_.isEmpty(); }
+
+    // Every position of every broker, in a stable order (broker, account, symbol); the view filters them.
+    const std::vector<PositionRow>& rows() const { return rows_; }
+    bool in_view(const PositionRow& r) const;
+    SummaryView summary() const;
+    std::optional<market::AccountSummary> account_summary(const QString& broker, const QString& account) const;
+    std::optional<double> pct_of_net_liq(const PositionRow& r) const;
+    // Executions in the selected view, newest first.
+    QVector<market::Execution> executions() const;
+
+    // While true (the Portfolio panel is shown), positions hold Portfolio demand and get live marks.
+    void set_live(bool on);
+    bool live() const { return live_; }
+    void set_freshness_ms(int ms) { freshness_ms_ = ms > 0 ? ms : kDefaultFreshnessMs; }
+    int freshness_ms() const { return freshness_ms_; }
+    void refresh_marks();  // re-evaluates every mark against the clock (once a second while live)
+    void set_clock(std::function<Millis()> now) { now_ = std::move(now); }  // tests
+
+Q_SIGNALS:
+    void accounts_changed();
+    void positions_changed();         // rows() changed structurally (rebuild)
+    void row_changed(int index);      // one row's values or mark changed
+    void summary_changed();
+    void executions_changed();
+
+private:
+    struct Broker {
+        market::IBrokerAccount* account{nullptr};
+        QString id;
+        hub::BrokerStatus status;
+        QVector<market::Position> positions;
+        QHash<QString, market::AccountSummary> summaries;  // by account
+        QHash<QString, market::Execution> executions;      // by exec id
+        hub::Subscription status_sub, positions_sub, executions_sub;
+        std::map<QString, hub::Subscription> summary_subs;
+    };
+    struct Feed {  // live inputs per instrument, while live
+        hub::Subscription demand, feed_status;
+        MarkInputs in;
+    };
+
+    Broker* broker(const QString& id);
+    void on_status(const QString& id, const hub::BrokerStatus& s);
+    void on_positions(const QString& id, const QVector<market::Position>& p);
+    void rebuild_rows();
+    void update_feeds();
+    void on_inputs(InstrumentId id);
+    std::optional<Instrument> resolve(const market::Position& p);
+
+    hub::DataHub& hub_;
+    market::InstrumentMaster& master_;
+    QVector<std::shared_ptr<Broker>> brokers_;
+    std::vector<PositionRow> rows_;
+    QString selected_;
+    bool live_{false};
+    int freshness_ms_{kDefaultFreshnessMs};
+    std::function<Millis()> now_;
+    std::map<InstrumentId, Feed> feeds_;
+    QHash<QString, std::optional<Instrument>> resolved_;  // by symbol
+    QTimer tick_;
+};
 
 }  // namespace swa::portfolio

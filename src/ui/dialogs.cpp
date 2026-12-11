@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ui/dialogs.hpp"
 
+#include "portfolio/portfolio.hpp"
+
 #include <QCheckBox>
 #include <QColorDialog>
 #include <QComboBox>
@@ -1366,6 +1368,17 @@ SettingsDialog::SettingsDialog(AppContext& ctx, QWidget* parent) : QDialog(paren
                                 "(Black-Scholes, no dividends).");
     chf->addRow("Risk-free rate", risk_free_rate_);
     cf->addRow(chain);
+    auto* port = new QGroupBox("Portfolio", charts);
+    auto* pof = new QFormLayout(port);
+    mark_freshness_ = new QSpinBox(port);
+    mark_freshness_->setRange(1, 600);
+    mark_freshness_->setSuffix(" s");
+    mark_freshness_->setValue(ctx_.user ? ctx_.user->setting("portfolio_mark_freshness_s", 15).toInt() : 15);
+    mark_freshness_->setToolTip("Between the broker's updates (IB: about every 3 minutes), positions are marked from the live stream: "
+                                "the mid when both sides are this recent, else the last trade if it is. Older or delayed data gives "
+                                "no live mark, and the broker's value stays.");
+    pof->addRow("Live marks no older than", mark_freshness_);
+    cf->addRow(port);
     tabs->addTab(charts, "Charts");
     auto* ind = new QWidget();
     auto* inf = new QFormLayout(ind);
@@ -1442,6 +1455,8 @@ void SettingsDialog::save() {
     u->set_setting("tool_ninja", ninja_->text());
     u->set_setting("tool_cxx", cxx_->text());
     u->set_setting("build_on_save", build_on_save_->isChecked());
+    u->set_setting("portfolio_mark_freshness_s", mark_freshness_->value());
+    if (ctx_.portfolio) ctx_.portfolio->set_freshness_ms(mark_freshness_->value() * 1000);
 }
 
 // ================================================================ data browser

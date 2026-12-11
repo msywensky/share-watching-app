@@ -13,6 +13,7 @@
 #include "hub/hub.hpp"
 #include "ui/app_context.hpp"
 #include "ui/panels.hpp"
+#include "ui/portfolio_panel.hpp"
 
 namespace ads {
 class CDockManager;

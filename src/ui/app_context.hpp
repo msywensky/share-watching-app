@@ -32,6 +32,9 @@ class IndicatorHost;
 namespace options {
 class OptionChainService;
 }
+namespace portfolio {
+class BrokerPortfolioService;
+}
 namespace scripting {
 class ScriptRegistry;
 class BuildService;
@@ -53,9 +56,11 @@ struct AppContext {
     scripting::ScriptRegistry* scripts{nullptr};
     scripting::BuildService* builds{nullptr};
     scripting::PluginManager* plugins{nullptr};
-    // Broker services (docs/ib-alpaca-trading-plan.md): null until Phase 7 (account) and Phase 8 (orders).
+    // Broker services (docs/ib-alpaca-trading-plan.md): the account from Phase 7, orders from Phase 8; null without them.
     market::IBrokerAccount* broker_account{nullptr};
     market::IOrderRouter* order_router{nullptr};
+    // The broker portfolio (Phase 7): positions, balances, P&L and fills of every connected broker account.
+    portfolio::BrokerPortfolioService* portfolio{nullptr};
     bool demo{false};
     QString data_source;  // e.g. "Demo (synthetic)", "Alpaca · sip"
     // The broker registry (Settings → Brokers is built from it) and the providers in use.

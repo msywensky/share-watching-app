@@ -260,8 +260,8 @@ inline std::uint8_t default_channels(int priority) {
     case TicketDemand: return TradesChannel | QuotesChannel;
     case ChartDemand: return TradesChannel | SessionBarChannel;
     case ChainDemand: return QuotesChannel;
-    case WatchlistDemand:
-    case PortfolioDemand: return TradesChannel | SessionBarChannel;
+    case WatchlistDemand: return TradesChannel | SessionBarChannel;
+    case PortfolioDemand: return TradesChannel | QuotesChannel | SessionBarChannel;  // live marks start from the mid
     default: return 0;
     }
 }

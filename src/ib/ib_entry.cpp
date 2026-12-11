@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // The Interactive Brokers registry entry: settings fields, factory and Test connection. The instance keeps the
 // connection (status, accounts, heartbeat) and, from Phase 5, stock history, live data, symbol search and the
-// calendar; the option chain, the account and orders are added by Phases 6 to 8.
+// calendar; the option chain (Phase 6) and the account (Phase 7); orders come in Phase 8.
 #include <QDebug>
 #include <QTimer>
 
@@ -9,6 +9,7 @@
 
 #include "base/base.hpp"
 #include "ib/ib.hpp"
+#include "ib/ib_account.hpp"
 #include "ib/ib_client.hpp"
 #include "ib/ib_contracts.hpp"
 #include "ib/ib_history.hpp"
@@ -37,6 +38,7 @@ namespace {
 class IbInstance final : public market::BrokerInstance {
 public:
     IbInstance(const Config& cfg, const market::BrokerContext& ctx) : client_(cfg, *ctx.hub) {
+        account_ = std::make_unique<IbAccount>(client_, *ctx.hub);  // started by the portfolio service
         if (!ctx.user || !ctx.calendar) return;  // the connection only (status and accounts)
         cache_ = std::make_unique<market::BrokerContractCache>(*ctx.user);
         contracts_ = std::make_unique<IbContracts>(client_, *cache_);
@@ -55,13 +57,17 @@ public:
             }, Qt::QueuedConnection);
         });
     }
-    ~IbInstance() override { client_.stop(); }
+    ~IbInstance() override {
+        if (account_) account_->stop();
+        client_.stop();
+    }
     void start() override { client_.start(); }
     void stop() override { client_.stop(); }
     market::IHistoryProvider* history() override { return history_.get(); }
     market::ILiveProvider* live() override { return live_.get(); }
     market::ISymbolProvider* symbols() override { return symbols_.get(); }
     market::IOptionChainProvider* chain() override { return chain_.get(); }
+    market::IBrokerAccount* account() override { return account_.get(); }
     QString feed() const override { return {}; }
     IbClient& client() { return client_; }
 
@@ -108,6 +114,7 @@ private:
     std::unique_ptr<IbLiveProvider> live_;
     std::unique_ptr<IbSymbolProvider> symbols_;
     std::unique_ptr<IbOptionChainProvider> chain_;
+    std::unique_ptr<IbAccount> account_;
     QVector<CalendarRequest> calendar_waiting_;  // GUI thread
 };
 
@@ -161,7 +168,7 @@ market::BrokerEntry registry_entry() {
     market::BrokerEntry e;
     e.id = kId;
     e.name = "Interactive Brokers";
-    e.features = market::History | market::Live | market::OptionChain;  // Account and Orders are added by Phases 7 and 8
+    e.features = market::History | market::Live | market::OptionChain | market::Account;  // Orders are added by Phase 8
     e.default_rank = 0;  // wins over Alpaca when configured
     e.fields = {
         {"host", "Host", "127.0.0.1",

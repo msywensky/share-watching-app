@@ -74,11 +74,11 @@ TEST_CASE("the IB settings become a connection config", "[ib]") {
     CHECK(ib::config_from({{"port", 99999}}).port == 7497);  // out of range: the default
 }
 
-TEST_CASE("the IB registry entry declares its fields and provides stock history, live data and the option chain", "[ib]") {
+TEST_CASE("the IB registry entry declares its fields and provides stock history, live data, the option chain and the account", "[ib]") {
     const auto e = ib::registry_entry();
     CHECK(e.id == "ib");
     CHECK(e.name == "Interactive Brokers");
-    CHECK(e.features == (market::History | market::Live | market::OptionChain));
+    CHECK(e.features == (market::History | market::Live | market::OptionChain | market::Account));
     CHECK(e.default_rank == 0);
     QStringList keys;
     for (const auto& f : e.fields) keys << f.key;

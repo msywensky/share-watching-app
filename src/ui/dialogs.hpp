@@ -280,6 +280,7 @@ public:
     QCheckBox* toolbar_button(const QString& key) const { return toolbar_buttons_.value(key); }
     QComboBox* chain_placement() const { return chain_placement_; }
     QDoubleSpinBox* risk_free_rate() const { return risk_free_rate_; }
+    QSpinBox* mark_freshness() const { return mark_freshness_; }
 
 private:
     void update_font_preview();
@@ -296,6 +297,7 @@ private:
     QHash<QString, QCheckBox*> toolbar_buttons_;
     QComboBox* chain_placement_;
     QDoubleSpinBox* risk_free_rate_;
+    QSpinBox* mark_freshness_{nullptr};
     BrokersPage* brokers_{nullptr};
     QLineEdit* cmake_;
     QLineEdit* ninja_;

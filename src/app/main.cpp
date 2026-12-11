@@ -10,6 +10,7 @@
 #include <QMessageBox>
 #include <QPointer>
 #include <QScreen>
+#include <QSet>
 #include <QStatusBar>
 #include <QSysInfo>
 #include <QThread>
@@ -30,6 +31,7 @@
 #include "market/nasdaq.hpp"
 #include "market/registry.hpp"
 #include "options/options.hpp"
+#include "portfolio/portfolio.hpp"
 #include "scripting/scripting.hpp"
 #include "store/stores.hpp"
 #include "ui/app_context.hpp"
@@ -241,8 +243,9 @@ int main(int argc, char** argv) {
     daily_timer->start();
     // Changing the live or the chain provider takes effect at once (a new generation; stale payloads are dropped);
     // changing the history provider needs a restart (each has its own market cache).
+    QSet<QString> account_ids;  // instances whose broker account feeds the portfolio: kept while the app runs
     auto release = [&](const QString& old) {  // an instance no feature uses any more
-        if (old == history_id || old == live_id || old == chain_id) return;
+        if (old == history_id || old == live_id || old == chain_id || account_ids.contains(old)) return;
         if (auto it = instances.find(old); it != instances.end()) {
             it->second->stop();
             instances.erase(it);
@@ -282,6 +285,18 @@ int main(int argc, char** argv) {
             if (!n.isEmpty()) notes << n;
         return notes.join(" ");
     };
+    // The broker portfolio (Phase 7): the account of every running instance that has one (IB, when "Connect at start"
+    // is on or with --ib). Positions are marked live from the stream while the Portfolio panel is shown.
+    portfolio::BrokerPortfolioService broker_portfolio(hub, master);
+    broker_portfolio.set_freshness_ms(user->setting("portfolio_mark_freshness_s", 15).toInt() * 1000);
+    market::IBrokerAccount* broker_account = nullptr;
+    for (auto& [id, inst] : instances)
+        if (auto* a = inst->account()) {
+            broker_portfolio.add_account(a);
+            account_ids.insert(id);
+            if (!broker_account) broker_account = a;
+        }
+    qInfo().noquote() << "Broker accounts:" << (account_ids.isEmpty() ? QString("none") : QStringList(account_ids.begin(), account_ids.end()).join(", "));
     // Symbols switched off in the Live symbols panel are remembered between sessions.
     hub.publish(hub::LiveMutedTopic{}, user->setting("live_muted", QStringList()).toStringList());
     auto muted_saver = hub.subscribe(hub::LiveMutedTopic{}, &app, [&user](const QStringList& names) {
@@ -341,6 +356,8 @@ int main(int argc, char** argv) {
     ctx.live_provider = live_id;
     ctx.chain = &chain;
     ctx.chain_provider = chain_id;
+    ctx.broker_account = broker_account;
+    ctx.portfolio = &broker_portfolio;
     ctx.option_capacity = [&instances, &live_id]() -> int {
         auto it = instances.find(live_id);
         if (it == instances.end() || !it->second->live()) return -1;
