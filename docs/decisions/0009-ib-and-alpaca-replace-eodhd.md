@@ -96,8 +96,9 @@ a generation; payloads from an older one are dropped.
   confirmation naming the account (paper/live), side, quantity, contract and price.
 - **Order journal** (`user2.db`): every place, amend or cancel is committed to `order_op` before it
   is dispatched (fail closed); broker statuses, executions and commissions are appended to
-  `order_event` (executions idempotent by `exec_id`, and a corrected execution, whose id differs
-  only after the last period, replaces the one it corrects); `order_current` derives the state;
+  `order_event` (executions idempotent by `exec_id`, and a corrected execution replaces the one it
+  corrects: `IbAccount` recognises IB's correction, whose id differs only after the last period,
+  and sets `Execution::corrects`; the journal follows the field); `order_current` derives the state;
   previews go only to `order_preview`. An order that can't be proven filled, cancelled or rejected
   stays **Unknown** across restarts and is never resent automatically.
 - Order status comes from IB's order messages **and its errors** (201 rejected, 202 cancelled, 321

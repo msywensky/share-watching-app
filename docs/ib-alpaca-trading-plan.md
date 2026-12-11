@@ -194,18 +194,24 @@ keep a third broker (Alpaca orders, or another broker entirely) to a new module 
   - its settings fields (key, label, placeholder, secret flag, kind: text, number, bool or choice). This is the `SourceInfo::fields` pattern from the old `sources.cpp`, kept;
   - a factory that builds its providers from the settings.
 
+  Each entry also names its own **market cache file** (e.g. `market-ib.db`) and its own **user-facing texts** (how to connect it, its per-position limits), so neither `main.cpp` nor a panel names a broker.
+
   `main.cpp` registers the entries. Settings → Brokers (a tab of the existing Settings dialog, with the "Use for" combos at the top), the provider defaults and a per-broker **Test connection** button (each entry supplies a `test()` that makes one cheap authenticated call and, where there is one, a stream auth) are built from the registry, not written per broker. Secret fields go to `SecretStore` as `broker_<id>_<key>`.
 - **Everything broker-specific stays inside `swa_<broker>`**: id formats, status mapping into `OrderState`, paper detection, unit conversions (e.g. IB's option average cost ÷ multiplier), subscription and pacing limits, tick rules. Nothing outside a broker module branches on `broker_id`, except for labels.
 - **Broker ids live in `broker_contract`** (`user2.db`), keyed by broker and symbol, never on `instrument`. Market databases are split by *history* provider, so a contract id stored there would be lost, or end up in the wrong file, as soon as orders go to a different broker than history.
+- **Orders go to the broker that owns the account.** Each `BrokerInstance` offers its own `account()` and `router()`; an `OrderRequest` names its broker and account, and `OrderService` keeps one router per broker id. There is no "Use for: orders" choice and no default broker for orders: with IB and Alpaca both connected, each account trades through its own broker.
+- **Broker rules are decided in the broker module and arrive as neutral fields.** Paper or live (`PaperFlag`, from the module's own account classification), execution corrections (`Execution::corrects`, set by the module from its own id scheme), why trading is unavailable (`IOrderRouter::trading_blocked()`), order status (`OrderState`). `OrderService` and the journal read those fields and never parse a broker's ids or codes.
+- **Shared limits are shared code.** A broker's outgoing message rate goes through `market::MessageBucket` (lanes, with orders first), configured with that broker's limit; no module writes its own limiter.
 - **Capabilities drive the UI.** The ticket and `OrderService` read `BrokerCapabilities`: order types, TIFs, whether Preview is shown, whether fractional quantities are allowed. Nothing assumes IB's feature set.
-- **Conformance tests** (`tests/brokers/conformance.hpp`, Phase 8). One Catch2 suite, templated over a broker fixture, that every `IOrderRouter` and `IBrokerAccount` must pass:
+- **Conformance tests** (`tests/app/broker_conformance.hpp`, Phase 8). One Catch2 suite, templated over a broker fixture, that every `IOrderRouter` and `IBrokerAccount` must pass:
   - place → working → filled; partial fill; reject; cancel;
   - amend under both models (`modify_keeps_id` true and false, with `replaced_by`);
   - reconnect, then `reconcile()` resolves by `order_ref` from open orders, completed orders and executions;
   - duplicate and late status and execution events merge idempotently;
   - the dispatch and crash gates (Phase 8);
   - a `PaperFlag::Unknown` account is refused;
-  - positions and executions in neutral units (avg cost per price point, optional commission).
+  - positions and executions in neutral units (avg cost per price point, optional commission);
+  - a corrected execution replaces the one it corrects (for brokers that send corrections).
 
   It runs against `DemoBroker` and IB over `FakeIbServer`, and every later broker.
 - **Adding a broker then means**: a `swa_<id>` module implementing the interfaces it supports, one registry entry, a scripted fake server for its tests, and passing the conformance suite. No changes to `swa_ui`, `swa_trading`, `swa_portfolio` or the schema.
@@ -228,6 +234,7 @@ own polling loop, rate limiter, back-off schedule, cache or calendar logic.
 | `market::BrokerContractCache` + `base::InflightMerger<Key, Result>` | Phase 2 | Get/put in `broker_contract` by broker and symbol; merges concurrent requests for the same key. Alpaca asset ids (Phase 3), IB contract details (Phase 4), chain contract fetches (Phase 3) |
 | `InstrumentMaster::upsert_chain(underlying, expiry, contracts)` | Phase 3 | Stores chain contracts (underlying first, OCC symbol, multiplier, `option_root`, `chain_fetched_at`). Called by `OptionChainService`, never by providers |
 | `OptionChainService::default_root(spec)` | Phase 3 | The one rule for the default option class: root equal to the underlying ticker, multiplier 100, never the alphabetically first |
+| `market::MessageBucket` | Phase 8 | Outgoing message rate per connection, with lanes (orders ahead of everything else; never de-duplicated or retried). IB's client sends every message through it at its 50-a-second limit; a later socket broker configures its own |
 | `QuoteSnapshot::price_for(side, Strictness)` | Phase 8 | `Strict` (live market orders): the executable side only (ask for a buy, bid for a sell), from a real-time stream, fresh, finite, positive and not crossed; otherwise empty. `Estimate` (display, paper, ticket defaults, demo fills): falls back to last, then mid. Notional is always labelled an estimate, never a fill-price bound |
 | `OrderService::validate(op)` | Phase 8 | The only order validator, for place **and** amend: returns refusals and warnings needing acknowledgement. Run when the ticket changes, and again **immediately before dispatch** against current quotes, positions, working orders, account and connection generation. The ticket displays results; it never checks anything itself |
 | `trading::OrderJournal` | Phase 8 | Append-only `order_op` and `order_event` tables plus the `order_current` view. Intent committed before dispatch (fail closed); idempotent merge of statuses and executions; Unknown survives restarts |
@@ -358,13 +365,16 @@ order_op (op_id TEXT PK,                       -- UUID, committed BEFORE the op 
   order_ref TEXT,                              -- the app's id for the order (stable across amends)
   replaces_ref TEXT,                           -- brokers whose amend creates a new order
   profile TEXT, broker TEXT, account TEXT, paper TEXT,   -- connection profile and account the op is bound to
-  client_id INTEGER, broker_order_id TEXT, perm_id TEXT, -- IB client id, order id, permId when known (TEXT: Alpaca UUIDs fit)
+  client_id INTEGER, broker_order_id TEXT, perm_id TEXT, -- the broker's ids when known (TEXT: Alpaca UUIDs fit). v1 names; read as
+                                               -- client id (IB only), order id, and the permanent order reference (IB permId; Alpaca: the order id)
   connection_generation INTEGER, payload_json TEXT, payload_hash TEXT, acks_json TEXT,
   created_at INTEGER, dispatched_at INTEGER)   -- dispatched_at stays NULL if the process died before the socket write
 order_event (id INTEGER PK, op_id TEXT, order_ref TEXT, source TEXT,   -- 'open_order' | 'order_status' | 'completed_order' | 'execution' | 'commission' | 'local'
   state TEXT, broker_status TEXT, filled REAL, remaining REAL, avg_fill REAL,
   exec_id TEXT, qty REAL, price REAL, commission REAL, at INTEGER, raw_json TEXT,
   UNIQUE (source, exec_id))                    -- executions merge idempotently by exec id (duplicates and late arrivals are harmless)
+  -- Phase 8 migration adds: corrects TEXT (the exec id a correction replaces, set by the broker module), broker_order_id TEXT,
+  -- perm_ref TEXT; order_current sums executions not replaced by a correction
 order_current                                  -- VIEW: latest state per order_ref, cumulative fills from executions (never from status alone)
 order_preview (id INTEGER PK, payload_json TEXT, result_json TEXT, at INTEGER)   -- previews are never working orders
 -- Retention: order_op and order_event are kept (audit); broker sources' own retention (open orders: live only;
@@ -886,16 +896,17 @@ the crash and dispatch gates below and the owner's explicit sign-off.
 
 1. **`OrderRequest`**: broker, account, instrument (with its exact `BrokerContract`), side (BUY/SELL), quantity, type (LMT/MKT), limit price, TIF (**DAY only** in this phase), `order_ref` (a UUID, the app's own id for the order; sent to IB as `orderRef`, and to brokers with a client order id field as that).
    - **Neutral contract additions** (in `swa_market` / `swa_hub`, so `OrderService` stays broker-neutral):
-     - `Execution` gains `broker_order_id` and `perm_id` (strings), so fills of orders without the app's `order_ref` (entered in TWS) can be matched, and `cum_qty`.
+     - `Execution` gains `broker_order_id` and `perm_ref` (strings: the broker's permanent order reference, IB's permId, Alpaca's order id), so fills of orders without the app's `order_ref` (entered in TWS) can be matched; `cum_qty`; and `corrects`, the exec id a correction replaces, which the broker module works out from its own id scheme (IB: same id up to the last period).
      - The positions payload says whether it is **complete**: loaded for the current connection (IB: after `positionEnd`), with that connection's generation and the time. An empty list is otherwise ambiguous ("no position" or "not loaded yet": `IbAccount` clears everything on a disconnect and publishes nothing until the reload finishes).
      - Quote payloads (`QuoteEvent`, `OptionTick`, `QuoteSnapshot`) carry a **delayed** flag, set by the provider from the market data type (IB 3/4). A delayed snapshot can't otherwise be told from a real-time one; today only streaming lines report "delayed" (`FeedStatusTopic`).
-     - `IOrderRouter` reports why trading is unavailable on its connection, if it is (IB: a remote host, `IbClient::trading_allowed()`; TWS's Read-Only API, error 321; TWS not connected to IB, error 1100).
+     - `IOrderRouter::trading_blocked()` reports why trading is unavailable on its connection, if it is (IB: a remote host, `IbClient::trading_allowed()`; TWS's Read-Only API, error 321; TWS not connected to IB, error 1100).
+     - `BrokerInstance::router()` (next to Phase 7's `account()`); `OrderService` routes each order by its broker id (see "Adding a broker later").
 2. **`OrderJournal`** (`swa_trading`; tables `order_op`, `order_event`, `order_current`, `order_preview`, created in `user2.db` v1 in Phase 1; this phase changes them through a migration)
    - **Intent before transmit.** Every place, amend or cancel becomes an `OrderOp` with a new `op_id`, committed to `order_op` before it's queued for dispatch, with `StoreWriter::run()` (it waits for the commit: milliseconds, the one deliberate wait on the GUI thread); everything else in the journal is posted. If the commit fails, nothing is sent. `dispatched_at` is written after the socket write; an op without it after a crash is "maybe sent".
    - **Append-only.** Broker statuses, open/completed-order snapshots, executions and commissions are appended to `order_event`. `order_current` derives the state; cumulative fills come from executions, so late or duplicate notifications never lose or double a partial fill.
-     - Executions are merged idempotently by `exec_id`, **and corrections replace what they correct**: IB sends a corrected execution with an id that differs only after the last period, so the journal keeps one row per id prefix (the latest suffix). The v1 `UNIQUE(source, exec_id)` and `order_current`'s sum over executions would count both; the migration stores the prefix and sums the latest per prefix.
-     - Executions come from `ExecutionsTopic`, which `IbAccount` (Phase 7) already publishes, including the answers to the router's own `reqExecutions`. The router publishes orders only.
-   - **Identities** are scoped to the connection profile and account, and keep IB's client id, order id and permId once known.
+     - Executions are merged idempotently by `exec_id`, **and corrections replace what they correct**: an execution whose `corrects` names an earlier exec id replaces it. The journal follows the field and never parses ids (IB's rule, same id up to the last period, lives in `IbAccount`). The v1 `order_current` would count both; the migration adds `corrects` and sums only executions nothing replaced.
+     - Executions come from each broker's `ExecutionsTopic` (for IB, `IbAccount`, Phase 7, which also sees the answers to the router's own `reqExecutions`). Routers publish orders only.
+   - **Identities** are scoped to the connection profile and account, and keep the broker's ids once known (IB: client id, order id, permId).
    - **Unknown is durable.** An order that can't be proven filled, cancelled or rejected stays Unknown across restarts, visible in the Orders dock, and blocks a duplicate of itself (same instrument, side, account) until the owner resolves it. Missing evidence is never read as Cancelled or as safe to resend. Nothing is ever resent automatically.
    - Previews go to `order_preview` only; they never appear as working orders.
 3. **`IbOrderRouter : IOrderRouter`**
@@ -904,7 +915,7 @@ the crash and dispatch gates below and the owner's explicit sign-off.
    - `resolve()` returns the exact `BrokerContract` (conId, deliverable, multiplier, trading class) from the Phase 4 contract cache, with the `TickLadder` built from `reqMarketRule` for the SMART `market_rule_id`. **Adjusted or non-standard contracts are declined for trading in v1**: an OCC string and multiplier don't prove the deliverable.
    - `preview` sends `placeOrder` with `whatIf=true`. IB's `OrderState` message gives initial and maintenance margin change, equity with loan, and min/max commission. `DBL_MAX` fields (common outside hours or on paper) are treated as unset and shown as "N/A"; they don't fail the preview.
    - `dispatch(op)`: place, amend or cancel. Order messages use a **dedicated lane** of the outgoing message bucket: ahead of market data, never de-duplicated, never retried, never replayed after a reconnect. An op whose `connection_generation` no longer matches is refused, not sent.
-     - **The bucket is built in this phase.** Today the only rate limit (45 a second) is `RequestScheduler`'s, for paced requests; market data, account requests and everything else go straight to `Connection::send`, so a chain refresh can send dozens of messages at once. `IbClient` gets one outgoing limit for every message (under IB's 50 a second), with orders first.
+     - **The bucket is built in this phase**, as the shared `market::MessageBucket`. Today the only rate limit (45 a second) is `RequestScheduler`'s, for paced requests; market data, account requests and everything else go straight to `Connection::send`, so a chain refresh can send dozens of messages at once. `IbClient` sends every message through one bucket (under IB's 50 a second), with orders first.
    - **Amend** re-sends the **complete** last-sent order under the same id (`OrderService` keeps the full last `OrderRequest`). `totalQuantity` is the total (filled + remaining): the new total must be greater than the filled quantity, and the field reads "Total quantity (X already filled)".
    - Status comes from `orderStatus`/`openOrder`. **The router maps** PendingSubmit, PreSubmitted, Submitted, PendingCancel, Cancelled, ApiCancelled, Filled and Inactive to the neutral `OrderState`, and publishes `OrderUpdate` with the raw IB status kept in `broker_status`. IB order ids become strings in `OrderHandle`.
    - **Errors are statuses too** (`ib_errors` already classifies them), keyed by the order id in the error frame:
@@ -924,7 +935,7 @@ the crash and dispatch gates below and the owner's explicit sign-off.
    - **Confirmation is bound, expiring and re-checked at dispatch.** The confirmation and every acknowledged warning are bound to the exact payload hash, the connection generation, the account and its `PaperFlag`. They expire after 30 s. Immediately before `dispatch()`, `validate()` runs again against current quotes, positions, working orders, account and generation; any change in the binding, an expired confirmation or a new refusal stops the op, and the ticket asks again. This applies to **amends as well as new orders**.
    - **Safety**: every rule below lives in **`OrderService::validate(op) → issues`**, the only validator. Each issue is a refusal, or a warning that needs an acknowledgement. The ticket shows the issues and sends acknowledgements back; it checks nothing itself.
      - Trading is **off** by default. It is enabled per account in Settings → Trading, which lists the accounts the connected brokers expose (see Phase 7), and live accounts need a separate checkbox from paper accounts. Accounts seen on an earlier login but not on the current one are listed greyed out, "not on the current IB login", so their settings are kept. That checkbox stays unavailable until live enablement is signed off (item 9).
-     - Only recognised account classifications can trade (IB: the documented paper and live prefixes, recorded in 0009); anything else, and any `PaperFlag::Unknown`, is refused.
+     - Only accounts the broker module classifies as Paper or Live can trade; `validate()` reads `PaperFlag` only and refuses `Unknown`. The classification is the module's (IB: the prefixes recorded in 0009, checked against the port).
      - A router that reports trading unavailable on its connection (a remote IB host, Read-Only API, TWS not connected to IB) refuses every order with the reason.
      - Per-order limits: maximum quantity (default 10 contracts / 500 shares) and maximum notional (default $10,000), editable in Settings. Above them, `validate()` refuses the order, and the ticket links to the setting.
      - **Notional** is an estimate, labelled so: limit orders use quantity × limit × multiplier.
