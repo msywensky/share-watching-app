@@ -62,6 +62,8 @@ public:
     static Symbol symbol_of(const ibproto::Contract& c);
     static market::Position position_from(const ibproto::Contract& c, const QString& account, double qty, double ib_avg_cost);
     static std::optional<market::Execution> execution_from(const ibproto::Execution& e);
+    // An exec id up to and including its last period: IB's correction of an execution keeps it and raises the rest.
+    static QString exec_prefix(const QString& exec_id);
     // IB's execution time: "yyyyMMdd  HH:mm:ss", optionally followed by a time zone, or epoch seconds. A time without
     // a zone is TWS's local time, taken as this computer's.
     static Millis execution_time(const QString& s);
@@ -114,6 +116,7 @@ private:
     QHash<int, Key> pnl_single_;     // reqPnLSingle id -> position
     QHash<QString, market::Execution> execs_;     // by exec id
     QHash<QString, double> early_commissions_;    // commission reports ahead of their execution
+    QHash<QString, QString> exec_latest_;         // exec_prefix -> the latest exec id with it (corrections)
     QHash<qint64, Millis> live_exec_at_;          // contract id -> last live execution report
 };
 

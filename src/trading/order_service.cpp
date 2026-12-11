@@ -1,0 +1,993 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "trading/order_service.hpp"
+
+#include <QDateTime>
+#include <QDebug>
+#include <QJsonObject>
+#include <QLocale>
+#include <QPointer>
+#include <QUuid>
+
+#include <algorithm>
+#include <cmath>
+
+#include "base/base.hpp"
+#include "store/stores.hpp"
+
+namespace swa::trading {
+
+using market::OrderState;
+using market::Side;
+
+namespace {
+
+constexpr Millis kConfirmationMs = 30000;
+constexpr Millis kDuplicateMs = 5000;
+constexpr double kEps = 1e-9;
+constexpr double kThroughPct = 0.05;
+constexpr double kWideSpreadPct = 0.10;
+constexpr Millis kKeepFinishedMs = 3 * 86400000LL;  // finished orders loaded at start (the dock shows today's)
+
+QString new_id() { return QUuid::createUuid().toString(QUuid::WithoutBraces); }
+bool whole(double v) { return std::abs(v - std::round(v)) < kEps; }
+QString money(double v) { return QLocale(QLocale::English).toString(v, 'f', 2); }
+QString qty_text(double v) { return QLocale(QLocale::English).toString(v, 'g', 12); }
+QString side_text(Side s) { return s == Side::Buy ? "buy" : "sell"; }
+
+bool terminal(OrderState s) { return market::order_state_terminal(s); }
+bool pending_or_working(OrderState s) {
+    return s == OrderState::Submitting || s == OrderState::Working || s == OrderState::PartiallyFilled ||
+           s == OrderState::PendingReplace || s == OrderState::PendingCancel;
+}
+
+}  // namespace
+
+bool blocks(const QVector<Issue>& issues, const QSet<QString>& acks) {
+    for (const auto& i : issues) {
+        if (i.level == Issue::Refusal) return true;
+        if (i.level == Issue::Warning && !acks.contains(i.code)) return true;
+    }
+    return false;
+}
+
+// ================================================================ TrackedOrder
+double TrackedOrder::filled() const {
+    double q = 0;
+    for (const auto& [id, x] : executions) q += x.qty;
+    return std::max(q, status_filled);  // executions count; a status ahead of its executions isn't shown as less
+}
+
+double TrackedOrder::avg_fill() const {
+    double q = 0, v = 0;
+    for (const auto& [id, x] : executions) {
+        q += x.qty;
+        v += x.qty * x.price;
+    }
+    return q > 0 ? v / q : 0;
+}
+
+std::optional<double> TrackedOrder::commission() const {
+    std::optional<double> c;
+    for (const auto& [id, x] : executions)
+        if (x.commission) c = c.value_or(0) + *x.commission;
+    return c;
+}
+
+bool TrackedOrder::working() const { return pending_or_working(state); }
+
+// ================================================================ OrderService
+OrderService::OrderService(hub::DataHub& hub, OrderJournal& journal, store::UserStore* user, QObject* parent)
+    : QObject(parent), hub_(hub), journal_(journal), user_(user) {
+    setProperty("swaLiveUser", "Order ticket");
+    if (user_) {
+        const auto map = user_->setting("trading_enabled").toMap();
+        for (auto it = map.begin(); it != map.end(); ++it) enabled_.insert(it.key(), it.value().toBool());
+        seen_ = user_->setting("trading_accounts_seen").toStringList();
+        limits_.max_contracts = user_->setting("trading_max_contracts", limits_.max_contracts).toInt();
+        limits_.max_shares = user_->setting("trading_max_shares", limits_.max_shares).toInt();
+        limits_.max_notional = user_->setting("trading_max_notional", limits_.max_notional).toDouble();
+    }
+    load_journal();
+}
+
+OrderService::~OrderService() = default;
+
+Millis OrderService::now() const { return env_.now ? env_.now() : QDateTime::currentMSecsSinceEpoch(); }
+
+void OrderService::set_env(Env env) { env_ = std::move(env); }
+
+void OrderService::set_limits(const Limits& l) {
+    limits_ = l;
+    if (!user_) return;
+    user_->set_setting("trading_max_contracts", l.max_contracts);
+    user_->set_setting("trading_max_shares", l.max_shares);
+    user_->set_setting("trading_max_notional", l.max_notional);
+}
+
+void OrderService::add_router(market::IOrderRouter* router) {
+    if (!router || broker(router->broker_id())) return;
+    auto b = std::make_unique<Broker>();
+    b->router = router;
+    b->id = router->broker_id();
+    const QString id = b->id;
+    b->status_sub = hub_.subscribe(hub::BrokerStatusTopic{id}, this, [this, id](const hub::BrokerStatus& s) { on_status(id, s); });
+    b->positions_sub = hub_.subscribe(market::PositionsTopic{id}, this, [this, id](const market::PositionList& p) {
+        if (auto* br = broker(id)) br->positions = p;
+    });
+    b->orders_sub = hub_.subscribe(market::OrdersTopic{id}, this, [this, id](const market::OrderUpdate& u) { on_update(id, u); },
+                                   hub::Throttle::ordered());
+    b->executions_sub = hub_.subscribe(market::ExecutionsTopic{id}, this,
+                                       [this, id](const market::Execution& x) { on_execution(id, x); }, hub::Throttle::ordered());
+    brokers_.push_back(std::move(b));
+    // Orders recorded for this broker before the router existed (the journal at start) belong to it now.
+    Q_EMIT accounts_changed();
+}
+
+OrderService::Broker* OrderService::broker(const QString& id) const {
+    for (const auto& b : brokers_)
+        if (b->id == id) return b.get();
+    return nullptr;
+}
+
+market::IOrderRouter* OrderService::router(const QString& broker_id) const {
+    auto* b = broker(broker_id);
+    return b ? b->router : nullptr;
+}
+
+// ================================================================ accounts
+QVector<OrderService::AccountChoice> OrderService::accounts() const {
+    QVector<AccountChoice> out;
+    QSet<QString> listed;
+    for (const auto& b : brokers_)
+        for (const auto& a : b->status.accounts) {
+            AccountChoice c{b->id, a.account, a.paper, b->status.state == "connected", false};
+            c.enabled = account_enabled(b->id, a.account);
+            if (!listed.contains(c.key())) out.push_back(c);
+            listed.insert(c.key());
+        }
+    for (const auto& key : seen_) {
+        if (listed.contains(key)) continue;
+        const int slash = key.indexOf('/');
+        if (slash < 0) continue;
+        AccountChoice c{key.left(slash), key.mid(slash + 1), market::PaperFlag::Unknown, false, false};
+        c.enabled = account_enabled(c.broker, c.account);
+        out.push_back(c);
+        listed.insert(key);
+    }
+    return out;
+}
+
+void OrderService::set_account_enabled(const QString& broker_id, const QString& account, bool on) {
+    enabled_.insert(broker_id + "/" + account, on);
+    if (user_) {
+        QVariantMap map;
+        for (auto it = enabled_.begin(); it != enabled_.end(); ++it) map.insert(it.key(), it.value());
+        user_->set_setting("trading_enabled", map);
+    }
+    Q_EMIT accounts_changed();
+}
+
+bool OrderService::account_enabled(const QString& broker_id, const QString& account) const {
+    return enabled_.value(broker_id + "/" + account, false);
+}
+
+market::PaperFlag OrderService::paper_of(const QString& broker_id, const QString& account) const {
+    if (auto* b = broker(broker_id))
+        for (const auto& a : b->status.accounts)
+            if (a.account == account) return a.paper;
+    return market::PaperFlag::Unknown;
+}
+
+void OrderService::remember_account(const QString& broker_id, const QString& account) {
+    const QString key = broker_id + "/" + account;
+    if (seen_.contains(key)) return;
+    seen_.push_back(key);
+    if (user_) user_->set_setting("trading_accounts_seen", seen_);
+}
+
+void OrderService::on_status(const QString& id, const hub::BrokerStatus& s) {
+    auto* b = broker(id);
+    if (!b) return;
+    b->status = s;
+    for (const auto& a : s.accounts) remember_account(id, a.account);
+    Q_EMIT accounts_changed();
+    // After every (re)connect: reconcile once per connection generation.
+    if (s.state == "connected" && b->router->connection_generation() != b->reconciled_generation) {
+        b->reconciled_generation = b->router->connection_generation();
+        QPointer<OrderService> self(this);
+        QTimer::singleShot(0, this, [self, id] {
+            if (self) self->reconcile(id);
+        });
+    }
+}
+
+// ================================================================ positions and quotes
+bool OrderService::positions_complete(const QString& broker_id) const {
+    auto* b = broker(broker_id);
+    if (!b || !b->positions.complete) return false;
+    // A list from an earlier connection is not this one's (the broker clears it when the connection drops).
+    return b->status.state == "connected";
+}
+
+std::optional<double> OrderService::position(const QString& broker_id, const QString& account, const QString& symbol) const {
+    if (!positions_complete(broker_id)) return std::nullopt;
+    double qty = 0;
+    for (const auto& p : broker(broker_id)->positions.positions)
+        if (p.account == account && p.symbol.compare(symbol, Qt::CaseInsensitive) == 0) qty += p.qty;
+    return qty;
+}
+
+double OrderService::available_to_close(const QString& broker_id, const QString& account, const QString& symbol,
+                                        const QString& exclude_ref) const {
+    const auto pos = position(broker_id, account, symbol);
+    if (!pos || std::abs(*pos) < kEps) return 0;
+    const Side closing = *pos > 0 ? Side::Sell : Side::Buy;
+    double open = 0;
+    for (const auto& o : orders_) {
+        if (o.order_ref == exclude_ref || o.broker != broker_id || o.account != account) continue;
+        if (o.request.instrument.code.compare(symbol, Qt::CaseInsensitive) != 0 || o.request.side != closing) continue;
+        if (!(pending_or_working(o.state) || (o.state == OrderState::Unknown && !o.resolved))) continue;
+        double qty = o.request.quantity;
+        if (o.pending_amend) qty = std::max(qty, o.pending_amend->quantity);
+        open += std::max(0.0, qty - o.filled());
+    }
+    return std::max(0.0, std::abs(*pos) - open);
+}
+
+std::optional<market::MarketQuote> OrderService::quote(const Instrument& in) const {
+    if (env_.quote) return env_.quote(in);
+    if (!in.id) return std::nullopt;
+    market::MarketQuote q;
+    if (in.is_option()) {
+        const auto t = hub_.last(hub::OptionTickTopic{in.id});
+        if (!t) return std::nullopt;
+        q.bid = t->bid.value;
+        q.ask = t->ask.value;
+        q.last = t->last.value;
+        q.bid_time = t->bid.time;
+        q.ask_time = t->ask.time;
+        q.last_time = t->last.time;
+        q.stream = !t->snapshot && t->bid.origin == hub::FieldOrigin::Stream && t->ask.origin == hub::FieldOrigin::Stream;
+        q.delayed = t->delayed;
+        q.provider = t->provider;
+    } else {
+        const auto s = hub_.last(hub::SnapshotTopic{in.id});
+        if (!s) return std::nullopt;
+        q.bid = s->bid;
+        q.ask = s->ask;
+        q.last = s->last;
+        q.bid_time = q.ask_time = s->quote_time;
+        q.last_time = s->time;
+        q.stream = s->quote_origin == hub::FieldOrigin::Stream;
+        q.delayed = s->quote_delayed;
+        q.provider = s->provider;
+    }
+    if (const auto f = hub_.last(hub::FeedStatusTopic{in.id}); f && f->state == "delayed") q.delayed = true;
+    return q;
+}
+
+// ================================================================ validation
+QVector<Issue> OrderService::validate(const Draft& d, const QSet<QString>& acks) const { return validate_order(d, acks); }
+
+QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>& acks) const {
+    (void)acks;
+    QVector<Issue> out;
+    auto add = [&](Issue::Level level, const QString& code, const QString& text, const QString& setting = {}, bool hl = false) {
+        out.push_back(Issue{level, code, text, setting, hl});
+    };
+    const TrackedOrder* target = nullptr;
+    if (d.kind != market::OrderOp::Place) {
+        target = order(d.target_ref);
+        if (!target) {
+            add(Issue::Refusal, "order.missing", tr("The order is no longer known."));
+            return out;
+        }
+        if (!target->app_owned) {
+            add(Issue::Refusal, "order.outside", tr("This order was placed outside the app; only the app that placed it can change it."));
+            return out;
+        }
+        if (target->state == OrderState::Unknown) {
+            add(Issue::Refusal, "order.unknown", tr("The order's state is Unknown. Check again or resolve it first."));
+            return out;
+        }
+        if (!target->working() || target->state == OrderState::PendingCancel ||
+            (d.kind == market::OrderOp::Amend && target->state == OrderState::PendingReplace)) {
+            add(Issue::Refusal, "order.done", tr("The order is %1 and can't be changed.").arg(market::order_state_name(target->state)));
+            return out;
+        }
+    }
+    const QString broker_id = target ? target->broker : d.request.broker;
+    const QString account = target ? target->account : d.request.account;
+    auto* b = broker(broker_id);
+    if (!b) {
+        add(Issue::Refusal, "broker.none", tr("No order router is connected for this account's broker."));
+        return out;
+    }
+    if (const QString why = b->router->trading_blocked(); !why.isEmpty()) {
+        add(Issue::Refusal, "broker.blocked", why);
+        return out;
+    }
+    bool on_login = false;
+    for (const auto& a : b->status.accounts) on_login = on_login || a.account == account;
+    if (!on_login || b->status.state != "connected") {
+        add(Issue::Refusal, "account.missing", tr("Account %1 is not on the broker's current login.").arg(base::mask_account(account)));
+        return out;
+    }
+    const auto paper = paper_of(broker_id, account);
+    if (paper == market::PaperFlag::Unknown) {
+        add(Issue::Refusal, "account.unknown",
+            tr("The broker doesn't say whether account %1 is paper or live, so it can't trade.").arg(base::mask_account(account)));
+        return out;
+    }
+    if (paper == market::PaperFlag::Live && !live_signed_off_) {
+        add(Issue::Refusal, "account.live", tr("Live trading is not available yet: it needs the owner's sign-off after the paper run."));
+        return out;
+    }
+    if (!account_enabled(broker_id, account)) {
+        add(Issue::Refusal, "account.off",
+            tr("Trading is off for %1 account %2. Turn it on in Settings → Trading.")
+                .arg(paper == market::PaperFlag::Live ? tr("live") : tr("paper"), base::mask_account(account)),
+            "trading");
+        return out;
+    }
+    add(Issue::Pass, "account.on", tr("Trading is on for this %1 account").arg(paper == market::PaperFlag::Live ? tr("LIVE") : tr("paper")));
+    if (d.kind == market::OrderOp::Cancel) return out;
+
+    const auto& r = d.request;
+    const auto caps = b->router->capabilities();
+    if (target) {
+        const double filled = target->filled();
+        if (!(r.quantity > filled + kEps)) {
+            add(Issue::Refusal, "amend.quantity",
+                tr("The total quantity must be more than the %1 already filled.").arg(qty_text(filled)));
+        }
+        const bool same_price = (std::isnan(r.limit_price) && std::isnan(target->request.limit_price)) ||
+                                std::abs(r.limit_price - target->request.limit_price) < kEps;
+        if (std::abs(r.quantity - target->request.quantity) < kEps && same_price)
+            add(Issue::Refusal, "amend.nochange", tr("Nothing to change: the quantity and price are the same."));
+    }
+    if (!caps.order_types.contains(r.type)) add(Issue::Refusal, "type", tr("The broker doesn't take this order type here."));
+    if (!caps.tifs.contains(r.tif)) add(Issue::Refusal, "tif", tr("The broker doesn't take this time in force here."));
+    if (r.instrument.is_option() && !caps.options) add(Issue::Refusal, "options", tr("The broker doesn't take option orders here."));
+    if (r.contract.ref.isEmpty()) {
+        add(Issue::Refusal, "contract.unresolved", tr("The broker hasn't identified this contract."));
+        return out;
+    }
+    if (!r.contract.tradable) {
+        add(Issue::Refusal, "contract.untradable", r.contract.message.isEmpty() ? tr("The broker says this contract can't be traded.") : r.contract.message);
+        return out;
+    }
+    if (!r.contract.standard) {
+        add(Issue::Refusal, "contract.adjusted", tr("Adjusted or non-standard contracts can't be traded in this version."));
+        return out;
+    }
+    const bool option = r.instrument.is_option();
+    if (!(std::isfinite(r.quantity) && r.quantity > 0)) {
+        add(Issue::Refusal, "quantity", tr("Enter a quantity above zero."));
+        return out;
+    }
+    if (option && (!whole(r.quantity) || r.quantity < 1)) add(Issue::Refusal, "quantity.whole", tr("Options trade in whole contracts."));
+    if (!option && !whole(r.quantity)) add(Issue::Refusal, "quantity.whole", tr("Shares must be a whole number."));
+    const double mult = r.contract.multiplier > 0 ? r.contract.multiplier : std::max(1.0, r.instrument.multiplier);
+    const Millis t = now();
+    const auto q = quote(r.instrument);
+    std::optional<double> price;
+    if (r.type == market::OrderType::Limit) {
+        if (!(std::isfinite(r.limit_price) && r.limit_price > 0)) {
+            add(Issue::Refusal, "price", tr("Enter a limit price above zero."));
+        } else if (r.contract.ladder.tiers.isEmpty()) {
+            add(Issue::Refusal, "price.ladder", tr("No tick rule is known for this contract, so the price can't be checked."));
+        } else if (!r.contract.ladder.on_ladder(r.limit_price)) {
+            const double down = r.contract.ladder.step(r.limit_price, -1), up = r.contract.ladder.step(r.limit_price, 1);
+            add(Issue::Refusal, "price.tick", tr("%1 is not a valid price for this contract (nearest: %2 or %3).")
+                                                  .arg(r.limit_price).arg(down).arg(up));
+        } else {
+            add(Issue::Pass, "price.tick", tr("Limit price on the contract's tick ladder"));
+            price = r.limit_price;
+        }
+    } else {
+        const auto session = env_.regular_session ? env_.regular_session(r.instrument, t) : std::nullopt;
+        if (!session || !*session) add(Issue::Refusal, "market.session", tr("Market orders are taken during the regular session only."));
+        if (paper == market::PaperFlag::Live) {
+            const auto strict = q ? market::price_for(*q, r.side, market::Strictness::Strict, t, freshness_ms_)
+                                  : market::PriceCheck{std::nullopt, tr("No quote")};
+            if (!strict.price) add(Issue::Refusal, "market.quote", tr("A live market order needs a fresh real-time quote: %1.").arg(strict.reason));
+            else {
+                add(Issue::Pass, "market.quote", tr("Fresh real-time %1 to trade at").arg(r.side == Side::Buy ? tr("ask") : tr("bid")));
+                price = strict.price;
+            }
+        } else if (q) {
+            price = market::price_for(*q, r.side, market::Strictness::Estimate, t, freshness_ms_).price;
+        }
+    }
+    // Covered close: against a complete position, net of every working, pending and Unknown closing order.
+    bool closing = false;
+    const auto pos = position(broker_id, account, r.instrument.code);
+    if (pos && std::abs(*pos) > kEps && ((*pos > 0) != (r.side == Side::Buy))) {
+        const double available = available_to_close(broker_id, account, r.instrument.code, target ? target->order_ref : QString());
+        if (r.quantity <= available + kEps) {
+            closing = true;
+            add(Issue::Pass, "close.covered", tr("Closes %1 of the %2 held; the size limits don't apply to a close")
+                                                  .arg(qty_text(r.quantity), qty_text(std::abs(*pos))));
+        } else {
+            add(Issue::Refusal, "close.over", tr("More than can be closed: %1 held, %2 still free after the open closing orders.")
+                                                  .arg(qty_text(std::abs(*pos)), qty_text(available)));
+        }
+    } else if (!positions_complete(broker_id)) {
+        add(Issue::Notice, "positions.loading", tr("The broker's positions aren't loaded for this connection: the order counts as opening."));
+    }
+    if (!closing) {
+        const int max_qty = option ? limits_.max_contracts : limits_.max_shares;
+        if (r.quantity > max_qty + kEps)
+            add(Issue::Refusal, "limit.quantity", tr("Above the %1 %2 limit per order.").arg(max_qty).arg(option ? tr("contract") : tr("share")), "trading");
+        if (!price) {
+            if (r.type == market::OrderType::Market || std::isfinite(r.limit_price))
+                add(Issue::Refusal, "limit.notional.unknown", tr("No price to estimate the order's value against the limit."));
+        } else {
+            const double notional = r.quantity * *price * mult;
+            if (notional > limits_.max_notional + kEps)
+                add(Issue::Refusal, "limit.notional", tr("Estimated value $%1 is above the $%2 limit per order.").arg(money(notional), money(limits_.max_notional)), "trading");
+            else if (r.quantity <= max_qty + kEps)
+                add(Issue::Pass, "limit.ok", tr("Estimated value $%1, within the limits").arg(money(notional)));
+        }
+    }
+    // An Unknown order for the same instrument, side and account blocks a duplicate until it is resolved.
+    for (const auto& o : orders_)
+        if (o.state == OrderState::Unknown && !o.resolved && o.app_owned && o.account == account && o.order_ref != d.target_ref &&
+            o.request.side == r.side && o.request.instrument.code.compare(r.instrument.code, Qt::CaseInsensitive) == 0) {
+            add(Issue::Refusal, "unknown.duplicate",
+                tr("An earlier %1 order for %2 is Unknown. Check again or resolve it in the Orders panel first.").arg(side_text(r.side), r.instrument.code));
+            break;
+        }
+    // Notices: never block.
+    if (q && r.type == market::OrderType::Limit && std::isfinite(r.limit_price)) {
+        const auto market_side = market::price_for(*q, r.side, market::Strictness::Estimate, t, freshness_ms_).price;
+        if (market_side && *market_side > 0) {
+            const double through = r.side == Side::Buy ? (r.limit_price - *market_side) / *market_side : (*market_side - r.limit_price) / *market_side;
+            if (through > kThroughPct)
+                add(Issue::Notice, "price.through", tr("The limit is %1% through the market (%2 %3).")
+                                                        .arg(QString::number(through * 100, 'f', 1), r.side == Side::Buy ? tr("ask") : tr("bid"))
+                                                        .arg(*market_side));
+        }
+    }
+    if (q && option && std::isfinite(q->bid) && std::isfinite(q->ask) && q->bid > 0 && q->ask >= q->bid) {
+        const double mid = (q->bid + q->ask) / 2;
+        const double pct = (q->ask - q->bid) / mid;
+        add(Issue::Notice, "spread", tr("Spread %1 (%2% of the mid)").arg(QString::number(q->ask - q->bid, 'f', 2), QString::number(pct * 100, 'f', 1)),
+            {}, pct > kWideSpreadPct);
+    }
+    if (q && q->delayed) add(Issue::Notice, "quote.delayed", tr("The quote shown is delayed."));
+    // The same order again within 5 s asks first.
+    if (d.kind == market::OrderOp::Place) {
+        const QString key = QString("%1|%2|%3|%4|%5|%6").arg(broker_id, account, r.instrument.code, side_text(r.side), qty_text(r.quantity))
+                                .arg(r.type == market::OrderType::Market ? QString("MKT") : QString::number(r.limit_price, 'g', 12));
+        for (const auto& rec : recent_)
+            if (rec.key == key && t - rec.at < kDuplicateMs) {
+                add(Issue::Warning, "duplicate", tr("The same order was sent %1 s ago. Send it again?").arg((t - rec.at) / 1000));
+                break;
+            }
+    }
+    return out;
+}
+
+std::optional<Confirmation> OrderService::confirm(const Draft& d, const QSet<QString>& acks, QVector<Issue>* issues) {
+    const auto list = validate_order(d, acks);
+    if (issues) *issues = list;
+    if (blocks(list, acks)) return std::nullopt;
+    const auto* target = d.kind == market::OrderOp::Place ? nullptr : order(d.target_ref);
+    const QString broker_id = target ? target->broker : d.request.broker;
+    auto* b = broker(broker_id);
+    if (!b) return std::nullopt;
+    Confirmation c;
+    c.draft = d;
+    c.hash = payload_hash(d.kind, d.request, target ? target->broker_order_id : QString());
+    c.generation = b->router->connection_generation();
+    c.account = target ? target->account : d.request.account;
+    c.paper = paper_of(broker_id, c.account);
+    c.acks = acks;
+    c.expires_at = now() + kConfirmationMs;
+    return c;
+}
+
+SubmitResult OrderService::submit(const Confirmation& c) {
+    SubmitResult res;
+    const QString nothing = tr("Nothing was transmitted.");
+    if (now() > c.expires_at) {
+        res.message = tr("The confirmation expired after 30 s.") + " " + nothing;
+        return res;
+    }
+    res.issues = validate_order(c.draft, c.acks);
+    if (blocks(res.issues, c.acks)) {
+        res.message = tr("A check failed when the order was about to be sent.") + " " + nothing;
+        return res;
+    }
+    const auto* target = c.draft.kind == market::OrderOp::Place ? nullptr : order(c.draft.target_ref);
+    const QString broker_id = target ? target->broker : c.draft.request.broker;
+    const QString account = target ? target->account : c.draft.request.account;
+    auto* b = broker(broker_id);
+    if (!b) {
+        res.message = tr("The broker is not connected.") + " " + nothing;
+        return res;
+    }
+    if (b->router->connection_generation() != c.generation) {
+        res.message = tr("The broker connection changed since you confirmed.") + " " + nothing;
+        return res;
+    }
+    if (account != c.account || paper_of(broker_id, account) != c.paper) {
+        res.message = tr("The account or its paper/live status changed since you confirmed.") + " " + nothing;
+        return res;
+    }
+    if (payload_hash(c.draft.kind, c.draft.request, target ? target->broker_order_id : QString()) != c.hash) {
+        res.message = tr("The order changed since you confirmed.") + " " + nothing;
+        return res;
+    }
+    QJsonObject acks;
+    for (const auto& a : c.acks) acks[a] = true;
+    return send(c.draft, acks, c.hash, c.generation, c.paper);
+}
+
+SubmitResult OrderService::cancel(const QString& order_ref) {
+    SubmitResult res;
+    Draft d;
+    d.kind = market::OrderOp::Cancel;
+    d.target_ref = order_ref;
+    res.issues = validate_order(d, {});
+    if (blocks(res.issues, {})) {
+        res.message = tr("The order can't be cancelled now. Nothing was transmitted.");
+        return res;
+    }
+    const auto* target = order(order_ref);
+    d.request = target->request;
+    auto* b = broker(target->broker);
+    return send(d, {}, payload_hash(d.kind, d.request, target->broker_order_id), b->router->connection_generation(),
+                paper_of(target->broker, target->account));
+}
+
+QStringList OrderService::cancel_all_working(const QString& broker_id, const QString& account) {
+    QStringList refs;
+    for (const auto& o : orders_)
+        if (o.app_owned && o.broker == broker_id && o.account == account &&
+            (o.state == OrderState::Working || o.state == OrderState::PartiallyFilled || (o.state == OrderState::Submitting && o.dispatched)))
+            refs << o.order_ref;
+    QStringList sent;
+    for (const auto& r : refs)
+        if (cancel(r).sent) sent << r;
+    return sent;
+}
+
+SubmitResult OrderService::send(const Draft& d, const QJsonObject& acks, const QByteArray& hash, quint64 generation,
+                                market::PaperFlag paper) {
+    SubmitResult res;
+    TrackedOrder* target = d.kind == market::OrderOp::Place ? nullptr : find(d.target_ref);
+    const QString broker_id = target ? target->broker : d.request.broker;
+    auto* b = broker(broker_id);
+    const auto caps = b->router->capabilities();
+    market::OrderOp op;
+    op.op_id = new_id();
+    op.kind = d.kind;
+    op.request = d.request;
+    op.payload_hash = hash;
+    op.profile = broker_id;
+    op.account = target ? target->account : d.request.account;
+    op.request.broker = broker_id;
+    op.request.account = op.account;
+    op.paper = paper;
+    op.connection_generation = generation;
+    const bool replace = d.kind == market::OrderOp::Amend && !caps.modify_keeps_id;
+    if (d.kind == market::OrderOp::Place) {
+        op.request.order_ref = new_id();
+    } else {
+        op.broker_order_id = target->broker_order_id;
+        if (replace) {
+            op.request.order_ref = new_id();
+            op.replaces_ref = target->order_ref;
+        } else {
+            op.request.order_ref = target->order_ref;
+        }
+    }
+    if (!journal_.record_op(op, now(), acks)) {
+        res.message = tr("The order couldn't be recorded in the journal, so nothing was transmitted.");
+        qWarning().noquote() << "Order journal: commit failed; nothing sent for" << op.request.instrument.code;
+        return res;
+    }
+    res.order_ref = op.request.order_ref;
+    const Millis t = now();
+    // The local state before the transmit.
+    if (d.kind == market::OrderOp::Place || replace) {
+        TrackedOrder o;
+        o.order_ref = op.request.order_ref;
+        o.broker = broker_id;
+        o.account = op.account;
+        o.paper = paper;
+        o.request = op.request;
+        o.state = OrderState::Submitting;
+        o.created = o.updated = t;
+        if (replace) o.replaces = target->order_ref;
+        orders_.push_back(o);
+        if (replace) {
+            target = find(d.target_ref);  // the push may have moved it
+            target->before_change = target->state;
+            target->replaced_by = o.order_ref;
+            set_state(*target, OrderState::PendingReplace);
+        }
+        market::OrderUpdate u;
+        u.handle = {broker_id, o.order_ref, {}};
+        u.state = OrderState::Submitting;
+        u.source = "local";
+        u.account = o.account;
+        u.time = t;
+        journal_.append_update(o.order_ref, u);
+        changed(orders_.back());
+    } else if (d.kind == market::OrderOp::Amend) {
+        target->before_change = target->state;
+        target->pending_amend = op.request;
+        set_state(*target, OrderState::PendingReplace);
+    } else {
+        target->before_change = target->state;
+        set_state(*target, OrderState::PendingCancel);
+    }
+    if (d.kind == market::OrderOp::Place) {
+        const auto& r = op.request;
+        recent_.push_back({QString("%1|%2|%3|%4|%5|%6").arg(broker_id, op.account, r.instrument.code, side_text(r.side), qty_text(r.quantity))
+                               .arg(r.type == market::OrderType::Market ? QString("MKT") : QString::number(r.limit_price, 'g', 12)),
+                           t});
+        recent_.erase(std::remove_if(recent_.begin(), recent_.end(), [t](const Recent& x) { return t - x.at > kDuplicateMs; }), recent_.end());
+    }
+    if (crash_ && crash_(CrashPoint::AfterIntent)) {
+        res.message = "stopped after the intent commit (test)";
+        return res;
+    }
+    qInfo().noquote() << "Order:" << op_kind_name(op.kind) << op.request.instrument.code << side_text(op.request.side)
+                      << qty_text(op.request.quantity) << "account" << base::mask_account(op.account) << "ref" << op.request.order_ref;
+    const QString ref = op.request.order_ref;
+    const QString op_id = op.op_id;
+    const auto kind = op.kind;
+    const QString target_ref = target ? target->order_ref : QString();
+    QPointer<OrderService> self(this);
+    b->router->dispatch(op, [self, ref, op_id, kind, target_ref, replace](market::DispatchResult r) {
+        if (!self) return;
+        if (self->crash_ && self->crash_(CrashPoint::AfterTransmit)) return;
+        if (r.sent) {
+            self->journal_.mark_dispatched(op_id, self->now(), r.broker_order_id);
+            if (auto* o = self->find(ref)) {
+                o->dispatched = true;
+                if (!r.broker_order_id.isEmpty()) o->broker_order_id = r.broker_order_id;
+                self->changed(*o);
+            }
+            self->arm_ack_timer(kind == market::OrderOp::Place || replace ? ref : target_ref);
+            return;
+        }
+        // Refused before the transmit: nothing went out.
+        const QString msg = tr("Not transmitted: %1").arg(r.message.isEmpty() ? tr("the broker connection refused it") : r.message);
+        qWarning().noquote() << "Order not transmitted:" << ref << r.message;
+        if (kind == market::OrderOp::Place || replace) {
+            if (auto* o = self->find(ref)) self->set_state(*o, OrderState::Rejected, msg);
+        }
+        if (kind != market::OrderOp::Place) {
+            if (auto* t = self->find(target_ref)) {
+                t->pending_amend.reset();
+                t->replaced_by.clear();
+                t->message = msg;
+                self->set_state(*t, t->before_change, msg);
+            }
+        }
+        Q_EMIT self->dispatch_failed(kind == market::OrderOp::Place ? ref : target_ref, msg);
+    });
+    res.sent = true;
+    return res;
+}
+
+void OrderService::preview(const market::OrderRequest& r, std::function<void(market::OrderPreview)> done) {
+    auto* b = broker(r.broker);
+    if (!b || !b->router->capabilities().preview) {
+        market::OrderPreview p;
+        p.message = tr("The broker offers no preview.");
+        done(p);
+        return;
+    }
+    QPointer<OrderService> self(this);
+    b->router->preview(r, [self, r, done](market::OrderPreview p) {
+        if (self) self->journal_.record_preview(r, p, self->now());
+        done(p);
+    });
+}
+
+std::optional<Draft> OrderService::amend_draft(const QString& order_ref, double total_quantity, double limit_price) const {
+    const auto* o = order(order_ref);
+    if (!o) return std::nullopt;
+    Draft d;
+    d.kind = market::OrderOp::Amend;
+    d.target_ref = order_ref;
+    d.request = o->request;
+    d.request.quantity = total_quantity;
+    if (o->request.type == market::OrderType::Limit) d.request.limit_price = limit_price;
+    return d;
+}
+
+// ================================================================ orders
+const TrackedOrder* OrderService::order(const QString& order_ref) const {
+    for (const auto& o : orders_)
+        if (o.order_ref == order_ref) return &o;
+    return nullptr;
+}
+
+TrackedOrder* OrderService::find(const QString& ref) {
+    for (auto& o : orders_)
+        if (o.order_ref == ref) return &o;
+    return nullptr;
+}
+
+TrackedOrder* OrderService::match(const QString& broker_id, const QString& order_ref, const QString& broker_order_id,
+                                  const QString& perm_ref, const QString& account) {
+    if (!order_ref.isEmpty())
+        if (auto* o = find(order_ref); o && o->broker == broker_id) return o;
+    for (auto& o : orders_) {
+        if (o.broker != broker_id) continue;
+        if (!perm_ref.isEmpty() && o.perm_ref == perm_ref) return &o;
+    }
+    for (auto& o : orders_) {
+        if (o.broker != broker_id) continue;
+        if (!broker_order_id.isEmpty() && o.broker_order_id == broker_order_id && (account.isEmpty() || o.account == account) &&
+            (o.app_owned || o.perm_ref.isEmpty() || perm_ref.isEmpty()))
+            return &o;
+    }
+    return nullptr;
+}
+
+int OrderService::unknown_count() const {
+    int n = 0;
+    for (const auto& o : orders_) n += o.state == OrderState::Unknown && !o.resolved;
+    return n;
+}
+
+void OrderService::changed(const TrackedOrder& o) {
+    Q_EMIT order_changed(o.order_ref);
+    Q_EMIT orders_changed();
+    Q_EMIT unknown_changed(unknown_count());
+}
+
+void OrderService::set_state(TrackedOrder& o, OrderState s, const QString& message, bool journal) {
+    o.state = s;
+    if (!message.isEmpty()) o.message = message;
+    o.updated = now();
+    if (s != OrderState::Unknown) o.resolved = false;
+    if (journal) {
+        market::OrderUpdate u;
+        u.handle = {o.broker, o.order_ref, o.broker_order_id};
+        u.state = s;
+        u.message = message;
+        u.account = o.account;
+        u.source = "local";
+        u.time = o.updated;
+        journal_.append_update(o.order_ref, u);
+    }
+    changed(o);
+}
+
+void OrderService::arm_ack_timer(const QString& ref) {
+    auto timer = std::make_shared<QTimer>();
+    timer->setSingleShot(true);
+    timer->setInterval(ack_timeout_ms_);
+    QPointer<OrderService> self(this);
+    QObject::connect(timer.get(), &QTimer::timeout, this, [self, ref] {
+        if (self) self->ack_timeout(ref);
+    });
+    ack_timers_.insert(ref, timer);
+    timer->start();
+}
+
+void OrderService::ack_timeout(const QString& ref) {
+    ack_timers_.remove(ref);
+    auto* o = find(ref);
+    if (!o) return;
+    if (o->state == OrderState::Submitting || o->state == OrderState::PendingReplace || o->state == OrderState::PendingCancel) {
+        qWarning().noquote() << "Order" << ref << "not acknowledged within 10 s: Unknown";
+        set_state(*o, OrderState::Unknown, tr("No acknowledgement from the broker within 10 s. Not resent: check again or resolve it."));
+    }
+}
+
+void OrderService::on_update(const QString& broker_id, const market::OrderUpdate& u) {
+    TrackedOrder* o = match(broker_id, u.handle.order_ref, u.handle.broker_order_id, u.perm_ref, u.account);
+    if (!o) {
+        // An order this app doesn't know: from outside the app (TWS, another client), shown read-only.
+        TrackedOrder n;
+        const QString id = !u.perm_ref.isEmpty() ? u.perm_ref : u.handle.broker_order_id;
+        n.order_ref = u.app_owned && !u.handle.order_ref.isEmpty() ? u.handle.order_ref : "ext:" + broker_id + ":" + id;
+        n.app_owned = false;
+        n.broker = broker_id;
+        n.account = u.account;
+        n.paper = paper_of(broker_id, u.account);
+        n.state = u.state;
+        n.created = n.updated = u.time ? u.time : now();
+        if (u.details) {
+            n.request.instrument.code = u.details->symbol;
+            n.request.side = u.details->side;
+            n.request.quantity = u.details->quantity;
+            n.request.type = u.details->type;
+            n.request.limit_price = u.details->limit_price;
+        }
+        n.request.broker = broker_id;
+        n.request.account = u.account;
+        orders_.push_back(n);
+        o = &orders_.back();
+    }
+    if (!u.handle.broker_order_id.isEmpty()) o->broker_order_id = u.handle.broker_order_id;
+    if (!u.perm_ref.isEmpty()) o->perm_ref = u.perm_ref;
+    if (!u.broker_status.isEmpty()) o->broker_status = u.broker_status;
+    if (o->account.isEmpty()) o->account = u.account;
+    if (!o->app_owned && u.details) {
+        o->request.quantity = u.details->quantity;
+        o->request.limit_price = u.details->limit_price;
+    }
+    journal_.append_update(o->order_ref, u);
+    if (u.warning_only) {
+        o->warning = u.message;
+        changed(*o);
+        return;
+    }
+    if (auto t = ack_timers_.take(o->order_ref)) t->stop();
+    o->status_filled = std::max(o->status_filled, u.filled);
+    const OrderState cur = o->state;
+    OrderState next = u.state;
+    if (terminal(cur) && next != cur) {
+        changed(*o);  // a late status after a final one: kept in the journal, not applied
+        return;
+    }
+    if (cur == OrderState::PendingReplace && o->pending_amend) {
+        if (next == OrderState::Working || next == OrderState::PartiallyFilled || next == OrderState::Submitting) {
+            const auto& a = *o->pending_amend;
+            const bool acked = !u.details || (std::abs(u.details->quantity - a.quantity) < kEps &&
+                                              (a.type != market::OrderType::Limit || std::abs(u.details->limit_price - a.limit_price) < kEps));
+            if (!acked) {
+                changed(*o);
+                return;
+            }
+            o->request = a;
+            o->pending_amend.reset();
+            if (next == OrderState::Submitting) next = OrderState::Working;
+        } else if (u.source == "error" && next == OrderState::Rejected) {
+            // The broker refused the amend; the order itself is still as it was.
+            o->pending_amend.reset();
+            o->message = u.message;
+            set_state(*o, o->before_change, u.message, false);
+            return;
+        } else {
+            o->pending_amend.reset();
+        }
+    }
+    if (cur == OrderState::PendingCancel && (next == OrderState::Working || next == OrderState::PartiallyFilled || next == OrderState::Submitting)) {
+        if (u.source != "error") {
+            changed(*o);  // a status from before the cancel took effect
+            return;
+        }
+    }
+    if (next == OrderState::Replaced && u.replaced_by) {
+        o->replaced_by = u.replaced_by->order_ref;
+        if (auto* n = find(u.replaced_by->order_ref)) n->replaces = o->order_ref;
+    }
+    if (next == OrderState::Submitting && o->dispatched) next = cur == OrderState::Unknown ? OrderState::Working : cur;
+    o->message = u.message.isEmpty() ? o->message : u.message;
+    o->state = next;
+    o->updated = u.time ? u.time : now();
+    if (next != OrderState::Unknown) o->resolved = false;
+    changed(*o);
+}
+
+void OrderService::on_execution(const QString& broker_id, const market::Execution& x) {
+    if (x.exec_id.isEmpty()) return;
+    TrackedOrder* o = match(broker_id, x.order_ref, x.broker_order_id, x.perm_ref, x.account);
+    if (!o) {
+        TrackedOrder n;
+        const QString id = !x.perm_ref.isEmpty() ? x.perm_ref : x.broker_order_id;
+        n.order_ref = "ext:" + broker_id + ":" + (id.isEmpty() ? x.exec_id : id);
+        n.app_owned = false;
+        n.broker = broker_id;
+        n.account = x.account;
+        n.paper = paper_of(broker_id, x.account);
+        n.broker_order_id = x.broker_order_id;
+        n.perm_ref = x.perm_ref;
+        n.request.instrument.code = x.symbol;
+        n.request.side = x.side;
+        n.request.broker = broker_id;
+        n.request.account = x.account;
+        n.state = OrderState::Filled;
+        n.created = n.updated = x.time;
+        orders_.push_back(n);
+        o = &orders_.back();
+    }
+    if (!x.corrects.isEmpty()) o->executions.erase(x.corrects);
+    market::Execution e = x;
+    if (auto it = o->executions.find(x.exec_id); it != o->executions.end() && !e.commission) e.commission = it->second.commission;
+    o->executions[x.exec_id] = e;
+    if (!o->app_owned) o->request.quantity = std::max({o->request.quantity, x.cum_qty, o->filled()});
+    journal_.append_execution(o->order_ref, e);
+    // Fill evidence moves an order forward (never back from a final state).
+    const double filled = o->filled();
+    if (!terminal(o->state) && o->state != OrderState::PendingCancel && o->state != OrderState::PendingReplace) {
+        if (filled + kEps >= o->request.quantity && o->request.quantity > 0) o->state = OrderState::Filled;
+        else if (filled > 0) o->state = OrderState::PartiallyFilled;
+        o->resolved = false;
+    }
+    o->updated = std::max(o->updated, x.time);
+    changed(*o);
+}
+
+void OrderService::reconcile(const QString& broker_id) {
+    for (const auto& b : brokers_) {
+        if (!broker_id.isEmpty() && b->id != broker_id) continue;
+        const QString id = b->id;
+        QPointer<OrderService> self(this);
+        b->router->reconcile([self, id](market::ReconcileResult r) {
+            if (!self) return;
+            auto* br = self->broker(id);
+            if (!br) return;
+            br->last_reconcile = self->now();
+            for (auto& o : self->orders_)
+                if (o.broker == id && o.state == OrderState::Unknown) {
+                    o.checked = r.sources;
+                    if (!r.ok && !r.message.isEmpty()) o.message = r.message;
+                    self->changed(o);
+                }
+            qInfo().noquote() << "Orders reconciled with" << id << (r.ok ? "" : "(incomplete: " + r.message + ")") << r.sources.join(", ");
+        });
+    }
+}
+
+Millis OrderService::last_reconcile(const QString& broker_id) const {
+    auto* b = broker(broker_id);
+    return b ? b->last_reconcile : 0;
+}
+
+void OrderService::mark_resolved(const QString& order_ref) {
+    auto* o = find(order_ref);
+    if (!o || o->state != OrderState::Unknown) return;
+    o->resolved = true;
+    o->message = tr("Marked resolved by you");
+    market::OrderUpdate u;
+    u.handle = {o->broker, o->order_ref, o->broker_order_id};
+    u.state = OrderState::Unknown;
+    u.broker_status = "resolved";
+    u.message = o->message;
+    u.account = o->account;
+    u.source = "local";
+    u.time = now();
+    journal_.append_update(o->order_ref, u);
+    changed(*o);
+}
+
+void OrderService::load_journal() {
+    const Millis t = now();
+    for (const auto& j : journal_.load()) {
+        TrackedOrder o;
+        o.order_ref = j.order_ref;
+        o.broker = j.broker;
+        o.account = j.account;
+        o.paper = j.paper;
+        o.request = j.request;
+        o.broker_order_id = j.broker_order_id;
+        o.perm_ref = j.perm_ref;
+        o.broker_status = j.broker_status;
+        o.message = j.message;
+        o.replaces = j.replaces_ref;
+        o.created = j.created_at;
+        o.updated = j.updated_at;
+        o.dispatched = j.last_op_dispatched;
+        for (const auto& x : j.executions) o.executions[x.exec_id] = x;
+        const auto st = j.state.value_or(OrderState::Submitting);
+        if (terminal(st)) {
+            if (t - j.updated_at > kKeepFinishedMs) continue;
+            o.state = st;
+        } else {
+            // Not proven filled, cancelled or rejected: Unknown until the broker's reconciliation says otherwise.
+            o.state = OrderState::Unknown;
+            o.resolved = st == OrderState::Unknown && j.broker_status == "resolved";
+            o.maybe_sent = !j.last_op_dispatched;
+            if (o.message.isEmpty() || !o.resolved)
+                o.message = o.maybe_sent ? tr("Recorded, but the app stopped before the broker confirmed it was sent. Not resent.")
+                                         : tr("Sent before the app stopped; waiting for the broker to confirm its state.");
+        }
+        orders_.push_back(o);
+    }
+}
+
+}  // namespace swa::trading

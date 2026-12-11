@@ -45,7 +45,8 @@ public:
     using Job = std::function<void(Db&)>;
     StoreWriter(Db& db, std::recursive_mutex& db_mutex);
     ~StoreWriter();  // finishes the queued jobs
-    void run(Job job);
+    // Waits for the job's transaction; true if it committed (the order journal's intent-before-transmit needs to know).
+    bool run(Job job);
     void post(Job job);
     void flush();  // waits until everything posted so far is committed
     qint64 batches() const { return batches_; }
@@ -54,7 +55,7 @@ public:
 private:
     struct Item {
         Job job;
-        std::shared_ptr<std::promise<void>> done;
+        std::shared_ptr<std::promise<bool>> done;
     };
     void loop();
     Db& db_;

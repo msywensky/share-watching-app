@@ -109,8 +109,8 @@ TEST_CASE("store schemas start at version 1 and leave the legacy files untouched
         REQUIRE(f.open(QIODevice::ReadOnly));
         CHECK(f.readAll() == before[name]);
     }
-    // The user db is at version 1; the market db at 2 (the option chain cache, Phase 3).
-    for (const auto& [file, version] : {std::pair{QString(store::kUserDbFile), 1}, std::pair{QString(store::kDemoMarketDbFile), 2}}) {
+    // The user db is at version 2 (the order journal, Phase 8); the market db at 2 (the option chain cache, Phase 3).
+    for (const auto& [file, version] : {std::pair{QString(store::kUserDbFile), 2}, std::pair{QString(store::kDemoMarketDbFile), 2}}) {
         auto db = store::Db::open(dir.path() + "/" + file, true);
         REQUIRE(db);
         CHECK(db->user_version() == version);

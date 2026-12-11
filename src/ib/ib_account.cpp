@@ -176,6 +176,7 @@ void IbAccount::subscribe_all(ibproto::Connection& c) {
         pnl_single_.clear();
         execs_.clear();
         early_commissions_.clear();
+        exec_latest_.clear();
         live_exec_at_.clear();
         for (auto& s : summaries_) s = empty_summary(s.account);
         loaded_ = false;
@@ -216,6 +217,7 @@ void IbAccount::clear_state() {
     subscribed_detail_.clear();
     execs_.clear();
     early_commissions_.clear();
+    exec_latest_.clear();
     live_exec_at_.clear();
     for (auto& s : summaries_) s = empty_summary(s.account);
     loaded_ = false;
@@ -242,18 +244,22 @@ void IbAccount::schedule_publish() {
 
 void IbAccount::publish_now() {
     publish_pending_ = false;
-    QVector<market::Position> positions;
+    market::PositionList list;
     QVector<market::AccountSummary> summaries;
     {
         std::lock_guard l(m_);
-        if (loaded_)  // a partial list (before positionEnd) would show positions disappearing and coming back
-            for (const auto& [k, e] : positions_) positions.push_back(e.pos);
+        if (loaded_) {  // a partial list (before positionEnd) would show positions disappearing and coming back
+            for (const auto& [k, e] : positions_) list.positions.push_back(e.pos);
+            list.complete = true;
+            list.time = QDateTime::currentMSecsSinceEpoch();
+        }
+        list.generation = subscribed_conn_;
         for (const auto& s : summaries_) summaries.push_back(s);
     }
-    std::sort(positions.begin(), positions.end(), [](const auto& a, const auto& b) {
+    std::sort(list.positions.begin(), list.positions.end(), [](const auto& a, const auto& b) {
         return a.account != b.account ? a.account < b.account : a.symbol < b.symbol;
     });
-    hub_.publish(market::PositionsTopic{kId}, positions);
+    hub_.publish(market::PositionsTopic{kId}, list);
     for (const auto& s : summaries) hub_.publish(market::AccountSummaryTopic{kId, s.account}, s);
 }
 
@@ -331,6 +337,11 @@ Millis IbAccount::execution_time(const QString& raw) {
     return t.toMSecsSinceEpoch();
 }
 
+QString IbAccount::exec_prefix(const QString& exec_id) {
+    const int dot = exec_id.lastIndexOf('.');
+    return dot < 0 ? exec_id : exec_id.left(dot + 1);
+}
+
 std::optional<market::Execution> IbAccount::execution_from(const ibproto::Execution& e) {
     if (e.exec_id.isEmpty()) return std::nullopt;
     market::Execution x;
@@ -343,6 +354,9 @@ std::optional<market::Execution> IbAccount::execution_from(const ibproto::Execut
     x.symbol = symbol_of(e.contract).symbol;
     x.qty = e.shares;
     x.price = e.price;
+    x.cum_qty = e.cum_qty;
+    if (e.order_id > 0) x.broker_order_id = QString::number(e.order_id);
+    if (e.perm_id > 0) x.perm_ref = QString::number(e.perm_id);
     x.time = execution_time(e.time);
     if (x.time == 0) x.time = now_ms();
     return x;
@@ -520,6 +534,13 @@ void IbAccount::on_execution(const ibproto::Execution& e) {
         std::lock_guard l(m_);
         if (!active_) return;
         if (e.req_id == -1) live_exec_at_[e.contract.con_id] = now_ms();  // a live report, not an answer to reqExecutions
+        // IB's correction: the same id up to the last period, with a higher suffix. It replaces the one it corrects.
+        const QString prefix = exec_prefix(x->exec_id);
+        if (auto seen = exec_latest_.constFind(prefix); seen != exec_latest_.cend() && *seen != x->exec_id) {
+            if (x->exec_id.mid(prefix.size()) < seen->mid(prefix.size())) return;  // an older version, after its correction
+            x->corrects = *seen;
+        }
+        exec_latest_.insert(prefix, x->exec_id);
         if (early_commissions_.contains(x->exec_id)) x->commission = early_commissions_.take(x->exec_id);
         if (auto old = execs_.constFind(x->exec_id); old != execs_.cend() && old->commission) x->commission = old->commission;
         execs_.insert(x->exec_id, *x);

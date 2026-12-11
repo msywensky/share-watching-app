@@ -77,12 +77,27 @@ struct Position {
     Millis time{0};          // when the broker last valued it (market price, value, P&L); 0 = never
 };
 
+// The positions a broker reports, and whether the list is complete for its current connection. An empty list
+// that isn't complete means "not loaded yet", never "no position" (a covered close needs a complete list).
+struct PositionList {
+    QVector<Position> positions;
+    bool complete{false};
+    quint64 generation{0};   // the broker connection the list belongs to
+    Millis time{0};          // when it was last complete
+};
+
 struct Execution {
     QString account, order_ref, exec_id, symbol;
     Side side{Side::Buy};
     double qty{0}, price{0};
     Millis time{0};
     std::optional<double> commission;  // brokers that don't report it leave it empty
+    QString broker_order_id;  // the broker's order id (IB: the client's order id) for orders without the app's order_ref
+    QString perm_ref;         // the broker's permanent order reference (IB permId; Alpaca: the order id)
+    double cum_qty{0};        // cumulative quantity of the order after this execution, where reported
+    // The exec id this execution replaces (a broker's correction); empty for none. Set by the broker module, which
+    // knows its own id scheme; the journal follows it and never parses ids.
+    QString corrects;
 };
 
 struct OrderHandle {
@@ -96,12 +111,32 @@ enum class OrderState : std::uint8_t {
 QString order_state_name(OrderState s);
 bool order_state_terminal(OrderState s);  // Filled, Cancelled, Rejected, Replaced
 
+// An order as the broker describes it (for orders from outside the app and for reconciliation).
+struct OrderDetails {
+    QString symbol;           // the app's symbol form
+    Side side{Side::Buy};
+    double quantity{0};       // total
+    OrderType type{OrderType::Limit};
+    double limit_price{kNaN};
+    Tif tif{Tif::Day};
+};
+
 struct OrderUpdate {
     OrderHandle handle;
     OrderState state{OrderState::Unknown};
     double filled{0}, avg_fill{0};
     std::optional<OrderHandle> replaced_by;  // set when an amend created a new broker order
     QString broker_status, message;          // raw broker status, for display and the journal
+    QString account;
+    QString perm_ref;                        // the broker's permanent order reference, when known
+    // false for orders this app didn't place (entered in TWS, another API client): shown read-only.
+    bool app_owned{true};
+    std::optional<OrderDetails> details;     // where the broker sent them (open and completed orders)
+    // Where the update came from: open_order | order_status | completed_order | error | local.
+    QString source;
+    // A warning that leaves the order live (e.g. IB 399): shown, never a state change.
+    bool warning_only{false};
+    Millis time{0};
 };
 
 struct OrderRequest {
@@ -128,12 +163,51 @@ struct OrderOp {
     enum Kind : std::uint8_t { Place, Amend, Cancel };
     QString op_id;            // UUID, committed to the journal BEFORE dispatch
     Kind kind{Place};
-    OrderRequest request;
+    OrderRequest request;     // for an amend: the complete order as it is to be (total quantity)
     QByteArray payload_hash;
     QString profile, account;
     PaperFlag paper{PaperFlag::Unknown};
     quint64 connection_generation{0};
+    QString broker_order_id;  // amend and cancel: the broker's id of the order they change
+    QString replaces_ref;     // amend on a broker that replaces (modify_keeps_id false): the order it replaces
 };
+
+// What happened when a router was handed an op. `sent` means the bytes went to the broker (the socket write,
+// or the HTTP request); refused ops were never transmitted.
+struct DispatchResult {
+    bool sent{false};
+    QString broker_order_id;  // the id the broker will report the order under
+    QString message;          // why it was refused
+};
+
+// What a reconciliation checked; orders not found in any source stay Unknown.
+struct ReconcileResult {
+    bool ok{false};
+    QStringList sources;      // e.g. "open orders", "completed orders", "executions"
+    QString message;
+};
+
+// ---------------------------------------------------------------- prices for order checks
+// A quote as the order checks see it, from whichever provider supplies it (QuoteService's snapshot for stocks,
+// the option tick for options).
+struct MarketQuote {
+    double bid{kNaN}, ask{kNaN}, last{kNaN};
+    Millis bid_time{0}, ask_time{0}, last_time{0};
+    bool stream{false};       // the bid/ask came from a real-time stream (not a snapshot)
+    bool delayed{false};      // the provider says the data is delayed
+    QString provider;
+};
+enum class Strictness : std::uint8_t {
+    Strict,    // live market orders: the executable side only, real-time stream, fresh, finite, positive, not crossed
+    Estimate,  // paper notional and notices: the executable side if valid, else the mid, else the last, any age
+};
+struct PriceCheck {
+    std::optional<double> price;
+    QString reason;           // why there is none (Strict), for the ticket
+};
+// The price an order on `side` would trade at. Strict refuses missing, stale (older than freshness_ms), delayed,
+// snapshot and crossed quotes, with no fallback to the last or the mid.
+PriceCheck price_for(const MarketQuote& q, Side side, Strictness strictness, Millis now, Millis freshness_ms);
 
 // ---------------------------------------------------------------- hub topics with broker payloads
 // (declared here rather than in swa_hub because the payload types live in this module)
@@ -143,7 +217,7 @@ struct AccountSummary {
     Millis time{0};
 };
 struct PositionsTopic {
-    using Payload = QVector<Position>;
+    using Payload = PositionList;
     QString broker;
     static constexpr const char* kind = "positions";
     QString key() const { return broker; }
@@ -180,6 +254,8 @@ public:
     virtual void set_detail_account(const QString& account) { (void)account; }
 };
 
+// Routers publish OrdersTopic{broker} (OrderUpdate, already mapped to the neutral OrderState). Executions come
+// from the broker's ExecutionsTopic, which its IBrokerAccount publishes. Every callback runs on the GUI thread.
 class IOrderRouter {
 public:
     virtual ~IOrderRouter() = default;
@@ -188,10 +264,15 @@ public:
     virtual void resolve(const Instrument& in, std::function<void(BrokerContract)> done) = 0;
     virtual void preview(const OrderRequest& req, std::function<void(OrderPreview)> done) = 0;  // only if capabilities().preview
     virtual quint64 connection_generation() const = 0;  // changes on every reconnect or session/account switch
+    // Why no order can be sent on this connection now ("" = it can): not connected, a remote host, a read-only
+    // session, the broker's own link down. OrderService refuses every order while it says so.
+    virtual QString trading_blocked() const = 0;
     // place / amend / cancel; called only by OrderService after the journal commit. Never retried,
-    // de-duplicated or replayed: order traffic doesn't go through RequestScheduler.
-    virtual void dispatch(const OrderOp& op) = 0;
-    virtual void reconcile() = 0;  // open orders, completed orders (where supported) and executions
+    // de-duplicated or replayed: order traffic doesn't go through RequestScheduler. An op whose
+    // connection_generation is no longer current is refused, not sent. `done` reports the transmit.
+    virtual void dispatch(const OrderOp& op, std::function<void(DispatchResult)> done) = 0;
+    // Open orders, completed orders (where supported) and executions, published on the topics; then `done`.
+    virtual void reconcile(std::function<void(ReconcileResult)> done) = 0;
 };
 
 }  // namespace swa::market

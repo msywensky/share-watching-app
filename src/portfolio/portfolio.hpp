@@ -40,7 +40,8 @@ class InstrumentMaster;
 namespace swa::portfolio {
 
 // The Portfolio panel's text while no broker account is connected.
-QString no_broker_text();
+// `hints`: each broker entry's connect_hint (how to connect it), one line each.
+QString no_broker_text(const QStringList& hints = {});
 
 inline constexpr int kDefaultFreshnessMs = 15000;
 
@@ -97,6 +98,9 @@ public:
     // A broker's account source: subscribes to its topics and starts it.
     void add_account(market::IBrokerAccount* account);
     bool has_broker() const { return !brokers_.isEmpty(); }
+    // How to connect each broker that can provide accounts (BrokerEntry::connect_hint), for the empty panel.
+    void set_connect_hints(QStringList hints) { hints_ = std::move(hints); }
+    const QStringList& connect_hints() const { return hints_; }
     bool connected() const;  // any broker connected with at least one account
 
     QVector<AccountInfo> accounts() const;
@@ -130,6 +134,7 @@ Q_SIGNALS:
     void executions_changed();
 
 private:
+    QStringList hints_;
     struct Broker {
         market::IBrokerAccount* account{nullptr};
         QString id;

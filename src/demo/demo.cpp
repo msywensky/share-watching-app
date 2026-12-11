@@ -8,6 +8,7 @@
 #include <cmath>
 #include <random>
 
+#include "demo/demo_broker.hpp"
 #include "market/black_scholes.hpp"
 #include "market/symbology.hpp"
 
@@ -600,6 +601,22 @@ void DemoMarket::contracts(const Instrument& underlying, const QDate& expiry, co
     QMetaObject::invokeMethod(this, [done, r] { done(r); }, Qt::QueuedConnection);
 }
 
+std::optional<std::pair<double, double>> DemoMarket::bid_ask(const Instrument& in, Millis now) {
+    if (in.is_option()) {
+        const auto t = option_tick(in.id, in.code, now, hub::FieldOrigin::LocalModel);
+        if (!t.bid.valid() || !t.ask.valid()) return std::nullopt;
+        return std::pair{t.bid.value, t.ask.value};
+    }
+    bool known = false;
+    for (const auto& sp : specs()) known = known || sp.code == in.code;
+    if (!known) return std::nullopt;
+    const double price = live_price(in.code, now);
+    if (!std::isfinite(price)) return std::nullopt;
+    const double tick = price >= 1.0 ? 0.01 : 0.0001;
+    const double bid = std::floor(price / tick) * tick;
+    return std::pair{bid, bid + tick};
+}
+
 hub::OptionTick DemoMarket::option_tick(InstrumentId id, const QString& occ_code, Millis now, hub::FieldOrigin origin) {
     hub::OptionTick t;
     t.instrument = id;
@@ -726,26 +743,27 @@ void LoadGenerator::tick() {
 namespace {
 class DemoInstance final : public market::BrokerInstance {
 public:
-    explicit DemoInstance(const market::BrokerContext& ctx) : market_(*ctx.hub, *ctx.calendar) {}
+    explicit DemoInstance(const market::BrokerContext& ctx) : market_(*ctx.hub, *ctx.calendar), broker_(*ctx.hub, DemoBroker::Options{}) {
+        broker_.set_market(&market_);
+    }
     market::IHistoryProvider* history() override { return &market_; }
+    // A paper account with synthetic fills, so the portfolio and the trading UI run offline (Phase 8).
+    market::IBrokerAccount* account() override { return &broker_; }
+    market::IOrderRouter* router() override { return &broker_; }
     market::ILiveProvider* live() override { return &market_; }
     market::ISymbolProvider* symbols() override { return &market_; }
     market::IOptionChainProvider* chain() override { return &market_; }
     QVector<Instrument> builtin_instruments() override { return market_.instruments(); }
-    void start() override {
-        hub::BrokerStatus st;
-        st.broker = "demo";
-        st.state = "connected";
-        st.feed = "demo";
-        st.message = "synthetic data";
-        st.lines_capacity = 100;
-        market_.hub().publish(hub::BrokerStatusTopic{"demo"}, st);
+    void start() override { broker_.start(); }  // publishes BrokerStatusTopic{"demo"} with the paper account
+    void stop() override {
+        broker_.stop();
+        market_.stop_feed();
     }
-    void stop() override { market_.stop_feed(); }
     DemoMarket& market() { return market_; }
 
 private:
     DemoMarket market_;
+    DemoBroker broker_;
 };
 }  // namespace
 
@@ -753,8 +771,9 @@ market::BrokerEntry registry_entry() {
     market::BrokerEntry e;
     e.id = "demo";
     e.name = "Demo (synthetic)";
-    e.features = market::History | market::Live | market::Symbols | market::OptionChain;
+    e.features = market::History | market::Live | market::Symbols | market::OptionChain | market::Account | market::Orders;
     e.default_rank = 9;
+    e.market_db_file = store::kDemoMarketDbFile;
     e.configured = [](const market::BrokerSettings&) { return true; };
     e.create = [](const market::BrokerSettings&, const market::BrokerContext& ctx) -> std::unique_ptr<market::BrokerInstance> {
         return std::make_unique<DemoInstance>(ctx);

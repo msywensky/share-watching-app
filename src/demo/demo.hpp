@@ -77,6 +77,9 @@ public:
     // volatility smile, bid/ask around the model price, and IV and greeks (origin LocalModel).
     hub::OptionTick option_tick(InstrumentId id, const QString& occ_code, Millis now, hub::FieldOrigin origin);
     void stop_feed();
+    // The synthetic bid and ask now (the demo broker's fills): one tick around the price for stocks, the model's
+    // bid/ask for options. Nothing for an unknown symbol.
+    std::optional<std::pair<double, double>> bid_ask(const Instrument& in, Millis now);
     hub::DataHub& hub() { return hub_; }
     int streaming() const;
 

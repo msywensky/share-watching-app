@@ -87,6 +87,27 @@ CREATE VIEW order_current AS
          MIN(o.created_at) AS created_at, MAX(o.created_at) AS updated_at
   FROM order_op o GROUP BY o.order_ref;
 CREATE TABLE order_preview (id INTEGER PRIMARY KEY, payload_json TEXT, result_json TEXT, at INTEGER);
+)SQL",
+    // v2 (Phase 8): the broker's ids and the account on each event, and corrections. An execution whose `corrects`
+    // names an earlier exec id replaces it: order_current sums only executions nothing replaced.
+    R"SQL(
+ALTER TABLE order_event ADD COLUMN account TEXT;
+ALTER TABLE order_event ADD COLUMN broker_order_id TEXT;
+ALTER TABLE order_event ADD COLUMN perm_ref TEXT;
+ALTER TABLE order_event ADD COLUMN corrects TEXT;
+CREATE INDEX order_event_corrects ON order_event(corrects);
+DROP VIEW order_current;
+CREATE VIEW order_current AS
+  SELECT o.order_ref,
+         (SELECT e.state FROM order_event e WHERE e.order_ref = o.order_ref AND e.state IS NOT NULL ORDER BY e.id DESC LIMIT 1) AS state,
+         (SELECT e.broker_status FROM order_event e WHERE e.order_ref = o.order_ref AND e.broker_status IS NOT NULL ORDER BY e.id DESC LIMIT 1) AS broker_status,
+         (SELECT COALESCE(SUM(x.qty), 0) FROM order_event x WHERE x.order_ref = o.order_ref AND x.source = 'execution'
+            AND NOT EXISTS (SELECT 1 FROM order_event c WHERE c.source = 'execution' AND c.corrects = x.exec_id)) AS filled,
+         (SELECT CASE WHEN SUM(x.qty) > 0 THEN SUM(x.qty * x.price) / SUM(x.qty) END FROM order_event x
+            WHERE x.order_ref = o.order_ref AND x.source = 'execution'
+            AND NOT EXISTS (SELECT 1 FROM order_event c WHERE c.source = 'execution' AND c.corrects = x.exec_id)) AS avg_fill,
+         MIN(o.created_at) AS created_at, MAX(o.created_at) AS updated_at
+  FROM order_op o GROUP BY o.order_ref;
 )SQL"};
 
 Millis now_ms() { return QDateTime::currentMSecsSinceEpoch(); }
@@ -116,15 +137,15 @@ StoreWriter::~StoreWriter() {
     if (thread_.joinable()) thread_.join();
 }
 
-void StoreWriter::run(Job job) {
-    auto done = std::make_shared<std::promise<void>>();
+bool StoreWriter::run(Job job) {
+    auto done = std::make_shared<std::promise<bool>>();
     auto f = done->get_future();
     {
         std::lock_guard lock(q_m_);
         queue_.push_back({std::move(job), done});
     }
     cv_.notify_one();
-    f.wait();
+    return f.get();
 }
 
 void StoreWriter::post(Job job) {
@@ -135,11 +156,12 @@ void StoreWriter::post(Job job) {
     cv_.notify_one();
 }
 
-void StoreWriter::flush() { run([](Db&) {}); }
+void StoreWriter::flush() { (void)run([](Db&) {}); }
 
 void StoreWriter::loop() {
     for (;;) {
         std::deque<Item> batch;
+        bool committed = false;
         {
             std::unique_lock lock(q_m_);
             cv_.wait(lock, [this] { return stop_ || !queue_.empty(); });
@@ -150,12 +172,12 @@ void StoreWriter::loop() {
             std::lock_guard lock(db_m_);
             Transaction tx(db_);
             for (auto& it : batch) it.job(db_);
-            tx.commit();
+            committed = tx.commit();
         }
         ++batches_;
         jobs_ += qint64(batch.size());
         for (auto& it : batch)
-            if (it.done) it.done->set_value();
+            if (it.done) it.done->set_value(committed);
     }
 }
 

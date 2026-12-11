@@ -16,6 +16,7 @@
 #include "ib/ib_live.hpp"
 #include "ib/ib_options.hpp"
 #include "ib/ib_symbols.hpp"
+#include "store/stores.hpp"
 
 namespace swa::ib {
 
@@ -170,6 +171,8 @@ market::BrokerEntry registry_entry() {
     e.name = "Interactive Brokers";
     e.features = market::History | market::Live | market::OptionChain | market::Account;  // Orders are added by Phase 8
     e.default_rank = 0;  // wins over Alpaca when configured
+    e.market_db_file = store::kIbMarketDbFile;
+    e.connect_hint = QObject::tr("Interactive Brokers: turn on “Connect at start” in Settings → Brokers, with TWS or IB Gateway running.");
     e.fields = {
         {"host", "Host", "127.0.0.1",
          "TWS or IB Gateway on this computer. In TWS: Edit → Global Configuration → API → Settings: Enable ActiveX and Socket Clients on, "

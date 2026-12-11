@@ -59,6 +59,7 @@ struct QuoteEvent {
     double bid{kNaN}, bid_size{kNaN}, ask{kNaN}, ask_size{kNaN};
     Millis time{0};
     FieldOrigin origin{FieldOrigin::Stream};
+    bool delayed{false};  // the provider says this is delayed data (IB market data type 3 or 4)
     QString provider;
     quint64 generation{0};
 };
@@ -99,6 +100,7 @@ struct QuoteSnapshot {
     Millis quote_time{0};         // of bid/ask
     Millis session_open_time{0};
     FieldOrigin last_origin{FieldOrigin::None}, quote_origin{FieldOrigin::None}, session_origin{FieldOrigin::None};
+    bool quote_delayed{false};  // bid/ask are delayed data (never good enough for a live market order)
     bool live{false};
     bool stale{false};
     QString source;  // "stream", "snapshot", "store", "demo"
@@ -123,6 +125,7 @@ struct OptionTick {
     OptionField bid, ask, last, volume, open_interest, iv, delta, gamma, theta, vega, model_price, und_price;
     OptionField previous_close;  // the contract's previous session close (for Change)
     bool snapshot{false};  // from a snapshot, not the stream
+    bool delayed{false};   // the provider says this is delayed data
     QString provider;
     quint64 generation{0};
 };

@@ -153,9 +153,9 @@ int main(int argc, char** argv) {
     qInfo().noquote() << "Providers: history" << history_id << "| live" << live_id << (demo ? "(DEMO: synthetic data)" : "");
     // One market cache per history provider: data from two providers never mixes in one file. The
     // legacy files (user.db, market.db, market-demo.db) are left untouched.
-    const QString market_file = history_id == "alpaca" ? store::kAlpacaMarketDbFile
-                                : history_id == ib::kId ? store::kIbMarketDbFile
-                                                        : store::kDemoMarketDbFile;
+    const auto* history_entry = registry.entry(history_id);
+    const QString market_file = history_entry && !history_entry->market_db_file.isEmpty() ? history_entry->market_db_file
+                                                                                          : QString(store::kDemoMarketDbFile);
     auto market_db = store::MarketStore::open(base::Paths::data_dir() + "/" + market_file, &err);
     if (!market_db) {
         QMessageBox::critical(nullptr, "Share Watching App", "Cannot open the market cache: " + err);
@@ -289,6 +289,12 @@ int main(int argc, char** argv) {
     // is on or with --ib). Positions are marked live from the stream while the Portfolio panel is shown.
     portfolio::BrokerPortfolioService broker_portfolio(hub, master);
     broker_portfolio.set_freshness_ms(user->setting("portfolio_mark_freshness_s", 15).toInt() * 1000);
+    {
+        QStringList hints;
+        for (const auto& e : registry.entries())
+            if (e.provides(market::Account) && !e.connect_hint.isEmpty()) hints << e.connect_hint;
+        broker_portfolio.set_connect_hints(hints);
+    }
     market::IBrokerAccount* broker_account = nullptr;
     for (auto& [id, inst] : instances)
         if (auto* a = inst->account()) {

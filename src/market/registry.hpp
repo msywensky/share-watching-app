@@ -34,6 +34,7 @@ class IHistoryProvider;
 class ISymbolProvider;
 class MarketCalendar;
 class IBrokerAccount;
+class IOrderRouter;
 
 enum Feature : int { History = 1, Live = 2, Symbols = 4, OptionChain = 8, Account = 16, Orders = 32 };
 QString feature_key(Feature f);    // "history" | "live" | "symbols" | "chain" | "account" | "orders"
@@ -65,6 +66,7 @@ public:
     virtual ISymbolProvider* symbols() { return nullptr; }
     virtual IOptionChainProvider* chain() { return nullptr; }
     virtual IBrokerAccount* account() { return nullptr; }  // positions, balances, P&L and fills (Phase 7)
+    virtual IOrderRouter* router() { return nullptr; }     // orders for this broker's accounts (Phase 8)
     // Instruments the master must contain before anything opens (the demo's synthetic symbols).
     virtual QVector<Instrument> builtin_instruments() { return {}; }
     virtual void start() {}  // connect streams, publish BrokerStatusTopic
@@ -99,6 +101,10 @@ struct BrokerEntry {
     std::function<void(const BrokerSettings&, std::function<void(bool ok, QString message)>)> test;
     // Default rank when several entries are configured (lower wins): IB 0, Alpaca 1, Demo 9.
     int default_rank{5};
+    // The market cache file used while this entry provides stock history (each history provider has its own).
+    QString market_db_file;
+    // How to connect this broker for accounts and trading, for panels that have none yet ("" = says nothing).
+    QString connect_hint;
     bool provides(Feature f) const { return (features & f) != 0; }
 };
 

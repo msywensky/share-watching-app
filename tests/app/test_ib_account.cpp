@@ -92,7 +92,8 @@ struct AccountRig {
     std::vector<hub::Subscription> sum_subs;
     QList<QList<QByteArray>> log;  // every client frame
     bool answer_executions{true};
-    int extra_positions{0};  // more stock positions (for the reqPnLSingle cap)
+    int extra_positions{0};
+    bool positions_complete{false};  // more stock positions (for the reqPnLSingle cap)
 
     AccountRig() {
         REQUIRE(server.listen());
@@ -100,8 +101,9 @@ struct AccountRig {
         server.on_frame = [this](const QList<QByteArray>& f) { answer(f); };
         client = std::make_unique<ib::IbClient>(fast_config(server.port()), hub);
         account = std::make_unique<ib::IbAccount>(*client, hub);
-        pos_sub = hub.subscribe(market::PositionsTopic{"ib"}, &server, [this](const QVector<market::Position>& p) {
-            positions = p;
+        pos_sub = hub.subscribe(market::PositionsTopic{"ib"}, &server, [this](const market::PositionList& p) {
+            positions = p.positions;
+            positions_complete = p.complete;
             ++positions_published;
         });
         exec_sub = hub.subscribe(market::ExecutionsTopic{"ib"}, &server, [this](const market::Execution& e) { executions.push_back(e); },

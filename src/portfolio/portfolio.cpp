@@ -11,9 +11,11 @@
 
 namespace swa::portfolio {
 
-QString no_broker_text() {
-    return QObject::tr("Connect a broker to see positions, balances and P&L.\n"
-                       "Turn on \"Connect at start\" for Interactive Brokers in Settings → Brokers, with TWS or IB Gateway running.");
+QString no_broker_text(const QStringList& hints) {
+    QString text = QObject::tr("Connect a broker to see positions, balances and P&L.");
+    for (const auto& h : hints)
+        if (!h.isEmpty()) text += "\n" + h;
+    return text;
 }
 
 namespace {
@@ -85,10 +87,11 @@ void BrokerPortfolioService::add_account(market::IBrokerAccount* account) {
     brokers_.push_back(b);
     b->status_sub = hub_.subscribe(hub::BrokerStatusTopic{id}, this, [this, id](const hub::BrokerStatus& s) { on_status(id, s); });
     b->positions_sub = hub_.subscribe(market::PositionsTopic{id}, this,
-                                      [this, id](const QVector<market::Position>& p) { on_positions(id, p); });
+                                      [this, id](const market::PositionList& p) { on_positions(id, p.positions); });
     b->executions_sub = hub_.subscribe(market::ExecutionsTopic{id}, this, [this, id](const market::Execution& e) {
         auto* br = broker(id);
         if (!br || e.exec_id.isEmpty()) return;
+        if (!e.corrects.isEmpty()) br->executions.remove(e.corrects);  // a broker's correction replaces the original
         br->executions.insert(e.exec_id, e);  // the same exec id again (e.g. with its commission) replaces it
         Q_EMIT executions_changed();
     }, hub::Throttle::ordered());
