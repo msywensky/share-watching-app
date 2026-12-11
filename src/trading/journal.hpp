@@ -18,7 +18,7 @@ namespace swa::store {
 class UserStore;
 }
 
-namespace swa::trading {
+namespace swa::orders {
 
 QString op_kind_name(market::OrderOp::Kind k);
 QString order_state_key(market::OrderState s);  // stable names stored in the journal ("working", "filled", ...)
@@ -83,4 +83,4 @@ private:
     bool fail_next_{false};
 };
 
-}  // namespace swa::trading
+}  // namespace swa::orders

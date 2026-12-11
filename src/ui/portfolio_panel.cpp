@@ -23,6 +23,7 @@
 #include "market/symbology.hpp"
 #include "portfolio/portfolio.hpp"
 #include "ui/link_button.hpp"
+#include "ui/order_ticket.hpp"
 #include "ui/panels.hpp"
 
 namespace swa::ui {
@@ -435,11 +436,32 @@ void PortfolioPanel::context_menu(const QPoint& p) {
     open_new->setEnabled(target.valid());
     m.addSeparator();
     auto* watch = m.addAction("Add to watchlist");
-    // Close position… and Trade… come with the order ticket (Phase 8).
+    QAction* trade = nullptr;
+    QAction* close = nullptr;
+    if (trading_available(ctx_)) {
+        m.addSeparator();
+        trade = m.addAction("Trade…");
+        close = m.addAction("Close position…");
+        close->setEnabled(r->pos.qty != 0);
+    }
+    const QString broker = r->broker, account = r->pos.account;
+    const double qty = r->pos.qty;
     auto* chosen = m.exec(table_->viewport()->mapToGlobal(p));
+    if (!chosen) return;
     if (chosen == open) Q_EMIT open_symbol(target, false);
     else if (chosen == open_new) Q_EMIT open_symbol(target, true);
     else if (chosen == watch) Q_EMIT add_to_watchlist(in);
+    else if (chosen == trade || chosen == close) {
+        TicketRequest t;
+        t.instrument = in;
+        t.broker = broker;
+        t.account = account;
+        if (chosen == close) {
+            t.side = qty > 0 ? TicketRequest::Side::Sell : TicketRequest::Side::Buy;
+            t.quantity = std::fabs(qty);
+        }
+        ctx_.open_ticket(t);
+    }
 }
 
 void PortfolioPanel::showEvent(QShowEvent* e) {

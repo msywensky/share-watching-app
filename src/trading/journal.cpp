@@ -14,7 +14,7 @@
 #include "store/db.hpp"
 #include "store/stores.hpp"
 
-namespace swa::trading {
+namespace swa::orders {
 
 using market::OrderState;
 
@@ -397,4 +397,4 @@ int OrderJournal::op_count(const QString& order_ref) {
 
 void OrderJournal::flush() { user_.writer().flush(); }
 
-}  // namespace swa::trading
+}  // namespace swa::orders

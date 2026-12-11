@@ -261,12 +261,36 @@ private:
     QHash<QString, QLabel*> results_;
 };
 
+// Settings → Trading (docs/ib-alpaca-trading-plan.md, Phase 8 item 4): trading is off until switched on per
+// account. Accounts on the current login first; accounts seen on an earlier login are greyed out with their setting
+// kept. Live accounts stay unavailable until live trading is signed off (a config file in the data folder, never this
+// page). Then the per-order limits.
+class TradingPage : public QWidget {
+    Q_OBJECT
+public:
+    TradingPage(AppContext& ctx, QWidget* parent = nullptr);
+    void save();
+    QCheckBox* account_box(const QString& broker, const QString& account) const { return boxes_.value(broker + "/" + account); }
+    QSpinBox* max_contracts() const { return max_contracts_; }
+    QSpinBox* max_shares() const { return max_shares_; }
+    QDoubleSpinBox* max_notional() const { return max_notional_; }
+
+private:
+    AppContext& ctx_;
+    QHash<QString, QCheckBox*> boxes_;  // "<broker>/<account>"
+    QSpinBox* max_contracts_{nullptr};
+    QSpinBox* max_shares_{nullptr};
+    QDoubleSpinBox* max_notional_{nullptr};
+};
+
 class SettingsDialog : public QDialog {
     Q_OBJECT
 public:
     SettingsDialog(AppContext& ctx, QWidget* parent = nullptr);
     void save();
     BrokersPage* brokers() const { return brokers_; }
+    TradingPage* trading() const { return trading_; }
+    void show_page(const QString& page);  // "trading", "brokers"
     // Display: the interface font.
     QFontComboBox* font_family() const { return font_family_; }
     QCheckBox* system_font() const { return system_font_; }
@@ -299,6 +323,8 @@ private:
     QDoubleSpinBox* risk_free_rate_;
     QSpinBox* mark_freshness_{nullptr};
     BrokersPage* brokers_{nullptr};
+    TradingPage* trading_{nullptr};
+    QTabWidget* tabs_{nullptr};
     QLineEdit* cmake_;
     QLineEdit* ninja_;
     QLineEdit* cxx_;

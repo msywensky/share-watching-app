@@ -14,7 +14,7 @@
 #include "base/base.hpp"
 #include "store/stores.hpp"
 
-namespace swa::trading {
+namespace swa::orders {
 
 using market::OrderState;
 using market::Side;
@@ -990,4 +990,4 @@ void OrderService::load_journal() {
     }
 }
 
-}  // namespace swa::trading
+}  // namespace swa::orders

@@ -112,6 +112,7 @@ swa_module(swa_chart SOURCES chart/chart_types.cpp chart/chart_view.cpp chart/ch
   DEPS swa_history Qt6::Widgets)
 # L7
 swa_module(swa_ui SOURCES ui/dialogs.cpp ui/panels.cpp ui/chart_window.cpp ui/script_editor.cpp ui/main_window.cpp ui/live_table_model.cpp ui/live_table_model.hpp ui/ui_font.cpp ui/ui_font.hpp ui/link_button.cpp ui/link_button.hpp ui/chart_prefs.cpp ui/chart_prefs.hpp ui/option_chain.cpp ui/option_chain.hpp ui/portfolio_panel.cpp ui/portfolio_panel.hpp
+  ui/order_ticket.cpp ui/order_ticket.hpp ui/orders_panel.cpp ui/orders_panel.hpp
   ui/app_context.hpp ui/dialogs.hpp ui/panels.hpp ui/chart_window.hpp ui/script_editor.hpp ui/main_window.hpp
   DEPS swa_chart swa_indicators swa_scripting swa_portfolio swa_trading swa_options ads::qtadvanceddocking-qt6 Qt6::Widgets)
 # L8: composition root

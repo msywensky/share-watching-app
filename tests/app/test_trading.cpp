@@ -11,7 +11,7 @@ using namespace swa;
 using namespace swa_test;
 using market::OrderState;
 using market::Side;
-using swa::trading::Issue;
+using swa::orders::Issue;
 
 namespace {
 
@@ -32,8 +32,8 @@ struct TradeRig {
     std::unique_ptr<store::UserStore> user = store::UserStore::open(dir.path() + "/user2.db");
     hub::DataHub hub;
     std::unique_ptr<demo::DemoBroker> broker;
-    std::unique_ptr<swa::trading::OrderJournal> journal;
-    std::unique_ptr<swa::trading::OrderService> svc;
+    std::unique_ptr<swa::orders::OrderJournal> journal;
+    std::unique_ptr<swa::orders::OrderService> svc;
     Millis clock{1'800'000'000'000};
     double bid{10.00}, ask{10.05};
     Millis quote_age{0};
@@ -56,9 +56,9 @@ struct TradeRig {
         broker->stop();
     }
     void make_service() {
-        journal = std::make_unique<swa::trading::OrderJournal>(*user);
-        svc = std::make_unique<swa::trading::OrderService>(hub, *journal, user.get());
-        swa::trading::OrderService::Env env;
+        journal = std::make_unique<swa::orders::OrderJournal>(*user);
+        svc = std::make_unique<swa::orders::OrderService>(hub, *journal, user.get());
+        swa::orders::OrderService::Env env;
         env.now = [this] { return clock; };
         env.quote = [this](const Instrument&) -> std::optional<market::MarketQuote> {
             if (!have_quote) return std::nullopt;
@@ -111,17 +111,17 @@ struct TradeRig {
         r.limit_price = limit;
         return r;
     }
-    swa::trading::Draft place(const Instrument& in, Side side, double qty, double limit = kNaN) {
-        swa::trading::Draft d;
+    swa::orders::Draft place(const Instrument& in, Side side, double qty, double limit = kNaN) {
+        swa::orders::Draft d;
         d.request = request(in, side, qty, limit);
         return d;
     }
-    QVector<Issue> issues(const swa::trading::Draft& d) { return svc->validate(d); }
-    swa::trading::SubmitResult send(const swa::trading::Draft& d, const QSet<QString>& acks = {}) {
+    QVector<Issue> issues(const swa::orders::Draft& d) { return svc->validate(d); }
+    swa::orders::SubmitResult send(const swa::orders::Draft& d, const QSet<QString>& acks = {}) {
         QVector<Issue> list;
         auto c = svc->confirm(d, acks, &list);
         if (!c) {
-            swa::trading::SubmitResult r;
+            swa::orders::SubmitResult r;
             r.issues = list;
             r.message = "not confirmed: " + codes(list);
             return r;
@@ -130,7 +130,7 @@ struct TradeRig {
         spin(30);
         return r;
     }
-    const swa::trading::TrackedOrder& order(const QString& ref) {
+    const swa::orders::TrackedOrder& order(const QString& ref) {
         const auto* o = svc->order(ref);
         REQUIRE(o);
         return *o;
@@ -221,7 +221,7 @@ TEST_CASE("a live market order needs a fresh real-time quote; a paper one may us
     CHECK_FALSE(has(rig.issues(d), "market.quote", Issue::Refusal));  // paper: estimate
     rig.stream = false;
     rig.quote_age = 60000;
-    CHECK_FALSE(swa::trading::blocks(rig.issues(d), {}));
+    CHECK_FALSE(swa::orders::blocks(rig.issues(d), {}));
     rig.stream = true;
     rig.quote_age = 0;
     rig.go_live();
@@ -263,11 +263,11 @@ TEST_CASE("covered closes count working, pending and Unknown closes and skip the
     SECTION("a close above the limits needs no acknowledgement, on paper and live") {
         auto list = rig.issues(rig.place(stock, Side::Sell, 1000, 30.00));
         CHECK(has(list, "close.covered", Issue::Pass));
-        CHECK_FALSE(swa::trading::blocks(list, {}));
+        CHECK_FALSE(swa::orders::blocks(list, {}));
         rig.go_live();
         list = rig.issues(rig.place(stock, Side::Sell, 1000, 30.00));
         CHECK(has(list, "close.covered", Issue::Pass));
-        CHECK_FALSE(swa::trading::blocks(list, {}));
+        CHECK_FALSE(swa::orders::blocks(list, {}));
     }
     SECTION("more than the position is refused") {
         CHECK(has(rig.issues(rig.place(stock, Side::Sell, 1200, 30.00)), "close.over", Issue::Refusal));
@@ -312,14 +312,14 @@ TEST_CASE("notices never block; the same order within 5 s asks first", "[trading
     TradeRig rig;
     auto list = rig.issues(rig.place(TradeRig::stock(), Side::Buy, 10, 10.60));  // 5.5% through the ask
     CHECK(has(list, "price.through", Issue::Notice));
-    CHECK_FALSE(swa::trading::blocks(list, {}));
+    CHECK_FALSE(swa::orders::blocks(list, {}));
     rig.bid = 1.00;
     rig.ask = 1.30;
     list = rig.issues(rig.place(TradeRig::option(), Side::Buy, 1, 1.00));
     REQUIRE(has(list, "spread", Issue::Notice));
     for (const auto& i : list)
         if (i.code == "spread") CHECK(i.highlight);
-    CHECK_FALSE(swa::trading::blocks(list, {}));
+    CHECK_FALSE(swa::orders::blocks(list, {}));
 
     rig.bid = 10.00;
     rig.ask = 10.05;
@@ -524,7 +524,7 @@ TEST_CASE("a router that refuses before the transmit leaves nothing working", "[
 TEST_CASE("crash gate: no duplicate transmit, no lost fill, nothing silently disappears", "[trading][crash]") {
     SECTION("killed after the intent commit") {
         TradeRig rig;
-        rig.svc->set_crash_hook([](swa::trading::OrderService::CrashPoint p) { return p == swa::trading::OrderService::CrashPoint::AfterIntent; });
+        rig.svc->set_crash_hook([](swa::orders::OrderService::CrashPoint p) { return p == swa::orders::OrderService::CrashPoint::AfterIntent; });
         const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
         CHECK(rig.broker->dispatched() == 0);
         rig.restart();
@@ -543,7 +543,7 @@ TEST_CASE("crash gate: no duplicate transmit, no lost fill, nothing silently dis
     }
     SECTION("killed after the socket write, before it was recorded as sent") {
         TradeRig rig;
-        rig.svc->set_crash_hook([](swa::trading::OrderService::CrashPoint p) { return p == swa::trading::OrderService::CrashPoint::AfterTransmit; });
+        rig.svc->set_crash_hook([](swa::orders::OrderService::CrashPoint p) { return p == swa::orders::OrderService::CrashPoint::AfterTransmit; });
         const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
         CHECK(rig.broker->dispatched() == 1);
         rig.svc.reset();

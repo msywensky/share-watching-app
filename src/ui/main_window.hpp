@@ -30,6 +30,8 @@ namespace swa::ui {
 class ChartWindow;
 class ScriptEditor;
 class OptionChainPanel;
+class OrdersPanel;
+class OrderTicket;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -86,6 +88,15 @@ public:
     OptionChainPanel* option_chain() const { return chain_; }
     ads::CDockWidget* chain_dock() const { return chain_dock_; }
     void open_option_chain();
+    // Trading (Phase 8): the one order ticket (a new entry point reuses it), the Orders window (View → Orders;
+    // built only when an order router exists) and the amber "N orders Unknown" status-bar segment that opens it.
+    void open_ticket(const TicketRequest& r);
+    OrderTicket* ticket() const { return ticket_; }
+    OrdersPanel* orders_panel() const { return orders_; }
+    ads::CDockWidget* orders_dock() const { return orders_dock_; }
+    void open_orders(int tab = 0);
+    QLabel* unknown_label() const { return unknown_label_; }
+    void open_settings(const QString& page = {});
     void save_workspace_as();           // every window and its layers, under a name
     void load_workspace_interactive();  // the reverse
 
@@ -147,6 +158,10 @@ private:
     std::vector<hub::Subscription> broker_subs_;
     QMap<QString, QString> broker_text_;
     QLabel* build_label_{nullptr};
+    QLabel* unknown_label_{nullptr};
+    OrdersPanel* orders_{nullptr};
+    ads::CDockWidget* orders_dock_{nullptr};
+    OrderTicket* ticket_{nullptr};
     hub::Subscription feed_sub_;
     QTimer save_timer_;
     bool restoring_{false};

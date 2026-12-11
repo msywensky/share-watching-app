@@ -27,7 +27,7 @@ namespace swa::store {
 class UserStore;
 }
 
-namespace swa::trading {
+namespace swa::orders {
 
 // One result of validate(). Refusals block Submit; warnings block it until acknowledged (by code); notices and
 // passes are shown only.
@@ -230,4 +230,4 @@ private:
     std::vector<Recent> recent_;
 };
 
-}  // namespace swa::trading
+}  // namespace swa::orders

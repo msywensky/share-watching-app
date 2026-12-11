@@ -14,6 +14,7 @@
 #include <QStatusBar>
 #include <QSysInfo>
 #include <QThread>
+#include <QSettings>
 #include <QTimer>
 
 #include <iostream>
@@ -34,6 +35,8 @@
 #include "portfolio/portfolio.hpp"
 #include "scripting/scripting.hpp"
 #include "store/stores.hpp"
+#include "trading/journal.hpp"
+#include "trading/order_service.hpp"
 #include "ui/app_context.hpp"
 #include "ui/chart_window.hpp"
 #include "ui/main_window.hpp"
@@ -302,6 +305,26 @@ int main(int argc, char** argv) {
             account_ids.insert(id);
             if (!broker_account) broker_account = a;
         }
+    // Trading (Phase 8): orders go to the router of the broker that owns the account; the journal is written before
+    // anything is sent. Live trading needs the owner's sign-off in trading.ini in the data folder, which the app
+    // only reads.
+    orders::OrderJournal order_journal(*user);
+    orders::OrderService orders(hub, order_journal, user.get());
+    {
+        orders::OrderService::Env env;
+        env.regular_session = [&calendar](const Instrument& in, Millis t) { return calendar.is_open(in.exchange, t, SessionMode::Regular); };
+        orders.set_env(env);
+        QSettings signoff(base::Paths::data_dir() + "/trading.ini", QSettings::IniFormat);
+        orders.set_live_signed_off(signoff.value("trading/live_signed_off", false).toBool());
+        orders.set_freshness_ms(user->setting("portfolio_mark_freshness_s", 15).toInt() * 1000);
+        for (auto& [id, inst] : instances)
+            if (auto* r = inst->router()) {
+                orders.add_router(r);
+                account_ids.insert(id);  // kept while the app runs, like the portfolio's accounts
+            }
+        qInfo().noquote() << "Order routers:" << (orders.has_router() ? "yes" : "none") << "· live trading"
+                          << (orders.live_signed_off() ? "signed off" : "not signed off");
+    }
     qInfo().noquote() << "Broker accounts:" << (account_ids.isEmpty() ? QString("none") : QStringList(account_ids.begin(), account_ids.end()).join(", "));
     // Symbols switched off in the Live symbols panel are remembered between sessions.
     hub.publish(hub::LiveMutedTopic{}, user->setting("live_muted", QStringList()).toStringList());
@@ -364,6 +387,7 @@ int main(int argc, char** argv) {
     ctx.chain_provider = chain_id;
     ctx.broker_account = broker_account;
     ctx.portfolio = &broker_portfolio;
+    ctx.orders = &orders;
     ctx.option_capacity = [&instances, &live_id]() -> int {
         auto it = instances.find(live_id);
         if (it == instances.end() || !it->second->live()) return -1;

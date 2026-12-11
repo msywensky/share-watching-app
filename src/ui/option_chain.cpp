@@ -24,6 +24,7 @@
 #include "options/options.hpp"
 #include "store/stores.hpp"
 #include "ui/link_button.hpp"
+#include "ui/order_ticket.hpp"
 #include "ui/panels.hpp"
 
 namespace swa::ui {
@@ -351,6 +352,23 @@ OptionChainPanel::OptionChainPanel(AppContext& ctx, QWidget* parent) : QWidget(p
     table_->setContextMenuPolicy(Qt::CustomContextMenu);
     follow_font_row_height(table_);
     connect(table_, &QTableView::customContextMenuRequested, this, &OptionChainPanel::context_menu);
+    // Trading (Phase 8): double-click a Bid to sell at the bid, an Ask to buy at the ask.
+    connect(table_, &QTableView::doubleClicked, this, [this](const QModelIndex& idx) {
+        if (!trading_available(ctx_) || !idx.isValid() || idx.column() == model_->strike_column() || idx.row() >= int(svc_->rows().size()))
+            return;
+        const auto f = model_->field_at(idx.column());
+        if (f != ChainField::Bid && f != ChainField::Ask) return;
+        const Instrument in = model_->contract_at(idx.row(), idx.column());
+        if (!in.valid()) return;
+        const auto& row = svc_->rows()[size_t(idx.row())];
+        const auto& tick = model_->is_call_column(idx.column()) ? row.call_tick : row.put_tick;
+        const auto& field = f == ChainField::Bid ? tick.bid : tick.ask;
+        TicketRequest t;
+        t.instrument = in;
+        t.side = f == ChainField::Bid ? TicketRequest::Side::Sell : TicketRequest::Side::Buy;
+        if (field.valid()) t.price = field.value;
+        ctx_.open_ticket(t);
+    });
     connect(table_->selectionModel(), &QItemSelectionModel::currentChanged, this, &OptionChainPanel::update_footer);
 
     // Fields: remembered per machine; Last or Volume shown means the rows ask for trades too.
@@ -583,6 +601,19 @@ void OptionChainPanel::context_menu(const QPoint& p) {
         if (r.put.valid()) targets << r.put;
     } else if (auto in = model_->contract_at(idx.row(), idx.column()); in.valid()) {
         targets << in;
+    }
+    if (trading_available(ctx_)) {
+        for (const auto& in : targets)
+            for (const auto side : {TicketRequest::Side::Buy, TicketRequest::Side::Sell}) {
+                auto* a = m.addAction(QString(side == TicketRequest::Side::Buy ? "Buy %1…" : "Sell %1…").arg(in.display_name()));
+                connect(a, &QAction::triggered, this, [this, in, side] {
+                    TicketRequest t;
+                    t.instrument = in;
+                    t.side = side;
+                    ctx_.open_ticket(t);
+                });
+            }
+        if (!targets.isEmpty()) m.addSeparator();
     }
     for (const auto& in : targets) {
         auto* a = m.addAction("Add " + in.display_name() + " to watchlist");
