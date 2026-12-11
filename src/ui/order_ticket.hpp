@@ -54,7 +54,9 @@ private:
 class OrderConfirmDialog : public QDialog {
     Q_OBJECT
 public:
-    OrderConfirmDialog(const orders::Confirmation& c, const QString& summary, std::function<Millis()> now, QWidget* parent = nullptr);
+    // `broker_name` is shown with the masked account under the LIVE/PAPER badge.
+    OrderConfirmDialog(const orders::Confirmation& c, const QString& summary, const QString& broker_name, std::function<Millis()> now,
+                       QWidget* parent = nullptr);
     QPushButton* place_button() const { return place_; }
     QLabel* countdown() const { return countdown_; }
     bool expired() const;
@@ -81,6 +83,7 @@ public:
     // Tests.
     const Instrument& instrument() const { return in_; }
     bool amending() const { return !target_ref_.isEmpty(); }
+    bool account_lost() const { return account_lost_; }
     bool contract_resolved() const { return contract_.has_value(); }
     QComboBox* account_box() const { return account_; }
     QComboBox* side_box() const { return side_; }
@@ -113,7 +116,7 @@ protected:
     void hideEvent(QHideEvent* e) override;
 
 private:
-    void rebuild_accounts(const QString& broker, const QString& account);
+    void rebuild_accounts(const QString& broker, const QString& account, bool keep_choice);
     void account_changed();
     void resolve_contract();
     void apply_capabilities();
@@ -137,9 +140,11 @@ private:
     QString contract_broker_;
     quint64 resolve_seq_{0};
     bool loading_{false};
+    bool account_lost_{false};  // the chosen account left the list: nothing is chosen until the owner picks one
     QSet<QString> acks_;
     QVector<orders::Issue> issues_;
     QHash<QString, QCheckBox*> ack_boxes_;
+    QHash<QString, QWidget*> issue_widgets_;  // "<level>:<code>" -> its label or checkbox, kept across revalidations
     hub::Subscription quote_sub_, feed_sub_;
     QTimer age_timer_;
     QString last_ref_;

@@ -22,8 +22,8 @@ void MessageBucket::refill() {
     last_ = t;
 }
 
-void MessageBucket::push(QByteArray frame, Lane lane, std::function<void(bool)> written) {
-    (lane == Orders ? orders_ : normal_).push_back({std::move(frame), std::move(written)});
+void MessageBucket::push(QByteArray frame, Lane lane, std::function<void(bool)> written, std::function<bool()> still_valid) {
+    (lane == Orders ? orders_ : normal_).push_back({std::move(frame), std::move(written), std::move(still_valid)});
     drain();
 }
 
@@ -33,6 +33,11 @@ void MessageBucket::drain() {
         auto& q = !orders_.empty() ? orders_ : normal_;
         Item it = std::move(q.front());
         q.pop_front();
+        // The last look before the write, at dequeue: time spent waiting in the queue counts.
+        if (it.still_valid && !it.still_valid()) {
+            if (it.written) it.written(false);
+            continue;
+        }
         tokens_ -= 1.0;
         const bool ok = write_ && write_(it.frame);
         if (ok) ++sent_;

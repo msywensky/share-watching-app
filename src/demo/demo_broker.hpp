@@ -39,6 +39,8 @@ public:
         bool duplicate_events{false};// every status and execution is published twice
         int delay_ms{0};             // statuses and executions arrive this much later
         bool refuse_dispatch{false}; // the router refuses before transmitting
+        bool hold_dispatch{false};   // the router never answers a dispatch (a router waiting on the broker; nothing is sent)
+        int delay_dispatch_ms{0};    // the router waits this long before it writes (a contract lookup); past the op's deadline it refuses
     };
     // bid, ask for an instrument now; nullopt = no market (orders don't fill).
     using QuoteFn = std::function<std::optional<std::pair<double, double>>(const Instrument&)>;
@@ -109,6 +111,7 @@ private:
     int next_id_{1};
     int exec_seq_{1};
     int dispatched_{0};
+    void dispatch_now(const market::OrderOp& op, std::function<void(market::DispatchResult)> done);
     QString last_id_;
     double cash_{0};
     std::map<QString, Order> orders_;              // by broker order id

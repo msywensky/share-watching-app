@@ -144,6 +144,8 @@ void IbClient::start() {
             QObject::connect(conn_, &ibproto::Connection::closed, ctx,
                              [this](const QString& why, bool protocol) { on_closed(why, protocol); });
             QObject::connect(conn_, &ibproto::Connection::error_received, ctx, [this](const ibproto::ErrorMsg& e) {
+                // TWS regained its link to IB: a new generation, counted before any handler reads it.
+                if (e.id < 0 && (e.code == 1101 || e.code == 1102)) ++link_epoch_;
                 for (const auto& fn : error_callbacks_) fn(e);
                 const auto cls = ibproto::classify_error(e.code, e.text);
                 if (cls == ibproto::ErrorClass::Informational)
@@ -159,9 +161,14 @@ void IbClient::start() {
             QObject::connect(heartbeat_timer_, &QTimer::timeout, ctx, [this] {
                 if (!conn_ || conn_->state() != ibproto::Connection::State::Ready) return;
                 // One heartbeat at a time: while one is unanswered, its timeout is running and is not restarted.
-                if (heartbeat_timeout_->isActive()) return;
-                conn_->send(ibproto::encode_req_current_time());
-                heartbeat_timeout_->start(cfg_.heartbeat_timeout_ms);
+                if (heartbeat_timeout_->isActive() || heartbeat_queued_) return;
+                // In the orders lane, ahead of the rate-limited queue, and the timeout runs from the write, not from the
+                // push: a busy queue must not look like a silent TWS.
+                heartbeat_queued_ = true;
+                bucket_->push(ibproto::encode_req_current_time().frame(), market::MessageBucket::Orders, [this](bool written) {
+                    heartbeat_queued_ = false;
+                    if (written && heartbeat_timeout_ && !heartbeat_timeout_->isActive()) heartbeat_timeout_->start(cfg_.heartbeat_timeout_ms);
+                });
             });
             heartbeat_timeout_ = new QTimer(ctx);
             heartbeat_timeout_->setSingleShot(true);
@@ -211,12 +218,12 @@ void IbClient::post(std::function<void(ibproto::Connection&)> fn, std::function<
     if (!queued && unavailable) unavailable();
 }
 
-void IbClient::send_order(const ibproto::FieldWriter& message, std::function<void(bool)> written) {
+void IbClient::send_order(const ibproto::FieldWriter& message, std::function<void(bool)> written, std::function<bool()> still_valid) {
     if (!bucket_ || !conn_ || conn_->state() != ibproto::Connection::State::Ready) {
         if (written) written(false);
         return;
     }
-    bucket_->push(message.frame(), market::MessageBucket::Orders, std::move(written));
+    bucket_->push(message.frame(), market::MessageBucket::Orders, std::move(written), std::move(still_valid));
 }
 
 int IbClient::messages_queued() const {

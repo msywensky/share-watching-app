@@ -11,6 +11,7 @@
 
 #include <QHash>
 #include <QObject>
+#include <QSet>
 #include <QTimer>
 
 #include <atomic>
@@ -51,6 +52,9 @@ public:
     static bool standard_option(const ibproto::Contract& c, const QString& occ_symbol);
     static market::TickLadder ladder_from(const ibproto::MarketRule& rule);
     void set_timeouts_ms(int preview, int reconcile) { preview_timeout_ms_ = preview, reconcile_timeout_ms_ = reconcile; }  // tests
+    // An op that waited longer than this for its contract (IbContracts has no timeout of its own) is refused, not sent
+    // late: it was confirmed under conditions that may no longer hold. The confirmation's own lifetime, 30 s.
+    void set_dispatch_max_age_ms(int ms) { dispatch_max_age_ms_ = ms; }
 
 private:
     struct Rec {  // one reconciliation
@@ -79,11 +83,12 @@ private:
     hub::DataHub& hub_;
     int client_id_;
     int preview_timeout_ms_{10000}, reconcile_timeout_ms_{15000};
+    int dispatch_max_age_ms_{30000};
     std::atomic<bool> read_only_{false}, link_down_{false};
-    std::atomic<quint64> link_epoch_{0};
 
     mutable std::mutex m_;
-    QHash<int, QString> refs_;                                        // order id -> the app's order_ref
+    QHash<int, QString> refs_;                                        // order id -> the app's order_ref (cleared when the connection is lost)
+    QSet<int> acked_;                                                 // order ids IB has reported on: an error about one is not a rejection
     std::map<int, std::function<void(market::OrderPreview)>> previews_;  // whatIf order id -> callback
 
     // GUI thread.

@@ -53,6 +53,21 @@ std::optional<OrderState> order_state_from_key(const QString& key) {
     return std::nullopt;
 }
 
+bool is_working_evidence(OrderState s) {
+    return s == OrderState::Working || s == OrderState::PartiallyFilled || s == OrderState::Filled;
+}
+
+StateFold fold_state(OrderState cur, bool cur_from_error, OrderState event, const QString& source) {
+    if (market::order_state_terminal(cur)) {
+        if (cur == OrderState::Rejected && cur_from_error && source != "error" && is_working_evidence(event)) return {event, false};
+        // The app itself putting the order back to something live (a refused change undone, or an error on an
+        // acknowledged order set aside as Unknown): what the app decided after the error stands over the error.
+        if (cur == OrderState::Rejected && cur_from_error && source == "local" && !market::order_state_terminal(event)) return {event, false};
+        return {cur, cur == OrderState::Rejected && cur_from_error};
+    }
+    return {event, event == OrderState::Rejected && source == "error"};
+}
+
 QString paper_name(market::PaperFlag p) {
     switch (p) {
     case market::PaperFlag::Paper: return "paper";
@@ -308,7 +323,10 @@ QVector<JournalOrder> OrderJournal::load() {
             o.account = s.text(4);
             o.paper = paper_from_name(s.text(5));
             if (!s.is_null(6)) o.broker_order_id = s.text(6);
-            if (kind != "cancel") o.request = request_from_json(obj_of(s.text(7))["request"].toObject());
+            if (kind != "cancel") {
+                o.request = request_from_json(obj_of(s.text(7))["request"].toObject());
+                o.max_quantity = std::max(o.max_quantity, o.request.quantity);
+            }
             o.last_op_kind = kind;
             o.last_op_dispatched = !s.is_null(9);
             o.updated_at = std::max(o.updated_at, s.i64(8));
@@ -348,7 +366,11 @@ QVector<JournalOrder> OrderJournal::load() {
                 commissions[ref][s.text(4)] = s.f64(7);
             } else {
                 if (!s.is_null(2))
-                    if (auto st = order_state_from_key(s.text(2))) o.state = st;
+                    if (auto st = order_state_from_key(s.text(2))) {
+                        const auto f = fold_state(o.state.value_or(OrderState::Submitting), o.state_from_error, *st, source);
+                        o.state = f.state;
+                        o.state_from_error = f.from_error;
+                    }
                 if (!s.is_null(3)) o.broker_status = s.text(3);
                 const auto raw = obj_of(s.text(9));
                 if (raw.contains("message")) o.message = raw["message"].toString();
@@ -370,6 +392,11 @@ QVector<JournalOrder> OrderJournal::load() {
             }
             o.filled = qty;
             o.avg_fill = qty > 0 ? value / qty : 0;
+            // An execution is evidence the order exists: it outranks a Rejected that only an error report said.
+            if (qty > 0 && o.state == OrderState::Rejected && o.state_from_error) {
+                o.state = OrderState::PartiallyFilled;
+                o.state_from_error = false;
+            }
         }
     }
     QVector<JournalOrder> out;

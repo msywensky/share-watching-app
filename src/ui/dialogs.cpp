@@ -1521,6 +1521,13 @@ TradingPage::TradingPage(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
     lf->addRow("Maximum option contracts", max_contracts_);
     lf->addRow("Maximum shares", max_shares_);
     lf->addRow("Maximum notional (estimate)", max_notional_);
+    market_quote_age_ = new QSpinBox(lim);
+    market_quote_age_->setRange(1, 15);
+    market_quote_age_->setSuffix(" s");
+    market_quote_age_->setValue(l.market_quote_max_age_s);
+    market_quote_age_->setToolTip("A live market order is priced only from a real-time quote no older than this. Separate from "
+                                  "the portfolio's \"Live marks no older than\".");
+    lf->addRow("Live market order: quote no older than", market_quote_age_);
     lf->addRow(new QLabel("Closing an existing position, up to its size, is never blocked by these limits.", lim));
     v->addWidget(lim);
     v->addStretch(1);
@@ -1538,6 +1545,7 @@ void TradingPage::save() {
     l.max_contracts = max_contracts_->value();
     l.max_shares = max_shares_->value();
     l.max_notional = max_notional_->value();
+    l.market_quote_max_age_s = market_quote_age_->value();
     svc->set_limits(l);
 }
 

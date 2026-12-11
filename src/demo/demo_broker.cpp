@@ -126,12 +126,25 @@ void DemoBroker::dispatch(const market::OrderOp& op, std::function<void(market::
         done({false, {}, "refused by the demo broker (test)"});
         return;
     }
+    if (faults_.hold_dispatch) return;  // no answer, nothing sent
+    if (faults_.delay_dispatch_ms > 0) {
+        QTimer::singleShot(faults_.delay_dispatch_ms, this, [this, op, done] { dispatch_now(op, done); });
+        return;
+    }
+    dispatch_now(op, done);
+}
+
+void DemoBroker::dispatch_now(const market::OrderOp& op, std::function<void(market::DispatchResult)> done) {
     if (!running_) {
         done({false, {}, "not connected"});
         return;
     }
     if (op.connection_generation != generation_) {
         done({false, {}, "the connection changed since the order was confirmed"});
+        return;
+    }
+    if (op.deadline > 0 && QDateTime::currentMSecsSinceEpoch() > op.deadline) {
+        done({false, {}, "the order waited too long and was not sent"});
         return;
     }
     ++dispatched_;
@@ -285,6 +298,7 @@ void DemoBroker::execute(Order& o, double qty, double price) {
     x.qty = qty;
     x.price = price;
     x.time = now_ms();
+    x.received = x.time;
     x.broker_order_id = o.id;
     x.perm_ref = "p" + o.id;
     x.cum_qty = o.filled;

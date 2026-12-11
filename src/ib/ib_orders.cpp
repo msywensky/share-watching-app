@@ -4,8 +4,10 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDebug>
+#include <QTimer>
 #include <QPointer>
 
+#include <algorithm>
 #include <cmath>
 
 #include "base/base.hpp"
@@ -25,11 +27,13 @@ namespace {
 Millis now_ms() { return QDateTime::currentMSecsSinceEpoch(); }
 constexpr int kRuleWaitMs = 5000;
 
-// Errors about an order that leave it as it was: a cancel or modify IB refused, notices about attributes.
-bool leaves_order_alive(int code) {
-    return code == 161 || code == 10147 || code == 10148 || code == 10149 || (code >= 2100 && code < 2200) || code == 399 ||
-           code == 10349;
+// Notices about an order that leave it as it was: attribute warnings and the 2100 range's status messages.
+bool is_notice(int code, ibproto::ErrorClass cls) {
+    return cls == ibproto::ErrorClass::Informational || cls == ibproto::ErrorClass::OrderWarning || (code >= 2100 && code < 2200);
 }
+
+// IB refusing a cancel or modify: the order is as it was (161 not cancellable, 10147 / 10148 / 10149 about the order id).
+bool refuses_change(int code) { return code == 161 || code == 10147 || code == 10148 || code == 10149; }
 
 }  // namespace
 
@@ -91,6 +95,8 @@ IbOrderRouter::IbOrderRouter(IbClient& client, IbContracts& contracts, hub::Data
         {
             std::lock_guard l(m_);
             previews.swap(previews_);
+            refs_.clear();  // open orders refill it when the next connection reports them
+            acked_.clear();
         }
         QMetaObject::invokeMethod(this, [this, previews] {
             for (const auto& [id, done] : previews) {
@@ -122,8 +128,8 @@ market::BrokerCapabilities IbOrderRouter::capabilities() const {
 }
 
 quint64 IbOrderRouter::connection_generation() const {
-    // A reconnect, or TWS losing and regaining its own link to IB (1100 / 1101 / 1102), starts a new generation.
-    return (client_.connections() << 16) + link_epoch_.load();
+    // A reconnect, or TWS regaining its own link to IB (1101 / 1102), starts a new generation (IbClient counts both).
+    return client_.connection_generation();
 }
 
 QString IbOrderRouter::trading_blocked() const {
@@ -138,8 +144,8 @@ QString IbOrderRouter::trading_blocked() const {
 bool IbOrderRouter::own(int client_id) const { return client_id == client_id_; }
 
 QString IbOrderRouter::id_text(int order_id, int client_id) const {
-    // Order ids are per client: another client's id 12 is not ours.
-    return own(client_id) ? QString::number(order_id) : QString("c%1:%2").arg(client_id).arg(order_id);
+    // Order ids are per client: another client's id 12 is not ours (the same rule the account's executions use).
+    return order_id_text(order_id, client_id, client_id_);
 }
 
 QString IbOrderRouter::ref_of(int order_id) const {
@@ -153,7 +159,9 @@ market::OrderState IbOrderRouter::map_status(const QString& status, double fille
     if (status == "PendingCancel") return OrderState::PendingCancel;
     if (status == "Cancelled" || status == "ApiCancelled") return OrderState::Cancelled;
     if (status == "Filled") return OrderState::Filled;
-    if (status == "Inactive") return OrderState::Rejected;
+    // Inactive: TWS isn't working the order (rejected, or held until something changes). Not final: it can become
+    // active again, and later evidence must be able to say so.
+    if (status == "Inactive") return OrderState::Unknown;
     return OrderState::Unknown;
 }
 
@@ -294,8 +302,16 @@ void IbOrderRouter::preview(const market::OrderRequest& req, std::function<void(
         self->client_.post([self, c = *c, params, done](ibproto::Connection& conn) {
             // A preview uses up an order id too.
             const int id = conn.next_request_id();
-            const auto msg = ibproto::encode_place_order(id, c, params, true);
-            if (id <= 0 || !msg) return;
+            std::optional<ibproto::FieldWriter> msg;
+            if (id > 0) msg = ibproto::encode_place_order(id, c, params, true);
+            if (id <= 0 || !msg) {
+                QMetaObject::invokeMethod(self, [done, id] {
+                    market::OrderPreview p;
+                    p.message = id <= 0 ? tr("No valid order id for the preview.") : tr("The preview can't be encoded (single-leg orders only).");
+                    done(p);
+                }, Qt::QueuedConnection);
+                return;
+            }
             {
                 std::lock_guard l(self->m_);
                 self->previews_[id] = done;
@@ -329,46 +345,119 @@ void IbOrderRouter::dispatch(const market::OrderOp& op, std::function<void(marke
         done({false, {}, why});
         return;
     }
-    QPointer<IbOrderRouter> self(this);
-    with_contract(op.request, [self, op, done](std::optional<ibproto::Contract> c) {
-        if (!self) return;
-        if (!c && op.kind != market::OrderOp::Cancel) {
-            done({false, {}, tr("The contract couldn't be identified.")});
-            return;
+    // The answer is definite and in time: OrderService tells the owner "not sent" (or Unknown) at its acknowledgement
+    // timeout, so an op that is still waiting (for a contract lookup, the feed thread, or the rate limit's queue) at its
+    // deadline is refused here, and nothing writes it afterwards. The gate decides, exactly once, between "refused" and
+    // "being written": waiting -> queued (handed to the rate limit) -> writing, or -> refused from either of the first two.
+    struct Gate {
+        std::atomic<int> state{0};  // 0 waiting, 1 queued, 2 refused, 3 writing
+        std::atomic<bool> answered{false};
+        bool claim_queue() { int w = 0; return state.compare_exchange_strong(w, 1); }
+        bool claim_write() { int q = 1; return state.compare_exchange_strong(q, 3); }
+        bool claim_refuse() {
+            int s = state.load();
+            while (s == 0 || s == 1)
+                if (state.compare_exchange_weak(s, 2)) return true;
+            return false;
         }
-        const auto params = self->params_for(op.request);
+        bool first_answer() { return !answered.exchange(true); }
+    };
+    auto gate = std::make_shared<Gate>();
+    const Millis start = now_ms();
+    // The deadline in wall-clock time; an op without one gets the router's own limit from now.
+    const Millis deadline = op.deadline > 0 ? op.deadline : start + dispatch_max_age_ms_;
+    const QString too_late = op.deadline > 0 ? tr("The order waited too long for the broker and was not sent. Confirm it again.")
+                                             : tr("The order waited too long for the broker (over %1 s) and was not sent. Confirm it again.")
+                                                   .arg(dispatch_max_age_ms_ / 1000);
+    QPointer<IbOrderRouter> self(this);
+    auto answer = [self, gate, done](market::DispatchResult r) {
+        if (!gate->first_answer()) return;
+        QMetaObject::invokeMethod(self ? self.data() : static_cast<QObject*>(qApp), [done, r] { done(r); }, Qt::QueuedConnection);
+    };
+    // The deadline is enforced by a timer too, not only by the checks: a contract lookup has no timeout of its own, and
+    // the rate limit's queue can hold an order.
+    QTimer::singleShot(std::max<Millis>(0, deadline - start), this, [gate, done, too_late] {
+        if (gate->claim_refuse() && gate->first_answer()) done({false, {}, too_late});
+    });
+    auto refuse = [gate, answer](const QString& why) {
+        if (gate->claim_refuse()) answer({false, {}, why});
+    };
+    auto write = [self, op, gate, answer, deadline, too_late](const std::optional<ibproto::Contract>& c, const ibproto::OrderParams& params) {
+        if (!self) return;
         const quint64 gen = op.connection_generation;
-        auto answer = [self, done](market::DispatchResult r) {
-            QMetaObject::invokeMethod(self ? self.data() : static_cast<QObject*>(qApp), [done, r] { done(r); }, Qt::QueuedConnection);
-        };
-        self->client_.post([self, op, c, params, gen, answer](ibproto::Connection& conn) {
+        self->client_.post([self, op, c, params, gen, gate, answer, deadline, too_late](ibproto::Connection& conn) {
             if (!self) return;
-            if (gen != self->connection_generation()) {
-                answer({false, {}, tr("The connection changed since the order was confirmed.")});
+            // Each refusal below answers through the same gate as the timer, so there is exactly one answer.
+            auto refused = [&](const QString& why) {
+                if (gate->claim_refuse()) answer({false, {}, why});
+            };
+            // What can have changed since the op was handed over, checked again here and again at the write: the
+            // connection generation, a block (read-only API, TWS's link to IB down: 1100 doesn't change the generation),
+            // the deadline.
+            auto problem = [self, gen, deadline, too_late]() -> QString {
+                if (gen != self->connection_generation()) return tr("The connection changed since the order was confirmed.");
+                if (const QString why = self->trading_blocked(); !why.isEmpty()) return why;
+                if (now_ms() > deadline) return too_late;
+                return {};
+            };
+            if (const QString why = problem(); !why.isEmpty()) {
+                refused(why);
                 return;
             }
             int id = 0;
             if (op.kind == market::OrderOp::Place) id = conn.next_request_id();
             else id = op.broker_order_id.toInt();
             if (id <= 0) {
-                answer({false, {}, tr("No valid order id.")});
+                refused(tr("No valid order id."));
                 return;
             }
             std::optional<ibproto::FieldWriter> msg;
             if (op.kind == market::OrderOp::Cancel) msg = ibproto::encode_cancel_order(id);
-            else msg = ibproto::encode_place_order(id, *c, params, false);
+            else if (c) msg = ibproto::encode_place_order(id, *c, params, false);
             if (!msg) {
-                answer({false, {}, tr("The order can't be encoded (single-leg orders only).")});
+                refused(tr("The order can't be encoded (single-leg orders only)."));
                 return;
             }
+            if (!gate->claim_queue()) return;  // the deadline timer refused it already
             {
                 std::lock_guard l(self->m_);
                 self->refs_.insert(id, op.request.order_ref);  // errors about this id are about this order
             }
+            // The rate limit may hold it: the same checks run again when it is taken from the queue, the last look before
+            // the write. The gate then lets the deadline timer no longer refuse it.
             self->client_.send_order(*msg, [answer, id](bool written) {
-                answer({written, QString::number(id), written ? QString() : tr("The connection closed before the order was written.")});
+                // (A refusal answered already makes this a no-op.)
+                answer({written, written ? QString::number(id) : QString(),
+                        written ? QString() : tr("The connection closed before the order was written.")});
+            }, [self, gate, problem, answer]() {
+                if (!self) return false;
+                if (const QString why = problem(); !why.isEmpty()) {
+                    if (gate->claim_refuse()) answer({false, {}, why});
+                    return false;
+                }
+                return gate->claim_write();  // false: the timer refused it while it waited
             });
-        }, [answer] { answer({false, {}, tr("Not connected to TWS.")}); });
+        }, [gate, answer] {
+            if (gate->claim_refuse()) answer({false, {}, tr("Not connected to TWS.")});
+        });
+    };
+    if (op.kind == market::OrderOp::Cancel) {
+        // A cancel needs the order id only, not the contract: no lookup to wait for (an order from the journal, after a
+        // restart, has no contract cached).
+        write(std::nullopt, {});
+        return;
+    }
+    with_contract(op.request, [self, op, refuse, write, too_late, deadline](std::optional<ibproto::Contract> c) {
+        if (!self) return;
+        if (!c) {
+            refuse(tr("The contract couldn't be identified."));
+            return;
+        }
+        if (now_ms() > deadline) {
+            refuse(too_late);
+            return;
+        }
+        write(c, self->params_for(op.request));
     });
 }
 
@@ -377,6 +466,8 @@ void IbOrderRouter::on_order_status(const ibproto::OrderStatus& s) {
     if (s.order_id > 0 && own(s.client_id)) {
         const int floor = s.order_id + 1;
         client_.post([floor](ibproto::Connection& c) { c.raise_next_id(floor); });
+        std::lock_guard l(m_);
+        acked_.insert(s.order_id);  // IB knows this order: an error about it later is not a rejection
     }
     market::OrderUpdate u;
     u.handle = {kId, own(s.client_id) ? ref_of(s.order_id) : QString(), id_text(s.order_id, s.client_id)};
@@ -388,6 +479,7 @@ void IbOrderRouter::on_order_status(const ibproto::OrderStatus& s) {
     u.app_owned = own(s.client_id);
     u.source = "order_status";
     if (!s.why_held.isEmpty()) u.message = tr("Held: %1").arg(s.why_held);
+    else if (s.status == "Inactive") u.message = tr("Inactive: TWS isn't working this order. Check it in TWS.");
     u.time = now_ms();
     QMetaObject::invokeMethod(this, [this, u] { publish(u); }, Qt::QueuedConnection);
 }
@@ -418,10 +510,9 @@ void IbOrderRouter::on_open_order(const ibproto::OpenOrder& oo, bool completed) 
     if (o.order_id > 0 && own(o.client_id)) {
         const int floor = o.order_id + 1;
         client_.post([floor](ibproto::Connection& c) { c.raise_next_id(floor); });
-        if (!o.order_ref.isEmpty()) {
-            std::lock_guard l(m_);
-            refs_.insert(o.order_id, o.order_ref);
-        }
+        std::lock_guard l(m_);
+        acked_.insert(o.order_id);
+        if (!o.order_ref.isEmpty()) refs_.insert(o.order_id, o.order_ref);
     }
     market::OrderUpdate u;
     const bool mine = own(o.client_id) && !o.order_ref.isEmpty();
@@ -455,23 +546,25 @@ void IbOrderRouter::on_error(const ibproto::ErrorMsg& e) {
             client_.republish();
         } else if (e.code == 1101 || e.code == 1102) {
             link_down_ = false;
-            ++link_epoch_;  // a new generation: confirmations from before don't carry over, and the orders are reconciled
+            // IbClient counted the new generation: confirmations from before don't carry over.
             client_.republish();
         }
         return;
     }
-    bool preview = false;
+    const auto cls = ibproto::classify_error(e.code, e.text);
+    bool preview = false, acked = false;
     std::function<void(market::OrderPreview)> cb;
     QString ref;
     {
         std::lock_guard l(m_);
         if (auto it = previews_.find(e.id); it != previews_.end()) {
-            if (leaves_order_alive(e.code)) return;  // a notice about the preview
+            if (is_notice(e.code, cls) || refuses_change(e.code)) return;  // a notice about the preview
             preview = true;
             cb = it->second;
             previews_.erase(it);
         } else if (refs_.contains(e.id)) {
             ref = refs_.value(e.id);
+            acked = acked_.contains(e.id);
         } else {
             return;  // not an order of ours (a market data or contract request)
         }
@@ -492,12 +585,24 @@ void IbOrderRouter::on_error(const ibproto::ErrorMsg& e) {
     u.message = QString("%1 (%2)").arg(e.text).arg(e.code);
     u.source = "error";
     u.time = now_ms();
-    if (e.code == 202) {
+    // An error never ends an order IB has acknowledged: 201 is also how IB refuses a modify (or a later check), so after
+    // the acknowledgement it only refuses the change, and the order's own status (or the completed orders) says whether
+    // the order ended. Only an error before IB reported on the order means it didn't get in. 202 says cancelled.
+    if (cls == ibproto::ErrorClass::OrderCancelled) {
         u.state = OrderState::Cancelled;
-    } else if (leaves_order_alive(e.code)) {
+    } else if (is_notice(e.code, cls)) {
         u.warning_only = true;
+    } else if (refuses_change(e.code) || acked) {
+        u.warning_only = true;
+        u.change_refused = true;
+        if (refuses_change(e.code)) u.refused = market::OrderUpdate::Refused::Cancel;
+    } else if (cls == ibproto::ErrorClass::OrderRejected) {
+        u.state = OrderState::Rejected;  // 201 before IB acknowledged the order: it didn't get in
     } else {
-        u.state = OrderState::Rejected;
+        // Any other error before the acknowledgement doesn't say the order is not at IB (held, queued, working): Unknown,
+        // and the order service asks. Not final, so the owner can't resubmit it by mistake.
+        u.state = OrderState::Unknown;
+        u.message += " " + tr("(The order may still be working: checking.)");
     }
     QMetaObject::invokeMethod(this, [this, u] { publish(u); }, Qt::QueuedConnection);
 }

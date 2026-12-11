@@ -17,6 +17,7 @@
 #include <cmath>
 
 #include "base/base.hpp"
+#include "market/registry.hpp"
 
 namespace swa::ui {
 
@@ -96,14 +97,16 @@ QAbstractSpinBox::StepEnabled LadderSpinBox::stepEnabled() const {
 }
 
 // ================================================================ confirmation
-OrderConfirmDialog::OrderConfirmDialog(const orders::Confirmation& c, const QString& summary, std::function<Millis()> now,
-                                       QWidget* parent)
+OrderConfirmDialog::OrderConfirmDialog(const orders::Confirmation& c, const QString& summary, const QString& broker_name,
+                                       std::function<Millis()> now, QWidget* parent)
     : QDialog(parent), c_(c), now_(now ? std::move(now) : std::function<Millis()>(wall_now)) {
     setWindowTitle(c.draft.kind == market::OrderOp::Amend ? "Confirm the amendment" : "Confirm the order");
     setModal(true);
     auto* v = new QVBoxLayout(this);
     const bool live = c.paper == market::PaperFlag::Live;
-    auto* banner = new QLabel(QString("%1 ACCOUNT  %2").arg(paper_text(c.paper), base::mask_account(c.account)), this);
+    // LIVE/PAPER first, then the account (masked) and the broker it is at: the owner sees exactly where the order goes.
+    const QString at = broker_name.isEmpty() ? c.draft.request.broker : broker_name;
+    auto* banner = new QLabel(QString("%1 ACCOUNT  %2 · %3").arg(paper_text(c.paper), base::mask_account(c.account), at), this);
     banner->setObjectName("confirm_banner");
     banner->setAlignment(Qt::AlignCenter);
     banner->setStyleSheet(QString("background: %1; color: white; font-weight: bold; padding: 8px;").arg(live ? kLiveColour : kPaperColour));
@@ -168,6 +171,7 @@ OrderTicket::OrderTicket(AppContext& ctx, QWidget* parent) : QWidget(parent, Qt:
 
     auto* form = new QFormLayout();
     account_ = new QComboBox(this);
+    account_->setPlaceholderText("Choose an account");  // shown when the chosen account disappeared
     form->addRow("Account", account_);
     side_ = new QComboBox(this);
     side_->addItem("Buy", int(Side::Buy));
@@ -259,7 +263,12 @@ OrderTicket::OrderTicket(AppContext& ctx, QWidget* parent) : QWidget(parent, Qt:
     connect(close, &QPushButton::clicked, this, &QWidget::close);
     if (svc_) {
         connect(svc_, &orders::OrderService::accounts_changed, this, [this] {
-            if (isVisible() && target_ref_.isEmpty()) rebuild_accounts(selected_broker(), selected_account());
+            if (!isVisible() || !target_ref_.isEmpty()) return;
+            const QString before = account_->currentData().toString();
+            rebuild_accounts(selected_broker(), selected_account(), true);
+            // Never leave the selection quietly on another account: a lost account clears it (see rebuild_accounts).
+            if (account_->currentData().toString() != before) account_changed();
+            else revalidate();
         });
         connect(svc_, &orders::OrderService::orders_changed, this, [this] {
             if (isVisible()) revalidate();
@@ -284,7 +293,11 @@ QString OrderTicket::selected_broker() const { return account_->currentData().to
 QString OrderTicket::selected_account() const { return account_->currentData().toString().section('/', 1); }
 market::IOrderRouter* OrderTicket::router() const { return svc_ ? svc_->router(selected_broker()) : nullptr; }
 
-void OrderTicket::rebuild_accounts(const QString& broker, const QString& account) {
+// `keep_choice` is the rebuild of an open ticket after the accounts changed; false is a (re)open. A reopen picks the
+// requested account, else the first enabled one. A rebuild that no longer lists the account the ticket had selected
+// (it left the login, the broker reconnected) must not move the draft to another broker or from paper to live: it
+// clears the selection and the owner chooses again. Once cleared it stays cleared until an explicit choice.
+void OrderTicket::rebuild_accounts(const QString& broker, const QString& account, bool keep_choice) {
     const bool was = loading_;
     loading_ = true;
     account_->clear();
@@ -298,8 +311,16 @@ void OrderTicket::rebuild_accounts(const QString& broker, const QString& account
         if (a.enabled && first_enabled < 0) first_enabled = i;
         if (a.broker == broker && a.account == account) pick = i;
     }
-    if (pick < 0) pick = first_enabled >= 0 ? first_enabled : 0;
-    if (account_->count() > 0) account_->setCurrentIndex(pick);
+    if (!keep_choice) account_lost_ = false;
+    if (pick >= 0) {
+        account_lost_ = false;
+    } else if (keep_choice && (account_lost_ || !account.isEmpty())) {
+        account_lost_ = true;
+        acks_.clear();  // acknowledgements were for the old account
+    } else {
+        pick = first_enabled >= 0 ? first_enabled : 0;
+    }
+    account_->setCurrentIndex(account_->count() > 0 ? pick : -1);
     loading_ = was;
 }
 
@@ -318,7 +339,7 @@ void OrderTicket::open(const TicketRequest& r) {
         w->setEnabled(true);
     setWindowTitle("Order ticket");
     contract_lbl_->setText(in_.display_name());
-    rebuild_accounts(r.broker, r.account);
+    rebuild_accounts(r.broker, r.account, false);
     side_->setCurrentIndex(r.side == TicketRequest::Side::Sell ? 1 : 0);
     qty_->setValue(r.quantity > 0 ? r.quantity : 1);
     contract_.reset();
@@ -354,7 +375,7 @@ void OrderTicket::open_amend(const QString& order_ref) {
     status_->setStyleSheet({});
     setWindowTitle("Amend order");
     contract_lbl_->setText("Amend: " + in_.display_name());
-    rebuild_accounts(o->broker, o->account);
+    rebuild_accounts(o->broker, o->account, false);
     side_->setCurrentIndex(o->request.side == Side::Sell ? 1 : 0);
     contract_ = o->request.contract;
     contract_broker_ = o->broker;
@@ -380,6 +401,8 @@ void OrderTicket::open_amend(const QString& order_ref) {
 }
 
 void OrderTicket::account_changed() {
+    if (account_->currentIndex() >= 0) account_lost_ = false;  // an explicit choice
+    else acks_.clear();
     apply_capabilities();
     if (selected_broker() != contract_broker_) {
         contract_.reset();
@@ -412,11 +435,11 @@ void OrderTicket::apply_capabilities() {
 void OrderTicket::resolve_contract() {
     auto* r = router();
     const quint64 seq = ++resolve_seq_;
+    contract_broker_ = selected_broker();  // also when there is none, so choosing the old broker again resolves again
     if (!r || !in_.valid()) {
         status_->setText(r ? QString() : "No broker can trade from this account.");
         return;
     }
-    contract_broker_ = selected_broker();
     status_->setStyleSheet({});
     status_->setText("Finding the contract at the broker…");
     QPointer<OrderTicket> self(this);
@@ -551,56 +574,101 @@ orders::Draft OrderTicket::draft() const {
 
 void OrderTicket::revalidate() {
     if (loading_ || !svc_ || !isVisible()) return;
-    auto list = svc_->validate(draft(), acks_);
+    QVector<Issue> list;
+    if (account_lost_ && account_->currentIndex() < 0 && target_ref_.isEmpty()) {
+        // The ticket's own state, not an order rule: no account is chosen, so there is nothing to validate.
+        list.push_back(Issue{Issue::Refusal, "ticket.account.gone",
+                             "The account you had chosen is no longer available. Choose an account explicitly before sending; the "
+                             "order was not moved to another account.",
+                             {}, false});
+    } else {
+        list = svc_->validate(draft(), acks_);
+    }
     // Acknowledgements only count for warnings still shown.
     QSet<QString> warnings;
     for (const auto& i : list)
         if (i.level == Issue::Warning) warnings.insert(i.code);
     acks_.intersect(warnings);
-    const bool same = list.size() == issues_.size() && std::equal(list.begin(), list.end(), issues_.begin(), [](const Issue& a, const Issue& b) {
-        return a.level == b.level && a.code == b.code && a.text == b.text && a.highlight == b.highlight;
-    });
     issues_ = list;
-    if (!same) {
-        ack_boxes_.clear();
-        while (auto* item = issues_layout_->takeAt(0)) {
-            if (auto* w = item->widget()) w->deleteLater();
-            delete item;
+
+    // Reconcile the widgets with the issues by (level, code): a widget that is still wanted is updated in place, so a
+    // warning's checkbox (and a click on it) survives a change of its text. Only gone issues lose their widget.
+    const auto key_of_issue = [](const Issue& i) { return QString::number(int(i.level)) + ":" + i.code; };
+    QSet<QString> wanted;
+    for (const auto& i : issues_) wanted.insert(key_of_issue(i));
+    for (auto it = issue_widgets_.begin(); it != issue_widgets_.end();) {
+        if (wanted.contains(it.key())) {
+            ++it;
+            continue;
         }
-        for (const auto& i : issues_) {
-            QString text = i.text.toHtmlEscaped();
-            if (i.setting == "trading") text += " <a href=\"trading\">Settings → Trading</a>";
-            if (i.level == Issue::Warning) {
-                auto* box = new QCheckBox(i.text, issues_box_);
+        QWidget* w = it.value();
+        if (auto* box = qobject_cast<QCheckBox*>(w)) ack_boxes_.remove(box->objectName().mid(4));
+        w->hide();
+        w->deleteLater();
+        it = issue_widgets_.erase(it);
+    }
+    // Put the widgets back in the issues' order (the items are taken out; the widgets stay).
+    while (auto* item = issues_layout_->takeAt(0)) delete item;
+    const auto set_style = [](QWidget* w, const QString& css) {
+        if (w->styleSheet() != css) w->setStyleSheet(css);
+    };
+    for (const auto& i : issues_) {
+        const QString key = key_of_issue(i);
+        QWidget* w = issue_widgets_.value(key);
+        if (i.level == Issue::Warning) {
+            auto* box = static_cast<QCheckBox*>(w);
+            if (!box) {
+                box = new QCheckBox(issues_box_);
                 box->setObjectName("ack:" + i.code);
                 box->setStyleSheet("color: #b06000;");
-                box->setChecked(acks_.contains(i.code));
                 connect(box, &QCheckBox::toggled, this, [this, code = i.code](bool on) {
                     if (on) acks_.insert(code);
                     else acks_.remove(code);
                     QTimer::singleShot(0, this, [this] { revalidate(); });
                 });
+                issue_widgets_.insert(key, box);
                 ack_boxes_.insert(i.code, box);
-                issues_layout_->addWidget(box);
-                continue;
+                box->show();
             }
-            auto* l = new QLabel(issues_box_);
+            if (box->text() != i.text) box->setText(i.text);
+            if (box->isChecked() != acks_.contains(i.code)) {
+                const QSignalBlocker block(box);
+                box->setChecked(acks_.contains(i.code));
+            }
+            issues_layout_->addWidget(box);
+            continue;
+        }
+        auto* l = static_cast<QLabel*>(w);
+        if (!l) {
+            l = new QLabel(issues_box_);
             l->setObjectName("issue:" + i.code);
             l->setWordWrap(true);
             l->setTextFormat(Qt::RichText);
-            switch (i.level) {
-            case Issue::Refusal: l->setText("✖ " + text); l->setStyleSheet(QString("color: %1;").arg(kSellColour)); break;
-            case Issue::Notice: l->setText("• " + text); l->setStyleSheet(i.highlight ? "color: #b06000; font-weight: bold;" : ""); break;
-            case Issue::Pass: l->setText("✔ " + text); l->setStyleSheet(QString("color: %1;").arg(kBuyColour)); break;
-            default: break;
-            }
+            // Opening Settings runs a modal loop: do it after this signal has returned, never from inside it, so the
+            // issue list can be rebuilt (by the timer or a quote) while Settings is open.
             connect(l, &QLabel::linkActivated, this, [this](const QString& page) {
-                if (ctx_.open_settings) ctx_.open_settings(page);
+                QTimer::singleShot(0, this, [this, page] {
+                    if (ctx_.open_settings) ctx_.open_settings(page);
+                });
             });
-            issues_layout_->addWidget(l);
+            issue_widgets_.insert(key, l);
+            l->show();
         }
+        QString text = i.text.toHtmlEscaped();
+        if (i.setting == "trading") text += " <a href=\"trading\">Settings → Trading</a>";
+        QString shown, css;
+        switch (i.level) {
+        case Issue::Refusal: shown = "✖ " + text; css = QString("color: %1;").arg(kSellColour); break;
+        case Issue::Notice: shown = "• " + text; css = i.highlight ? "color: #b06000; font-weight: bold;" : ""; break;
+        case Issue::Pass: shown = "✔ " + text; css = QString("color: %1;").arg(kBuyColour); break;
+        default: break;
+        }
+        if (l->text() != shown) l->setText(shown);
+        set_style(l, css);
+        issues_layout_->addWidget(l);
     }
-    submit_->setEnabled(!orders::blocks(issues_, acks_));
+    submit_->setEnabled(!orders::blocks(issues_, acks_) && !account_lost_);
+    preview_btn_->setEnabled(!account_lost_);
 }
 
 QString OrderTicket::order_summary(const orders::Draft& d) const {
@@ -620,7 +688,7 @@ QString OrderTicket::order_summary(const orders::Draft& d) const {
 }
 
 void OrderTicket::on_preview() {
-    if (!svc_) return;
+    if (!svc_ || account_lost_) return;
     const auto d = draft();
     preview_->show();
     preview_->setText("Asking the broker for a preview…");
@@ -654,7 +722,7 @@ void OrderTicket::on_preview() {
 }
 
 void OrderTicket::on_submit() {
-    if (!svc_) return;
+    if (!svc_ || account_lost_) return;
     const auto d = draft();
     QVector<Issue> issues;
     auto c = svc_->confirm(d, acks_, &issues);
@@ -667,7 +735,9 @@ void OrderTicket::on_submit() {
     // The dialog counts the 30 s down on the wall clock; OrderService checks its own expiry again at submit.
     orders::Confirmation shown = *c;
     shown.expires_at = wall_now() + kConfirmMs;
-    OrderConfirmDialog dlg(shown, order_summary(c->draft), wall_now, this);
+    const QString broker_id = c->draft.request.broker;
+    const auto* entry = ctx_.brokers ? ctx_.brokers->entry(broker_id) : nullptr;
+    OrderConfirmDialog dlg(shown, order_summary(c->draft), entry ? entry->name : broker_id, wall_now, this);
     if (on_confirm_dialog) on_confirm_dialog(&dlg);
     if (dlg.exec() != QDialog::Accepted) {
         status_->setStyleSheet({});

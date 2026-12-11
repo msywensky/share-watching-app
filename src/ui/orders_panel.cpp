@@ -38,6 +38,19 @@ QString price(double v) {
 }
 QString key_of(const orders::TrackedOrder& o) { return o.broker + "/" + o.account; }
 
+// What "Cancel all working" will act on: this app's own orders the service can cancel in that account.
+// Orders placed outside the app (read-only here) are not counted.
+int cancellable_count(const orders::OrderService* svc, const QString& account_key) {
+    if (!svc || account_key.isEmpty()) return 0;
+    int n = 0;
+    for (const auto& o : svc->orders()) {
+        if (!o.app_owned || key_of(o) != account_key) continue;
+        n += o.state == OrderState::Working || o.state == OrderState::PartiallyFilled || o.state == OrderState::PendingReplace ||
+             (o.state == OrderState::Submitting && o.dispatched);
+    }
+    return n;
+}
+
 }  // namespace
 
 // ================================================================ model
@@ -344,8 +357,7 @@ void OrdersPanel::update_actions() {
     resolve_->setVisible(unknown_tab);
     resolve_->setEnabled(o && o->state == OrderState::Unknown && !o->resolved);
     check_->setEnabled(svc_ && svc_->has_router());
-    cancel_all_->setEnabled(svc_ && !accounts_->currentData().toString().isEmpty() &&
-                            model_->count(OrdersModel::Working, accounts_->currentData().toString()) > 0);
+    cancel_all_->setEnabled(cancellable_count(svc_, accounts_->currentData().toString()) > 0);
     cancel_all_->setToolTip(accounts_->currentData().toString().isEmpty() ? "Choose an account first"
                                                                            : "Cancels this app's working orders in the selected account, one by one");
 }
@@ -371,7 +383,8 @@ void OrdersPanel::cancel_all() {
     const QString key = accounts_->currentData().toString();
     if (key.isEmpty()) return;
     const QString broker = key.section('/', 0, 0), account = key.section('/', 1);
-    const int n = model_->count(OrdersModel::Working, key);
+    const int n = cancellable_count(svc_, key);
+    if (n == 0) return;
     if (!ask("Cancel all working orders",
              QString("Cancel this app's %1 working order%2 in %3? Orders placed outside the app are not touched.")
                  .arg(n).arg(n == 1 ? "" : "s", base::mask_account(account))))

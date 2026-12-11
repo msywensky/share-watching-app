@@ -27,8 +27,12 @@ public:
     MessageBucket(int per_second, Write write, QObject* parent = nullptr);
 
     // Sends now when the rate allows, else queues. `written` (orders) runs once: true after the write, false when
-    // the message was dropped (the connection closed first, or clear()).
-    void push(QByteArray frame, Lane lane = Normal, std::function<void(bool written)> written = nullptr);
+    // the message was dropped (the connection closed first, clear(), or `still_valid` said no).
+    // `still_valid` runs at the moment the frame is taken from the queue to be written, not when it was queued: false
+    // drops the frame (it costs no token, and `written(false)` runs). An order uses it for what can change while it waits
+    // in the queue: its deadline, a trading block.
+    void push(QByteArray frame, Lane lane = Normal, std::function<void(bool written)> written = nullptr,
+              std::function<bool()> still_valid = nullptr);
     void clear();  // a connection ended: nothing queued is sent on the next one
     int queued(Lane lane) const;
     int sent() const { return sent_; }
@@ -38,6 +42,7 @@ private:
     struct Item {
         QByteArray frame;
         std::function<void(bool)> written;
+        std::function<bool()> still_valid;
     };
     void drain();
     Millis now() const;

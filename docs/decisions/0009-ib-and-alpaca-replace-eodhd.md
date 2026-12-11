@@ -550,15 +550,93 @@ outgoing hook (so the rate limit stays out of the protocol layer) and `raise_nex
   - Every outgoing message goes through `market::MessageBucket` at 45 a second, orders first. Queued orders are
     dropped, never replayed, when the connection ends.
   - Statuses: PendingSubmit/ApiPending → Submitting; PreSubmitted/Submitted → Working, or PartiallyFilled once
-    something has filled; Inactive → Rejected.
-  - Errors: 201 → Rejected; 202 → Cancelled; 399, 10349, 161, 10147-10149 and 21xx leave the order as it was (a
-    warning). 321 with "read-only" blocks trading until the next connection. 1100 blocks it until 1101/1102.
+    something has filled; **Inactive → Unknown** (TWS isn't working the order, but it can become active again, so it
+    is never a final state; the Orders window shows it as Unknown with the status kept).
+  - **Errors, by `ibproto::classify_error` and by whether IB has reported on the order**: 202 → Cancelled. Notices
+    (399, 10349, 21xx) are warnings. 161 and 10147-10149 are refusals of a cancel (`OrderUpdate::refused` = Cancel).
+    Every other order-scoped error, **201 included**, is a **refusal of the change** (`OrderUpdate::change_refused`,
+    with `warning_only`) when IB has already reported on that order id (an `orderStatus` or `openOrder` was seen), and a
+    Rejected only before that, and only for an explicit rejection (201, `ErrorClass::OrderRejected`): any other
+    unclassified error before the acknowledgement makes the order **Unknown** (it may be held or working) and the
+    order service reconciles, so the owner can't resubmit it by mistake (the duplicate guard blocks an Unknown order,
+    not a Rejected one). 201 is also how IB refuses a modify, so after the acknowledgement the order's own status (or
+    the completed orders) says whether it ended. The router never ends a
+    working order on an error. `OrderService` backs this up: an error-only Rejected on an order that has a permanent
+    reference makes it Unknown (journaled) and starts a reconciliation, never a final Rejected. `OrderService` undoes a pending amend or cancel on a refusal (the state goes back to what it was, and
+    the restored state is journaled) and starts a reconciliation. 321 with "read-only" blocks trading until the next
+    connection. 1100 blocks it until 1101/1102. The ids the router maps to orders (`refs_`, and the set of ids IB has
+    reported on) are forgotten when the connection is lost; open orders refill them.
   - Reconcile is `reqAllOpenOrders`, `reqCompletedOrders(false)` and `reqExecutions`, with a 15 s limit; `IbAccount`
     publishes the executions and recognises corrections.
   - Test connection now says that orders need Read-Only API unticked.
+- **Amend acknowledgement and final states** (`OrderService::on_update`, `orders::fold_state`):
+  - An amend is acknowledged only by an update that **carries the order's details** and whose quantity and price are
+    the amend's. A status without details, or an openOrder with the old details, leaves the order PendingReplace and
+    the 10 s wait running; the wait is stopped only by an update that resolves the pending change (acknowledged,
+    refused, or the order ended). The wait also starts when the order is handed to the router, not only on its send
+    report.
+  - **The dispatch deadline** (`OrderOp::deadline`, wall clock): `OrderService` sets it to the hand-off plus the
+    acknowledgement wait less a margin (a fifth of the wait, at most 2 s). The router must answer `dispatch` with sent
+    or refused by then, and must not write after it: `IbOrderRouter` has a timer at the deadline and a last check on the
+    feed thread immediately before `send_order`, decided through one atomic gate, so an op is either refused (nothing
+    written) or going to be written, never both: waiting, queued in the rate limit, writing, or refused.
+    **The check is repeated where the write happens** (X1): the feed-thread step re-checks the connection generation,
+    `trading_blocked()` (so TWS's own link to IB being down, 1100, which doesn't change the generation, and Read-Only
+    API) and the deadline, and `MessageBucket::push` takes a `still_valid` callback that runs when the frame is taken
+    from the queue, so time spent waiting for a rate-limit token counts; a refused frame costs no token. A slow contract lookup (an order from the journal after a restart has
+    no cached contract; `IbContracts` has no timeout) therefore can't write a modify after the owner was told the order
+    was not sent. A cancel needs no contract, so it skips the lookup. An op without a deadline gets the router's own
+    30 s. The order is Unknown only if a router breaks this and never answers.
+  - An error-sourced Rejected while an amend or cancel is pending is the broker refusing the change. A Rejected that
+    only an error said (`final_from_error`) is not durable: the broker's own evidence (an order that is working, an
+    execution) overrides it, in the running app and when the journal is replayed. `OrderJournal::load` uses the same
+    rule (`fold_state`): a final state stays, a late status after Filled changes nothing on reload, and a restored
+    state is journaled so a refused amend doesn't reload as Rejected.
+  - **A pending amend and a pending cancel are tracked apart** (`TrackedOrder::amend_waiting`, `pending_cancel`,
+    `pending_amend`): the order shows PendingCancel, else PendingReplace, else the state it had before the first
+    change. A refusal undoes only the change it names (a cancel's 161 and 10147-10149 name it; with one change pending an
+    unnamed refusal is that one; with both pending and none named, neither is undone and the wait goes on). What is
+    still pending, or Submitting, gets its wait started again from the undo, so an order never sits in a pending state
+    without a timer. A refused dispatch undoes only its own op, and puts the order back only if it still shows the
+    pending state that op set (not a Filled or Cancelled order). The journal agrees: an app-made non-final state after an
+    error's Rejected overrides the error on reload (`fold_state`).
+  - **An amend that may still land** (the modify sat in a TWS precaution dialog, or its acknowledgement was lost):
+    after the wait ended in Unknown, the broker reporting the order with other details is not proof the amend failed.
+    `pending_amend` stays, and the covered-close netting counts the larger of the order's quantity and the amend's,
+    until the details match the amend (then it is the order's request), the order ends, or an error refuses the change.
+    What is displayed follows the broker; what is netted does not. While one is unconfirmed a new amend is refused
+    (`order.amend.pending`; the Orders window shows "amending"), so two modifies can't be in flight; the way out is a
+    cancel. After a restart the last recorded amend is treated the same way, with the largest quantity any recorded op
+    asked for as the floor (`JournalOrder::max_quantity`). Amending a partly filled closing order compares what is left
+    (`total - filled`) with what can still be closed. A cancel needs a known paper/live flag like any order (only the
+    trading switch and the live sign-off are waived).
+  - `TrackedOrder::filled()` is the executions' total (a correction can lower it); the status's count is used only
+    until the first execution arrives.
+- **Order service rules added in review**: cancels (and Cancel all) need only an unblocked router, a live
+  connection and the account on the login: not the account's trading switch, the live sign-off or a known paper/live
+  flag (cancelling only reduces risk); Cancel all includes orders whose amend is pending. A preview goes through the
+  same account checks as an order before anything is sent. Executions are matched to orders by the permanent
+  reference whenever both sides have one, then by the broker order id (with the client id for other clients' ids,
+  `ib::order_id_text`). A closing fill stays in the covered-close netting until a complete position list **as of a
+  later time** arrives, on **local clocks only** (`Execution::received` is the local time the live report arrived, 0
+  for a replay or a journal row; `PositionList::time` is the list's local as-of time). IB reports an execution before
+  the position it changes, so `IbAccount` keeps the list's as-of time just before the oldest live execution whose
+  position message (same account and contract) has not arrived, and moves it to the publish time when it does; a fill
+  whose position message never comes is released after `kExecHoldCapMs` = 15 s. IB's own execution clock (second
+  resolution, its own skew) takes no part. `IbAccount::execution_time` no longer reads a zoneless execution time as
+  this computer's local time: IB gives it in TWS's login time zone, which the API doesn't say, so only the UTC form,
+  a zone suffix or epoch seconds are read, anything else is 0 and the display uses the time the report arrived. On 1101/1102 `IbAccount` cancels and asks for the positions again and the
+  list is incomplete until positionEnd (the held positions can have changed during the outage). A position list is used only on the router's own connection
+  generation (`IbClient::connection_generation()` is both the router's generation and the list's). The heartbeat goes
+  in the orders lane and its timeout starts when it is written.
+- **A live market order's own quote age** (`OrderService::Limits::market_quote_max_age_s`, setting
+  `trading_market_quote_max_age_s`, default 5, clamped 1-15, a field in Settings → Trading): the strict check on the
+  price of a live market order uses it, not the portfolio's display freshness (`portfolio_mark_freshness_s`, up to
+  600 s), which paper estimates and the "through the market" notice keep.
 - **Demo broker**: paper fills against the synthetic bid/ask (limit orders when crossed, market orders at the
   estimate), positions, summary and fills; a replace mode (new id on amend, no preview, no commission); faults for
-  tests (dropped acknowledgements, duplicate and delayed events, refused dispatch).
+  tests (dropped acknowledgements, duplicate and delayed events, refused dispatch, a dispatch that never answers, a
+  dispatch that waits before it writes and refuses past the op's deadline).
 - **UI**:
   - The ticket opens through the account's router (`resolve`) and shows the quote with each field's age, the provider,
     and "snapshot" or "DELAYED" when they apply.

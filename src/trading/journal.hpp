@@ -32,13 +32,29 @@ market::OrderRequest request_from_json(const QJsonObject& o);
 // The hash that binds a confirmation: kind, the complete request and the order it changes.
 QByteArray payload_hash(market::OrderOp::Kind kind, const market::OrderRequest& r, const QString& broker_order_id);
 
+// How an order's state moves when a state event arrives: the one rule OrderService applies live and OrderJournal::load
+// applies when it replays the events, so a restart derives the state the running app had.
+//  - A final state stays: a late status after Filled is kept in the log and changes nothing.
+//  - Except a Rejected that only came from an error report (source "error"): the broker's own evidence that the order
+//    is working or filled (any event that isn't an error) outranks it. An error can be about something else.
+//  - Inactive-style statuses arrive as Unknown, which is not final, so working evidence after them applies freely.
+struct StateFold {
+    market::OrderState state;
+    bool from_error;  // the state is a Rejected that came only from an error
+};
+StateFold fold_state(market::OrderState cur, bool cur_from_error, market::OrderState event, const QString& source);
+// Working, PartiallyFilled or Filled: states that say the order exists at the broker.
+bool is_working_evidence(market::OrderState s);
+
 // One order as the journal knows it, for start-up.
 struct JournalOrder {
     QString order_ref, replaces_ref;
     QString broker, account;
     market::PaperFlag paper{market::PaperFlag::Unknown};
     market::OrderRequest request;          // the last place or amend that was recorded
-    std::optional<market::OrderState> state;  // the last state any event recorded
+    double max_quantity{0};                // the largest quantity any recorded place or amend asked for
+    std::optional<market::OrderState> state;  // the state the events fold to (fold_state)
+    bool state_from_error{false};          // that state is a Rejected that only an error report said
     QString broker_status, message;
     double filled{0}, avg_fill{0};
     double commission{0};

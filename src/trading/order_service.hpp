@@ -78,14 +78,21 @@ struct TrackedOrder {
     QString broker_status, message, warning;
     QString broker_order_id, perm_ref;
     bool app_owned{true};
-    double status_filled{0};  // what the broker's status says (display only: fills count from executions)
+    bool final_from_error{false};  // state is a Rejected that only an error report said; the broker's evidence overrides it
+    double status_filled{0};  // what the broker's status says (counts only while no execution has arrived)
     std::map<QString, market::Execution> executions;  // by exec id; corrections replace what they correct
     double filled() const;
     double avg_fill() const;
     std::optional<double> commission() const;
     double remaining() const { return std::max(0.0, request.quantity - filled()); }
-    std::optional<market::OrderRequest> pending_amend;  // sent, not yet acknowledged
-    market::OrderState before_change{market::OrderState::Working};  // the state an amend or cancel started from
+    // An amend sent and not yet confirmed by the broker's own details. It stays (and counts in the netting, as the larger
+    // quantity) after the wait for its acknowledgement ended in Unknown, until the details match it, the order ends, or an
+    // error refuses it: the broker not having changed the order yet is not proof it won't (a TWS precaution dialog).
+    std::optional<market::OrderRequest> pending_amend;
+    double net_floor{0};          // after a restart: the largest quantity any recorded op asked for, until the broker's details say
+    bool amend_waiting{false};    // the wait for the amend's (or replace's) acknowledgement is running
+    bool pending_cancel{false};   // a cancel was sent and the order isn't reported cancelled yet
+    market::OrderState before_change{market::OrderState::Working};  // the state before the first pending change
     QString replaced_by, replaces;
     // Unknown: what is known about it.
     bool maybe_sent{false};    // recorded, but the app stopped before the transmit was confirmed
@@ -103,6 +110,9 @@ public:
         int max_contracts{10};
         int max_shares{500};
         double max_notional{10000};
+        // How old the quote a LIVE market order is priced from may be (seconds, 1-15): its own limit, apart from the
+        // display freshness (set_freshness_ms) that paper estimates and notices use.
+        int market_quote_max_age_s{5};
     };
     // Inputs from outside the order path; tests replace them.
     struct Env {
@@ -149,7 +159,8 @@ public:
     // The confirmation for a draft, or the issues that stop it.
     std::optional<Confirmation> confirm(const Draft& d, const QSet<QString>& acks, QVector<Issue>* issues = nullptr);
     SubmitResult submit(const Confirmation& c);
-    // Cancel needs no confirmation dialog; it still goes through the journal and the checks.
+    // Cancel needs no confirmation dialog; it still goes through the journal and the checks. Cancelling only reduces
+    // risk, so it ignores the account's trading switch and the live sign-off (not the router's block or the connection).
     SubmitResult cancel(const QString& order_ref);
     // App-owned, cancellable orders in one account, one by one (never a broker-wide cancel). Returns the refs sent.
     QStringList cancel_all_working(const QString& broker, const QString& account);
@@ -168,7 +179,8 @@ public:
     // ---- positions (for the ticket's opens/closes/adds and the covered-close rule)
     std::optional<double> position(const QString& broker, const QString& account, const QString& symbol) const;  // only if complete
     bool positions_complete(const QString& broker) const;
-    // How much of a position can still be closed: |position| minus every working, pending and Unknown closing order.
+    // How much of a position can still be closed: |position| minus every working, pending and Unknown closing order,
+    // and minus the closing fills newer than the position list (the broker's positions lag its executions).
     double available_to_close(const QString& broker, const QString& account, const QString& symbol,
                               const QString& exclude_ref = {}) const;
     std::optional<market::MarketQuote> quote(const Instrument& in) const;
@@ -202,7 +214,19 @@ private:
     void set_state(TrackedOrder& o, market::OrderState s, const QString& message = {}, bool journal = true);
     void changed(const TrackedOrder& o);
     void arm_ack_timer(const QString& ref);
+    void stop_ack_timer(const QString& ref);
     void ack_timeout(const QString& ref);
+    // The broker refused a pending amend or cancel (`which`: the one it names; Unspecified = the only one pending): that
+    // change is dropped, and the order shows what is still pending, else what it was (journaled). A restored pending
+    // state keeps its acknowledgement timer running.
+    enum class Change { Unspecified, Amend, Cancel };
+    void undo_pending(TrackedOrder& o, const QString& message, Change which);
+    market::OrderState settled_state(const TrackedOrder& o) const;  // pending cancel, else pending amend, else before_change
+    void clear_pending_amend(TrackedOrder& o);
+    void restore_pending(TrackedOrder& o, const QString& message);
+    void on_warning(TrackedOrder& o, const market::OrderUpdate& u);
+    // The account-level checks every order action shares (a cancel skips the trading switch and the live sign-off).
+    std::optional<Issue> account_refusal(const QString& broker_id, const QString& account, bool for_cancel) const;
     void remember_account(const QString& broker, const QString& account);
     QVector<Issue> validate_order(const Draft& d, const QSet<QString>& acks) const;
     SubmitResult send(const Draft& d, const QJsonObject& acks, const QByteArray& hash, quint64 generation,

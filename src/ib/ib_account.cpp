@@ -97,6 +97,10 @@ IbAccount::IbAccount(IbClient& client, hub::DataHub& hub, QObject* parent) : QOb
         clear_state();
         schedule_publish();
     });
+    // TWS regained its link to IB: the connection generation changed, and the list carries it.
+    client_.on_error([this](const ibproto::ErrorMsg& e) {
+        if (e.id < 0 && (e.code == 1101 || e.code == 1102)) resync_positions();
+    });
 }
 
 IbAccount::~IbAccount() = default;
@@ -178,6 +182,7 @@ void IbAccount::subscribe_all(ibproto::Connection& c) {
         early_commissions_.clear();
         exec_latest_.clear();
         live_exec_at_.clear();
+        held_execs_.clear();
         for (auto& s : summaries_) s = empty_summary(s.account);
         loaded_ = false;
         summary_req_ = summary = c.next_request_id();
@@ -219,8 +224,30 @@ void IbAccount::clear_state() {
     early_commissions_.clear();
     exec_latest_.clear();
     live_exec_at_.clear();
+    held_execs_.clear();
     for (auto& s : summaries_) s = empty_summary(s.account);
     loaded_ = false;
+}
+
+void IbAccount::resync_positions() {
+    // 1101 or 1102: TWS lost its link to IB and got it back (1101: its data is gone). What changed meanwhile isn't in
+    // the positions held, so they are asked for again, and the list is incomplete until positionEnd says it is whole.
+    QList<int> singles;
+    {
+        std::lock_guard l(m_);
+        if (!active_) return;
+        singles = pnl_single_.keys();
+        pnl_single_.clear();
+        positions_.clear();
+        held_execs_.clear();
+        loaded_ = false;
+    }
+    client_.post([singles](ibproto::Connection& c) {
+        for (int id : singles) c.send(ibproto::encode_cancel_pnl_single(id));
+        c.send(ibproto::encode_cancel_positions());
+        c.send(ibproto::encode_req_positions());
+    });
+    schedule_publish();
 }
 
 int IbAccount::pnl_single_subscriptions() const {
@@ -246,14 +273,26 @@ void IbAccount::publish_now() {
     publish_pending_ = false;
     market::PositionList list;
     QVector<market::AccountSummary> summaries;
+    bool held = false;
     {
         std::lock_guard l(m_);
         if (loaded_) {  // a partial list (before positionEnd) would show positions disappearing and coming back
             for (const auto& [k, e] : positions_) list.positions.push_back(e.pos);
             list.complete = true;
-            list.time = QDateTime::currentMSecsSinceEpoch();
+            // As of now, but not past a live execution whose position message hasn't come (local times throughout).
+            const Millis t = now_ms();
+            list.time = t;
+            for (auto it = held_execs_.begin(); it != held_execs_.end();) {
+                if (t - it->second > kExecHoldCapMs) {
+                    it = held_execs_.erase(it);
+                    continue;
+                }
+                list.time = std::min(list.time, it->second - 1);
+                held = true;
+                ++it;
+            }
         }
-        list.generation = subscribed_conn_;
+        list.generation = client_.connection_generation();  // the order router's: a list is only used on its own connection
         for (const auto& s : summaries_) summaries.push_back(s);
     }
     std::sort(list.positions.begin(), list.positions.end(), [](const auto& a, const auto& b) {
@@ -261,6 +300,13 @@ void IbAccount::publish_now() {
     });
     hub_.publish(market::PositionsTopic{kId}, list);
     for (const auto& s : summaries) hub_.publish(market::AccountSummaryTopic{kId, s.account}, s);
+    // A fill still waiting for its position message is released at the cap even if nothing else makes the list publish.
+    if (held) {
+        QPointer<IbAccount> self(this);
+        QTimer::singleShot(kExecHoldCapMs + 100, this, [self] {
+            if (self) self->schedule_publish();
+        });
+    }
 }
 
 // ================================================================ conversions
@@ -313,6 +359,9 @@ market::Position IbAccount::position_from(const ibproto::Contract& c, const QStr
     return p;
 }
 
+// IB's execution time is "yyyyMMdd-HH:mm:ss" (UTC), "yyyyMMdd HH:mm:ss <zone>" or epoch seconds. A time with no zone is in
+// TWS's login time zone, which the API doesn't tell: it is not read as this computer's (0 = unknown, and the caller uses
+// the time the report arrived). Nothing in the order path compares this clock: netting uses the local receipt time.
 Millis IbAccount::execution_time(const QString& raw) {
     QStringList parts = raw.simplified().split(' ');
     if (parts.isEmpty() || parts.first().isEmpty()) return 0;
@@ -329,11 +378,10 @@ Millis IbAccount::execution_time(const QString& raw) {
         return ok && one.size() >= 9 ? secs * 1000 : 0;  // epoch seconds (10 digits), not a bare date
     }
     QDateTime t = QDateTime::fromString(parts[0] + " " + parts[1], "yyyyMMdd HH:mm:ss");
-    if (!t.isValid()) return 0;
-    if (parts.size() >= 3) {
-        const QTimeZone tz(parts[2].toLatin1());
-        if (tz.isValid()) t.setTimeZone(tz);
-    }
+    if (!t.isValid() || parts.size() < 3) return 0;  // no zone: unknown
+    const QTimeZone tz(parts[2].toLatin1());
+    if (!tz.isValid()) return 0;
+    t.setTimeZone(tz);
     return t.toMSecsSinceEpoch();
 }
 
@@ -342,7 +390,7 @@ QString IbAccount::exec_prefix(const QString& exec_id) {
     return dot < 0 ? exec_id : exec_id.left(dot + 1);
 }
 
-std::optional<market::Execution> IbAccount::execution_from(const ibproto::Execution& e) {
+std::optional<market::Execution> IbAccount::execution_from(const ibproto::Execution& e, int own_client_id) {
     if (e.exec_id.isEmpty()) return std::nullopt;
     market::Execution x;
     if (e.side == "BOT") x.side = market::Side::Buy;
@@ -355,10 +403,10 @@ std::optional<market::Execution> IbAccount::execution_from(const ibproto::Execut
     x.qty = e.shares;
     x.price = e.price;
     x.cum_qty = e.cum_qty;
-    if (e.order_id > 0) x.broker_order_id = QString::number(e.order_id);
+    if (e.order_id > 0) x.broker_order_id = order_id_text(e.order_id, e.client_id, own_client_id);
     if (e.perm_id > 0) x.perm_ref = QString::number(e.perm_id);
     x.time = execution_time(e.time);
-    if (x.time == 0) x.time = now_ms();
+    if (x.time == 0) x.time = now_ms();  // IB's time has no zone we know: when it arrived (display only)
     return x;
 }
 
@@ -371,6 +419,7 @@ void IbAccount::on_position(const ibproto::Position& p) {
         std::lock_guard l(m_);
         if (!active_) return;
         loaded = loaded_;
+        held_execs_.erase(key);  // a position message after the execution: the list can be as of now again
         auto it = positions_.find(key);
         if (p.quantity == 0) {  // closed: IB sends the position once more with no quantity
             if (it != positions_.end()) {
@@ -528,12 +577,17 @@ void IbAccount::on_pnl_single(const ibproto::PnlSingle& p) {
 
 // ================================================================ executions
 void IbAccount::on_execution(const ibproto::Execution& e) {
-    auto x = execution_from(e);
+    auto x = execution_from(e, client_.config().client_id);
     if (!x) return;
     {
         std::lock_guard l(m_);
         if (!active_) return;
-        if (e.req_id == -1) live_exec_at_[e.contract.con_id] = now_ms();  // a live report, not an answer to reqExecutions
+        if (e.req_id == -1) {  // a live report, not an answer to reqExecutions
+            live_exec_at_[e.contract.con_id] = now_ms();
+            x->received = now_ms();
+            // The position it changes isn't in the list until IB's position message for this account and contract.
+            held_execs_.emplace(Key{e.account, e.contract.con_id}, x->received);
+        }
         // IB's correction: the same id up to the last period, with a higher suffix. It replaces the one it corrects.
         const QString prefix = exec_prefix(x->exec_id);
         if (auto seen = exec_latest_.constFind(prefix); seen != exec_latest_.cend() && *seen != x->exec_id) {

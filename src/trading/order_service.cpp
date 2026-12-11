@@ -35,6 +35,7 @@ QString qty_text(double v) { return QLocale(QLocale::English).toString(v, 'g', 1
 QString side_text(Side s) { return s == Side::Buy ? "buy" : "sell"; }
 
 bool terminal(OrderState s) { return market::order_state_terminal(s); }
+bool pending_state(OrderState s) { return s == OrderState::PendingReplace || s == OrderState::PendingCancel; }
 bool pending_or_working(OrderState s) {
     return s == OrderState::Submitting || s == OrderState::Working || s == OrderState::PartiallyFilled ||
            s == OrderState::PendingReplace || s == OrderState::PendingCancel;
@@ -52,9 +53,12 @@ bool blocks(const QVector<Issue>& issues, const QSet<QString>& acks) {
 
 // ================================================================ TrackedOrder
 double TrackedOrder::filled() const {
+    // Executions are the record, and a correction replaces what it corrects (so the total can go down); the broker's
+    // status count is used only until the first execution arrives.
+    if (executions.empty()) return status_filled;
     double q = 0;
     for (const auto& [id, x] : executions) q += x.qty;
-    return std::max(q, status_filled);  // executions count; a status ahead of its executions isn't shown as less
+    return q;
 }
 
 double TrackedOrder::avg_fill() const {
@@ -86,6 +90,8 @@ OrderService::OrderService(hub::DataHub& hub, OrderJournal& journal, store::User
         limits_.max_contracts = user_->setting("trading_max_contracts", limits_.max_contracts).toInt();
         limits_.max_shares = user_->setting("trading_max_shares", limits_.max_shares).toInt();
         limits_.max_notional = user_->setting("trading_max_notional", limits_.max_notional).toDouble();
+        limits_.market_quote_max_age_s =
+            std::clamp(user_->setting("trading_market_quote_max_age_s", limits_.market_quote_max_age_s).toInt(), 1, 15);
     }
     load_journal();
 }
@@ -98,10 +104,12 @@ void OrderService::set_env(Env env) { env_ = std::move(env); }
 
 void OrderService::set_limits(const Limits& l) {
     limits_ = l;
+    limits_.market_quote_max_age_s = std::clamp(l.market_quote_max_age_s, 1, 15);
     if (!user_) return;
     user_->set_setting("trading_max_contracts", l.max_contracts);
     user_->set_setting("trading_max_shares", l.max_shares);
     user_->set_setting("trading_max_notional", l.max_notional);
+    user_->set_setting("trading_market_quote_max_age_s", limits_.market_quote_max_age_s);
 }
 
 void OrderService::add_router(market::IOrderRouter* router) {
@@ -205,8 +213,8 @@ void OrderService::on_status(const QString& id, const hub::BrokerStatus& s) {
 bool OrderService::positions_complete(const QString& broker_id) const {
     auto* b = broker(broker_id);
     if (!b || !b->positions.complete) return false;
-    // A list from an earlier connection is not this one's (the broker clears it when the connection drops).
-    return b->status.state == "connected";
+    // A list from an earlier connection is not this one's: it must carry the router's current generation.
+    return b->status.state == "connected" && b->positions.generation == b->router->connection_generation();
 }
 
 std::optional<double> OrderService::position(const QString& broker_id, const QString& account, const QString& symbol) const {
@@ -222,16 +230,25 @@ double OrderService::available_to_close(const QString& broker_id, const QString&
     const auto pos = position(broker_id, account, symbol);
     if (!pos || std::abs(*pos) < kEps) return 0;
     const Side closing = *pos > 0 ? Side::Sell : Side::Buy;
-    double open = 0;
+    // The broker's positions lag its executions: a closing fill received after the list's "as of" time is not in `pos`
+    // yet, so it stays in the netting until a complete list as of a later time arrives. Local receipt times against the
+    // list's local as-of time: the broker's own execution clock (second resolution, its own skew) never takes part. A
+    // fill with no receipt time (a replay, or read from the journal) was in the list this connection started with.
+    const Millis as_of = broker(broker_id)->positions.time;
+    double held_back = 0;
     for (const auto& o : orders_) {
-        if (o.order_ref == exclude_ref || o.broker != broker_id || o.account != account) continue;
+        if (o.broker != broker_id || o.account != account) continue;
         if (o.request.instrument.code.compare(symbol, Qt::CaseInsensitive) != 0 || o.request.side != closing) continue;
+        for (const auto& [id, x] : o.executions)
+            if (x.received > as_of) held_back += x.qty;
+        if (o.order_ref == exclude_ref) continue;
         if (!(pending_or_working(o.state) || (o.state == OrderState::Unknown && !o.resolved))) continue;
-        double qty = o.request.quantity;
+        // An amend the broker hasn't confirmed may still land: the larger quantity counts until it is known.
+        double qty = std::max(o.request.quantity, o.net_floor);
         if (o.pending_amend) qty = std::max(qty, o.pending_amend->quantity);
-        open += std::max(0.0, qty - o.filled());
+        held_back += std::max(0.0, qty - o.filled());
     }
-    return std::max(0.0, std::abs(*pos) - open);
+    return std::max(0.0, std::abs(*pos) - held_back);
 }
 
 std::optional<market::MarketQuote> OrderService::quote(const Instrument& in) const {
@@ -269,6 +286,33 @@ std::optional<market::MarketQuote> OrderService::quote(const Instrument& in) con
 // ================================================================ validation
 QVector<Issue> OrderService::validate(const Draft& d, const QSet<QString>& acks) const { return validate_order(d, acks); }
 
+std::optional<Issue> OrderService::account_refusal(const QString& broker_id, const QString& account, bool for_cancel) const {
+    auto refuse = [](const QString& code, const QString& text, const QString& setting = {}) {
+        return Issue{Issue::Refusal, code, text, setting, false};
+    };
+    auto* b = broker(broker_id);
+    if (!b) return refuse("broker.none", tr("No order router is connected for this account's broker."));
+    if (const QString why = b->router->trading_blocked(); !why.isEmpty()) return refuse("broker.blocked", why);
+    bool on_login = false;
+    for (const auto& a : b->status.accounts) on_login = on_login || a.account == account;
+    if (!on_login || b->status.state != "connected")
+        return refuse("account.missing", tr("Account %1 is not on the broker's current login.").arg(base::mask_account(account)));
+    const auto paper = paper_of(broker_id, account);
+    // Unknown stops everything, a cancel too (the plan's rule): the app can't tell which account kind it would touch.
+    if (paper == market::PaperFlag::Unknown)
+        return refuse("account.unknown",
+                      tr("The broker doesn't say whether account %1 is paper or live, so it can't trade.").arg(base::mask_account(account)));
+    if (for_cancel) return std::nullopt;  // a cancel only reduces risk: no switch and no sign-off needed
+    if (paper == market::PaperFlag::Live && !live_signed_off_)
+        return refuse("account.live", tr("Live trading is not available yet: it needs the owner's sign-off after the paper run."));
+    if (!account_enabled(broker_id, account))
+        return refuse("account.off",
+                      tr("Trading is off for %1 account %2. Turn it on in Settings → Trading.")
+                          .arg(paper == market::PaperFlag::Live ? tr("live") : tr("paper"), base::mask_account(account)),
+                      "trading");
+    return std::nullopt;
+}
+
 QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>& acks) const {
     (void)acks;
     QVector<Issue> out;
@@ -295,43 +339,28 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
             add(Issue::Refusal, "order.done", tr("The order is %1 and can't be changed.").arg(market::order_state_name(target->state)));
             return out;
         }
+        if (d.kind == market::OrderOp::Amend && target->pending_amend) {
+            add(Issue::Refusal, "order.amend.pending",
+                tr("An earlier change to this order isn't confirmed by the broker yet, and may still take effect. Check again, "
+                   "or cancel the order."));
+            return out;
+        }
     }
     const QString broker_id = target ? target->broker : d.request.broker;
     const QString account = target ? target->account : d.request.account;
+    const bool cancel = d.kind == market::OrderOp::Cancel;
+    if (const auto why = account_refusal(broker_id, account, cancel)) {
+        out.push_back(*why);
+        return out;
+    }
     auto* b = broker(broker_id);
-    if (!b) {
-        add(Issue::Refusal, "broker.none", tr("No order router is connected for this account's broker."));
-        return out;
-    }
-    if (const QString why = b->router->trading_blocked(); !why.isEmpty()) {
-        add(Issue::Refusal, "broker.blocked", why);
-        return out;
-    }
-    bool on_login = false;
-    for (const auto& a : b->status.accounts) on_login = on_login || a.account == account;
-    if (!on_login || b->status.state != "connected") {
-        add(Issue::Refusal, "account.missing", tr("Account %1 is not on the broker's current login.").arg(base::mask_account(account)));
-        return out;
-    }
     const auto paper = paper_of(broker_id, account);
-    if (paper == market::PaperFlag::Unknown) {
-        add(Issue::Refusal, "account.unknown",
-            tr("The broker doesn't say whether account %1 is paper or live, so it can't trade.").arg(base::mask_account(account)));
-        return out;
-    }
-    if (paper == market::PaperFlag::Live && !live_signed_off_) {
-        add(Issue::Refusal, "account.live", tr("Live trading is not available yet: it needs the owner's sign-off after the paper run."));
-        return out;
-    }
-    if (!account_enabled(broker_id, account)) {
-        add(Issue::Refusal, "account.off",
-            tr("Trading is off for %1 account %2. Turn it on in Settings → Trading.")
-                .arg(paper == market::PaperFlag::Live ? tr("live") : tr("paper"), base::mask_account(account)),
-            "trading");
-        return out;
-    }
-    add(Issue::Pass, "account.on", tr("Trading is on for this %1 account").arg(paper == market::PaperFlag::Live ? tr("LIVE") : tr("paper")));
-    if (d.kind == market::OrderOp::Cancel) return out;
+    const bool allowed = paper != market::PaperFlag::Unknown && (paper != market::PaperFlag::Live || live_signed_off_) && account_enabled(broker_id, account);
+    if (allowed)
+        add(Issue::Pass, "account.on", tr("Trading is on for this %1 account").arg(paper == market::PaperFlag::Live ? tr("LIVE") : tr("paper")));
+    else
+        add(Issue::Notice, "cancel.off", tr("Trading is off for this account; cancelling is still allowed, because it only reduces risk."));
+    if (cancel) return out;
 
     const auto& r = d.request;
     const auto caps = b->router->capabilities();
@@ -389,7 +418,8 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
         const auto session = env_.regular_session ? env_.regular_session(r.instrument, t) : std::nullopt;
         if (!session || !*session) add(Issue::Refusal, "market.session", tr("Market orders are taken during the regular session only."));
         if (paper == market::PaperFlag::Live) {
-            const auto strict = q ? market::price_for(*q, r.side, market::Strictness::Strict, t, freshness_ms_)
+            // A live market order's price must be fresh by its own, tighter limit, not by the display preference.
+            const auto strict = q ? market::price_for(*q, r.side, market::Strictness::Strict, t, limits_.market_quote_max_age_s * 1000)
                                   : market::PriceCheck{std::nullopt, tr("No quote")};
             if (!strict.price) add(Issue::Refusal, "market.quote", tr("A live market order needs a fresh real-time quote: %1.").arg(strict.reason));
             else {
@@ -405,10 +435,12 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
     const auto pos = position(broker_id, account, r.instrument.code);
     if (pos && std::abs(*pos) > kEps && ((*pos > 0) != (r.side == Side::Buy))) {
         const double available = available_to_close(broker_id, account, r.instrument.code, target ? target->order_ref : QString());
-        if (r.quantity <= available + kEps) {
+        // An amend names the order's new total: what has filled already left the position (or is held back above).
+        const double need = r.quantity - (target ? target->filled() : 0.0);
+        if (need <= available + kEps) {
             closing = true;
             add(Issue::Pass, "close.covered", tr("Closes %1 of the %2 held; the size limits don't apply to a close")
-                                                  .arg(qty_text(r.quantity), qty_text(std::abs(*pos))));
+                                                  .arg(qty_text(need), qty_text(std::abs(*pos))));
         } else {
             add(Issue::Refusal, "close.over", tr("More than can be closed: %1 held, %2 still free after the open closing orders.")
                                                   .arg(qty_text(std::abs(*pos)), qty_text(available)));
@@ -463,7 +495,7 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
                                 .arg(r.type == market::OrderType::Market ? QString("MKT") : QString::number(r.limit_price, 'g', 12));
         for (const auto& rec : recent_)
             if (rec.key == key && t - rec.at < kDuplicateMs) {
-                add(Issue::Warning, "duplicate", tr("The same order was sent %1 s ago. Send it again?").arg((t - rec.at) / 1000));
+                add(Issue::Warning, "duplicate", tr("The same order was just sent. Send it again?"));  // no age: the text must not change every second
                 break;
             }
     }
@@ -547,7 +579,8 @@ QStringList OrderService::cancel_all_working(const QString& broker_id, const QSt
     QStringList refs;
     for (const auto& o : orders_)
         if (o.app_owned && o.broker == broker_id && o.account == account &&
-            (o.state == OrderState::Working || o.state == OrderState::PartiallyFilled || (o.state == OrderState::Submitting && o.dispatched)))
+            (o.state == OrderState::Working || o.state == OrderState::PartiallyFilled || o.state == OrderState::PendingReplace ||
+             (o.state == OrderState::Submitting && o.dispatched)))
             refs << o.order_ref;
     QStringList sent;
     for (const auto& r : refs)
@@ -573,6 +606,9 @@ SubmitResult OrderService::send(const Draft& d, const QJsonObject& acks, const Q
     op.request.account = op.account;
     op.paper = paper;
     op.connection_generation = generation;
+    // The router must not write this op after the acknowledgement wait ends (the owner is then told it wasn't sent): it
+    // refuses it, with an answer, before then. Wall clock, like the QTimer that ends the wait; a margin for the write.
+    op.deadline = QDateTime::currentMSecsSinceEpoch() + ack_timeout_ms_ - std::min(2000, ack_timeout_ms_ / 5);
     const bool replace = d.kind == market::OrderOp::Amend && !caps.modify_keeps_id;
     if (d.kind == market::OrderOp::Place) {
         op.request.order_ref = new_id();
@@ -606,8 +642,9 @@ SubmitResult OrderService::send(const Draft& d, const QJsonObject& acks, const Q
         orders_.push_back(o);
         if (replace) {
             target = find(d.target_ref);  // the push may have moved it
-            target->before_change = target->state;
+            if (!pending_state(target->state)) target->before_change = target->state;
             target->replaced_by = o.order_ref;
+            target->amend_waiting = true;
             set_state(*target, OrderState::PendingReplace);
         }
         market::OrderUpdate u;
@@ -619,11 +656,13 @@ SubmitResult OrderService::send(const Draft& d, const QJsonObject& acks, const Q
         journal_.append_update(o.order_ref, u);
         changed(orders_.back());
     } else if (d.kind == market::OrderOp::Amend) {
-        target->before_change = target->state;
+        if (!pending_state(target->state)) target->before_change = target->state;
         target->pending_amend = op.request;
-        set_state(*target, OrderState::PendingReplace);
+        target->amend_waiting = true;
+        if (target->state != OrderState::PendingCancel) set_state(*target, OrderState::PendingReplace);
     } else {
-        target->before_change = target->state;
+        if (!pending_state(target->state)) target->before_change = target->state;
+        target->pending_cancel = true;
         set_state(*target, OrderState::PendingCancel);
     }
     if (d.kind == market::OrderOp::Place) {
@@ -643,8 +682,13 @@ SubmitResult OrderService::send(const Draft& d, const QJsonObject& acks, const Q
     const QString op_id = op.op_id;
     const auto kind = op.kind;
     const QString target_ref = target ? target->order_ref : QString();
+    // The order whose acknowledgement is awaited: the new order for a place or a replace, else the one being changed.
+    const QString watched = kind == market::OrderOp::Place || replace ? ref : target_ref;
+    // From the hand-off, not only from the write: a router may wait (IB resolves the contract again for an order from
+    // the journal) with nothing to say, and an order handed over must not stay Submitting without end.
+    arm_ack_timer(watched);
     QPointer<OrderService> self(this);
-    b->router->dispatch(op, [self, ref, op_id, kind, target_ref, replace](market::DispatchResult r) {
+    b->router->dispatch(op, [self, ref, op_id, kind, target_ref, replace, watched](market::DispatchResult r) {
         if (!self) return;
         if (self->crash_ && self->crash_(CrashPoint::AfterTransmit)) return;
         if (r.sent) {
@@ -654,21 +698,30 @@ SubmitResult OrderService::send(const Draft& d, const QJsonObject& acks, const Q
                 if (!r.broker_order_id.isEmpty()) o->broker_order_id = r.broker_order_id;
                 self->changed(*o);
             }
-            self->arm_ack_timer(kind == market::OrderOp::Place || replace ? ref : target_ref);
+            self->arm_ack_timer(watched);  // the 10 s run from the write
             return;
         }
         // Refused before the transmit: nothing went out.
+        self->stop_ack_timer(watched);
         const QString msg = tr("Not transmitted: %1").arg(r.message.isEmpty() ? tr("the broker connection refused it") : r.message);
         qWarning().noquote() << "Order not transmitted:" << ref << r.message;
         if (kind == market::OrderOp::Place || replace) {
-            if (auto* o = self->find(ref)) self->set_state(*o, OrderState::Rejected, msg);
+            // Only an order still waiting for this very transmit: nothing else may have happened to it, but be exact.
+            if (auto* o = self->find(ref); o && o->state == OrderState::Submitting) self->set_state(*o, OrderState::Rejected, msg);
         }
         if (kind != market::OrderOp::Place) {
             if (auto* t = self->find(target_ref)) {
-                t->pending_amend.reset();
-                t->replaced_by.clear();
                 t->message = msg;
-                self->set_state(*t, t->before_change, msg);
+                // Only the change this op made is undone, and the order is put back only if it still shows what the op set
+                // (it may have been filled or cancelled, or gone Unknown, since).
+                if (kind == market::OrderOp::Cancel) {
+                    t->pending_cancel = false;
+                } else {
+                    t->amend_waiting = false;
+                    self->clear_pending_amend(*t);
+                    t->replaced_by.clear();
+                }
+                self->restore_pending(*t, msg);
             }
         }
         Q_EMIT self->dispatch_failed(kind == market::OrderOp::Place ? ref : target_ref, msg);
@@ -682,6 +735,14 @@ void OrderService::preview(const market::OrderRequest& r, std::function<void(mar
     if (!b || !b->router->capabilities().preview) {
         market::OrderPreview p;
         p.message = tr("The broker offers no preview.");
+        done(p);
+        return;
+    }
+    // A preview puts a whatIf order on the wire: it needs everything an order does (the account's switch, the live
+    // sign-off, a known paper/live flag, an unblocked router), so nothing is sent for an account that can't trade.
+    if (const auto why = account_refusal(r.broker, r.account, false)) {
+        market::OrderPreview p;
+        p.message = why->text;
         done(p);
         return;
     }
@@ -727,8 +788,10 @@ TrackedOrder* OrderService::match(const QString& broker_id, const QString& order
     }
     for (auto& o : orders_) {
         if (o.broker != broker_id) continue;
+        // Both sides naming a permanent reference must agree, whoever placed the order: a broker order id alone is
+        // only as unique as the client that issued it.
         if (!broker_order_id.isEmpty() && o.broker_order_id == broker_order_id && (account.isEmpty() || o.account == account) &&
-            (o.app_owned || o.perm_ref.isEmpty() || perm_ref.isEmpty()))
+            (o.perm_ref.isEmpty() || perm_ref.isEmpty() || o.perm_ref == perm_ref))
             return &o;
     }
     return nullptr;
@@ -776,14 +839,118 @@ void OrderService::arm_ack_timer(const QString& ref) {
     timer->start();
 }
 
+void OrderService::stop_ack_timer(const QString& ref) {
+    if (auto t = ack_timers_.take(ref)) t->stop();
+}
+
 void OrderService::ack_timeout(const QString& ref) {
     ack_timers_.remove(ref);
     auto* o = find(ref);
     if (!o) return;
     if (o->state == OrderState::Submitting || o->state == OrderState::PendingReplace || o->state == OrderState::PendingCancel) {
         qWarning().noquote() << "Order" << ref << "not acknowledged within 10 s: Unknown";
+        // The wait is over; what was asked is not forgotten: an amend that may still land keeps counting (pending_amend).
+        o->amend_waiting = false;
+        o->pending_cancel = false;
         set_state(*o, OrderState::Unknown, tr("No acknowledgement from the broker within 10 s. Not resent: check again or resolve it."));
     }
+}
+
+OrderState OrderService::settled_state(const TrackedOrder& o) const {
+    if (o.pending_cancel) return OrderState::PendingCancel;
+    if (o.amend_waiting) return OrderState::PendingReplace;
+    return o.before_change;
+}
+
+void OrderService::clear_pending_amend(TrackedOrder& o) {
+    o.pending_amend.reset();
+    o.net_floor = 0;
+}
+
+void OrderService::restore_pending(TrackedOrder& o, const QString& message) {
+    // Only an order that still shows a pending state is put back: one that has since ended, or gone Unknown, is left as
+    // it is (the flags above are already cleared).
+    if (!pending_state(o.state)) {
+        changed(o);
+        return;
+    }
+    const OrderState s = settled_state(o);
+    if (s != o.state) set_state(o, s, message, true);
+    else changed(o);
+    // What is still pending (or submitting) keeps waiting for its acknowledgement, from now: the order must not stay in
+    // it without end.
+    if (pending_state(s) || s == OrderState::Submitting) arm_ack_timer(o.order_ref);
+    else stop_ack_timer(o.order_ref);
+}
+
+namespace {
+
+// The details an update carries are the unconfirmed amend's: the broker has changed the order.
+bool amend_landed(const TrackedOrder& o, const market::OrderUpdate& u) {
+    if (!o.pending_amend || !u.details) return false;
+    const auto& a = *o.pending_amend;
+    return std::abs(u.details->quantity - a.quantity) < kEps &&
+           (a.type != market::OrderType::Limit || std::abs(u.details->limit_price - a.limit_price) < kEps);
+}
+
+// What an outside order's details tell: the whole of them, every time they arrive (an order changed in TWS keeps
+// its row, so a later update must change the row).
+void apply_outside_details(TrackedOrder& o, const market::OrderDetails& d) {
+    o.request.instrument.code = d.symbol;
+    o.request.side = d.side;
+    o.request.quantity = d.quantity;
+    o.request.type = d.type;
+    o.request.limit_price = d.limit_price;
+    o.request.tif = d.tif;
+}
+
+}  // namespace
+
+void OrderService::undo_pending(TrackedOrder& o, const QString& message, Change which) {
+    // The change the broker names; with none named, the only one pending. With both pending and nothing said, neither is
+    // undone: the order keeps waiting (and goes Unknown at the timeout) rather than guess which one failed.
+    const bool amend = o.amend_waiting, cancel = o.pending_cancel;
+    Change c = which;
+    if (c == Change::Unspecified) c = amend && !cancel ? Change::Amend : cancel && !amend ? Change::Cancel : Change::Unspecified;
+    o.warning = message;
+    if (c == Change::Cancel) {
+        o.pending_cancel = false;
+    } else if (c == Change::Amend) {
+        o.amend_waiting = false;
+        clear_pending_amend(o);
+        o.replaced_by.clear();
+    } else {
+        changed(o);
+        return;
+    }
+    // Journaled: otherwise the log ends on the refusal (an error's Rejected) and a restart would load the order as final.
+    stop_ack_timer(o.order_ref);
+    restore_pending(o, message);
+}
+
+void OrderService::on_warning(TrackedOrder& o, const market::OrderUpdate& u) {
+    o.warning = u.message;
+    if (!u.change_refused) {
+        changed(o);
+        return;
+    }
+    // An error on an order the broker already has, or a refused change: the order is as it was. Undo what was pending,
+    // and ask the broker what the order is now rather than guess.
+    const Change which = u.refused == market::OrderUpdate::Refused::Cancel ? Change::Cancel : Change::Unspecified;
+    if (pending_state(o.state)) {
+        undo_pending(o, u.message, which);
+    } else {
+        // Not waiting on a change: an amend that went Unknown and is still unconfirmed is refused by this error (an error
+        // names the order, and the change is the only thing that was asked of it); a cancel is just dropped.
+        if (which == Change::Cancel) o.pending_cancel = false;
+        else if (o.pending_amend && !o.pending_cancel) clear_pending_amend(o);
+        changed(o);
+    }
+    const QString id = o.broker;
+    QPointer<OrderService> self(this);
+    QTimer::singleShot(0, this, [self, id] {
+        if (self) self->reconcile(id);
+    });
 }
 
 void OrderService::on_update(const QString& broker_id, const market::OrderUpdate& u) {
@@ -797,15 +964,9 @@ void OrderService::on_update(const QString& broker_id, const market::OrderUpdate
         n.broker = broker_id;
         n.account = u.account;
         n.paper = paper_of(broker_id, u.account);
-        n.state = u.state;
+        n.state = u.warning_only ? OrderState::Unknown : u.state;
+        n.final_from_error = n.state == OrderState::Rejected && u.source == "error";
         n.created = n.updated = u.time ? u.time : now();
-        if (u.details) {
-            n.request.instrument.code = u.details->symbol;
-            n.request.side = u.details->side;
-            n.request.quantity = u.details->quantity;
-            n.request.type = u.details->type;
-            n.request.limit_price = u.details->limit_price;
-        }
         n.request.broker = broker_id;
         n.request.account = u.account;
         orders_.push_back(n);
@@ -815,50 +976,89 @@ void OrderService::on_update(const QString& broker_id, const market::OrderUpdate
     if (!u.perm_ref.isEmpty()) o->perm_ref = u.perm_ref;
     if (!u.broker_status.isEmpty()) o->broker_status = u.broker_status;
     if (o->account.isEmpty()) o->account = u.account;
-    if (!o->app_owned && u.details) {
-        o->request.quantity = u.details->quantity;
-        o->request.limit_price = u.details->limit_price;
-    }
+    if (!o->app_owned && u.details) apply_outside_details(*o, *u.details);
     journal_.append_update(o->order_ref, u);
     if (u.warning_only) {
-        o->warning = u.message;
-        changed(*o);
+        on_warning(*o, u);
         return;
     }
-    if (auto t = ack_timers_.take(o->order_ref)) t->stop();
     o->status_filled = std::max(o->status_filled, u.filled);
-    const OrderState cur = o->state;
+    OrderState cur = o->state;
     OrderState next = u.state;
+    const bool from_error = u.source == "error";
     if (terminal(cur) && next != cur) {
-        changed(*o);  // a late status after a final one: kept in the journal, not applied
+        // A late status after a final one is kept in the journal, not applied: except that the broker's own evidence
+        // outranks a Rejected that only an error report said.
+        if (fold_state(cur, o->final_from_error, next, u.source).state == cur) {
+            changed(*o);
+            return;
+        }
+        o->final_from_error = false;
+        o->state = cur = OrderState::Unknown;
+    }
+    const bool live_next = next == OrderState::Working || next == OrderState::PartiallyFilled || next == OrderState::Submitting;
+    // An error that ends the order while a change to it is pending is the broker refusing the change.
+    if (pending_state(cur) && from_error && next == OrderState::Rejected) {
+        undo_pending(*o, u.message, Change::Unspecified);
+        return;
+    }
+    // An error alone doesn't end an order the broker has acknowledged (it has a permanent reference): the order's own
+    // status will say. Unknown until it does; the app asks, and never resends.
+    if (from_error && next == OrderState::Rejected && o->app_owned && !o->perm_ref.isEmpty()) {
+        o->amend_waiting = false;
+        o->pending_cancel = false;
+        stop_ack_timer(o->order_ref);
+        o->warning = u.message;
+        set_state(*o, OrderState::Unknown, tr("The broker reported an error on an order it had accepted (%1). Not treated as rejected: "
+                                                "checking it with the broker.").arg(u.message));
+        const QString id = broker_id;
+        QPointer<OrderService> self(this);
+        QTimer::singleShot(0, this, [self, id] {
+            if (self) self->reconcile(id);
+        });
         return;
     }
     if (cur == OrderState::PendingReplace && o->pending_amend) {
-        if (next == OrderState::Working || next == OrderState::PartiallyFilled || next == OrderState::Submitting) {
-            const auto& a = *o->pending_amend;
-            const bool acked = !u.details || (std::abs(u.details->quantity - a.quantity) < kEps &&
-                                              (a.type != market::OrderType::Limit || std::abs(u.details->limit_price - a.limit_price) < kEps));
-            if (!acked) {
+        if (live_next) {
+            // Only an update that carries the order's details, and whose details are the amend's, acknowledges it: a status
+            // alone (or an openOrder from before the modify) says nothing about whether the change landed.
+            if (!amend_landed(*o, u)) {
                 changed(*o);
                 return;
             }
-            o->request = a;
-            o->pending_amend.reset();
+            o->request = *o->pending_amend;
+            clear_pending_amend(*o);
+            o->amend_waiting = false;
             if (next == OrderState::Submitting) next = OrderState::Working;
-        } else if (u.source == "error" && next == OrderState::Rejected) {
-            // The broker refused the amend; the order itself is still as it was.
-            o->pending_amend.reset();
-            o->message = u.message;
-            set_state(*o, o->before_change, u.message, false);
-            return;
-        } else {
-            o->pending_amend.reset();
+        } else if (terminal(next)) {
+            clear_pending_amend(*o);
         }
     }
-    if (cur == OrderState::PendingCancel && (next == OrderState::Working || next == OrderState::PartiallyFilled || next == OrderState::Submitting)) {
-        if (u.source != "error") {
-            changed(*o);  // a status from before the cancel took effect
-            return;
+    if (cur == OrderState::PendingCancel && live_next) {
+        // A status from before the cancel took effect. An amend's acknowledgement in it is still taken.
+        if (o->pending_amend && amend_landed(*o, u)) {
+            o->request = *o->pending_amend;
+            clear_pending_amend(*o);
+            o->amend_waiting = false;
+        }
+        changed(*o);
+        return;
+    }
+    if (cur != OrderState::PendingReplace) {
+        // No change is waiting for its acknowledgement (or the wait ended: the order went Unknown, or the app restarted
+        // and the journal only knows what was sent). What the broker reports about the order is the truth about it, except
+        // that details which aren't an unconfirmed amend's are not proof that the amend failed: it stays pending (and in
+        // the netting, as the larger quantity) until the details match it, the order ends, or an error refuses it.
+        if (terminal(next)) {
+            clear_pending_amend(*o);
+        } else if (o->app_owned && u.details && live_next && u.details->quantity > 0 && u.details->type == o->request.type) {
+            if (amend_landed(*o, u)) {
+                o->request = *o->pending_amend;
+                clear_pending_amend(*o);
+            } else {
+                o->request.quantity = u.details->quantity;  // what is shown; the netting still counts the amend
+                if (std::isfinite(u.details->limit_price)) o->request.limit_price = u.details->limit_price;
+            }
         }
     }
     if (next == OrderState::Replaced && u.replaced_by) {
@@ -868,8 +1068,24 @@ void OrderService::on_update(const QString& broker_id, const market::OrderUpdate
     if (next == OrderState::Submitting && o->dispatched) next = cur == OrderState::Unknown ? OrderState::Working : cur;
     o->message = u.message.isEmpty() ? o->message : u.message;
     o->state = next;
+    if (next == OrderState::PendingCancel) o->pending_cancel = true;
+    else if (next == OrderState::PendingReplace) o->amend_waiting = true;
+    else o->pending_cancel = o->amend_waiting = false;
+    o->final_from_error = next == OrderState::Rejected && from_error;
     o->updated = u.time ? u.time : now();
     if (next != OrderState::Unknown) o->resolved = false;
+    // An error that leaves the order Unknown (not an explicit rejection): ask the broker what it is.
+    if (from_error && next == OrderState::Unknown) {
+        const QString id = broker_id;
+        QPointer<OrderService> self(this);
+        QTimer::singleShot(0, this, [self, id] {
+            if (self) self->reconcile(id);
+        });
+    }
+    // The wait for an acknowledgement ends when the update resolves what was pending: not for a status that leaves the
+    // order submitting or pending (those returned above, or keep it waiting).
+    if (next != OrderState::Submitting && next != OrderState::PendingReplace && next != OrderState::PendingCancel)
+        stop_ack_timer(o->order_ref);
     changed(*o);
 }
 
@@ -901,12 +1117,17 @@ void OrderService::on_execution(const QString& broker_id, const market::Executio
     o->executions[x.exec_id] = e;
     if (!o->app_owned) o->request.quantity = std::max({o->request.quantity, x.cum_qty, o->filled()});
     journal_.append_execution(o->order_ref, e);
-    // Fill evidence moves an order forward (never back from a final state).
+    // Fill evidence moves an order forward (never back from a final state; a Rejected that only an error said gives way).
     const double filled = o->filled();
+    if (o->state == OrderState::Rejected && o->final_from_error && filled > 0) {
+        o->final_from_error = false;
+        o->state = OrderState::Unknown;
+    }
     if (!terminal(o->state) && o->state != OrderState::PendingCancel && o->state != OrderState::PendingReplace) {
         if (filled + kEps >= o->request.quantity && o->request.quantity > 0) o->state = OrderState::Filled;
         else if (filled > 0) o->state = OrderState::PartiallyFilled;
         o->resolved = false;
+        if (terminal(o->state)) clear_pending_amend(*o);
     }
     o->updated = std::max(o->updated, x.time);
     changed(*o);
@@ -972,6 +1193,7 @@ void OrderService::load_journal() {
         o.created = j.created_at;
         o.updated = j.updated_at;
         o.dispatched = j.last_op_dispatched;
+        o.final_from_error = j.state_from_error;
         for (const auto& x : j.executions) o.executions[x.exec_id] = x;
         const auto st = j.state.value_or(OrderState::Submitting);
         if (terminal(st)) {
@@ -985,6 +1207,10 @@ void OrderService::load_journal() {
             if (o.message.isEmpty() || !o.resolved)
                 o.message = o.maybe_sent ? tr("Recorded, but the app stopped before the broker confirmed it was sent. Not resent.")
                                          : tr("Sent before the app stopped; waiting for the broker to confirm its state.");
+            // The last amend may or may not have reached the broker: the larger of what was placed and what was asked
+            // counts in the netting until the broker's details say (the order shows the amend, as it was last sent).
+            if (j.last_op_kind == "amend") o.pending_amend = j.request;
+            if (j.max_quantity > j.request.quantity) o.net_floor = j.max_quantity;
         }
         orders_.push_back(o);
     }

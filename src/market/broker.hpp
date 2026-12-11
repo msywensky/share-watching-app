@@ -82,8 +82,13 @@ struct Position {
 struct PositionList {
     QVector<Position> positions;
     bool complete{false};
-    quint64 generation{0};   // the broker connection the list belongs to
-    Millis time{0};          // when it was last complete
+    // The broker connection the list belongs to: the same value as IOrderRouter::connection_generation() of the same
+    // broker while that connection lasts. OrderService uses a list only when the two are equal.
+    quint64 generation{0};
+    // The list is as of this time, on the local clock: every execution this app received (Execution::received) at or
+    // before it is in the quantities. A broker whose positions lag its executions sets it before the execution it hasn't
+    // reflected yet; OrderService keeps a closing fill in its netting until a complete list as of a later time arrives.
+    Millis time{0};
 };
 
 struct Execution {
@@ -95,6 +100,10 @@ struct Execution {
     QString broker_order_id;  // the broker's order id (IB: the client's order id) for orders without the app's order_ref
     QString perm_ref;         // the broker's permanent order reference (IB permId; Alpaca: the order id)
     double cum_qty{0};        // cumulative quantity of the order after this execution, where reported
+    // When this app's broker module received the execution live, on the local clock (never the broker's); 0 for a replay
+    // (the answer to a request for earlier executions) or one read from the journal. OrderService keeps a closing fill in
+    // its netting while a position list is not yet as of a later local time than this.
+    Millis received{0};
     // The exec id this execution replaces (a broker's correction); empty for none. Set by the broker module, which
     // knows its own id scheme; the journal follows it and never parses ids.
     QString corrects;
@@ -136,6 +145,13 @@ struct OrderUpdate {
     QString source;
     // A warning that leaves the order live (e.g. IB 399): shown, never a state change.
     bool warning_only{false};
+    // With warning_only and source "error": the broker refused an amend or cancel, or reported an error on an order it
+    // had already acknowledged. The order itself is as it was: a pending change is undone, and the orders are reconciled.
+    bool change_refused{false};
+    // Which change a refusal is about, when the broker says: a cancel (IB 161, 10147-10149), or either (most errors).
+    // With both an amend and a cancel pending and nothing said, neither is undone (the wait ends in Unknown).
+    enum class Refused : std::uint8_t { Unspecified, Cancel };
+    Refused refused{Refused::Unspecified};
     Millis time{0};
 };
 
@@ -170,6 +186,9 @@ struct OrderOp {
     quint64 connection_generation{0};
     QString broker_order_id;  // amend and cancel: the broker's id of the order they change
     QString replaces_ref;     // amend on a broker that replaces (modify_keeps_id false): the order it replaces
+    // Wall clock (ms since the epoch) after which the router must not transmit this op: it refuses it with a definite
+    // answer instead of sending it late, after the owner has been told it wasn't sent. 0 = no deadline.
+    Millis deadline{0};
 };
 
 // What happened when a router was handed an op. `sent` means the bytes went to the broker (the socket write,
@@ -269,7 +288,8 @@ public:
     virtual QString trading_blocked() const = 0;
     // place / amend / cancel; called only by OrderService after the journal commit. Never retried,
     // de-duplicated or replayed: order traffic doesn't go through RequestScheduler. An op whose
-    // connection_generation is no longer current is refused, not sent. `done` reports the transmit.
+    // connection_generation is no longer current, or whose deadline has passed, is refused, not sent. `done` reports the
+    // transmit, exactly once, and no later than the op's deadline: sent (bytes written) or refused (nothing was written).
     virtual void dispatch(const OrderOp& op, std::function<void(DispatchResult)> done) = 0;
     // Open orders, completed orders (where supported) and executions, published on the topics; then `done`.
     virtual void reconcile(std::function<void(ReconcileResult)> done) = 0;

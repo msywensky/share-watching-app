@@ -51,6 +51,13 @@ hub::BrokerPaper classify_account(const QString& account);
 // ports can't be told apart, so only the account id counts there.
 hub::BrokerPaper paper_flag(const QString& account, quint16 port);
 
+// An IB order id in the app's text form. Order ids are per client id: another client's id 12 is not ours, so only our
+// own client's ids are bare numbers and the others carry their client ("c5:12"). The order router and the executions
+// the account publishes use this one rule, so an execution is matched to an order by the same id.
+inline QString order_id_text(int order_id, int client_id, int own_client_id) {
+    return client_id == own_client_id ? QString::number(order_id) : QString("c%1:%2").arg(client_id).arg(order_id);
+}
+
 market::BrokerEntry registry_entry();
 
 }  // namespace swa::ib
