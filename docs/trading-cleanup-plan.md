@@ -26,6 +26,19 @@ Phase 7 is based on `main`. PRs target `msywensky/share-watching-app` `main`; th
 - Record the numbers in the PR description. They are the baseline for Phases 4 and 5.
 - Decision record `docs/decisions/0011-router-side-revalidation.md`: the epoch check at the router's write, what is and
   isn't checked, and why the check runs on the router's thread with copies only.
+- **Baseline (2026-12-11, `feat/phase-8` at `8acc3f8`, amd64 container under emulation, so absolute times are
+  slower than native; compare the rows, not the machine).** `swa_tests "[.bench]"`:
+
+  | Orders in journal | Journal load | Service start (load + state) | Fill burst, 10,000 updates |
+  |---|---|---|---|
+  | 1,000 | 16.5 ms | 13.5 ms | 50 ms |
+  | 10,000 | 117 ms | 128 ms | 647 ms |
+  | 50,000 | 618 ms | 667 ms | 12,206 ms |
+
+  Reading: load grows linearly with history (as expected from `load()` replaying every event). The fill burst grows
+  faster than the order count, because each update scans `orders_` (Phase 5). At the user's volume (2 to 10 trades a
+  day, about 2,500 orders a year) the burst is tens of milliseconds, so Phases 4 and 5 are about history, not today.
+  `validate_order()` is not in this benchmark yet: it needs a resolved contract in the synthetic journal.
 - **Exit:** baseline recorded; the test is green and not part of the default suite (tag `[.bench]`, hidden).
 
 ### Phase 1: one freshness rule
