@@ -294,10 +294,10 @@ connection closes on any leftover (fail closed), so a clean live run against pap
 | Market data | reqMktData, cancelMktData, reqMarketDataType, tickPrice, tickSize, tickString, tickGeneric, tickOptionComputation, marketDataType, tickReqParams | Wire capture (delayed data) and live run |
 | Market data | tickSnapshotEnd, reqTickByTickData/cancel, tickByTick | `ib_async` only (the paper account has no tick-by-tick entitlement). Confirm in Phase 5 |
 | Account | reqAccountUpdates, updateAccountValue, updateAccountTime, accountDownloadEnd, reqAccountSummary/accountSummary(+End), reqPositions, positionEnd | Wire capture and live run |
-| Account | position, updatePortfolio, reqPnL, pnl, reqPnLSingle, pnlSingle | `ib_async` only (no positions; no P&L reply seen). Confirm in Phase 7 with a read-only `[.ib-live]` check on a paper account holding positions |
+| Account | position, updatePortfolio, reqPnL, pnl, reqPnLSingle, pnlSingle | `ib_async` only (no positions; no P&L reply seen). Confirm in Phase 7 with the read-only `[.ib-live]` check "a real paper TWS reports the portfolio messages" on a paper account holding positions |
 | Orders | placeOrder (plain single-leg), openOrder (a what-if preview) | Wire capture and live run. No order was placed |
 | Orders | cancelOrder, reqIds, reqAllOpenOrders, reqCompletedOrders, reqExecutions and their end markers | Requests sent live and answered with the end markers; the encoded layouts match `ib_async`. Confirm in Phase 8 with real paper orders |
-| Orders | execDetails, commissionReport | `ib_async` only (no fills on the paper account). Confirm in Phase 7, which first shows fills (from orders entered in TWS), together with whether they arrive live for orders from outside the app |
+| Orders | execDetails, commissionReport | `ib_async` only (no fills on the paper account). Confirm in Phase 7, which first shows fills (from orders entered in TWS), together with whether they arrive live for orders from outside the app ("a real paper TWS reports the portfolio messages") |
 | Orders | orderStatus, completedOrder | `ib_async` only (no orders on the paper account). Confirm in Phase 8 with the first paper orders |
 
 Findings worth keeping:
@@ -466,6 +466,45 @@ strikes on SMART. Streaming, generic 101 sends open interest on the option as ti
 no tick 22: the code takes 27 for a call and 28 for a put, so the 0 is never shown. Ticks 1, 2, 4, 6, 7, 9, sizes
 0, 3, 5, 8 and the model computation (13) arrive both streaming and as a snapshot; tick 24 (generic) is ignored,
 IV comes from tick 13.
+
+## Phase 7 as built (IB broker portfolio; exit criteria on TWS still to run)
+
+Code: `IbAccount` in `swa_ib` (`ib_account`), `BrokerPortfolioService` in `swa_portfolio`, the Portfolio panel in
+`swa_ui` (`portfolio_panel`), wired in `main.cpp`; tests in `tests/app/test_ib_account.cpp` (`[ib][account]`) and
+`tests/app/test_portfolio.cpp` (`[portfolio]`). No message was added to `swa_ibproto`.
+
+- **Requests** (on every connection, while the account is started): `reqPositions`; **one** `reqAccountSummary`
+  (group All, tags `NetLiquidation,TotalCashValue,BuyingPower,MaintMarginReq`); `reqPnL` for **each** account;
+  `reqAccountUpdates` for the account the panel shows (the first account in the All view; switching unsubscribes the
+  old one first); `reqExecutions` with an empty filter; `reqPnLSingle` per position up to 50. Stopping cancels all
+  of them, so the summary subscription (IB allows 2 across clients) is freed.
+- **Conversions**: option average cost ÷ multiplier; symbols to the app's (`BRK B` → `BRK.B`, the padded OCC local
+  symbol → compact, or OCC built from the contract fields when there is none); positions other than STK and OPT keep
+  IB's name, with "(CASH)"-style description, and get no instrument, live mark or chart. IB's "unset" (DBL_MAX) reads
+  as missing ("—"). Account values in "BASE" are ignored (they repeat the totals).
+- **Positions** are published only after `positionEnd`, as one list per broker, coalesced over 100 ms; a closed
+  position (quantity 0) is removed and its `reqPnLSingle` cancelled. The connection lost clears everything.
+- **Fills from outside the app**: a position whose quantity changes with no live `execDetails` (request id -1) for
+  that contract within 3 s makes `IbAccount` ask for the executions again (logged). Executions merge by exec id; a
+  commission report re-publishes its execution with the commission.
+- **Paper or live** (`ib::paper_flag`, used for `BrokerStatusTopic`): the account id decides (`DU` paper, `U` and
+  digits live, anything else Unknown, `DF` included until confirmed); a live id on 7497/4002 or a paper id on
+  7496/4001 is Unknown, logged as an error. Other ports: the id alone.
+- **Live marks** (`BrokerPortfolioService`, while the panel is shown): Portfolio demand now carries quotes
+  (`default_channels`). A mark is the mid when both sides are fresh, else the fresh last; fresh means **from the
+  stream** (a snapshot never marks, since a delayed snapshot can't be told from a real-time one) within the setting
+  (Settings → Charts → Portfolio, default 15 s), and the instrument's feed is not "delayed". A mark is shown while it
+  is newer than IB's values, with a blue dot and a tooltip (basis, age).
+- **Views**: All sums the accounts' summaries only when every account reports a value and all share one currency
+  ("mixed currencies" otherwise); % of net liquidation is of the account's own, or of the All total, and "—" across
+  currencies. The panel remembers its account; the Account column shows only in the All view. Context menu: chart
+  (the underlying for an option) and Add to watchlist.
+
+Still to run on TWS paper (owner): `SWA_IB_LIVE_PORT=7497 swa_tests "a real paper TWS reports the portfolio
+messages"`, read-only, with paper positions in place and `SWA_IB_WAIT_FILL_S=120` while filling an order in TWS. It
+reports whether `position`, `updatePortfolio`, `pnl`, `pnlSingle`, `execDetails` and `commissionReport` decode with
+these layouts, whether an option's average cost is per contract, the execution time format, and whether a fill from
+TWS arrives live. Then the exit criteria (positions and summary match TWS's Portfolio window; fills appear).
 
 ## Limitations
 

@@ -149,27 +149,6 @@ private:
     hub::Subscription muted_sub_;
 };
 
-// Until Phase 7 adds the broker portfolio, the Portfolio panel says to connect a broker.
-class PortfolioPanel : public QWidget {
-    Q_OBJECT
-public:
-    PortfolioPanel(AppContext& ctx, QWidget* parent = nullptr);
-    // The symbol-link group symbols are sent to (0 = the last-focused chart).
-    int link_group() const;
-    void set_link_group(int g);
-    LinkButton* link_button() const { return link_btn_; }
-    QJsonObject state() const;
-    void restore(const QJsonObject& o);
-
-Q_SIGNALS:
-    void open_symbol(swa::Instrument in, bool new_window);
-    void state_changed();
-
-private:
-    AppContext& ctx_;
-    LinkButton* link_btn_{nullptr};
-};
-
 struct TriggerEvent {
     Millis time{0};
     QString symbol, window_title, window_id, layer, message;

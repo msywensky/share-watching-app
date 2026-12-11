@@ -1,0 +1,548 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "ib/ib_account.hpp"
+
+#include <QDateTime>
+#include <QDebug>
+#include <QPointer>
+#include <QTimeZone>
+
+#include <algorithm>
+#include <cmath>
+
+#include "base/base.hpp"
+#include "ib/ib.hpp"
+#include "market/symbology.hpp"
+
+namespace swa::ib {
+
+namespace {
+
+Millis now_ms() { return QDateTime::currentMSecsSinceEpoch(); }
+
+std::optional<double> number(const QString& s) {
+    bool ok = false;
+    const double v = s.toDouble(&ok);
+    if (!ok || !std::isfinite(v) || std::abs(v) > 1e300) return std::nullopt;  // IB's "unset" is DBL_MAX
+    return v;
+}
+
+market::AccountSummary empty_summary(const QString& account) {
+    market::AccountSummary s;
+    s.broker = kId;
+    s.account = account;
+    return s;
+}
+
+std::optional<double> finite(double v) {
+    if (!std::isfinite(v) || std::abs(v) > 1e300) return std::nullopt;
+    return v;
+}
+
+}  // namespace
+
+IbAccount::IbAccount(IbClient& client, hub::DataHub& hub, QObject* parent) : QObject(parent), client_(client), hub_(hub) {
+    publish_timer_.setSingleShot(true);
+    publish_timer_.setInterval(kPublishMs);
+    connect(&publish_timer_, &QTimer::timeout, this, [this] { publish_now(); });
+
+    using namespace ibproto;
+    client_.on_message(msg_in::Position, [this](FieldReader& r) {
+        ibproto::Position p;
+        if (decode_position(r, p)) on_position(p);
+    });
+    client_.on_message(msg_in::PositionEnd, [this](FieldReader& r) {
+        if (decode_position_end(r)) on_position_end();
+    });
+    client_.on_message(msg_in::PortfolioValue, [this](FieldReader& r) {
+        PortfolioItem p;
+        if (decode_portfolio_value(r, p)) on_portfolio(p);
+    });
+    client_.on_message(msg_in::AccountValue, [this](FieldReader& r) {
+        AccountValue v;
+        if (decode_account_value(r, v)) on_account_value(v.account, v.key, v.value, v.currency);
+    });
+    client_.on_message(msg_in::AccountSummary, [this](FieldReader& r) {
+        AccountSummaryRow row;
+        if (!decode_account_summary(r, row)) return;
+        {
+            std::lock_guard l(m_);
+            if (row.req_id != summary_req_) return;
+        }
+        on_account_value(row.account, row.tag, row.value, row.currency);
+    });
+    client_.on_message(msg_in::Pnl, [this](FieldReader& r) {
+        Pnl p;
+        if (decode_pnl(r, p)) on_pnl(p);
+    });
+    client_.on_message(msg_in::PnlSingle, [this](FieldReader& r) {
+        PnlSingle p;
+        if (decode_pnl_single(r, p)) on_pnl_single(p);
+    });
+    client_.on_message(msg_in::ExecDetails, [this](FieldReader& r) {
+        ibproto::Execution e;
+        if (decode_exec_details(r, e)) on_execution(e);
+    });
+    client_.on_message(msg_in::CommissionReport, [this](FieldReader& r) {
+        CommissionReport c;
+        if (decode_commission_report(r, c)) on_commission(c);
+    });
+    client_.on_ready([this](Connection& c) {
+        {
+            std::lock_guard l(m_);
+            if (!active_) return;
+        }
+        subscribe_all(c);
+    });
+    client_.on_lost([this] {
+        clear_state();
+        schedule_publish();
+    });
+}
+
+IbAccount::~IbAccount() = default;
+
+QString IbAccount::broker_id() const { return kId; }
+
+// ================================================================ lifecycle
+void IbAccount::start() {
+    {
+        std::lock_guard l(m_);
+        if (active_) return;
+        active_ = true;
+    }
+    QPointer<IbAccount> self(this);
+    client_.post([self](ibproto::Connection& c) {
+        if (self) self->subscribe_all(c);
+    });
+}
+
+void IbAccount::stop() {
+    int summary = 0;
+    QList<int> pnl, singles;
+    QString detail;
+    {
+        std::lock_guard l(m_);
+        if (!active_) return;
+        active_ = false;
+        // Taken now: clear_state() below empties them before the connection thread sends the cancels.
+        summary = std::exchange(summary_req_, 0);
+        pnl = pnl_reqs_.keys();
+        singles = pnl_single_.keys();
+        detail = std::exchange(subscribed_detail_, QString());
+    }
+    client_.post([summary, pnl, singles, detail](ibproto::Connection& c) { send_cancels(c, summary, pnl, singles, detail); });
+    clear_state();
+    publish_now();
+}
+
+void IbAccount::set_detail_account(const QString& account) {
+    {
+        std::lock_guard l(m_);
+        wanted_detail_ = account;
+        if (!active_) return;
+    }
+    QPointer<IbAccount> self(this);
+    client_.post([self](ibproto::Connection& c) {
+        if (!self) return;
+        QString old, next;
+        {
+            std::lock_guard l(self->m_);
+            const QStringList accounts = self->client_.accounts();
+            next = accounts.contains(self->wanted_detail_) ? self->wanted_detail_ : self->subscribed_detail_;
+            if (next.isEmpty() && !accounts.isEmpty()) next = accounts.first();
+            if (next == self->subscribed_detail_) return;
+            old = self->subscribed_detail_;
+            self->subscribed_detail_ = next;
+        }
+        // IB streams one account at a time: the old subscription ends before the new one starts.
+        if (!old.isEmpty()) c.send(ibproto::encode_req_account_updates(false, old));
+        c.send(ibproto::encode_req_account_updates(true, next));
+        qInfo().noquote() << "IB account: per-position values now for" << base::mask_account(next);
+    });
+}
+
+void IbAccount::subscribe_all(ibproto::Connection& c) {
+    const QStringList accounts = client_.accounts();
+    QString detail;
+    int summary = 0, exec = 0;
+    QHash<int, QString> pnl;
+    {
+        std::lock_guard l(m_);
+        // Once per connection: start() and the ready callback can both get here when they race.
+        const quint64 conn = client_.connections();
+        if (!active_ || subscribed_conn_ == conn) return;
+        subscribed_conn_ = conn;
+        positions_.clear();
+        pnl_single_.clear();
+        execs_.clear();
+        early_commissions_.clear();
+        live_exec_at_.clear();
+        for (auto& s : summaries_) s = empty_summary(s.account);
+        loaded_ = false;
+        summary_req_ = summary = c.next_request_id();
+        for (const QString& a : accounts) pnl.insert(c.next_request_id(), a);
+        pnl_reqs_ = pnl;
+        detail = accounts.contains(wanted_detail_) ? wanted_detail_ : accounts.value(0);
+        subscribed_detail_ = detail;
+        exec = c.next_request_id();
+    }
+    c.send(ibproto::encode_req_positions());
+    c.send(ibproto::encode_req_account_summary(summary, "All", kSummaryTags));
+    for (auto it = pnl.cbegin(); it != pnl.cend(); ++it) c.send(ibproto::encode_req_pnl(it.key(), it.value()));
+    if (!detail.isEmpty()) c.send(ibproto::encode_req_account_updates(true, detail));
+    c.send(ibproto::encode_req_executions(exec, {}));
+    ++exec_requests_;
+    QStringList masked;
+    for (const QString& a : accounts) masked << base::mask_account(a);
+    qInfo().noquote() << "IB account: positions, summary, P&L and executions requested for" << masked.join(", ");
+}
+
+void IbAccount::send_cancels(ibproto::Connection& c, int summary_req, const QList<int>& pnl, const QList<int>& singles,
+                             const QString& detail) {
+    c.send(ibproto::encode_cancel_positions());
+    if (summary_req) c.send(ibproto::encode_cancel_account_summary(summary_req));  // frees one of IB's two
+    for (int id : pnl) c.send(ibproto::encode_cancel_pnl(id));
+    for (int id : singles) c.send(ibproto::encode_cancel_pnl_single(id));
+    if (!detail.isEmpty()) c.send(ibproto::encode_req_account_updates(false, detail));
+}
+
+void IbAccount::clear_state() {
+    std::lock_guard l(m_);
+    subscribed_conn_ = 0;
+    positions_.clear();
+    pnl_single_.clear();
+    pnl_reqs_.clear();
+    summary_req_ = 0;
+    subscribed_detail_.clear();
+    execs_.clear();
+    early_commissions_.clear();
+    live_exec_at_.clear();
+    for (auto& s : summaries_) s = empty_summary(s.account);
+    loaded_ = false;
+}
+
+int IbAccount::pnl_single_subscriptions() const {
+    std::lock_guard l(m_);
+    return int(pnl_single_.size());
+}
+
+QString IbAccount::detail_account() const {
+    std::lock_guard l(m_);
+    return subscribed_detail_;
+}
+
+// ================================================================ publishing
+void IbAccount::schedule_publish() {
+    if (publish_pending_.exchange(true)) return;
+    QPointer<IbAccount> self(this);
+    QMetaObject::invokeMethod(this, [self] {
+        if (self && !self->publish_timer_.isActive()) self->publish_timer_.start();
+    }, Qt::QueuedConnection);
+}
+
+void IbAccount::publish_now() {
+    publish_pending_ = false;
+    QVector<market::Position> positions;
+    QVector<market::AccountSummary> summaries;
+    {
+        std::lock_guard l(m_);
+        if (loaded_)  // a partial list (before positionEnd) would show positions disappearing and coming back
+            for (const auto& [k, e] : positions_) positions.push_back(e.pos);
+        for (const auto& s : summaries_) summaries.push_back(s);
+    }
+    std::sort(positions.begin(), positions.end(), [](const auto& a, const auto& b) {
+        return a.account != b.account ? a.account < b.account : a.symbol < b.symbol;
+    });
+    hub_.publish(market::PositionsTopic{kId}, positions);
+    for (const auto& s : summaries) hub_.publish(market::AccountSummaryTopic{kId, s.account}, s);
+}
+
+// ================================================================ conversions
+IbAccount::Symbol IbAccount::symbol_of(const ibproto::Contract& c) {
+    Symbol s;
+    bool ok = false;
+    const double m = c.multiplier.toDouble(&ok);
+    if (c.sec_type == "STK") {
+        s.multiplier = ok && m > 0 ? m : 1;
+        if (auto canonical = market::symbology::from_ib_stock(c.symbol.trimmed())) {
+            s.symbol = *canonical;
+            s.kind = InstrumentKind::Stock;
+            return s;
+        }
+    } else if (c.sec_type == "OPT") {
+        s.multiplier = ok && m > 0 ? m : 100;
+        std::optional<market::symbology::Occ> occ = market::symbology::parse_occ(c.local_symbol);
+        if (!occ) {  // no OCC local symbol: from the contract's own fields
+            const QDate expiry = QDate::fromString(c.last_trade_or_month.left(8), "yyyyMMdd");
+            const QString root = (c.trading_class.isEmpty() ? c.symbol : c.trading_class).trimmed().toUpper();
+            if (expiry.isValid() && c.strike > 0 && (c.right == "C" || c.right == "P") && !root.isEmpty() && root.size() <= 6)
+                occ = market::symbology::Occ{root, expiry, c.right.at(0), c.strike};
+        }
+        if (occ) {
+            s.symbol = market::symbology::occ_compact(*occ);
+            s.kind = InstrumentKind::Option;
+            return s;
+        }
+    } else {
+        s.multiplier = ok && m > 0 ? m : 1;
+    }
+    // Anything else: IB's own name, shown as it is.
+    s.symbol = (c.local_symbol.isEmpty() ? c.symbol : c.local_symbol).trimmed();
+    s.description = QString("%1 (%2)").arg(s.symbol, c.sec_type);
+    return s;
+}
+
+market::Position IbAccount::position_from(const ibproto::Contract& c, const QString& account, double qty, double ib_avg_cost) {
+    const Symbol s = symbol_of(c);
+    market::Position p;
+    p.account = account;
+    p.symbol = s.symbol;
+    p.kind = s.kind;
+    p.description = s.description;
+    p.qty = qty;
+    p.multiplier = s.multiplier;
+    // IB's average cost includes the multiplier (an option's is per contract); the neutral one is per price unit.
+    p.avg_cost = s.multiplier > 0 ? ib_avg_cost / s.multiplier : ib_avg_cost;
+    p.currency = c.currency.isEmpty() ? QString("USD") : c.currency;
+    return p;
+}
+
+Millis IbAccount::execution_time(const QString& raw) {
+    QStringList parts = raw.simplified().split(' ');
+    if (parts.isEmpty() || parts.first().isEmpty()) return 0;
+    if (parts.size() == 1) {
+        const QString& one = parts.first();
+        if (one.size() == 17 && one.at(8) == '-') {  // "yyyyMMdd-HH:mm:ss": UTC
+            QDateTime t = QDateTime::fromString(one, "yyyyMMdd-HH:mm:ss");
+            if (!t.isValid()) return 0;
+            t.setTimeZone(QTimeZone::utc());
+            return t.toMSecsSinceEpoch();
+        }
+        bool ok = false;
+        const qint64 secs = one.toLongLong(&ok);
+        return ok && one.size() >= 9 ? secs * 1000 : 0;  // epoch seconds (10 digits), not a bare date
+    }
+    QDateTime t = QDateTime::fromString(parts[0] + " " + parts[1], "yyyyMMdd HH:mm:ss");
+    if (!t.isValid()) return 0;
+    if (parts.size() >= 3) {
+        const QTimeZone tz(parts[2].toLatin1());
+        if (tz.isValid()) t.setTimeZone(tz);
+    }
+    return t.toMSecsSinceEpoch();
+}
+
+std::optional<market::Execution> IbAccount::execution_from(const ibproto::Execution& e) {
+    if (e.exec_id.isEmpty()) return std::nullopt;
+    market::Execution x;
+    if (e.side == "BOT") x.side = market::Side::Buy;
+    else if (e.side == "SLD") x.side = market::Side::Sell;
+    else return std::nullopt;
+    x.account = e.account;
+    x.order_ref = e.order_ref;
+    x.exec_id = e.exec_id;
+    x.symbol = symbol_of(e.contract).symbol;
+    x.qty = e.shares;
+    x.price = e.price;
+    x.time = execution_time(e.time);
+    if (x.time == 0) x.time = now_ms();
+    return x;
+}
+
+// ================================================================ positions
+void IbAccount::on_position(const ibproto::Position& p) {
+    const Key key{p.account, p.contract.con_id};
+    bool changed = false, loaded = false;
+    int cancel_single = 0, want_single = 0;
+    {
+        std::lock_guard l(m_);
+        if (!active_) return;
+        loaded = loaded_;
+        auto it = positions_.find(key);
+        if (p.quantity == 0) {  // closed: IB sends the position once more with no quantity
+            if (it != positions_.end()) {
+                changed = true;
+                cancel_single = it->second.pnl_req;
+                if (cancel_single) pnl_single_.remove(cancel_single);
+                positions_.erase(it);
+            }
+        } else {
+            market::Position fresh = position_from(p.contract, p.account, p.quantity, p.avg_cost);
+            if (it == positions_.end()) {
+                changed = true;
+                Entry e;
+                e.pos = fresh;
+                e.con_id = p.contract.con_id;
+                if (pnl_single_.size() < kMaxPnlSingle && p.contract.con_id > 0) want_single = -1;  // asked below
+                it = positions_.emplace(key, e).first;
+            } else {
+                changed = it->second.pos.qty != fresh.qty;
+                // Keep what other messages supplied (market values, P&L); the quantity and cost are reqPositions'.
+                it->second.pos.qty = fresh.qty;
+                it->second.pos.avg_cost = fresh.avg_cost;
+            }
+        }
+    }
+    if (cancel_single) client_.post([cancel_single](ibproto::Connection& c) { c.send(ibproto::encode_cancel_pnl_single(cancel_single)); });
+    if (want_single) {
+        QPointer<IbAccount> self(this);
+        client_.post([self, key](ibproto::Connection& c) {
+            if (!self) return;
+            int id = 0;
+            {
+                std::lock_guard l(self->m_);
+                auto it = self->positions_.find(key);
+                if (it == self->positions_.end() || it->second.pnl_req || self->pnl_single_.size() >= kMaxPnlSingle) return;
+                id = c.next_request_id();
+                it->second.pnl_req = id;
+                self->pnl_single_.insert(id, key);
+            }
+            c.send(ibproto::encode_req_pnl_single(id, key.first, "", key.second));
+        });
+    }
+    // A fill outside the app (an order typed in TWS) may come with no live execution report: check shortly after.
+    if (changed && loaded) {
+        const Millis at = now_ms();
+        const qint64 con_id = p.contract.con_id;
+        QPointer<IbAccount> self(this);
+        QMetaObject::invokeMethod(this, [self, con_id, at] {
+            if (self) QTimer::singleShot(kExecRecheckMs, self, [self, con_id, at] {
+                if (self) self->recheck_executions(con_id, at);
+            });
+        }, Qt::QueuedConnection);
+    }
+    schedule_publish();
+}
+
+void IbAccount::on_position_end() {
+    {
+        std::lock_guard l(m_);
+        if (!active_) return;
+        loaded_ = true;
+    }
+    schedule_publish();
+}
+
+void IbAccount::recheck_executions(qint64 con_id, Millis changed_at) {
+    {
+        std::lock_guard l(m_);
+        if (!active_) return;
+        // An execution report up to a few seconds before the position message counts: they race.
+        if (live_exec_at_.value(con_id, 0) >= changed_at - kExecRecheckMs) return;
+    }
+    qInfo().noquote() << "IB account: a position changed with no live execution report (an order from outside the app?)"
+                      << "- asking for today's executions again";
+    QPointer<IbAccount> self(this);
+    client_.post([self](ibproto::Connection& c) {
+        if (!self) return;
+        c.send(ibproto::encode_req_executions(c.next_request_id(), {}));
+        ++self->exec_requests_;
+    });
+}
+
+void IbAccount::on_portfolio(const ibproto::PortfolioItem& p) {
+    {
+        std::lock_guard l(m_);
+        if (!active_) return;
+        const Key key{p.account, p.contract.con_id};
+        auto it = positions_.find(key);
+        if (it == positions_.end()) {
+            if (p.quantity == 0) return;
+            Entry e;
+            e.pos = position_from(p.contract, p.account, p.quantity, p.average_cost);
+            e.con_id = p.contract.con_id;
+            it = positions_.emplace(key, e).first;
+        }
+        auto& pos = it->second.pos;
+        pos.market_price = finite(p.market_price);
+        pos.market_value = finite(p.market_value);
+        pos.unrealised = finite(p.unrealized_pnl);
+        pos.realised = finite(p.realized_pnl);
+        pos.time = now_ms();
+    }
+    schedule_publish();
+}
+
+// ================================================================ account values and P&L
+void IbAccount::on_account_value(const QString& account, const QString& key, const QString& value, const QString& currency) {
+    if (account.isEmpty() || currency == "BASE") return;  // per-currency breakdowns repeat the totals in "BASE"
+    std::optional<double> market::AccountSummary::*field = nullptr;
+    if (key == "NetLiquidation") field = &market::AccountSummary::net_liquidation;
+    else if (key == "TotalCashValue") field = &market::AccountSummary::cash;
+    else if (key == "BuyingPower") field = &market::AccountSummary::buying_power;
+    else if (key == "MaintMarginReq") field = &market::AccountSummary::maintenance_margin;
+    if (!field) return;
+    {
+        std::lock_guard l(m_);
+        if (!active_) return;
+        auto& s = summaries_[account];
+        s.broker = kId;
+        s.account = account;
+        if (s.currency.isEmpty() || key == "NetLiquidation") s.currency = currency;
+        s.*field = number(value);
+        s.time = now_ms();
+    }
+    schedule_publish();
+}
+
+void IbAccount::on_pnl(const ibproto::Pnl& p) {
+    {
+        std::lock_guard l(m_);
+        const QString account = pnl_reqs_.value(p.req_id);
+        if (account.isEmpty()) return;
+        auto& s = summaries_[account];
+        s.broker = kId;
+        s.account = account;
+        s.day_pnl = p.daily;
+        s.unrealised = p.unrealized;
+        s.realised = p.realized;
+        s.time = now_ms();
+    }
+    schedule_publish();
+}
+
+void IbAccount::on_pnl_single(const ibproto::PnlSingle& p) {
+    {
+        std::lock_guard l(m_);
+        const auto k = pnl_single_.constFind(p.req_id);
+        if (k == pnl_single_.cend()) return;
+        auto it = positions_.find(*k);
+        if (it == positions_.end()) return;
+        it->second.pos.day_pnl = p.daily;
+    }
+    schedule_publish();
+}
+
+// ================================================================ executions
+void IbAccount::on_execution(const ibproto::Execution& e) {
+    auto x = execution_from(e);
+    if (!x) return;
+    {
+        std::lock_guard l(m_);
+        if (!active_) return;
+        if (e.req_id == -1) live_exec_at_[e.contract.con_id] = now_ms();  // a live report, not an answer to reqExecutions
+        if (early_commissions_.contains(x->exec_id)) x->commission = early_commissions_.take(x->exec_id);
+        if (auto old = execs_.constFind(x->exec_id); old != execs_.cend() && old->commission) x->commission = old->commission;
+        execs_.insert(x->exec_id, *x);
+    }
+    hub_.publish(market::ExecutionsTopic{kId}, *x);
+}
+
+void IbAccount::on_commission(const ibproto::CommissionReport& c) {
+    const auto amount = finite(c.commission);
+    if (!amount) return;
+    market::Execution x;
+    {
+        std::lock_guard l(m_);
+        if (!active_) return;
+        auto it = execs_.find(c.exec_id);
+        if (it == execs_.end()) {
+            early_commissions_.insert(c.exec_id, *amount);
+            return;
+        }
+        it->commission = amount;
+        x = *it;
+    }
+    hub_.publish(market::ExecutionsTopic{kId}, x);  // the same exec id again, now with its commission
+}
+
+}  // namespace swa::ib

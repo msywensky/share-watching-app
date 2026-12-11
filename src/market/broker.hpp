@@ -61,12 +61,20 @@ struct BrokerCapabilities {
 };
 
 struct Position {
-    QString account, symbol;
+    QString account;
+    // The app's own symbol: a ticker ("BRK.B") or a compact OCC symbol, so InstrumentMaster::resolve() finds it.
+    // For a position that is not a stock, ETF or option, the broker's own name for it (shown, never resolved).
+    QString symbol;
+    // Stock (ETFs too: brokers don't tell them apart) or Option; empty for anything else (cash, futures, bonds, ...),
+    // which is shown with the broker's values only: no live mark, no chart.
+    std::optional<InstrumentKind> kind;
+    QString description;     // the broker's description where the symbol says nothing (other kinds); may be empty
     double qty{0};           // signed: shorts are negative
     double avg_cost{0};      // per unit of price: per share, or per option premium point (not x multiplier)
     double multiplier{1};
     QString currency;
     std::optional<double> market_price, market_value, unrealised, realised, day_pnl;
+    Millis time{0};          // when the broker last valued it (market price, value, P&L); 0 = never
 };
 
 struct Execution {
@@ -167,6 +175,9 @@ public:
     // carries a PaperFlag per account.
     virtual void start() = 0;
     virtual void stop() = 0;
+    // The account the user is looking at ("" = all). Brokers that stream per-position values for one account at a
+    // time (IB's reqAccountUpdates) switch to it; others ignore it.
+    virtual void set_detail_account(const QString& account) { (void)account; }
 };
 
 class IOrderRouter {

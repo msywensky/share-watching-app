@@ -45,6 +45,10 @@ bool is_loopback(const QString& host);
 
 // "DU…" is a paper account, "U" and digits a live one; anything else is Unknown and never trades.
 hub::BrokerPaper classify_account(const QString& account);
+// The flag published for an account: its classification, except that a live account on a default paper port
+// (7497, 4002) or a paper account on a default live port (7496, 4001) is Unknown, which refuses trading. Other
+// ports can't be told apart, so only the account id counts there.
+hub::BrokerPaper paper_flag(const QString& account, quint16 port);
 
 market::BrokerEntry registry_entry();
 

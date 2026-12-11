@@ -33,6 +33,7 @@ namespace swa::market {
 class IHistoryProvider;
 class ISymbolProvider;
 class MarketCalendar;
+class IBrokerAccount;
 
 enum Feature : int { History = 1, Live = 2, Symbols = 4, OptionChain = 8, Account = 16, Orders = 32 };
 QString feature_key(Feature f);    // "history" | "live" | "symbols" | "chain" | "account" | "orders"
@@ -63,6 +64,7 @@ public:
     virtual ILiveProvider* live() { return nullptr; }
     virtual ISymbolProvider* symbols() { return nullptr; }
     virtual IOptionChainProvider* chain() { return nullptr; }
+    virtual IBrokerAccount* account() { return nullptr; }  // positions, balances, P&L and fills (Phase 7)
     // Instruments the master must contain before anything opens (the demo's synthetic symbols).
     virtual QVector<Instrument> builtin_instruments() { return {}; }
     virtual void start() {}  // connect streams, publish BrokerStatusTopic

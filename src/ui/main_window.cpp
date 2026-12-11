@@ -238,6 +238,11 @@ void MainWindow::build_panels() {
         statusBar()->showMessage("Added " + in.display_name() + " to the watchlist", 4000);
     });
     connect(portfolio_, &PortfolioPanel::state_changed, this, &MainWindow::schedule_save);
+    connect(portfolio_, &PortfolioPanel::add_to_watchlist, this, [this](const Instrument& in) {
+        watchlist_->add_symbol(in);
+        if (watchlist_dock_->isClosed()) watchlist_dock_->toggleView(true);
+        statusBar()->showMessage("Added " + in.display_name() + " to the watchlist", 4000);
+    });
     connect(triggers_, &TriggerEventsPanel::activate, this, [this](const QString& wid, qint64 t) {
         if (auto* w = charts_.value(wid)) {
             w->go_to_time(t);

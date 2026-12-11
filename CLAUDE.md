@@ -8,7 +8,8 @@ Share Watching App (SWA) is a Qt 6 / C++20 desktop charting app being rebuilt ar
 **Interactive Brokers** (option chains, a broker-only portfolio, single-leg trading):
 `docs/ib-alpaca-trading-plan.md` is the phased plan and the source of truth for that work, recorded in
 `docs/decisions/0009-…` (accepted). **Phases 1 to 6 are built (the Phase 4 macOS Gateway run, the Phase 5 measurements that need real-time stock data, and
-the Phase 6 TWS checks are still to record); Phase 7 (the IB broker portfolio) is next**: EODHD, the gap filler and FX are gone;
+the Phase 6 TWS checks are still to record); Phase 7 (the IB broker portfolio: `IbAccount`, `BrokerPortfolioService`,
+the Portfolio panel) is in progress on `feat/phase-7`**: EODHD, the gap filler and FX are gone;
 Alpaca provides stock history, live streams, symbols (with the Nasdaq Trader files) and the calendar;
 providers are chosen through `market::BrokerRegistry` (Demo, Alpaca, IB; IB is the default once "Connect at start" is on). Without Alpaca
 keys the app runs in demo mode. Follow the plan's phase order and decisions.
@@ -54,6 +55,7 @@ ctest --test-dir build --output-on-failure -LE perf   # both (ctest sets offscre
 ctest --test-dir build -L perf                # the [perf] load test: 5,000 msg/s for 60 s (hidden tag)
 $env:SWA_IB_LIVE_PORT = "4002"; build\bin\swa_tests.exe "[.ib-live]"       # optional: one handshake against a real paper Gateway/TWS (no order)
 $env:SWA_IB_LIVE_PORT = "4002"; build\bin\swa_tests.exe "[.ib-measure]"    # optional: the 0009 measurements on paper (app closed; prints a report)
+$env:SWA_IB_LIVE_PORT = "7497"; build\bin\swa_tests.exe "a real paper TWS reports the portfolio messages"  # optional: Phase 7 account messages (read-only; SWA_IB_WAIT_FILL_S=120 to watch a TWS fill)
 
 build\bin\swa_tests.exe "[history]"                                     # one tag
 build\bin\swa_tests.exe "coverage subtraction and range splitting"      # one test case by name
@@ -61,7 +63,7 @@ build\bin\swa_tests.exe --list-tests
 ```
 
 - App tests are split by area: `tests/app/test_<area>.cpp` (`base`, `market`, `history`, `live`,
-  `portfolio`, `scripting`, `ui`, `alpaca`, `options`, `ibproto`, `ib`, `ib_data`, `ib_options`, `ib_measure`, `perf`), with `test_main.cpp` (entry point, offscreen `QApplication`).
+  `portfolio`, `scripting`, `ui`, `alpaca`, `options`, `ibproto`, `ib`, `ib_data`, `ib_options`, `ib_account`, `ib_measure`, `perf`), with `test_main.cpp` (entry point, offscreen `QApplication`).
   Sentence-style names and `[tag]`s. Shared fixtures are in `tests/app/test_support.hpp` (namespace
   `swa_test`, inline): `TempStores` (temp SQLite stores), `spin(ms)` (pump the Qt event loop), scripted
   history providers (`ScriptedHistory`, `NoMinuteHistory`, ...), `FakeLive` (an `ILiveProvider` that

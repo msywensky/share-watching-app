@@ -762,41 +762,6 @@ void WatchlistPanel::set_link_group(int g) {
                                                    : "Clicked symbols go to the charts in this colour."));
 }
 
-// ================================================================ portfolio
-PortfolioPanel::PortfolioPanel(AppContext& ctx, QWidget* parent) : QWidget(parent), ctx_(ctx) {
-    auto* v = new QVBoxLayout(this);
-    v->setContentsMargins(2, 2, 2, 12);
-    auto* bar = new QHBoxLayout();
-    link_btn_ = new LinkButton(this);
-    connect(link_btn_, &LinkButton::group_chosen, this, [this](int g) {
-        set_link_group(g);
-        Q_EMIT state_changed();
-    });
-    bar->addWidget(link_btn_);
-    bar->addStretch(1);
-    v->addLayout(bar);
-    auto* label = new QLabel(portfolio::no_broker_text(), this);
-    label->setObjectName("portfolioPlaceholder");
-    label->setWordWrap(true);
-    label->setAlignment(Qt::AlignCenter);
-    v->addStretch(1);
-    v->addWidget(label);
-    v->addStretch(1);
-    set_link_group(0);
-}
-
-int PortfolioPanel::link_group() const { return link_btn_->group(); }
-
-void PortfolioPanel::set_link_group(int g) {
-    link_btn_->set_group(g);
-    link_btn_->setToolTip(QString("Symbol-link group: %1. ").arg(link_name(link_btn_->group())) +
-                          (link_btn_->group() == 0 ? "Clicked positions go to the chart that last had focus."
-                                                   : "Clicked positions go to the charts in this colour."));
-}
-
-QJsonObject PortfolioPanel::state() const { return QJsonObject{{"link", link_btn_->group()}}; }
-
-void PortfolioPanel::restore(const QJsonObject& o) { set_link_group(o["link"].toInt(0)); }
 
 // ================================================================ trigger events
 // ================================================================ live symbols

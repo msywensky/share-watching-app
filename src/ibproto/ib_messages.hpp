@@ -388,7 +388,8 @@ bool decode_pnl_single(FieldReader& r, PnlSingle& out);
 // placeOrder (out 3, 114 fields for a plain single-leg order) and openOrder (in 5, 135 fields) were
 // observed on the wire at v178 with a `whatIf` preview (no order placed). orderStatus, completedOrder,
 // execDetails and commissionReport were not seen (no orders on the paper account): their layouts come from
-// ib_async only and are confirmed in Phase 8 with the first paper fills. Single-leg orders only: no combo
+// ib_async only. execDetails and commissionReport are confirmed in Phase 7 (fills from TWS, the portfolio's
+// [.ib-live] check), orderStatus and completedOrder in Phase 8 with the first paper orders. Single-leg orders only: no combo
 // legs, algos, conditions, scale or hedge fields are ever sent.
 
 // What we choose when placing an order. Everything else is sent as the server's default.

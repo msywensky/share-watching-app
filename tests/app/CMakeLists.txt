@@ -15,6 +15,7 @@ add_executable(swa_tests
   test_ib.cpp
   test_ib_data.cpp
   test_ib_options.cpp
+  test_ib_account.cpp
   test_ib_measure.cpp
   test_ib_support.hpp
   test_perf.cpp)

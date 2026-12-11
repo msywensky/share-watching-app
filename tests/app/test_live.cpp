@@ -167,7 +167,10 @@ TEST_CASE("the rotator refreshes the overflow oldest first with a target age per
     rot.set_provider(&live);
     rot.set_target_age(hub::WatchlistDemand, 15000);
     rot.set_target_age(hub::PortfolioDemand, 60000);
-    rot.set_overflow({demand(1, hub::WatchlistDemand), demand(2, hub::PortfolioDemand), demand(3, hub::ChainDemand)});
+    // Portfolio demand asks for quotes too by default; with the watchlist's channels the two share a batch.
+    auto portfolio = demand(2, hub::PortfolioDemand);
+    portfolio.channels = hub::default_channels(hub::WatchlistDemand);
+    rot.set_overflow({demand(1, hub::WatchlistDemand), portfolio, demand(3, hub::ChainDemand)});
     rot.tick();
     REQUIRE(live.snaps.size() == 1);  // one batch for both (same channels); chain demand is never rotated
     CHECK(live.snaps[0].batch.size() == 2);
