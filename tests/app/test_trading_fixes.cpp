@@ -357,6 +357,59 @@ TEST_CASE("a paper market order still prices from an estimate with the display f
     CHECK_FALSE(has(rig.issues(rig.place(TradeRig::stock(), Side::Buy, 10)), "market.quote", Issue::Refusal));
 }
 
+// ================================================================ C1: the router's last look before the write
+TEST_CASE("an order whose account, position or orders changed while it waited for the router is refused, not sent",
+          "[trading][dispatch][transmit]") {
+    TradeRig rig;
+    rig.svc->set_ack_timeout_ms(1000);  // the op's deadline is 800 ms after the hand-off
+    demo::DemoBroker::Faults slow;
+    slow.delay_dispatch_ms = 300;  // the router is still waiting when the change happens
+    SECTION("a place, when its account is switched off meanwhile") {
+        rig.broker->set_faults(slow);
+        const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+        REQUIRE(r.sent);
+        rig.svc->set_account_enabled("demo", "DEMO001", false);
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state != OrderState::Submitting; }, 2500));
+        CHECK(rig.order(r.order_ref).state == OrderState::Rejected);
+        CHECK(rig.order(r.order_ref).message.contains("changed while it waited"));
+        CHECK(rig.broker->dispatched() == 0);
+    }
+    SECTION("an amend, when the order it changes fills meanwhile") {
+        const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+        REQUIRE(r.sent);
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Working; }, 2500));
+        rig.broker->set_faults(slow);
+        REQUIRE(rig.send(*rig.svc->amend_draft(r.order_ref, 12, 9.50)).sent);
+        auto u = update_for(rig, r.order_ref, OrderState::PartiallyFilled);
+        u.filled = 4;
+        publish(rig, u);
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).message.contains("changed while it waited"); }, 2500));
+        CHECK(rig.broker->dispatched() == 1);  // only the place went out
+        CHECK_FALSE(rig.order(r.order_ref).pending_amend.has_value());
+    }
+    SECTION("a cancel is sent whatever changed meanwhile") {
+        const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+        REQUIRE(r.sent);
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Working; }, 2500));
+        rig.broker->set_faults(slow);
+        REQUIRE(rig.svc->cancel(r.order_ref).sent);
+        rig.svc->set_account_enabled("demo", "DEMO001", false);
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Cancelled; }, 2500));
+        CHECK(rig.broker->dispatched() == 2);
+    }
+    SECTION("a live market order whose quote goes stale while it waits") {
+        rig.go_live();
+        rig.broker->set_faults(slow);
+        const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10));  // market
+        REQUIRE(r.sent);
+        rig.clock += 60'000;  // the quote was stamped on the old clock: a minute old now, and the limit is 5 s
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state != OrderState::Submitting; }, 2500));
+        CHECK(rig.order(r.order_ref).state == OrderState::Rejected);
+        CHECK(rig.order(r.order_ref).message.contains("quote went stale"));
+        CHECK(rig.broker->dispatched() == 0);
+    }
+}
+
 // ================================================================ C2: a broker cancel over an error's refusal
 TEST_CASE("a broker cancel replaces a Rejected that only an error report said", "[trading][journal]") {
     using S = OrderState;

@@ -189,6 +189,10 @@ struct OrderOp {
     // Wall clock (ms since the epoch) after which the router must not transmit this op: it refuses it with a definite
     // answer instead of sending it late, after the owner has been told it wasn't sent. 0 = no deadline.
     Millis deadline{0};
+    // The router's last look, just before the write (and again when the op waits in a queue): "" = still valid, else why it
+    // isn't. It may run on the router's thread, so it may read only copies and atomics, never the order service's state.
+    // Unset for a cancel, which is always sent.
+    std::function<QString()> still_valid;
 };
 
 // What happened when a router was handed an op. `sent` means the bytes went to the broker (the socket write,

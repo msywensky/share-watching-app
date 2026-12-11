@@ -13,6 +13,7 @@
 #include <QTimer>
 #include <QVector>
 
+#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
@@ -136,7 +137,10 @@ public:
     void set_limits(const Limits& l);
     Limits limits() const { return limits_; }
     void set_freshness_ms(int ms) { freshness_ms_ = ms > 0 ? ms : 15000; }
-    void set_live_signed_off(bool on) { live_signed_off_ = on; }  // from the data directory's config file only
+    void set_live_signed_off(bool on) {  // from the data directory's config file only
+        live_signed_off_ = on;
+        bump_epoch();
+    }
     bool live_signed_off() const { return live_signed_off_; }
     void set_crash_hook(std::function<bool(CrashPoint)> hook) { crash_ = std::move(hook); }
     void set_ack_timeout_ms(int ms) { ack_timeout_ms_ = ms; }  // 10 s; tests shorten it
@@ -213,6 +217,13 @@ private:
     void on_execution(const QString& broker, const market::Execution& x);
     void set_state(TrackedOrder& o, market::OrderState s, const QString& message = {}, bool journal = true);
     void changed(const TrackedOrder& o);
+    // Every change that an order's validity can depend on (an order, a position, an account's switch, the live sign-off)
+    // bumps the epoch. A router checks it at its last look, on its own thread, so it is shared and atomic.
+    void bump_epoch() { ++*epoch_; }
+    // The router's last look at an order (OrderOp::still_valid): refuses it if anything changed since this call, or a market
+    // order's quote is no longer fresh. Nothing for a cancel.
+    std::function<QString()> transmit_check(const Draft& d, market::PaperFlag paper) const;
+    std::shared_ptr<std::atomic<quint64>> epoch_ = std::make_shared<std::atomic<quint64>>(0);
     void arm_ack_timer(const QString& ref);
     void stop_ack_timer(const QString& ref);
     void ack_timeout(const QString& ref);

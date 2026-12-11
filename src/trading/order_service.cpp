@@ -112,6 +112,22 @@ void OrderService::set_limits(const Limits& l) {
     user_->set_setting("trading_market_quote_max_age_s", limits_.market_quote_max_age_s);
 }
 
+namespace {
+
+// Whether two position lists hold the same quantities. Marks and the as-of time change on almost every publish, and they
+// don't change what an order is checked against: only a holding, the list's completeness or its connection does.
+bool same_holdings(const market::PositionList& a, const market::PositionList& b) {
+    if (a.complete != b.complete || a.generation != b.generation || a.positions.size() != b.positions.size()) return false;
+    for (qsizetype i = 0; i < a.positions.size(); ++i) {
+        const auto& x = a.positions[i];
+        const auto& y = b.positions[i];
+        if (x.account != y.account || x.symbol != y.symbol || x.qty != y.qty) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
 void OrderService::add_router(market::IOrderRouter* router) {
     if (!router || broker(router->broker_id())) return;
     auto b = std::make_unique<Broker>();
@@ -120,7 +136,10 @@ void OrderService::add_router(market::IOrderRouter* router) {
     const QString id = b->id;
     b->status_sub = hub_.subscribe(hub::BrokerStatusTopic{id}, this, [this, id](const hub::BrokerStatus& s) { on_status(id, s); });
     b->positions_sub = hub_.subscribe(market::PositionsTopic{id}, this, [this, id](const market::PositionList& p) {
-        if (auto* br = broker(id)) br->positions = p;
+        if (auto* br = broker(id)) {
+            if (!same_holdings(br->positions, p)) bump_epoch();
+            br->positions = p;
+        }
     });
     b->orders_sub = hub_.subscribe(market::OrdersTopic{id}, this, [this, id](const market::OrderUpdate& u) { on_update(id, u); },
                                    hub::Throttle::ordered());
@@ -167,6 +186,7 @@ QVector<OrderService::AccountChoice> OrderService::accounts() const {
 
 void OrderService::set_account_enabled(const QString& broker_id, const QString& account, bool on) {
     enabled_.insert(broker_id + "/" + account, on);
+    bump_epoch();
     if (user_) {
         QVariantMap map;
         for (auto it = enabled_.begin(); it != enabled_.end(); ++it) map.insert(it.key(), it.value());
@@ -588,6 +608,31 @@ QStringList OrderService::cancel_all_working(const QString& broker_id, const QSt
     return sent;
 }
 
+std::function<QString()> OrderService::transmit_check(const Draft& d, market::PaperFlag paper) const {
+    // A cancel only reduces risk: it is sent whatever changed while it waited.
+    if (d.kind == market::OrderOp::Cancel) return {};
+    // Captured now, after the local changes of this send: any change from here on refuses the op. What the router may read
+    // later is a copy of the quote and the clock, and the epoch, which is atomic.
+    const quint64 seen = epoch_->load();
+    const bool live_market = d.request.type == market::OrderType::Market && paper == market::PaperFlag::Live;
+    std::optional<market::MarketQuote> quote_copy;
+    if (live_market) quote_copy = quote(d.request.instrument);
+    const Side side = d.request.side;
+    const Millis max_age = Millis(limits_.market_quote_max_age_s) * 1000;
+    auto clock = env_.now;
+    const QString changed_text =
+        tr("The order's account, position or orders changed while it waited for the broker, so it was not sent. Confirm it again.");
+    const QString stale_text = tr("The quote went stale while the order waited for the broker, so it was not sent. Confirm it again.");
+    return [epoch = epoch_, seen, live_market, quote_copy, side, max_age, clock, changed_text, stale_text]() -> QString {
+        if (epoch->load() != seen) return changed_text;
+        if (live_market) {
+            const Millis t = clock ? clock() : QDateTime::currentMSecsSinceEpoch();
+            if (!quote_copy || !market::price_for(*quote_copy, side, market::Strictness::Strict, t, max_age).price) return stale_text;
+        }
+        return {};
+    };
+}
+
 SubmitResult OrderService::send(const Draft& d, const QJsonObject& acks, const QByteArray& hash, quint64 generation,
                                 market::PaperFlag paper) {
     SubmitResult res;
@@ -687,6 +732,7 @@ SubmitResult OrderService::send(const Draft& d, const QJsonObject& acks, const Q
     // From the hand-off, not only from the write: a router may wait (IB resolves the contract again for an order from
     // the journal) with nothing to say, and an order handed over must not stay Submitting without end.
     arm_ack_timer(watched);
+    op.still_valid = transmit_check(d, paper);
     QPointer<OrderService> self(this);
     b->router->dispatch(op, [self, ref, op_id, kind, target_ref, replace, watched](market::DispatchResult r) {
         if (!self) return;
@@ -804,6 +850,7 @@ int OrderService::unknown_count() const {
 }
 
 void OrderService::changed(const TrackedOrder& o) {
+    bump_epoch();
     Q_EMIT order_changed(o.order_ref);
     Q_EMIT orders_changed();
     Q_EMIT unknown_changed(unknown_count());

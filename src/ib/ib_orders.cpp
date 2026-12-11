@@ -394,10 +394,13 @@ void IbOrderRouter::dispatch(const market::OrderOp& op, std::function<void(marke
             // What can have changed since the op was handed over, checked again here and again at the write: the
             // connection generation, a block (read-only API, TWS's link to IB down: 1100 doesn't change the generation),
             // the deadline.
-            auto problem = [self, gen, deadline, too_late]() -> QString {
+            // The order service's own check (the account, position, orders and quote the op was confirmed on) runs here too:
+            // it reads only copies and atomics, so it is safe on this thread.
+            auto problem = [self, gen, deadline, too_late, still_valid = op.still_valid]() -> QString {
                 if (gen != self->connection_generation()) return tr("The connection changed since the order was confirmed.");
                 if (const QString why = self->trading_blocked(); !why.isEmpty()) return why;
                 if (now_ms() > deadline) return too_late;
+                if (still_valid) return still_valid();
                 return {};
             };
             if (const QString why = problem(); !why.isEmpty()) {

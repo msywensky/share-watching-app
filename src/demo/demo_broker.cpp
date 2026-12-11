@@ -147,6 +147,11 @@ void DemoBroker::dispatch_now(const market::OrderOp& op, std::function<void(mark
         done({false, {}, "the order waited too long and was not sent"});
         return;
     }
+    if (op.still_valid)
+        if (const QString why = op.still_valid(); !why.isEmpty()) {
+            done({false, {}, why});
+            return;
+        }
     ++dispatched_;
     const bool ack = !faults_.drop_acks;
     switch (op.kind) {
