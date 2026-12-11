@@ -356,3 +356,31 @@ TEST_CASE("a paper market order still prices from an estimate with the display f
     rig.quote_age = 8000;
     CHECK_FALSE(has(rig.issues(rig.place(TradeRig::stock(), Side::Buy, 10)), "market.quote", Issue::Refusal));
 }
+
+// ================================================================ C3: a quote stamped in the future
+TEST_CASE("a quote time-stamped in the future is not fresh, beyond a small clock allowance", "[trading][quote]") {
+    using market::Strictness;
+    market::MarketQuote q;
+    q.bid = 10.00;
+    q.ask = 10.05;
+    q.last = 10.02;
+    q.stream = true;
+    const Millis now = 1'800'000'000'000;
+    const auto buy = [&] { return market::price_for(q, Side::Buy, Strictness::Strict, now, 5000); };
+    const auto sell = [&] { return market::price_for(q, Side::Sell, Strictness::Strict, now, 5000); };
+    q.ask_time = q.bid_time = now - 1000;
+    CHECK(buy().price == 10.05);
+    CHECK(sell().price == 10.00);
+    q.ask_time = now + 500;  // the broker's clock a little ahead of this one: skew, still taken
+    CHECK(buy().price == 10.05);
+    q.ask_time = now + 60'000;
+    CHECK_FALSE(buy().price.has_value());
+    CHECK(buy().reason.contains("future"));
+    q.ask_time = now - 6000;  // older than the window
+    CHECK_FALSE(buy().price.has_value());
+    // Each side has its own stamp: a future bid refuses a sell, and the estimate (paper) takes any stamp.
+    q.ask_time = now - 1000;
+    q.bid_time = now + 60'000;
+    CHECK_FALSE(sell().price.has_value());
+    CHECK(market::price_for(q, Side::Sell, Strictness::Estimate, now, 5000).price == 10.00);
+}

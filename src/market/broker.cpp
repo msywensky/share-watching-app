@@ -85,6 +85,8 @@ bool order_state_terminal(OrderState s) {
 
 namespace {
 bool valid_price(double v) { return std::isfinite(v) && v > 0; }
+// How far a quote's time stamp may run ahead of this clock before it is taken for a future (not fresh) quote.
+constexpr Millis kClockSkewMs = 1000;
 }  // namespace
 
 PriceCheck price_for(const MarketQuote& q, Side side, Strictness strictness, Millis now, Millis freshness_ms) {
@@ -103,6 +105,8 @@ PriceCheck price_for(const MarketQuote& q, Side side, Strictness strictness, Mil
     if (!q.stream) return {std::nullopt, QObject::tr("The quote is a snapshot, not a real-time stream")};
     if (exec_time <= 0 || now - exec_time > freshness_ms)
         return {std::nullopt, QObject::tr("The %1 is older than %2 s").arg(side_name).arg(freshness_ms / 1000)};
+    // The stamp is the broker's clock, not ours: a little ahead is skew, not a fresh quote from the future.
+    if (exec_time > now + kClockSkewMs) return {std::nullopt, QObject::tr("The %1 is time-stamped in the future").arg(side_name)};
     if (valid_price(q.bid) && valid_price(q.ask) && q.bid > q.ask) return {std::nullopt, QObject::tr("The market is crossed (bid above ask)")};
     return {exec, {}};
 }
