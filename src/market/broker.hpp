@@ -175,6 +175,11 @@ struct OrderPreview {
     QString currency, warning, message;
 };
 
+// A usable price: finite and above zero.
+inline bool valid_price(double v) { return std::isfinite(v) && v > 0; }
+// A whole number of shares or contracts, within the comparison tolerance.
+inline bool whole_number(double v) { return std::abs(v - std::round(v)) < kEps; }
+
 struct OrderOp {
     enum Kind : std::uint8_t { Place, Amend, Cancel };
     QString op_id;            // UUID, committed to the journal BEFORE dispatch

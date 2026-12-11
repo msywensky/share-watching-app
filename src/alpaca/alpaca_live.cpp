@@ -30,7 +30,6 @@ using market::msgpack::Writer;
 
 namespace {
 
-Millis now_ms() { return QDateTime::currentMSecsSinceEpoch(); }
 
 }  // namespace
 

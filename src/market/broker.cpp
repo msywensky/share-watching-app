@@ -9,7 +9,6 @@
 namespace swa::market {
 
 namespace {
-constexpr double kEps = 1e-9;
 // Index of the tier that applies at `price` (the last tier starting at or below it), or -1.
 int tier_at(const TickLadder& l, double price) {
     int idx = -1;
@@ -84,7 +83,6 @@ bool order_state_terminal(OrderState s) {
 }
 
 namespace {
-bool valid_price(double v) { return std::isfinite(v) && v > 0; }
 // How far a quote's time stamp may run ahead of this clock before it is taken for a future (not fresh) quote.
 constexpr Millis kClockSkewMs = 1000;
 }  // namespace

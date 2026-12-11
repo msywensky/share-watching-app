@@ -18,7 +18,6 @@ namespace swa::ib {
 
 namespace {
 
-Millis now_ms() { return QDateTime::currentMSecsSinceEpoch(); }
 
 // Runs `fn` once: the answer, an error and the timeout race, and only the first counts.
 template <class R>

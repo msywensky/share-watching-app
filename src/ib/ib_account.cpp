@@ -17,7 +17,6 @@ namespace swa::ib {
 
 namespace {
 
-Millis now_ms() { return QDateTime::currentMSecsSinceEpoch(); }
 
 std::optional<double> number(const QString& s) {
     bool ok = false;
