@@ -336,11 +336,13 @@ void IbOrderRouter::preview(const market::OrderRequest& req, std::function<void(
 }
 
 void IbOrderRouter::dispatch(const market::OrderOp& op, std::function<void(market::DispatchResult)> done) {
-    if (op.connection_generation != connection_generation()) {
-        done({false, {}, tr("The connection changed since the order was confirmed.")});
-        return;
-    }
-    if (const QString why = trading_blocked(); !why.isEmpty()) {
+    // The deadline in wall-clock time; an op without one gets the router's own limit from now.
+    const Millis start = now_ms();
+    const Millis deadline = op.deadline > 0 ? op.deadline : start + dispatch_max_age_ms_;
+    const QString too_late = op.deadline > 0 ? tr("The order waited too long for the broker and was not sent. Confirm it again.")
+                                             : tr("The order waited too long for the broker (over %1 s) and was not sent. Confirm it again.")
+                                                   .arg(dispatch_max_age_ms_ / 1000);
+    if (const QString why = market::op_problem(op, connection_generation(), trading_blocked(), start, deadline, too_late); !why.isEmpty()) {
         done({false, {}, why});
         return;
     }
@@ -362,12 +364,6 @@ void IbOrderRouter::dispatch(const market::OrderOp& op, std::function<void(marke
         bool first_answer() { return !answered.exchange(true); }
     };
     auto gate = std::make_shared<Gate>();
-    const Millis start = now_ms();
-    // The deadline in wall-clock time; an op without one gets the router's own limit from now.
-    const Millis deadline = op.deadline > 0 ? op.deadline : start + dispatch_max_age_ms_;
-    const QString too_late = op.deadline > 0 ? tr("The order waited too long for the broker and was not sent. Confirm it again.")
-                                             : tr("The order waited too long for the broker (over %1 s) and was not sent. Confirm it again.")
-                                                   .arg(dispatch_max_age_ms_ / 1000);
     QPointer<IbOrderRouter> self(this);
     auto answer = [self, gate, done](market::DispatchResult r) {
         if (!gate->first_answer()) return;
@@ -383,8 +379,7 @@ void IbOrderRouter::dispatch(const market::OrderOp& op, std::function<void(marke
     };
     auto write = [self, op, gate, answer, deadline, too_late](const std::optional<ibproto::Contract>& c, const ibproto::OrderParams& params) {
         if (!self) return;
-        const quint64 gen = op.connection_generation;
-        self->client_.post([self, op, c, params, gen, gate, answer, deadline, too_late](ibproto::Connection& conn) {
+        self->client_.post([self, op, c, params, gate, answer, deadline, too_late](ibproto::Connection& conn) {
             if (!self) return;
             // Each refusal below answers through the same gate as the timer, so there is exactly one answer.
             auto refused = [&](const QString& why) {
@@ -393,14 +388,10 @@ void IbOrderRouter::dispatch(const market::OrderOp& op, std::function<void(marke
             // What can have changed since the op was handed over, checked again here and again at the write: the
             // connection generation, a block (read-only API, TWS's link to IB down: 1100 doesn't change the generation),
             // the deadline.
-            // The order service's own check (the account, position, orders and quote the op was confirmed on) runs here too:
-            // it reads only copies and atomics, so it is safe on this thread.
-            auto problem = [self, gen, deadline, too_late, still_valid = op.still_valid]() -> QString {
-                if (gen != self->connection_generation()) return tr("The connection changed since the order was confirmed.");
-                if (const QString why = self->trading_blocked(); !why.isEmpty()) return why;
-                if (now_ms() > deadline) return too_late;
-                if (still_valid) return still_valid();
-                return {};
+            // The same checks as at the front, again at the write (and when a queued op is taken): the shared helper, which
+            // runs the order service's still_valid too. It reads only copies and atomics, so it is safe on this thread.
+            auto problem = [self, op, deadline, too_late]() -> QString {
+                return market::op_problem(op, self->connection_generation(), self->trading_blocked(), now_ms(), deadline, too_late);
             };
             if (const QString why = problem(); !why.isEmpty()) {
                 refused(why);

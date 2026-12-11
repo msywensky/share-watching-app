@@ -202,6 +202,12 @@ struct OrderOp {
     std::function<QString()> still_valid;
 };
 
+// The checks a router makes before it writes an op, in one place (both routers call it, at the front and at the write):
+// the op's connection generation against the current one, a block on trading, the deadline, then the order service's
+// still_valid. "" = it may be written; otherwise the reason it may not. `late` is the reason given once the deadline has passed.
+QString op_problem(const OrderOp& op, quint64 current_generation, const QString& blocked, Millis now, Millis deadline,
+                   const QString& late);
+
 // What happened when a router was handed an op. `sent` means the bytes went to the broker (the socket write,
 // or the HTTP request); refused ops were never transmitted.
 struct DispatchResult {

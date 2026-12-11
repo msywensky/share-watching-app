@@ -139,6 +139,16 @@ inline void broker_conformance(BrokerTarget& t) {
         CHECK_FALSE(rec.state(op.request.order_ref).has_value());
     }
 
+    SECTION("an op the order service no longer holds valid is refused untransmitted") {
+        auto op = cf::place_op(t, cf::resolve(t), 1, t.working_price);
+        op.still_valid = [] { return QString("changed while it waited (test)"); };
+        const auto r = cf::dispatch(t, op);
+        CHECK_FALSE(r.sent);
+        CHECK(r.message.contains("changed while it waited"));
+        spin(50);
+        CHECK_FALSE(rec.state(op.request.order_ref).has_value());
+    }
+
     const auto bc = cf::resolve(t);
     const auto op = cf::place_op(t, bc, 2, t.working_price);
     const QString ref = op.request.order_ref;
