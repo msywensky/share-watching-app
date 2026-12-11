@@ -828,29 +828,36 @@ and the Mac mini, are the owner's. The chain provider now follows "Use for: opti
 ## Phase 7: Broker portfolio (IB)
 
 On Windows and the Mac mini, the app connects to TWS or Gateway on loopback. On Linux, the panel stays
-"Connect a broker" unless the app reaches TWS or Gateway through a protected connection (Alpaca
-positions are a future phase).
+"Connect a broker" unless TWS or Gateway runs on that machine (IB's Linux build, on loopback) or the app
+reaches one through a protected connection (Alpaca positions are a future phase).
 
 1. **`IbAccount : IBrokerAccount`**
    - Sources (chosen to respect IB's subscription limits):
-     - `managedAccounts` for the account list. **Accounts are never added by hand**: they're whatever the current IB login exposes. IB Gateway and TWS log in as either paper or live (the owner picks at login), never both, so the app shows the accounts of that login only (e.g. the two linked live accounts, or the paper account) and classifies them by account ID. Settings → Trading lists accounts seen before but not on the current login greyed out, "not on the current IB login", so their settings are kept.
+     - `managedAccounts` for the account list. **Accounts are never added by hand**: they're whatever the current IB login exposes. IB Gateway and TWS log in as either paper or live (the owner picks at login), never both, so the app shows the accounts of that login only (e.g. the two linked live accounts, or the paper account) and classifies them by account ID. (Accounts seen on an earlier login are Settings → Trading's concern, Phase 8.)
      - `reqPositions` for positions and average cost in every account. This feeds the "All" view.
      - `reqAccountUpdates(account)` for the **selected** account. One stream gives `updatePortfolio` (market price, market value, average cost, unrealised and realised P&L per position) and the account values. IB allows only one account at a time; changing the selector switches it.
      - **One** `reqAccountSummary` subscription with all tags (IB allows 2 across all clients). Cancelled on disconnect.
-     - `reqPnL(account)` for daily P&L.
+     - `reqPnL(account)` for daily P&L, one subscription **per account** so the All view has every account's day P&L.
      - `reqPnLSingle` for per-position day P&L, capped at 50 subscriptions. Beyond that the Day P&L column shows "—" with a tooltip.
-     - `reqExecutions` on connect, then `execDetails` and `commissionReport` live.
-   - Publishes `PositionsTopic`, `AccountSummaryTopic` and `ExecutionsTopic` in the neutral `Position` and `Execution` types. **Conversions happen here**: IB's option average cost is per contract (already × multiplier), so `IbAccount` divides by the multiplier before publishing.
+     - `reqExecutions` on connect, then `execDetails` and `commissionReport` live. IB returns today's executions (or as many days as TWS's trade log keeps); nothing is stored in this phase, so that is all the Transactions tab shows until the Phase 8 journal.
+     - **Fills from outside the app**: whether `execDetails` arrives live for orders entered in TWS or by another client, without the Master API client ID, is checked in this phase and recorded in 0009. If it doesn't, `IbAccount` asks for executions again whenever a `position` update changes a quantity.
+   - Publishes `PositionsTopic`, `AccountSummaryTopic` and `ExecutionsTopic` in the neutral `Position` and `Execution` types. **Conversions happen here**:
+     - IB's option average cost is per contract (already × multiplier), so `IbAccount` divides by the multiplier before publishing.
+     - `Position::symbol` is the app's own symbol: the ticker (`BRK B` → `BRK.B`) or the compact OCC symbol (from the padded `localSymbol`), so `BrokerPortfolioService` resolves it with `InstrumentMaster::resolve()`, which also handles an option not yet stored.
+     - Positions other than stocks, ETFs and options (cash FX, futures, bonds, ...) are published with IB's values only: no live mark, no Chart.
    - **Paper vs live** (IB's rule, inside `IbAccount`; the neutral contract is a `PaperFlag` per account):
-     - It comes from the account ID only, never from the port. Paper is `DU…` or `DF…` (to confirm while implementing).
-     - If a live ID is seen on a paper port (7497/4002), or a paper ID on a live port (7496/4001), the account is published as `PaperFlag::Unknown`, which refuses trading, with a loud warning.
+     - It comes from the account ID only, never from the port. Paper is `DU…` (confirmed on the wire); `DF…` is still to confirm and stays Unknown until it is. Live is `U` followed by digits (0009, Phase 4).
+     - If a live ID is seen on a paper port (7497/4002), or a paper ID on a live port (7496/4001), the account is published as `PaperFlag::Unknown`, which refuses trading, with a loud warning. The check applies only on these default ports; `IbClient::classify_account()` doesn't make it yet, `IbAccount` adds it.
      - The flag is shown everywhere.
+   - **Message layouts**: `position`, `updatePortfolio`, `pnl`, `pnlSingle`, `execDetails` and `commissionReport` were never seen on the wire (`ib_async` only, 0009). A read-only check in `[.ib-live]` prints what arrives from a paper account with positions and a fill, and the result goes in 0009.
 2. **`BrokerPortfolioService`** (`swa_portfolio`, rewritten)
    - Merges brokers (Alpaca later) and accounts. It only sees the neutral types and never branches on the broker id.
    - Uses each broker's values as reported. No local cost-basis computation and no FX.
    - **Currency per monetary field.** Every amount (position values, P&L, account summary) carries its currency. The owner's accounts are all USD, so no per-currency grouping UI is built (owner decision). The safety rule stays: if the "All" view ever holds accounts in different currencies, the summary totals show "mixed currencies" instead of a sum, and cross-currency ratios show "—".
    - **Live marks between IB's updates**: `updatePortfolio` and the account summary update only about every 3 minutes. Each position is marked to market from the live quote stream (positions register Portfolio demand), using the broker's average cost:
+     - **Portfolio demand asks for quotes**: `default_channels(PortfolioDemand)` becomes Trades + Quotes + SessionBar, since the mark starts from the mid (an option's last trade is often stale). On IB this costs no extra line.
      - **Mark basis**: mid when both sides are fresh, else last if fresh, else no live mark (the broker's value stays). Freshness limit is a setting (default 15 s); the mark's age and basis show in a tooltip.
+     - **Delayed data never marks.** A quote from a delayed feed (IB market data type 3, shown by `FeedStatusTopic` "delayed") arrives on time but is 15–20 minutes old, so it gives no live mark and the broker's value stays. The Phase 5 measurements found the paper account has only delayed stock data for the API (10089); there, only options (real-time) get live marks.
      - **Signed math**: market value = qty × mark × multiplier with signed qty (shorts negative); unrealised = (mark − avg_cost) × qty × multiplier, in the position's currency.
      - Shown as "live mark"; IB's values replace them when they arrive. This isn't local cost-basis calculation.
    - Optional values a broker doesn't supply (day P&L, realised, commission) show "—".
@@ -858,12 +865,14 @@ positions are a future phase).
    - Account selector (All / each, with a PAPER badge).
    - Summary: Net liq, Cash, Buying power, Day P&L, Unrealised, Realised, Maint. margin.
    - **Positions** columns: Symbol, Description, Type (Stock/Call/Put), Expiry, Strike, Qty, Avg cost, Last, Mkt value, Unrealised, Unrealised %, Day P&L, Realised, % of net liq. Movable columns; the existing Unrealised % colouring is reused. Built on `ui::LiveTableModel`.
-   - **Transactions** tab (keeps the current tab name): today's and recent executions, with commission where the broker reports it.
+   - **Transactions** tab (keeps the current tab name): the executions the broker returns (IB: today's, or as many days as TWS keeps), with commission where the broker reports it.
    - The Account column appears only in the All view. Live marks are a small blue dot after the value (tooltip: mark basis and age).
-   - Context menu: Chart, Add to watchlist, **Close position…** (opens the ticket with the opposite side and the full quantity), **Trade…**.
-4. **Tests**: scripted positions, summary and P&L into the panel (offscreen); IB option average cost converted to per-point in `IbAccount`; missing optional values show "—"; account filter; reconnect re-subscribes; the mismatched-port case publishes `PaperFlag::Unknown`; live marks follow quotes between broker updates and are replaced by the broker's values; short stock and short option marks have the right sign; a stale quote gives no live mark; the All view with a USD and a non-USD account groups totals by currency and shows cross-currency ratios as unavailable.
+   - Context menu: Chart, Add to watchlist. **Close position…** and **Trade…** need the order ticket and are added in Phase 8 (item 5).
+4. **Tests**: scripted positions, summary and P&L into the panel (offscreen); IB option average cost converted to per-point in `IbAccount`; IB symbols converted to the app's (`BRK B`, padded OCC); a non-stock, non-option position shown with broker values only; missing optional values show "—"; account filter; day P&L for every account in the All view; reconnect re-subscribes; the mismatched-port case publishes `PaperFlag::Unknown`; live marks follow quotes between broker updates and are replaced by the broker's values; short stock and short option marks have the right sign; a stale quote gives no live mark; a delayed quote gives no live mark; Portfolio demand includes quotes; a position change re-requests executions when live `execDetails` didn't come; the All view with a USD and a non-USD account shows "mixed currencies" instead of summed totals and cross-currency ratios as "—".
 
-**Exit criteria**: on TWS paper, on Windows **and the Mac mini**, positions and the account summary match TWS's Portfolio window; fills appear when an order fills in TWS.
+**Before the exit run** (Phase 7 places no orders): on TWS paper, open by hand a long and a short stock position and a long and a short option position.
+
+**Exit criteria**: on TWS paper, on Windows **and the Mac mini** (after the Phase 4 macOS Gateway run is recorded), positions and the account summary match TWS's Portfolio window; fills appear when an order fills in TWS; the account and execution message layouts and the outside-fills result are recorded in 0009.
 
 ---
 
@@ -898,7 +907,7 @@ the crash and dispatch gates below and the owner's explicit sign-off.
    - No acknowledgement within 10 s means _Unknown_ (see item 2).
    - **Confirmation is bound, expiring and re-checked at dispatch.** The confirmation and every acknowledged warning are bound to the exact payload hash, the connection generation, the account and its `PaperFlag`. They expire after 30 s. Immediately before `dispatch()`, `validate()` runs again against current quotes, positions, working orders, account and generation; any change in the binding, an expired confirmation or a new refusal stops the op, and the ticket asks again. This applies to **amends as well as new orders**.
    - **Safety**: every rule below lives in **`OrderService::validate(op) → issues`**, the only validator. Each issue is a refusal, or a warning that needs an acknowledgement. The ticket shows the issues and sends acknowledgements back; it checks nothing itself.
-     - Trading is **off** by default. It is enabled per account in Settings → Trading, which lists the accounts the connected brokers expose (see Phase 7), and live accounts need a separate checkbox from paper accounts. That checkbox stays unavailable until live enablement is signed off (item 9).
+     - Trading is **off** by default. It is enabled per account in Settings → Trading, which lists the accounts the connected brokers expose (see Phase 7), and live accounts need a separate checkbox from paper accounts. Accounts seen on an earlier login but not on the current one are listed greyed out, "not on the current IB login", so their settings are kept. That checkbox stays unavailable until live enablement is signed off (item 9).
      - Only recognised account classifications can trade (IB: the documented paper and live prefixes, recorded in 0009); anything else, and any `PaperFlag::Unknown`, is refused.
      - Per-order limits: maximum quantity (default 10 contracts / 500 shares) and maximum notional (default $10,000), editable in Settings. Above them, `validate()` refuses the order, and the ticket links to the setting.
      - **Notional** is an estimate, labelled so: limit orders use quantity × limit × multiplier.

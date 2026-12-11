@@ -294,10 +294,11 @@ connection closes on any leftover (fail closed), so a clean live run against pap
 | Market data | reqMktData, cancelMktData, reqMarketDataType, tickPrice, tickSize, tickString, tickGeneric, tickOptionComputation, marketDataType, tickReqParams | Wire capture (delayed data) and live run |
 | Market data | tickSnapshotEnd, reqTickByTickData/cancel, tickByTick | `ib_async` only (the paper account has no tick-by-tick entitlement). Confirm in Phase 5 |
 | Account | reqAccountUpdates, updateAccountValue, updateAccountTime, accountDownloadEnd, reqAccountSummary/accountSummary(+End), reqPositions, positionEnd | Wire capture and live run |
-| Account | position, updatePortfolio, reqPnL, pnl, reqPnLSingle, pnlSingle | `ib_async` only (no positions; no P&L reply seen). Confirm in Phase 7 |
+| Account | position, updatePortfolio, reqPnL, pnl, reqPnLSingle, pnlSingle | `ib_async` only (no positions; no P&L reply seen). Confirm in Phase 7 with a read-only `[.ib-live]` check on a paper account holding positions |
 | Orders | placeOrder (plain single-leg), openOrder (a what-if preview) | Wire capture and live run. No order was placed |
 | Orders | cancelOrder, reqIds, reqAllOpenOrders, reqCompletedOrders, reqExecutions and their end markers | Requests sent live and answered with the end markers; the encoded layouts match `ib_async`. Confirm in Phase 8 with real paper orders |
-| Orders | orderStatus, execDetails, commissionReport, completedOrder | `ib_async` only (no orders or fills on the paper account). Confirm in Phase 8 with the first paper fills |
+| Orders | execDetails, commissionReport | `ib_async` only (no fills on the paper account). Confirm in Phase 7, which first shows fills (from orders entered in TWS), together with whether they arrive live for orders from outside the app |
+| Orders | orderStatus, completedOrder | `ib_async` only (no orders on the paper account). Confirm in Phase 8 with the first paper orders |
 
 Findings worth keeping:
 
