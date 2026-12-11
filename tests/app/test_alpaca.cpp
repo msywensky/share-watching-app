@@ -1096,3 +1096,38 @@ TEST_CASE("the option stream subscribes contracts explicitly, publishes quotes a
     // Stock and option streams are separate connections.
     CHECK(rig.live->options().owns(opt->id));
 }
+
+TEST_CASE("an option quote and trade within one throttle window both reach the chain", "[alpaca][options][stream]") {
+    StreamRig rig;
+    auto opt = rig.master.resolve("SYNA261218C00010000");  // synthetic OCC symbol
+    REQUIRE(opt);
+    // The chain's subscription keeps only the newest payload per 100 ms.
+    QVector<hub::OptionTick> ticks;
+    auto sub = rig.hub.subscribe(hub::OptionTickTopic{opt->id}, &rig.ctx, [&ticks](const hub::OptionTick& t) { ticks << t; },
+                                 hub::Throttle::latest(100));
+    rig.live->start();
+    market::DemandDiff d;
+    d.added.push_back(market::LiveDemand{*opt, hub::ChainDemand, std::uint8_t(hub::QuotesChannel | hub::TradesChannel), true});
+    d.generation = 1;
+    rig.live->apply(d);
+    REQUIRE(wait_until([&] { return rig.server.subs.value("trades").contains(opt->code); }, 5000));
+    rig.server.target = "/v1beta1/opra";
+    const Millis t = QDateTime::currentMSecsSinceEpoch();
+    rig.server.send_option_quote(opt->code, 1.10, 1.20, t);
+    rig.server.send_trade(opt->code, 1.15, t + 1);
+    REQUIRE(wait_until([&] { return !ticks.isEmpty() && ticks.back().last.valid(); }, 5000));
+    // The newest payload carries the quote's fields as well as the trade's.
+    const auto& last = ticks.back();
+    CHECK(last.last.value == Catch::Approx(1.15));
+    REQUIRE(last.bid.valid());
+    CHECK(last.bid.value == Catch::Approx(1.10));
+    CHECK(last.ask.value == Catch::Approx(1.20));
+    CHECK(last.bid.origin == hub::FieldOrigin::Stream);
+    CHECK(last.instrument == opt->id);
+    CHECK(last.provider == "alpaca");
+    CHECK_FALSE(last.snapshot);
+    // A later quote keeps the last price.
+    rig.server.send_option_quote(opt->code, 1.12, 1.22, t + 2);
+    REQUIRE(wait_until([&] { return ticks.back().bid.value == Catch::Approx(1.12); }, 5000));
+    CHECK(ticks.back().last.value == Catch::Approx(1.15));
+}
