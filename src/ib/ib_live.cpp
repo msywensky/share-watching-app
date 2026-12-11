@@ -814,13 +814,13 @@ void IbLiveProvider::on_data_type(int req_id, int type) {
         delayed = type == 3 || type == 4;
         if (ref->kind == ReqKind::Snap) {
             for (auto& s : snaps_)
-                if (s.req_id == req_id) s.f.delayed = delayed;
+                if (s.req_id == req_id) s.f.delayed = s.opt.delayed = delayed;
             return;
         }
         if (ref->kind != ReqKind::Mkt) return;
         auto it = subs_.find(ref->id);
         if (it == subs_.end()) return;
-        it->f.delayed = delayed;
+        it->f.delayed = it->opt.delayed = delayed;
         id = ref->id;
     }
     publish_feed(id, delayed ? "delayed" : "live", delayed ? "IB delayed data (no real-time subscription)" : QString());
@@ -1064,6 +1064,7 @@ void IbLiveProvider::publish_changes(InstrumentId id, std::uint8_t changed) {
         q.bid_size = f.bid_size;
         q.ask_size = f.ask_size;
         q.time = f.quote_time;
+        q.delayed = f.delayed;
         q.provider = kId;
         q.generation = gen;
         hub_.publish(hub::QuoteTopic{id}, q);
@@ -1238,6 +1239,7 @@ void IbLiveProvider::finish_snapshot(quint64 token, bool ok, market::FetchError 
             q.ask_size = f.ask_size;
             q.time = f.quote_time ? f.quote_time : now;
             q.origin = hub::FieldOrigin::Snapshot;
+            q.delayed = f.delayed;
             q.provider = kId;
             q.generation = gen;
             hub_.publish(hub::QuoteTopic{s.id}, q);

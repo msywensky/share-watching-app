@@ -45,6 +45,7 @@
 #include "options/options.hpp"
 #include "portfolio/portfolio.hpp"
 #include "ui/dialogs.hpp"
+#include "ui/order_ticket.hpp"
 
 namespace swa::ui {
 namespace {
@@ -655,6 +656,8 @@ void WatchlistPanel::context_menu(const QPoint& p) {
     QMenu m(this);
     auto* open = m.addAction("Open in active window");
     auto* open_new = m.addAction("Open in new window");
+    QAction* trade = nullptr;
+    if (trading_available(ctx_)) trade = m.addAction("Trade…");
     auto* rename = m.addAction("Display name…");
     auto* dec = m.addAction("Decimals…");
     auto* up = m.addAction("Move up");
@@ -666,7 +669,11 @@ void WatchlistPanel::context_menu(const QPoint& p) {
     auto& row = *rows[r];
     if (chosen == open) Q_EMIT open_symbol(chart_target(row.in), false);
     else if (chosen == open_new) Q_EMIT open_symbol(chart_target(row.in), true);
-    else if (chosen == rename) {
+    else if (trade && chosen == trade) {
+        TicketRequest t;
+        t.instrument = row.in;
+        ctx_.open_ticket(t);
+    } else if (chosen == rename) {
         bool ok = false;
         const QString n = QInputDialog::getText(this, "Display name", "Display name (empty = symbol)", QLineEdit::Normal, row.item.display_name, &ok);
         if (ok) {

@@ -72,7 +72,7 @@ struct PortfolioRig {
         spin(20);
     }
     void positions(const QVector<market::Position>& p) {
-        hub.publish(market::PositionsTopic{"tb"}, p);
+        hub.publish(market::PositionsTopic{"tb"}, market::PositionList{p, true, 1, 1});
         spin(20);
     }
     void summaries(const QVector<market::AccountSummary>& list) {

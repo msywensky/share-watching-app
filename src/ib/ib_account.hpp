@@ -41,6 +41,12 @@ public:
     static constexpr int kMaxPnlSingle = 50;
     static constexpr int kExecRecheckMs = 3000;
     static constexpr int kPublishMs = 100;
+    // IB reports an execution before the position it changes. A published PositionList is "as of" just before the
+    // oldest live execution whose position message (same account and contract) hasn't arrived yet, and as of its
+    // publish time when none is waiting: all on the local clock, never IB's execution clock. OrderService keeps a
+    // closing fill in its netting until a list as of a later time arrives. A fill whose position message never comes
+    // (it should always) stops being held after this long.
+    static constexpr int kExecHoldCapMs = 15000;
     static constexpr const char* kSummaryTags = "NetLiquidation,TotalCashValue,BuyingPower,MaintMarginReq";
 
     // Registers its handlers on `client`: construct it before client.start().
@@ -61,7 +67,10 @@ public:
     };
     static Symbol symbol_of(const ibproto::Contract& c);
     static market::Position position_from(const ibproto::Contract& c, const QString& account, double qty, double ib_avg_cost);
-    static std::optional<market::Execution> execution_from(const ibproto::Execution& e);
+    // `own_client_id`: this app's IB client id; another client's order ids get the "c<client>:<id>" form (ib::order_id_text).
+    static std::optional<market::Execution> execution_from(const ibproto::Execution& e, int own_client_id);
+    // An exec id up to and including its last period: IB's correction of an execution keeps it and raises the rest.
+    static QString exec_prefix(const QString& exec_id);
     // IB's execution time: "yyyyMMdd  HH:mm:ss", optionally followed by a time zone, or epoch seconds. A time without
     // a zone is TWS's local time, taken as this computer's.
     static Millis execution_time(const QString& s);
@@ -114,7 +123,10 @@ private:
     QHash<int, Key> pnl_single_;     // reqPnLSingle id -> position
     QHash<QString, market::Execution> execs_;     // by exec id
     QHash<QString, double> early_commissions_;    // commission reports ahead of their execution
+    QHash<QString, QString> exec_latest_;         // exec_prefix -> the latest exec id with it (corrections)
     QHash<qint64, Millis> live_exec_at_;          // contract id -> last live execution report
+    std::map<Key, Millis> held_execs_;            // position -> local receipt time of its oldest live execution awaiting a position message
+    void resync_positions();                      // TWS regained its link (1101/1102): the positions are asked for again
 };
 
 }  // namespace swa::ib

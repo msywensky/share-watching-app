@@ -1,0 +1,467 @@
+// SPDX-License-Identifier: Apache-2.0
+// Phase 8, second round of order-path fixes: the dispatch deadline, an amend that may still land, the pending amend and
+// pending cancel tracked apart, an error on an acknowledged order, the position hold-back on local clocks. Against the
+// demo broker; the IB halves are in test_ib_orders.cpp and test_ib_account.cpp. Synthetic only.
+#include "test_support.hpp"
+
+#include "trading_rig.hpp"
+
+using namespace swa;
+using namespace swa_test;
+using market::OrderState;
+using market::Side;
+using swa::orders::Issue;
+
+namespace {
+
+market::OrderUpdate refusal(TradeRig& rig, const QString& ref, bool cancel = false) {
+    auto u = update_for(rig, ref, OrderState::Unknown, "error");
+    u.warning_only = true;
+    u.change_refused = true;
+    if (cancel) u.refused = market::OrderUpdate::Refused::Cancel;
+    u.message = "refused (test)";
+    return u;
+}
+
+// A long position of `qty` and a working sell of `sell` above the market (it works and doesn't fill).
+QString closing_order(TradeRig& rig, double position, double sell) {
+    rig.broker->set_position("DEMO1", position, 25);
+    rig.wait_position("DEMO1", position);
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Sell, sell, 31.00));
+    REQUIRE(r.sent);
+    REQUIRE(rig.order(r.order_ref).state == OrderState::Working);
+    return r.order_ref;
+}
+
+double free_to_close(TradeRig& rig) { return rig.svc->available_to_close("demo", "DEMO001", "DEMO1"); }
+
+}  // namespace
+
+// ================================================================ B1: the deadline
+TEST_CASE("a router that can't write before the deadline refuses the op, so the order is never Unknown and never sent late", "[trading][deadline]") {
+    TradeRig rig;
+    rig.svc->set_ack_timeout_ms(1000);  // the op's deadline is 800 ms after the hand-off
+    SECTION("a place") {
+        demo::DemoBroker::Faults f;
+        f.delay_dispatch_ms = 900;  // the router is still waiting (a contract lookup) when the deadline passes
+        rig.broker->set_faults(f);
+        const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+        REQUIRE(r.sent);
+        REQUIRE(rig.order(r.order_ref).state == OrderState::Submitting);
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state != OrderState::Submitting; }, 2500));
+        CHECK(rig.order(r.order_ref).state == OrderState::Rejected);  // told "not sent", with an answer, not Unknown
+        CHECK(rig.order(r.order_ref).message.contains("Not transmitted"));
+        CHECK(rig.broker->dispatched() == 0);
+        spin(300);  // the ack timer must not turn it Unknown afterwards
+        CHECK(rig.order(r.order_ref).state == OrderState::Rejected);
+    }
+    SECTION("an amend") {
+        const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+        REQUIRE(r.sent);
+        demo::DemoBroker::Faults f;
+        f.delay_dispatch_ms = 900;
+        rig.broker->set_faults(f);
+        REQUIRE(rig.send(*rig.svc->amend_draft(r.order_ref, 12, 9.50)).sent);
+        REQUIRE(rig.order(r.order_ref).state == OrderState::PendingReplace);
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state != OrderState::PendingReplace; }, 2500));
+        CHECK(rig.order(r.order_ref).state == OrderState::Working);
+        CHECK_FALSE(rig.order(r.order_ref).pending_amend.has_value());  // it was not sent: nothing may still land
+        CHECK(rig.order(r.order_ref).message.contains("Not transmitted"));
+        CHECK(rig.broker->dispatched() == 1);
+        spin(300);
+        CHECK(rig.order(r.order_ref).state == OrderState::Working);
+    }
+    SECTION("a router that answers inside the deadline sends it") {
+        demo::DemoBroker::Faults f;
+        f.delay_dispatch_ms = 100;
+        rig.broker->set_faults(f);
+        const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+        REQUIRE(r.sent);
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Working; }, 2500));
+        CHECK(rig.broker->dispatched() == 1);
+    }
+}
+
+// ================================================================ B2: an amend that may still land
+TEST_CASE("an amend that went Unknown keeps counting until the broker's details match it, or it is refused, or the order ends",
+          "[trading][amend][netting]") {
+    TradeRig rig;
+    const QString ref = closing_order(rig, 300, 100);
+    CHECK(free_to_close(rig) == 200);
+    demo::DemoBroker::Faults hold;
+    hold.hold_dispatch = true;  // the modify sits in a TWS precaution dialog: no answer
+    rig.broker->set_faults(hold);
+    REQUIRE(rig.send(*rig.svc->amend_draft(ref, 200, 31.10)).sent);
+    CHECK(free_to_close(rig) == 100);  // the larger quantity counts while pending
+    REQUIRE(rig.spin_until([&] { return rig.order(ref).state == OrderState::Unknown; }));
+    CHECK(free_to_close(rig) == 100);
+    CHECK(rig.order(ref).pending_amend.has_value());
+
+    // Check again: the broker still shows the order as it was. That is not proof the amend failed.
+    auto old_details = update_for(rig, ref, OrderState::Working, "open_order");
+    old_details.details = details_of(100, 31.00);
+    publish(rig, old_details);
+    REQUIRE(rig.order(ref).state == OrderState::Working);
+    CHECK(rig.order(ref).request.quantity == 100);  // what is shown follows the broker
+    CHECK(rig.order(ref).pending_amend.has_value());
+    CHECK(free_to_close(rig) == 100);               // what is netted does not: a second close of 100 is not covered
+    CHECK(has(rig.issues(*rig.svc->amend_draft(ref, 150, 31.00)), "order.amend.pending", Issue::Refusal));
+    CHECK(has(rig.issues(rig.place(TradeRig::stock(), Side::Sell, 150, 32.00)), "close.over", Issue::Refusal));
+    CHECK(has(rig.issues(rig.place(TradeRig::stock(), Side::Sell, 100, 32.00)), "close.covered", Issue::Pass));
+
+    SECTION("the modify lands: the details match, the netting is the amended quantity") {
+        auto landed = update_for(rig, ref, OrderState::Working, "open_order");
+        landed.details = details_of(200, 31.10);
+        publish(rig, landed);
+        CHECK(rig.order(ref).request.quantity == 200);
+        CHECK_FALSE(rig.order(ref).pending_amend.has_value());
+        CHECK(free_to_close(rig) == 100);
+    }
+    SECTION("an error refuses the change: the netting goes back to the order") {
+        publish(rig, refusal(rig, ref));
+        CHECK_FALSE(rig.order(ref).pending_amend.has_value());
+        CHECK(free_to_close(rig) == 200);
+        CHECK(rig.order(ref).state == OrderState::Working);
+    }
+    SECTION("the order ends") {
+        publish(rig, update_for(rig, ref, OrderState::Cancelled));
+        CHECK_FALSE(rig.order(ref).pending_amend.has_value());
+        CHECK(free_to_close(rig) == 300);
+    }
+}
+
+// ================================================================ L3: after a restart
+TEST_CASE("after a restart an unconfirmed amend counts as the larger of the placed and the amended quantity", "[trading][amend][netting][journal]") {
+    TradeRig rig;
+    const QString ref = closing_order(rig, 300, 100);
+    demo::DemoBroker::Faults hold;
+    hold.hold_dispatch = true;
+    rig.broker->set_faults(hold);
+    REQUIRE(rig.send(*rig.svc->amend_draft(ref, 60, 31.00)).sent);  // smaller: the placed 100 is the one at risk
+    rig.broker->set_faults({});
+    rig.journal->flush();
+    for (const auto& j : rig.journal->load())
+        if (j.order_ref == ref) {
+            CHECK(j.request.quantity == 60);   // the last op
+            CHECK(j.max_quantity == 100);      // the largest anything asked for
+            CHECK(j.last_op_kind == "amend");
+        }
+    rig.restart();
+    REQUIRE(rig.svc->order(ref));
+    REQUIRE(rig.spin_until([&] { return rig.svc->positions_complete("demo"); }));
+    // Whether or not the reconciliation has already shown the broker's order (100: the amend never reached it), the
+    // netting is the larger quantity, never the amended 60 alone.
+    CHECK(rig.order(ref).pending_amend.has_value());
+    CHECK(free_to_close(rig) == 200);
+}
+
+// ================================================================ H1: an error on an acknowledged order
+TEST_CASE("an error alone doesn't end an order the broker acknowledged; before the acknowledgement it does", "[trading][errors]") {
+    TradeRig rig;
+    SECTION("after the acknowledgement: Unknown until the broker's own report says, never a final Rejected") {
+        const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+        REQUIRE(r.sent);
+        REQUIRE_FALSE(rig.order(r.order_ref).perm_ref.isEmpty());
+        // The demo broker answers the reconciliation at once (the order is working), so Unknown is only seen in passing.
+        bool saw_unknown = false;
+        QObject::connect(rig.svc.get(), &swa::orders::OrderService::unknown_changed, rig.svc.get(), [&](int n) { saw_unknown = saw_unknown || n > 0; });
+        auto err = update_for(rig, r.order_ref, OrderState::Rejected, "error");
+        err.message = "Order rejected (201)";
+        publish(rig, err);
+        CHECK(saw_unknown);
+        CHECK(rig.order(r.order_ref).state != OrderState::Rejected);
+        CHECK_FALSE(rig.order(r.order_ref).final_from_error);
+        rig.journal->flush();
+        const auto cur = rig.journal->current(r.order_ref);
+        REQUIRE(cur);
+        CHECK(cur->state != "rejected");
+        // And it never reloads as Rejected.
+        rig.restart();
+        REQUIRE(rig.svc->order(r.order_ref));
+        CHECK(rig.order(r.order_ref).state != OrderState::Rejected);
+    }
+    SECTION("before the acknowledgement it is a rejection") {
+        demo::DemoBroker::Faults f;
+        f.drop_acks = true;  // no status: the order has no permanent reference yet
+        rig.broker->set_faults(f);
+        const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+        REQUIRE(r.sent);
+        REQUIRE(rig.order(r.order_ref).perm_ref.isEmpty());
+        publish(rig, update_for(rig, r.order_ref, OrderState::Rejected, "error"));
+        CHECK(rig.order(r.order_ref).state == OrderState::Rejected);
+    }
+}
+
+// ================================================================ H2: the hold-back compares local times
+TEST_CASE("a closing fill is held back by its local receipt time, whatever the broker's execution clock says", "[trading][positions]") {
+    TradeRig rig;
+    rig.broker->set_position("DEMO1", 10, 25);
+    rig.wait_position("DEMO1", 10);
+    const auto first = rig.send(rig.place(TradeRig::stock(), Side::Sell, 6, 31.00));
+    REQUIRE(first.sent);
+    const QString id = rig.order(first.order_ref).broker_order_id;
+    const Millis now = QDateTime::currentMSecsSinceEpoch();
+    SECTION("a skewed broker clock (an hour behind) doesn't release it") {
+        auto x = exec_for("c1", id, rig.order(first.order_ref).perm_ref, 6, now + 50);
+        x.side = Side::Sell;
+        x.time = now - 3600 * 1000;  // IB's own clock, whatever it says
+        rig.hub.publish(market::ExecutionsTopic{"demo"}, x);
+        publish(rig, update_for(rig, first.order_ref, OrderState::Filled));
+        CHECK(free_to_close(rig) == 4);
+    }
+    SECTION("a fill with no local receipt time (a replay, or from the journal) is in the list already") {
+        auto x = exec_for("c2", id, rig.order(first.order_ref).perm_ref, 6, now + 50);
+        x.side = Side::Sell;
+        x.received = 0;
+        rig.hub.publish(market::ExecutionsTopic{"demo"}, x);
+        publish(rig, update_for(rig, first.order_ref, OrderState::Filled));
+        CHECK(free_to_close(rig) == 10);
+    }
+}
+
+// ================================================================ H3, M1, M3: pending changes tracked apart
+TEST_CASE("a cancel refused while an amend is pending leaves the amend pending, with its wait running", "[trading][amend][cancel]") {
+    TradeRig rig;
+    rig.svc->set_ack_timeout_ms(400);
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(r.sent);
+    demo::DemoBroker::Faults hold;
+    hold.hold_dispatch = true;
+    rig.broker->set_faults(hold);
+    REQUIRE(rig.send(*rig.svc->amend_draft(r.order_ref, 12, 9.50)).sent);
+    REQUIRE(rig.order(r.order_ref).state == OrderState::PendingReplace);
+    REQUIRE(rig.svc->cancel(r.order_ref).sent);
+    REQUIRE(rig.order(r.order_ref).state == OrderState::PendingCancel);
+
+    SECTION("the cancel is refused: back to the pending amend, not to nothing") {
+        publish(rig, refusal(rig, r.order_ref, true));
+        CHECK(rig.order(r.order_ref).state == OrderState::PendingReplace);
+        CHECK(rig.order(r.order_ref).pending_amend.has_value());
+        // The wait is running again: the order does not stay pending without end.
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Unknown; }, 2000));
+        CHECK(rig.order(r.order_ref).pending_amend.has_value());  // and the amend still counts
+    }
+    SECTION("an amend refused with a cancel pending leaves the cancel pending") {
+        auto u = refusal(rig, r.order_ref);
+        u.refused = market::OrderUpdate::Refused::Unspecified;
+        publish(rig, u);  // names neither, and both are pending: neither is undone
+        CHECK(rig.order(r.order_ref).state == OrderState::PendingCancel);
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Unknown; }, 2000));
+    }
+}
+
+TEST_CASE("an order put back to Submitting keeps waiting, and the journal agrees with the live state", "[trading][errors][journal]") {
+    TradeRig rig;
+    demo::DemoBroker::Faults hold;
+    hold.hold_dispatch = true;  // the place hasn't been answered either
+    rig.broker->set_faults(hold);
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(r.sent);
+    REQUIRE(rig.order(r.order_ref).state == OrderState::Submitting);
+    REQUIRE(rig.svc->cancel(r.order_ref).sent);
+    REQUIRE(rig.order(r.order_ref).state == OrderState::PendingCancel);
+    publish(rig, update_for(rig, r.order_ref, OrderState::Rejected, "error"));  // an error while the cancel is pending
+    CHECK(rig.order(r.order_ref).state == OrderState::Submitting);
+    CHECK_FALSE(rig.order(r.order_ref).final_from_error);
+    rig.journal->flush();
+    bool found = false;
+    for (const auto& j : rig.journal->load())
+        if (j.order_ref == r.order_ref) {
+            found = true;
+            CHECK(j.state == OrderState::Submitting);  // not a final Rejected on reload
+            CHECK_FALSE(j.state_from_error);
+        }
+    CHECK(found);
+    REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Unknown; }, 2000));  // not stuck
+}
+
+TEST_CASE("a refused dispatch puts the order back only if it still shows the pending state the op set", "[trading][cancel]") {
+    TradeRig rig;
+    rig.svc->set_ack_timeout_ms(1000);
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(r.sent);
+    const QString id = rig.order(r.order_ref).broker_order_id;
+    demo::DemoBroker::Faults f;
+    f.delay_dispatch_ms = 900;  // the cancel is refused at its deadline
+    rig.broker->set_faults(f);
+    bool failed = false;
+    QObject::connect(rig.svc.get(), &swa::orders::OrderService::dispatch_failed, rig.svc.get(), [&](const QString&, const QString&) { failed = true; });
+    REQUIRE(rig.svc->cancel(r.order_ref).sent);
+    REQUIRE(rig.order(r.order_ref).state == OrderState::PendingCancel);
+    rig.broker->fill(id, 10, 9.00);  // the order fills meanwhile
+    REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Filled; }));
+    REQUIRE(rig.spin_until([&] { return failed; }, 2500));
+    CHECK(rig.order(r.order_ref).state == OrderState::Filled);  // not put back to Working
+    const auto cur = rig.journal->current(r.order_ref);
+    REQUIRE(cur);
+    CHECK(cur->state == "filled");
+}
+
+// ================================================================ L1, L2
+TEST_CASE("amending a partly filled closing order compares what is left with what can still be closed", "[trading][amend][validate]") {
+    TradeRig rig;
+    const QString ref = closing_order(rig, 100, 100);
+    rig.broker->fill(rig.order(ref).broker_order_id, 40, 31.00);
+    rig.wait_position("DEMO1", 60);
+    REQUIRE(rig.spin_until([&] { return rig.order(ref).filled() == 40; }));
+    // 60 are held and 40 filled: a total of 100 asks for the 60 that are left; 101 asks for one more than there is.
+    CHECK(has(rig.issues(*rig.svc->amend_draft(ref, 90, 31.00)), "close.covered", Issue::Pass));
+    CHECK_FALSE(has(rig.issues(*rig.svc->amend_draft(ref, 90, 31.00)), "close.over", Issue::Refusal));
+    CHECK(has(rig.issues(*rig.svc->amend_draft(ref, 100, 31.10)), "close.covered", Issue::Pass));
+    CHECK(has(rig.issues(*rig.svc->amend_draft(ref, 101, 31.00)), "close.over", Issue::Refusal));
+}
+
+TEST_CASE("a cancel is refused while the account's paper or live flag is Unknown, as the plan says", "[trading][cancel][validate]") {
+    TradeRig rig;
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(r.sent);
+    rig.set_paper_flag(market::PaperFlag::Unknown);
+    const auto c = rig.svc->cancel(r.order_ref);
+    CHECK_FALSE(c.sent);
+    CHECK(has(c.issues, "account.unknown", Issue::Refusal));
+    CHECK(rig.order(r.order_ref).state == OrderState::Working);
+    // The other relaxations stay: a known flag, trading switched off, still cancels.
+    rig.set_paper_flag(market::PaperFlag::Paper);
+    rig.svc->set_account_enabled("demo", "DEMO001", false);
+    CHECK(rig.svc->cancel(r.order_ref).sent);
+}
+
+// ================================================================ X4: a live market order's own quote age
+TEST_CASE("a live market order's quote may be at most 5 s old by default, set apart from the display freshness", "[trading][validate][market]") {
+    TradeRig rig;
+    rig.go_live();
+    rig.svc->set_account_enabled("demo", "DEMO001", true);
+    rig.svc->set_freshness_ms(600000);  // the portfolio's display preference at its loosest
+    const auto d = rig.place(TradeRig::stock(), Side::Buy, 10);
+    CHECK(rig.svc->limits().market_quote_max_age_s == 5);
+    rig.quote_age = 4000;
+    CHECK(has(rig.issues(d), "market.quote", Issue::Pass));
+    rig.quote_age = 8000;
+    CHECK(has(rig.issues(d), "market.quote", Issue::Refusal));
+    auto l = rig.svc->limits();
+    l.market_quote_max_age_s = 10;
+    rig.svc->set_limits(l);
+    CHECK(has(rig.issues(d), "market.quote", Issue::Pass));
+    l.market_quote_max_age_s = 600;  // clamped to 15
+    rig.svc->set_limits(l);
+    CHECK(rig.svc->limits().market_quote_max_age_s == 15);
+    rig.quote_age = 16000;
+    CHECK(has(rig.issues(d), "market.quote", Issue::Refusal));
+    rig.restart();  // kept in the user settings
+    CHECK(rig.svc->limits().market_quote_max_age_s == 15);
+}
+
+TEST_CASE("a paper market order still prices from an estimate with the display freshness", "[trading][validate][market]") {
+    TradeRig rig;
+    rig.quote_age = 8000;
+    CHECK_FALSE(has(rig.issues(rig.place(TradeRig::stock(), Side::Buy, 10)), "market.quote", Issue::Refusal));
+}
+
+// ================================================================ C1: the router's last look before the write
+TEST_CASE("an order whose account, position or orders changed while it waited for the router is refused, not sent",
+          "[trading][dispatch][transmit]") {
+    TradeRig rig;
+    rig.svc->set_ack_timeout_ms(1000);  // the op's deadline is 800 ms after the hand-off
+    demo::DemoBroker::Faults slow;
+    slow.delay_dispatch_ms = 300;  // the router is still waiting when the change happens
+    SECTION("a place, when its account is switched off meanwhile") {
+        rig.broker->set_faults(slow);
+        const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+        REQUIRE(r.sent);
+        rig.svc->set_account_enabled("demo", "DEMO001", false);
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state != OrderState::Submitting; }, 2500));
+        CHECK(rig.order(r.order_ref).state == OrderState::Rejected);
+        CHECK(rig.order(r.order_ref).message.contains("changed while it waited"));
+        CHECK(rig.broker->dispatched() == 0);
+    }
+    SECTION("an amend, when the order it changes fills meanwhile") {
+        const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+        REQUIRE(r.sent);
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Working; }, 2500));
+        rig.broker->set_faults(slow);
+        REQUIRE(rig.send(*rig.svc->amend_draft(r.order_ref, 12, 9.50)).sent);
+        auto u = update_for(rig, r.order_ref, OrderState::PartiallyFilled);
+        u.filled = 4;
+        publish(rig, u);
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).message.contains("changed while it waited"); }, 2500));
+        CHECK(rig.broker->dispatched() == 1);  // only the place went out
+        CHECK_FALSE(rig.order(r.order_ref).pending_amend.has_value());
+    }
+    SECTION("a cancel is sent whatever changed meanwhile") {
+        const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+        REQUIRE(r.sent);
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Working; }, 2500));
+        rig.broker->set_faults(slow);
+        REQUIRE(rig.svc->cancel(r.order_ref).sent);
+        rig.svc->set_account_enabled("demo", "DEMO001", false);
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Cancelled; }, 2500));
+        CHECK(rig.broker->dispatched() == 2);
+    }
+    SECTION("a live market order whose quote goes stale while it waits") {
+        rig.go_live();
+        rig.broker->set_faults(slow);
+        const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10));  // market
+        REQUIRE(r.sent);
+        rig.clock += 60'000;  // the quote was stamped on the old clock: a minute old now, and the limit is 5 s
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state != OrderState::Submitting; }, 2500));
+        CHECK(rig.order(r.order_ref).state == OrderState::Rejected);
+        CHECK(rig.order(r.order_ref).message.contains("quote went stale"));
+        CHECK(rig.broker->dispatched() == 0);
+    }
+}
+
+// ================================================================ C2: a broker cancel over an error's refusal
+TEST_CASE("a broker cancel replaces a Rejected that only an error report said", "[trading][journal]") {
+    using S = OrderState;
+    // IB's 202 ("Order Canceled") arrives as an error, but it is the broker's own word that the order ended.
+    CHECK(orders::fold_state(S::Rejected, true, S::Cancelled, "error").state == S::Cancelled);
+    CHECK(orders::fold_state(S::Rejected, true, S::Cancelled, "broker").state == S::Cancelled);
+    CHECK(orders::fold_state(S::Rejected, true, S::Working, "broker").state == S::Working);
+    // A Rejected the broker itself reported stays final, and so does a Filled.
+    CHECK(orders::fold_state(S::Rejected, false, S::Cancelled, "broker").state == S::Rejected);
+    CHECK(orders::fold_state(S::Filled, false, S::Cancelled, "broker").state == S::Filled);
+}
+
+TEST_CASE("IB's 202 after its 201 refusal leaves the order Cancelled, in the state and the journal", "[trading][journal]") {
+    TradeRig rig;
+    demo::DemoBroker::Faults f;
+    f.drop_acks = true;  // never acknowledged: the errors are about an order that didn't get in
+    rig.broker->set_faults(f);
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(r.sent);
+    publish(rig, update_for(rig, r.order_ref, OrderState::Rejected, "error"));  // 201
+    REQUIRE(rig.order(r.order_ref).state == OrderState::Rejected);
+    publish(rig, update_for(rig, r.order_ref, OrderState::Cancelled, "error"));  // 202
+    CHECK(rig.order(r.order_ref).state == OrderState::Cancelled);
+    const auto cur = rig.journal->current(r.order_ref);
+    REQUIRE(cur.has_value());
+    CHECK(cur->state == "cancelled");
+}
+
+// ================================================================ C3: a quote stamped in the future
+TEST_CASE("a quote time-stamped in the future is not fresh, beyond a small clock allowance", "[trading][quote]") {
+    using market::Strictness;
+    market::MarketQuote q;
+    q.bid = 10.00;
+    q.ask = 10.05;
+    q.last = 10.02;
+    q.stream = true;
+    const Millis now = 1'800'000'000'000;
+    const auto buy = [&] { return market::price_for(q, Side::Buy, Strictness::Strict, now, 5000); };
+    const auto sell = [&] { return market::price_for(q, Side::Sell, Strictness::Strict, now, 5000); };
+    q.ask_time = q.bid_time = now - 1000;
+    CHECK(buy().price == 10.05);
+    CHECK(sell().price == 10.00);
+    q.ask_time = now + 500;  // the broker's clock a little ahead of this one: skew, still taken
+    CHECK(buy().price == 10.05);
+    q.ask_time = now + 60'000;
+    CHECK_FALSE(buy().price.has_value());
+    CHECK(buy().reason.contains("future"));
+    q.ask_time = now - 6000;  // older than the window
+    CHECK_FALSE(buy().price.has_value());
+    // Each side has its own stamp: a future bid refuses a sell, and the estimate (paper) takes any stamp.
+    q.ask_time = now - 1000;
+    q.bid_time = now + 60'000;
+    CHECK_FALSE(sell().price.has_value());
+    CHECK(market::price_for(q, Side::Sell, Strictness::Estimate, now, 5000).price == 10.00);
+}

@@ -6,6 +6,8 @@
 
 #include <functional>
 
+#include "base/types.hpp"
+
 namespace swa {
 namespace hub {
 class DataHub;
@@ -35,6 +37,9 @@ class OptionChainService;
 namespace portfolio {
 class BrokerPortfolioService;
 }
+namespace orders {
+class OrderService;
+}
 namespace scripting {
 class ScriptRegistry;
 class BuildService;
@@ -42,6 +47,17 @@ class PluginManager;
 }  // namespace scripting
 
 namespace ui {
+
+// What an entry point asks the order ticket for (docs/ib-alpaca-trading-plan.md, Phase 8 item 5).
+struct TicketRequest {
+    enum class Side { Default, Buy, Sell };
+    Instrument instrument;
+    Side side{Side::Default};
+    double price{kNaN};    // a limit price to start from (the bid or ask clicked); NaN: the ticket picks one
+    double quantity{0};    // 0: the ticket's default (1)
+    QString broker, account;  // an account to start in (a position's); empty: the first enabled one
+    QString amend_ref;        // set: amend this working order instead (quantity and price only)
+};
 
 struct AppContext {
     hub::DataHub* hub{nullptr};
@@ -61,6 +77,11 @@ struct AppContext {
     market::IOrderRouter* order_router{nullptr};
     // The broker portfolio (Phase 7): positions, balances, P&L and fills of every connected broker account.
     portfolio::BrokerPortfolioService* portfolio{nullptr};
+    // Trading (Phase 8): the order service, and the main window's ticket (one at a time). Trading entry points
+    // show only when the service has a router (trading_available() in ui/order_ticket.hpp).
+    orders::OrderService* orders{nullptr};
+    std::function<void(const TicketRequest&)> open_ticket;
+    std::function<void(const QString& page)> open_settings;  // "trading": Settings → Trading
     bool demo{false};
     QString data_source;  // e.g. "Demo (synthetic)", "Alpaca · sip"
     // The broker registry (Settings → Brokers is built from it) and the providers in use.

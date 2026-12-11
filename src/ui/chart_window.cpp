@@ -38,6 +38,7 @@
 #include "scripting/scripting.hpp"
 #include "store/stores.hpp"
 #include "ui/dialogs.hpp"
+#include "ui/order_ticket.hpp"
 
 namespace swa::ui {
 
@@ -1954,6 +1955,12 @@ void ChartWindow::context_menu(QPoint pos, const QString& what) {
     live->setCheckable(true);
     live->setChecked(live_btn_->isChecked());
     if (in_.valid()) m.addAction("Save setup for " + in_.symbol(), [this] { save_symbol_setup(); });
+    if (in_.valid() && trading_available(ctx_))
+        m.addAction("Trade " + in_.symbol() + "…", [this] {
+            TicketRequest t;
+            t.instrument = in_;
+            ctx_.open_ticket(t);
+        });
     m.addSeparator();
     m.addAction("Go to date… (Ctrl+G)", [this] {
         QDateTime dt = QDateTime::currentDateTime().addDays(-30);

@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: Apache-2.0
+// swa_demo: the demo broker (docs/ib-alpaca-trading-plan.md, Phase 8 item 7). A paper account with synthetic fills:
+// limit orders fill when the synthetic bid/ask crosses the limit, market orders at the executable side. It feeds
+// positions, the account summary and fills, so the whole trading UI runs offline and in tests.
+//
+// Two amend models: by default it keeps the order id on amend (as IB does); in replace mode an amend makes a new
+// order (new id, the old one Replaced), with no commission and no preview (as Alpaca would). Tests can inject
+// faults: dropped acknowledgements, duplicated and delayed events.
+#pragma once
+
+#include <QHash>
+#include <QObject>
+#include <QTimer>
+#include <QVector>
+
+#include <functional>
+#include <map>
+#include <optional>
+
+#include "hub/hub.hpp"
+#include "market/broker.hpp"
+
+namespace swa::demo {
+
+class DemoMarket;
+
+class DemoBroker final : public QObject, public market::IBrokerAccount, public market::IOrderRouter {
+    Q_OBJECT
+public:
+    struct Options {
+        QString id{"demo"};          // broker id (tests run two side by side)
+        QString account{"DEMO001"};
+        bool replace_mode{false};    // amend = replace with a new order (modify_keeps_id false)
+        double cash{100000};
+        int fill_interval_ms{500};   // how often working limit orders are checked against the market (0 = only on tick())
+    };
+    struct Faults {
+        bool drop_acks{false};       // no status after a place, amend or cancel (the order stays unacknowledged)
+        bool duplicate_events{false};// every status and execution is published twice
+        int delay_ms{0};             // statuses and executions arrive this much later
+        bool refuse_dispatch{false}; // the router refuses before transmitting
+        bool hold_dispatch{false};   // the router never answers a dispatch (a router waiting on the broker; nothing is sent)
+        int delay_dispatch_ms{0};    // the router waits this long before it writes (a contract lookup); past the op's deadline it refuses
+    };
+    // bid, ask for an instrument now; nullopt = no market (orders don't fill).
+    using QuoteFn = std::function<std::optional<std::pair<double, double>>(const Instrument&)>;
+
+    DemoBroker(hub::DataHub& hub, Options opts, QObject* parent = nullptr);
+    ~DemoBroker() override;
+
+    void set_market(DemoMarket* market) { market_ = market; }
+    void set_quote_fn(QuoteFn fn) { quote_fn_ = std::move(fn); }
+    void set_faults(const Faults& f) { faults_ = f; }
+    void set_paper_flag(market::PaperFlag p);  // tests: publish the account as Live or Unknown
+    void set_blocked(const QString& why) { blocked_ = why; }
+
+    // IBrokerAccount and IOrderRouter
+    QString broker_id() const override { return opts_.id; }
+    void start() override;
+    void stop() override;
+    market::BrokerCapabilities capabilities() const override;
+    void resolve(const Instrument& in, std::function<void(market::BrokerContract)> done) override;
+    void preview(const market::OrderRequest& req, std::function<void(market::OrderPreview)> done) override;
+    quint64 connection_generation() const override { return generation_; }
+    QString trading_blocked() const override;
+    void dispatch(const market::OrderOp& op, std::function<void(market::DispatchResult)> done) override;
+    void reconcile(std::function<void(market::ReconcileResult)> done) override;
+
+    // Tests and the demo.
+    void tick();                                   // checks working limit orders against the market now
+    void fill(const QString& broker_order_id, double qty, double price);  // a (partial) fill at a price
+    void reconnect();                              // a new connection: generation + 1, positions reloaded
+    void set_position(const QString& symbol, double qty, double avg_cost, double multiplier = 1, bool option = false);
+    void publish_positions_incomplete();           // as after a disconnect, before the reload
+    void correct_execution(const QString& exec_id, double qty);  // a broker correction of an earlier execution
+    int open_orders() const;
+    int dispatched() const { return dispatched_; }
+    QString last_broker_order_id() const { return last_id_; }
+
+private:
+    struct Order {
+        QString id, order_ref, account;
+        market::OrderRequest request;
+        market::OrderState state{market::OrderState::Working};
+        double filled{0}, value{0};
+        QString replaced_by;
+    };
+    struct Holding {
+        double qty{0}, avg_cost{0}, multiplier{1};
+        bool option{false};
+        QString symbol;
+    };
+    void publish_status();
+    void publish_positions();
+    void publish_order(const Order& o, const QString& source = "order_status");
+    void publish_exec(const market::Execution& x);
+    void later(std::function<void()> fn);
+    void execute(Order& o, double qty, double price);
+    std::optional<std::pair<double, double>> quote(const Instrument& in) const;
+    market::BrokerContract contract_for(const Instrument& in) const;
+
+    hub::DataHub& hub_;
+    Options opts_;
+    Faults faults_;
+    DemoMarket* market_{nullptr};
+    QuoteFn quote_fn_;
+    market::PaperFlag paper_{market::PaperFlag::Paper};
+    QString blocked_;
+    bool running_{false};
+    quint64 generation_{1};
+    int next_id_{1};
+    int exec_seq_{1};
+    int dispatched_{0};
+    void dispatch_now(const market::OrderOp& op, std::function<void(market::DispatchResult)> done);
+    QString last_id_;
+    double cash_{0};
+    std::map<QString, Order> orders_;              // by broker order id
+    std::map<QString, Holding> holdings_;          // by symbol
+    std::map<QString, market::Execution> execs_;   // by exec id
+    QTimer fill_timer_;
+};
+
+}  // namespace swa::demo

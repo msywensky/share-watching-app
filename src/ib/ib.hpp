@@ -25,6 +25,7 @@ struct Config {
     bool delayed_data{true};     // reqMarketDataType(3): delayed data where there is no real-time subscription
     int heartbeat_ms{30000};          // reqCurrentTime every 30 s
     int heartbeat_timeout_ms{10000};  // no answer for 10 s: reconnect
+    int messages_per_second{45};      // every outgoing message (IB's limit is 50 a second); orders go first
     market::ReconnectPolicy::Rules reconnect{1000, 30000, 2.0, 250, 60000};  // 1, 2, 4, 8, 16, 30 s; a refusal retries every 60 s
 
     bool is_remote() const;
@@ -49,6 +50,13 @@ hub::BrokerPaper classify_account(const QString& account);
 // (7497, 4002) or a paper account on a default live port (7496, 4001) is Unknown, which refuses trading. Other
 // ports can't be told apart, so only the account id counts there.
 hub::BrokerPaper paper_flag(const QString& account, quint16 port);
+
+// An IB order id in the app's text form. Order ids are per client id: another client's id 12 is not ours, so only our
+// own client's ids are bare numbers and the others carry their client ("c5:12"). The order router and the executions
+// the account publishes use this one rule, so an execution is matched to an order by the same id.
+inline QString order_id_text(int order_id, int client_id, int own_client_id) {
+    return client_id == own_client_id ? QString::number(order_id) : QString("c%1:%2").arg(client_id).arg(order_id);
+}
 
 market::BrokerEntry registry_entry();
 

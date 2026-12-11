@@ -92,7 +92,11 @@ struct AccountRig {
     std::vector<hub::Subscription> sum_subs;
     QList<QList<QByteArray>> log;  // every client frame
     bool answer_executions{true};
-    int extra_positions{0};  // more stock positions (for the reqPnLSingle cap)
+    int extra_positions{0};
+    bool positions_complete{false};  // more stock positions (for the reqPnLSingle cap)
+    Millis positions_time{0};        // the as-of time of the last published list
+    quint64 positions_generation{0};
+    bool answer_positions{true};     // false: reqPositions gets no answer (a slow or lost one)
 
     AccountRig() {
         REQUIRE(server.listen());
@@ -100,8 +104,11 @@ struct AccountRig {
         server.on_frame = [this](const QList<QByteArray>& f) { answer(f); };
         client = std::make_unique<ib::IbClient>(fast_config(server.port()), hub);
         account = std::make_unique<ib::IbAccount>(*client, hub);
-        pos_sub = hub.subscribe(market::PositionsTopic{"ib"}, &server, [this](const QVector<market::Position>& p) {
-            positions = p;
+        pos_sub = hub.subscribe(market::PositionsTopic{"ib"}, &server, [this](const market::PositionList& p) {
+            positions = p.positions;
+            positions_complete = p.complete;
+            positions_time = p.time;
+            positions_generation = p.generation;
             ++positions_published;
         });
         exec_sub = hub.subscribe(market::ExecutionsTopic{"ib"}, &server, [this](const market::Execution& e) { executions.push_back(e); },
@@ -133,6 +140,7 @@ struct AccountRig {
     void answer(const QList<QByteArray>& f) {
         log.push_back(f);
         const QByteArray id = f.value(0);
+        if (id == "61" && !answer_positions) return;
         if (id == "61") {  // reqPositions
             server.send_frame(position_frame("DU0000001", kStock, 10, 150.5));
             server.send_frame(position_frame("DU0000001", kClass, 5, 400));
@@ -239,8 +247,9 @@ TEST_CASE("IB execution times are read with their zone, as UTC, or as epoch seco
     CHECK(ib::IbAccount::execution_time("20261209  10:15:00 America/New_York") == ny.toMSecsSinceEpoch());
     CHECK(ib::IbAccount::execution_time("20261209-15:15:00") == ny.toMSecsSinceEpoch());
     CHECK(ib::IbAccount::execution_time("1796829300") == 1796829300000LL);
-    const QDateTime local(QDate(2026, 12, 9), QTime(10, 15));
-    CHECK(ib::IbAccount::execution_time("20261209  10:15:00") == local.toMSecsSinceEpoch());
+    // No zone: TWS's login time zone, which the API doesn't say. Never read as this computer's.
+    CHECK(ib::IbAccount::execution_time("20261209  10:15:00") == 0);
+    CHECK(ib::IbAccount::execution_time("20261209  10:15:00 Not/AZone") == 0);
     CHECK(ib::IbAccount::execution_time("") == 0);
     CHECK(ib::IbAccount::execution_time("garbage") == 0);
 }
@@ -584,4 +593,102 @@ TEST_CASE("a real paper TWS reports the portfolio messages", "[.ib-live]") {
     CHECK(stayed_open);
     CHECK(c("positionEnd") > 0);
     CHECK(c("accountSummaryEnd") > 0);
+}
+
+TEST_CASE("IB order ids in executions carry their client, the same way the order router writes them", "[ib][account]") {
+    ibproto::Execution e;
+    e.exec_id = "0001.01.01";
+    e.side = "BOT";
+    e.shares = 3;
+    e.price = 1.5;
+    e.order_id = 12;
+    e.perm_id = 5551234;
+    e.contract.symbol = "TESTA";
+    e.contract.sec_type = "STK";
+    e.client_id = 17;
+    auto mine = ib::IbAccount::execution_from(e, 17);
+    REQUIRE(mine);
+    CHECK(mine->broker_order_id == "12");  // this app's client: a bare id
+    e.client_id = 92;
+    auto other = ib::IbAccount::execution_from(e, 17);
+    REQUIRE(other);
+    CHECK(other->broker_order_id == "c92:12");  // another client's order 12 is not ours
+    CHECK(other->broker_order_id == ib::order_id_text(12, 92, 17));
+    CHECK(other->perm_ref == "5551234");
+}
+
+TEST_CASE("the position list carries the order router's generation and is as of its publish time when no fill waits", "[ib][account]") {
+    AccountRig rig;
+    REQUIRE(wait_for([&] { return rig.positions_complete; }));
+    market::PositionList last;
+    auto sub = rig.hub.subscribe(market::PositionsTopic{"ib"}, &rig.server, [&](const market::PositionList& p) { last = p; });
+    rig.account->set_detail_account("DU0000002");  // anything that makes the list publish again
+    REQUIRE(wait_for([&] { return last.complete; }));
+    CHECK(last.generation == rig.client->connection_generation());
+    const Millis now = QDateTime::currentMSecsSinceEpoch();
+    CHECK(last.time <= now);
+    CHECK(last.time > now - 3000);
+    // The replay of earlier executions (the answer to reqExecutions) carries no receipt time: it is not held back.
+    REQUIRE(wait_for([&] { return !rig.executions.isEmpty(); }));
+    CHECK(rig.executions.front().received == 0);
+}
+
+TEST_CASE("a live execution holds the list's as-of time back until the position message for it arrives", "[ib][account][positions]") {
+    AccountRig rig;
+    REQUIRE(wait_for([&] { return rig.positions_complete && !rig.executions.isEmpty(); }));
+    const auto fresh = [&](const QByteArray& id) {
+        return std::find_if(rig.executions.begin(), rig.executions.end(), [&](const auto& e) { return e.exec_id == id; });
+    };
+    // IB's execution clock is skewed from this computer's (here: a year ago); only the local receipt time counts.
+    rig.server.send_frame(exec_frame("-1", "DU0000001", kStock, "0007.01.01", "SLD", 5, 152, "20250101  10:00:00"));
+    REQUIRE(wait_for([&] { return fresh("0007.01.01") != rig.executions.end(); }));
+    const Millis received = fresh("0007.01.01")->received;
+    CHECK(received > QDateTime::currentMSecsSinceEpoch() - 3000);
+    int published = rig.positions_published;
+    rig.account->set_detail_account("DU0000002");  // the list publishes with no position message yet
+    REQUIRE(wait_for([&] { return rig.positions_published > published; }));
+    CHECK(rig.positions_time < received);
+    // Longer than the old fixed lag: still held, whatever the clocks say.
+    swa_test::spin(2400);
+    published = rig.positions_published;
+    rig.account->set_detail_account("DU0000001");
+    REQUIRE(wait_for([&] { return rig.positions_published > published; }));
+    CHECK(rig.positions_time < received);
+    // The position message for that contract: the list is as of now again.
+    rig.server.send_frame(position_frame("DU0000001", kStock, 5, 151));
+    REQUIRE(wait_for([&] { return rig.position("TESTA") && rig.position("TESTA")->qty == 5; }));
+    REQUIRE(wait_for([&] { return rig.positions_time >= received; }));
+}
+
+TEST_CASE("another contract's position message does not release a fill", "[ib][account][positions]") {
+    AccountRig rig;
+    REQUIRE(wait_for([&] { return rig.positions_complete && !rig.executions.isEmpty(); }));
+    rig.server.send_frame(exec_frame("-1", "DU0000001", kStock, "0008.01.01", "SLD", 5, 152));
+    REQUIRE(wait_for([&] {
+        return std::any_of(rig.executions.begin(), rig.executions.end(), [](const auto& e) { return e.exec_id == "0008.01.01"; });
+    }));
+    const Millis received = rig.executions.back().received;
+    rig.server.send_frame(position_frame("DU0000001", kShortStock, -25, 30));  // TESTC, not TESTA
+    REQUIRE(wait_for([&] { return rig.position("TESTC") && rig.position("TESTC")->qty == -25; }));
+    CHECK(rig.positions_time < received);
+    CHECK(rig.positions_time > 0);
+}
+
+TEST_CASE("TWS regaining its link (1101, 1102) asks for the positions again and the list is incomplete until positionEnd", "[ib][account][positions]") {
+    AccountRig rig;
+    REQUIRE(wait_for([&] { return rig.positions_complete; }));
+    REQUIRE(rig.count("61") == 1);
+    rig.answer_positions = false;  // the new request goes unanswered until the test answers it
+    const quint64 gen = rig.positions_generation;
+    rig.server.send_frame({"4", "2", num(-1), num(1102), "Connectivity between IB and TWS has been restored - data maintained.", ""});
+    REQUIRE(wait_for([&] { return rig.count("61") == 2; }));
+    CHECK(rig.count("64") == 1);  // the earlier request was cancelled first
+    REQUIRE(wait_for([&] { return !rig.positions_complete; }));
+    CHECK(rig.positions_generation != gen);  // the list carries the connection generation the router now has
+    // positionEnd: complete again, with what TWS now says (TESTC closed during the outage).
+    rig.server.send_frame(position_frame("DU0000001", kStock, 10, 150.5));
+    rig.server.send_frame({"62", "1"});
+    REQUIRE(wait_for([&] { return rig.positions_complete; }));
+    CHECK(rig.positions.size() == 1);
+    CHECK(rig.position("TESTC") == nullptr);
 }

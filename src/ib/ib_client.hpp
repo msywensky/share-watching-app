@@ -16,6 +16,7 @@
 
 #include "ib/ib.hpp"
 #include "ibproto/ib_connection.hpp"
+#include "market/message_bucket.hpp"
 
 namespace swa::ib {
 
@@ -48,6 +49,16 @@ public:
     const Config& config() const { return cfg_; }
     bool trading_allowed() const { return cfg_.trading_allowed(); }
     quint64 connections() const { return connections_; }  // completed connections since start
+    // The generation orders and positions are tied to: a reconnect, or TWS losing and regaining its own link to IB
+    // (1101 / 1102), starts a new one. IbOrderRouter::connection_generation() and the published PositionList carry it.
+    quint64 connection_generation() const { return (connections_.load() << 16) + link_epoch_.load(); }
+    // Feed thread only (inside post()): an order message, ahead of everything else in the outgoing limit. Never
+    // retried or kept for a later connection; `written` runs once on the feed thread (false: not sent).
+    // `still_valid` (feed thread) runs when the frame is dequeued for writing, after any wait in the rate limit's queue;
+    // false drops the order unwritten (`written(false)`).
+    void send_order(const ibproto::FieldWriter& message, std::function<void(bool written)> written,
+                    std::function<bool()> still_valid = nullptr);
+    int messages_queued() const;  // feed thread: messages waiting for the outgoing limit
 
 private:
     void open_connection();
@@ -70,12 +81,15 @@ private:
     QTimer* reconnect_timer_{nullptr};
     QTimer* heartbeat_timer_{nullptr};
     QTimer* heartbeat_timeout_{nullptr};
+    market::MessageBucket* bucket_{nullptr};  // the outgoing limit, feed thread
     std::unique_ptr<market::ReconnectPolicy> reconnect_;
 
     std::atomic<State> state_{State::Off};
     std::atomic<bool> running_{false};
     std::atomic<int> server_version_{0};
     std::atomic<quint64> connections_{0};
+    std::atomic<quint64> link_epoch_{0};  // TWS's link to IB came back (1101 / 1102): counted here, before any handler runs
+    bool heartbeat_queued_{false};        // feed thread: a heartbeat waits for the outgoing limit
     std::atomic<int> lines_used_{0}, lines_capacity_{-1};
     mutable std::mutex m_;
     QStringList accounts_;

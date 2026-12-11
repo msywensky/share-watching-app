@@ -43,6 +43,9 @@
 #include "ui/dialogs.hpp"
 #include "ui/link_button.hpp"
 #include "ui/option_chain.hpp"
+#include "ui/order_ticket.hpp"
+#include "ui/orders_panel.hpp"
+#include "trading/order_service.hpp"
 #include "ui/chart_prefs.hpp"
 #include "ui/ui_font.hpp"
 #include "ui/script_editor.hpp"
@@ -82,6 +85,10 @@ MainWindow::MainWindow(AppContext& ctx, QWidget* parent) : QMainWindow(parent), 
     docks_ = new ads::CDockManager(this);
     connect(docks_, &ads::CDockManager::dockAreaCreated, this, &MainWindow::add_new_chart_button);
     ads_sheet_ = docks_->styleSheet();  // the library's sheet; set_theme appends the tab colours
+    if (ctx_.orders && ctx_.orders->has_router()) {
+        ctx_.open_ticket = [this](const TicketRequest& r) { open_ticket(r); };
+        ctx_.open_settings = [this](const QString& page) { open_settings(page); };
+    }
     build_panels();
     build_menus();
     feed_label_ = new QLabel(this);
@@ -94,6 +101,22 @@ MainWindow::MainWindow(AppContext& ctx, QWidget* parent) : QMainWindow(parent), 
     build_label_ = new QLabel(this);
     statusBar()->addWidget(feed_label_);
     statusBar()->addPermanentWidget(build_label_);
+    if (orders_) {
+        unknown_label_ = new QLabel(this);
+        unknown_label_->setObjectName("unknown_orders");
+        unknown_label_->setTextFormat(Qt::RichText);
+        unknown_label_->setStyleSheet("background: #f9ab00; color: black; padding: 0 6px;");
+        unknown_label_->setToolTip("Orders the app can't prove filled, cancelled or rejected. Click to open the Orders window.");
+        connect(unknown_label_, &QLabel::linkActivated, this, [this] { open_orders(OrdersModel::Unknown); });
+        auto show_unknown = [this](int n) {
+            unknown_label_->setVisible(n > 0);
+            unknown_label_->setText(QString("<a href=\"unknown\" style=\"color: black; text-decoration: none;\">%1 order%2 Unknown</a>")
+                                        .arg(n).arg(n == 1 ? "" : "s"));
+        };
+        connect(ctx_.orders, &orders::OrderService::unknown_changed, unknown_label_, show_unknown);
+        show_unknown(ctx_.orders->unknown_count());
+        statusBar()->addPermanentWidget(unknown_label_);
+    }
     statusBar()->addPermanentWidget(broker_label_);
     statusBar()->addPermanentWidget(source_label_);
     // One segment per broker or data provider (BrokerStatusTopic), account numbers masked.
@@ -118,7 +141,30 @@ MainWindow::MainWindow(AppContext& ctx, QWidget* parent) : QMainWindow(parent), 
     apply_display_settings();
 }
 
-MainWindow::~MainWindow() = default;
+MainWindow::~MainWindow() {
+    ctx_.open_ticket = nullptr;
+    ctx_.open_settings = nullptr;
+}
+
+void MainWindow::open_ticket(const TicketRequest& r) {
+    if (!ctx_.orders) return;
+    if (!ticket_) ticket_ = new OrderTicket(ctx_, this);
+    if (!r.amend_ref.isEmpty()) ticket_->open_amend(r.amend_ref);
+    else ticket_->open(r);
+}
+
+void MainWindow::open_orders(int tab) {
+    if (!orders_dock_) return;
+    if (orders_dock_->isClosed()) orders_dock_->toggleView(true);
+    orders_dock_->raise();
+    orders_->show_tab(OrdersModel::Tab(tab));
+}
+
+void MainWindow::open_settings(const QString& page) {
+    SettingsDialog d(ctx_, this);
+    if (!page.isEmpty()) d.show_page(page);
+    if (d.exec() == QDialog::Accepted) apply_display_settings();
+}
 
 void MainWindow::apply_display_settings() {
     // The theme first: changing the colour scheme makes Qt reset the platform's per-class fonts
@@ -243,6 +289,15 @@ void MainWindow::build_panels() {
         if (watchlist_dock_->isClosed()) watchlist_dock_->toggleView(true);
         statusBar()->showMessage("Added " + in.display_name() + " to the watchlist", 4000);
     });
+    // The Orders window: only with an order router; registered closed below the charts (View → Orders).
+    if (ctx_.open_ticket) {
+        orders_ = new OrdersPanel(ctx_);
+        orders_dock_ = make("Orders", "orders-panel", orders_);
+        docks_->addDockWidget(ads::BottomDockWidgetArea, orders_dock_);
+        orders_dock_->toggleView(false);
+        connect(orders_dock_, &ads::CDockWidget::closed, this, &MainWindow::schedule_save);
+        connect(orders_, &OrdersPanel::state_changed, this, &MainWindow::schedule_save);
+    }
     connect(triggers_, &TriggerEventsPanel::activate, this, [this](const QString& wid, qint64 t) {
         if (auto* w = charts_.value(wid)) {
             w->go_to_time(t);
@@ -351,6 +406,16 @@ void MainWindow::build_menus() {
         else chain_dock_->toggleView(false);
     });
     connect(chain_dock_, &ads::CDockWidget::viewToggled, chain, [chain](bool open) { chain->setChecked(open); });
+    if (orders_dock_) {
+        auto* orders = view->addAction("Orders");
+        orders->setCheckable(true);
+        orders->setChecked(!orders_dock_->isClosed());
+        connect(orders, &QAction::triggered, this, [this](bool on) {
+            if (on) open_orders(OrdersModel::Working);
+            else orders_dock_->toggleView(false);
+        });
+        connect(orders_dock_, &ads::CDockWidget::viewToggled, orders, [orders](bool open) { orders->setChecked(open); });
+    }
     view->addSeparator();
     auto* theme = view->addMenu("Theme");
     theme->addAction("Dark", this, [this] {
@@ -412,10 +477,7 @@ void MainWindow::build_menus() {
         DataBrowserDialog d(ctx_, this);
         d.exec();
     });
-    tools->addAction("Settings…", this, [this] {
-        SettingsDialog d(ctx_, this);
-        if (d.exec() == QDialog::Accepted) apply_display_settings();
-    });
+    tools->addAction("Settings…", this, [this] { open_settings(); });
     auto* help = menuBar()->addMenu("&Help");
     // The diagnostic log (API keys are always masked) for reporting problems.
     help->addAction("Open log folder", this, [] {
@@ -992,6 +1054,7 @@ void MainWindow::save_workspace(const QString& name) {
                    {"active", active_ ? active_->id() : QString()},
                    {"watchlist", watchlist_->state()},
                    {"portfolio", portfolio_->state()},
+                   {"orders", orders_ ? orders_->state() : QJsonObject()},
                    {"chain", chain_->state()},
                    {"geometry", QString::fromLatin1(saveGeometry().toBase64())}};
     // Workspaces never contain market data (design §3.4).
@@ -1073,6 +1136,7 @@ void MainWindow::restore_workspace(const QString& name) {
     }
     watchlist_->restore(ws->value("watchlist").toObject());
     portfolio_->restore(ws->value("portfolio").toObject());
+    if (orders_) orders_->restore(ws->value("orders").toObject());
     chain_->restore(ws->value("chain").toObject());
     QTimer::singleShot(0, this, [this] { ensure_chain_usable(); });  // a chain restored open at an unusable size
     if (auto* w = charts_.value(ws->value("active").toString())) active_ = w;

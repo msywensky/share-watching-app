@@ -460,6 +460,35 @@ TEST_CASE("delayed data is labelled delayed and still fills the fields", "[ib][l
     CHECK_FALSE(rig.live->not_entitled(in.id));
 }
 
+TEST_CASE("delayed bid and ask are flagged delayed on the quote and in the snapshot; real-time ones are not", "[ib][live][quotes]") {
+    IbRig rig;
+    const Instrument in = rig.stock("SLOW");
+    std::vector<hub::QuoteEvent> quotes;
+    auto sub = rig.hub.subscribe(hub::QuoteTopic{in.id}, &rig.ctx, [&](const hub::QuoteEvent& e) { quotes.push_back(e); }, hub::Throttle::ordered());
+    history::QuoteService service(rig.hub, rig.cal);
+    service.watch(in);
+    rig.apply({demand(in, hub::WatchlistDemand, market::Quotes)});
+    REQUIRE(wait_for([&] { return rig.sent("1").size() == 1; }));
+    const QByteArray id = rig.sent("1")[0].value(2);
+
+    // No real-time subscription: IB says delayed (market data type 3) and sends the delayed bid and ask ticks.
+    rig.server.send_frame({"58", "1", id, "3"});
+    rig.server.send_frame({"1", "6", id, "66", "42.4", "0", "0"});
+    rig.server.send_frame({"1", "6", id, "67", "42.6", "0", "0"});
+    REQUIRE(wait_for([&] { return !quotes.empty() && quotes.back().ask == 42.6; }));
+    CHECK(quotes.back().delayed);
+    CHECK(quotes.back().provider == "ib");
+    REQUIRE(wait_for([&] { return service.snapshot(in.id) && service.snapshot(in.id)->quote_delayed && service.snapshot(in.id)->ask == 42.6; }));
+
+    // A real-time subscription (market data type 1) and a real-time bid: not delayed any more, on the quote and the snapshot.
+    rig.server.send_frame({"58", "1", id, "1"});
+    rig.server.send_frame({"1", "6", id, "1", "42.5", "0", "0"});
+    REQUIRE(wait_for([&] { return quotes.back().bid == 42.5; }));
+    CHECK_FALSE(quotes.back().delayed);
+    REQUIRE(wait_for([&] { return service.snapshot(in.id) && service.snapshot(in.id)->bid == 42.5; }));
+    CHECK_FALSE(service.snapshot(in.id)->quote_delayed);
+}
+
 TEST_CASE("changing demand cancels only the changed lines, then requests the new ones after a short gap", "[ib][live]") {
     IbRig rig;
     const Instrument a = rig.stock("AAA"), b = rig.stock("BBB"), c = rig.stock("CCC");

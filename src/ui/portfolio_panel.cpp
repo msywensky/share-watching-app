@@ -23,6 +23,7 @@
 #include "market/symbology.hpp"
 #include "portfolio/portfolio.hpp"
 #include "ui/link_button.hpp"
+#include "ui/order_ticket.hpp"
 #include "ui/panels.hpp"
 
 namespace swa::ui {
@@ -176,7 +177,7 @@ QString PositionsModel::tool_tip(int r, const QString& col) const {
         if (!row->pos.kind) return "The broker's value (no live mark for this kind of position).";
         return "The broker's value.";
     }
-    if (col == "Day P&L" && !row->pos.day_pnl) return "Not reported by the broker for this position (IB: at most 50 positions get day P&L).";
+    if (col == "Day P&L" && !row->pos.day_pnl) return "Not reported by the broker for this position (brokers may report day P&L for a limited number of positions).";
     if ((col == "Realised" && !row->pos.realised) || (col == "% of net liq" && cell_text(r, col) == kDash))
         return "Not reported, or in another currency than the view's net liquidation.";
     return {};
@@ -232,7 +233,7 @@ PortfolioPanel::PortfolioPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
     pages_ = new QStackedWidget(this);
     v->addWidget(pages_, 1);
     // Page 0: no broker.
-    placeholder_ = new QLabel(portfolio::no_broker_text(), this);
+    placeholder_ = new QLabel(portfolio::no_broker_text(svc_ ? svc_->connect_hints() : QStringList{}), this);
     placeholder_->setObjectName("portfolioPlaceholder");
     placeholder_->setWordWrap(true);
     placeholder_->setAlignment(Qt::AlignCenter);
@@ -282,7 +283,7 @@ PortfolioPanel::PortfolioPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
     transactions_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     transactions_->setSelectionBehavior(QAbstractItemView::SelectRows);
     transactions_->verticalHeader()->hide();
-    transactions_->setToolTip("The executions the broker reports (IB: today's, or as many days as TWS keeps)");
+    transactions_->setToolTip("The executions the broker reports (how many days back depends on the broker)");
     tabs_->addTab(transactions_, "Transactions");
     pv->addWidget(tabs_, 1);
     pages_->addWidget(page);
@@ -320,9 +321,9 @@ PortfolioPanel::PortfolioPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
 
 void PortfolioPanel::refresh_page() {
     const bool any = svc_ && svc_->has_broker();
-    if (!any) placeholder_->setText(portfolio::no_broker_text());
+    if (!any) placeholder_->setText(portfolio::no_broker_text(svc_ ? svc_->connect_hints() : QStringList{}));
     else if (!svc_->connected())
-        placeholder_->setText("Not connected to the broker.\nPositions, balances and P&L appear once TWS or IB Gateway is connected.");
+        placeholder_->setText("Not connected to the broker.\nPositions, balances and P&L appear once it is connected.");
     const bool show = any && svc_->connected();
     pages_->setCurrentIndex(show ? 1 : 0);
     accounts_->setVisible(show);
@@ -435,11 +436,32 @@ void PortfolioPanel::context_menu(const QPoint& p) {
     open_new->setEnabled(target.valid());
     m.addSeparator();
     auto* watch = m.addAction("Add to watchlist");
-    // Close position… and Trade… come with the order ticket (Phase 8).
+    QAction* trade = nullptr;
+    QAction* close = nullptr;
+    if (trading_available(ctx_)) {
+        m.addSeparator();
+        trade = m.addAction("Trade…");
+        close = m.addAction("Close position…");
+        close->setEnabled(r->pos.qty != 0);
+    }
+    const QString broker = r->broker, account = r->pos.account;
+    const double qty = r->pos.qty;
     auto* chosen = m.exec(table_->viewport()->mapToGlobal(p));
+    if (!chosen) return;
     if (chosen == open) Q_EMIT open_symbol(target, false);
     else if (chosen == open_new) Q_EMIT open_symbol(target, true);
     else if (chosen == watch) Q_EMIT add_to_watchlist(in);
+    else if (chosen == trade || chosen == close) {
+        TicketRequest t;
+        t.instrument = in;
+        t.broker = broker;
+        t.account = account;
+        if (chosen == close) {
+            t.side = qty > 0 ? TicketRequest::Side::Sell : TicketRequest::Side::Buy;
+            t.quantity = std::fabs(qty);
+        }
+        ctx_.open_ticket(t);
+    }
 }
 
 void PortfolioPanel::showEvent(QShowEvent* e) {

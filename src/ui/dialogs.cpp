@@ -41,6 +41,8 @@
 #include "market/market.hpp"
 #include "market/registry.hpp"
 #include "scripting/scripting.hpp"
+#include "trading/order_service.hpp"
+#include "ui/order_ticket.hpp"
 #include "ui/ui_font.hpp"
 #include "ui/chart_prefs.hpp"
 
@@ -1247,8 +1249,13 @@ SettingsDialog::SettingsDialog(AppContext& ctx, QWidget* parent) : QDialog(paren
     resize(620, 560);
     auto* v = new QVBoxLayout(this);
     auto* tabs = new QTabWidget(this);
+    tabs_ = tabs;
     brokers_ = new BrokersPage(ctx_);
     tabs->addTab(brokers_, "Brokers");
+    if (ctx_.orders && ctx_.orders->has_router()) {
+        trading_ = new TradingPage(ctx_);
+        tabs->addTab(trading_, "Trading");
+    }
     auto* disp = new QWidget();
     auto* pf = new QFormLayout(disp);
     theme_ = new QComboBox(disp);
@@ -1448,6 +1455,7 @@ void SettingsDialog::save() {
         if (!it.value()->isChecked()) cp.hidden_buttons << it.key();
     save_chart_prefs(*u, cp);
     if (ctx_.hub) ctx_.hub->publish(hub::OptionModelTopic{}, hub::OptionModel{cp.risk_free_rate_pct / 100.0});
+    if (trading_) trading_->save();
     const QString note = brokers_ ? brokers_->save() : QString();
     if (!note.isEmpty()) QMessageBox::information(this, "Brokers", note);
     u->set_setting("theme", theme_->currentText());
@@ -1457,6 +1465,88 @@ void SettingsDialog::save() {
     u->set_setting("build_on_save", build_on_save_->isChecked());
     u->set_setting("portfolio_mark_freshness_s", mark_freshness_->value());
     if (ctx_.portfolio) ctx_.portfolio->set_freshness_ms(mark_freshness_->value() * 1000);
+}
+
+void SettingsDialog::show_page(const QString& page) {
+    if (page == "trading" && trading_) tabs_->setCurrentWidget(trading_);
+    else if (page == "brokers") tabs_->setCurrentWidget(brokers_);
+}
+
+// ================================================================ Settings → Trading
+TradingPage::TradingPage(AppContext& ctx, QWidget* parent) : QWidget(parent), ctx_(ctx) {
+    auto* v = new QVBoxLayout(this);
+    auto* intro = new QLabel("Trading is off until you switch it on for an account. Every order still needs a confirmation.", this);
+    intro->setWordWrap(true);
+    v->addWidget(intro);
+    auto* box = new QGroupBox("Accounts", this);
+    auto* bl = new QVBoxLayout(box);
+    auto* svc = ctx_.orders;
+    const bool signed_off = svc && svc->live_signed_off();
+    int n = 0;
+    for (const auto& a : svc ? svc->accounts() : QVector<orders::OrderService::AccountChoice>{}) {
+        QString text = QString("%1  %2").arg(base::mask_account(a.account), paper_text(a.paper));
+        if (ctx_.brokers)
+            if (const auto* e = ctx_.brokers->entry(a.broker)) text += "  ·  " + e->name;
+        auto* cb = new QCheckBox(text, box);
+        cb->setChecked(a.enabled);
+        QStringList why;
+        if (!a.on_login) why << "not on the current login (its setting is kept)";
+        if (a.paper == market::PaperFlag::Live && !signed_off) why << "live trading has not been signed off";
+        if (a.paper == market::PaperFlag::Unknown) why << "the broker can't tell whether this is a paper or live account";
+        if (!why.isEmpty()) {
+            cb->setEnabled(false);
+            cb->setText(text + "  (" + why.join("; ") + ")");
+        }
+        if (a.paper == market::PaperFlag::Live) cb->setStyleSheet("color: #c5221f;");
+        boxes_.insert(a.key(), cb);
+        bl->addWidget(cb);
+        ++n;
+    }
+    if (n == 0) bl->addWidget(new QLabel("No broker account yet. Connect a broker in Settings → Brokers.", box));
+    v->addWidget(box);
+    auto* lim = new QGroupBox("Limits per order", this);
+    auto* lf = new QFormLayout(lim);
+    const auto l = svc ? svc->limits() : orders::OrderService::Limits{};
+    max_contracts_ = new QSpinBox(lim);
+    max_contracts_->setRange(1, 100000);
+    max_contracts_->setValue(l.max_contracts);
+    max_shares_ = new QSpinBox(lim);
+    max_shares_->setRange(1, 10000000);
+    max_shares_->setValue(l.max_shares);
+    max_notional_ = new QDoubleSpinBox(lim);
+    max_notional_->setRange(1, 1e9);
+    max_notional_->setDecimals(0);
+    max_notional_->setPrefix("$");
+    max_notional_->setValue(l.max_notional);
+    lf->addRow("Maximum option contracts", max_contracts_);
+    lf->addRow("Maximum shares", max_shares_);
+    lf->addRow("Maximum notional (estimate)", max_notional_);
+    market_quote_age_ = new QSpinBox(lim);
+    market_quote_age_->setRange(1, 15);
+    market_quote_age_->setSuffix(" s");
+    market_quote_age_->setValue(l.market_quote_max_age_s);
+    market_quote_age_->setToolTip("A live market order is priced only from a real-time quote no older than this. Separate from "
+                                  "the portfolio's \"Live marks no older than\".");
+    lf->addRow("Live market order: quote no older than", market_quote_age_);
+    lf->addRow(new QLabel("Closing an existing position, up to its size, is never blocked by these limits.", lim));
+    v->addWidget(lim);
+    v->addStretch(1);
+}
+
+void TradingPage::save() {
+    auto* svc = ctx_.orders;
+    if (!svc) return;
+    for (auto it = boxes_.begin(); it != boxes_.end(); ++it) {
+        if (!it.value()->isEnabled()) continue;  // greyed out: the stored setting stays as it was
+        const QString broker = it.key().section('/', 0, 0), account = it.key().section('/', 1);
+        if (svc->account_enabled(broker, account) != it.value()->isChecked()) svc->set_account_enabled(broker, account, it.value()->isChecked());
+    }
+    orders::OrderService::Limits l;
+    l.max_contracts = max_contracts_->value();
+    l.max_shares = max_shares_->value();
+    l.max_notional = max_notional_->value();
+    l.market_quote_max_age_s = market_quote_age_->value();
+    svc->set_limits(l);
 }
 
 // ================================================================ data browser

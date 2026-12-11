@@ -29,6 +29,8 @@ public:
         });
     }
     bool listen() { return server_.listen(QHostAddress::LocalHost, 0); }
+    // On another address of this computer (a LAN one): the way to reach a host the app calls remote.
+    bool listen_on(const QHostAddress& a) { return server_.listen(a, 0); }
     quint16 port() const { return server_.serverPort(); }
 
     // What the fake does by itself.

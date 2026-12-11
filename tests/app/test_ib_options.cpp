@@ -425,6 +425,25 @@ TEST_CASE("a streaming IB option publishes all its fields on every update; IV an
     CHECK(ticks.back().delta.value == Catch::Approx(-0.42));
 }
 
+TEST_CASE("an IB option on delayed data is flagged delayed on its tick, and real-time data clears it", "[ib][options][live]") {
+    ChainRig rig;
+    rig.load(rig.stock("TESTA"), rig.e1, "TESTA");
+    const Instrument put = rig.option(rig.e1, 100, 'P');  // contract 5005
+    QVector<hub::OptionTick> ticks;
+    auto sub = rig.hub.subscribe(hub::OptionTickTopic{put.id}, &rig.server, [&](const hub::OptionTick& t) { ticks << t; }, hub::Throttle::ordered());
+    rig.stream(put);
+    const QByteArray id = rig.market_data_request_for(5005);
+    rig.server.send_frame({"58", "1", id, "3"});
+    rig.server.send_frame({"1", "6", id, "66", "1.20", "0", "0"});  // delayed bid
+    rig.server.send_frame({"1", "6", id, "67", "1.30", "0", "0"});  // delayed ask
+    REQUIRE(wait_for([&] { return !ticks.isEmpty() && ticks.back().ask.valid(); }));
+    CHECK(ticks.back().delayed);
+    rig.server.send_frame({"58", "1", id, "1"});
+    rig.server.send_frame({"1", "6", id, "1", "1.21", "10", "0"});
+    REQUIRE(wait_for([&] { return ticks.back().bid.value == Catch::Approx(1.21); }));
+    CHECK_FALSE(ticks.back().delayed);
+}
+
 TEST_CASE("an IB option snapshot sends no generic ticks and publishes one tick, without open interest", "[ib][options][live]") {
     ChainRig rig;
     rig.load(rig.stock("TESTA"), rig.e1, "TESTA");

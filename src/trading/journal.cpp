@@ -1,0 +1,431 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "trading/journal.hpp"
+
+#include <QCryptographicHash>
+#include <QDate>
+#include <QDateTime>
+#include <QSet>
+#include <QJsonArray>
+#include <QJsonDocument>
+
+#include <cmath>
+#include <map>
+
+#include "store/db.hpp"
+#include "store/stores.hpp"
+
+namespace swa::orders {
+
+using market::OrderState;
+
+QString op_kind_name(market::OrderOp::Kind k) {
+    switch (k) {
+    case market::OrderOp::Place: return "place";
+    case market::OrderOp::Amend: return "amend";
+    case market::OrderOp::Cancel: return "cancel";
+    }
+    return "place";
+}
+
+QString order_state_key(OrderState s) {
+    switch (s) {
+    case OrderState::Draft: return "draft";
+    case OrderState::Previewed: return "previewed";
+    case OrderState::Submitting: return "submitting";
+    case OrderState::Working: return "working";
+    case OrderState::PartiallyFilled: return "partially_filled";
+    case OrderState::PendingReplace: return "pending_replace";
+    case OrderState::Replaced: return "replaced";
+    case OrderState::PendingCancel: return "pending_cancel";
+    case OrderState::Filled: return "filled";
+    case OrderState::Cancelled: return "cancelled";
+    case OrderState::Rejected: return "rejected";
+    case OrderState::Unknown: return "unknown";
+    }
+    return "unknown";
+}
+
+std::optional<OrderState> order_state_from_key(const QString& key) {
+    for (auto s : {OrderState::Draft, OrderState::Previewed, OrderState::Submitting, OrderState::Working,
+                   OrderState::PartiallyFilled, OrderState::PendingReplace, OrderState::Replaced, OrderState::PendingCancel,
+                   OrderState::Filled, OrderState::Cancelled, OrderState::Rejected, OrderState::Unknown})
+        if (order_state_key(s) == key) return s;
+    return std::nullopt;
+}
+
+bool is_working_evidence(OrderState s) {
+    return s == OrderState::Working || s == OrderState::PartiallyFilled || s == OrderState::Filled;
+}
+
+StateFold fold_state(OrderState cur, bool cur_from_error, OrderState event, const QString& source) {
+    if (market::order_state_terminal(cur)) {
+        if (cur == OrderState::Rejected && cur_from_error) {
+            // IB's 202 ("Order Canceled") arrives as an error, but it is the broker's own word that the order ended.
+            if (event == OrderState::Cancelled) return {event, false};
+            if (source != "error" && is_working_evidence(event)) return {event, false};
+        }
+        // The app itself putting the order back to something live (a refused change undone, or an error on an
+        // acknowledged order set aside as Unknown): what the app decided after the error stands over the error.
+        if (cur == OrderState::Rejected && cur_from_error && source == "local" && !market::order_state_terminal(event)) return {event, false};
+        return {cur, cur == OrderState::Rejected && cur_from_error};
+    }
+    return {event, event == OrderState::Rejected && source == "error"};
+}
+
+QString paper_name(market::PaperFlag p) {
+    switch (p) {
+    case market::PaperFlag::Paper: return "paper";
+    case market::PaperFlag::Live: return "live";
+    case market::PaperFlag::Unknown: return "unknown";
+    }
+    return "unknown";
+}
+
+market::PaperFlag paper_from_name(const QString& s) {
+    if (s == "paper") return market::PaperFlag::Paper;
+    if (s == "live") return market::PaperFlag::Live;
+    return market::PaperFlag::Unknown;
+}
+
+namespace {
+
+QJsonValue num(double v) { return std::isfinite(v) ? QJsonValue(v) : QJsonValue(); }
+double num_from(const QJsonValue& v) { return v.isDouble() ? v.toDouble() : kNaN; }
+
+QString text_of(const QJsonObject& o) { return QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)); }
+QJsonObject obj_of(const QString& s) { return QJsonDocument::fromJson(s.toUtf8()).object(); }
+
+}  // namespace
+
+QJsonObject request_to_json(const market::OrderRequest& r) {
+    QJsonObject in;
+    in["id"] = qint64(r.instrument.id);
+    in["symbol"] = r.instrument.code;
+    in["exchange"] = r.instrument.exchange;
+    in["name"] = r.instrument.name;
+    in["kind"] = kind_name(r.instrument.kind);
+    in["currency"] = r.instrument.currency;
+    in["multiplier"] = r.instrument.multiplier;
+    if (r.instrument.is_option()) {
+        in["underlying"] = qint64(r.instrument.underlying);
+        in["expiry"] = r.instrument.expiry.toString(Qt::ISODate);
+        in["strike"] = num(r.instrument.strike);
+        in["right"] = QString(r.instrument.right);
+        in["root"] = r.instrument.option_root;
+    }
+    QJsonObject c;
+    c["ref"] = r.contract.ref;
+    c["tradable"] = r.contract.tradable;
+    c["standard"] = r.contract.standard;
+    c["multiplier"] = r.contract.multiplier;
+    QJsonArray ladder;
+    for (const auto& [from, inc] : r.contract.ladder.tiers) ladder.append(QJsonArray{from, inc});
+    c["ladder"] = ladder;
+    QJsonObject o;
+    o["broker"] = r.broker;
+    o["account"] = r.account;
+    o["instrument"] = in;
+    o["contract"] = c;
+    o["side"] = r.side == market::Side::Buy ? "BUY" : "SELL";
+    o["quantity"] = r.quantity;
+    o["type"] = r.type == market::OrderType::Market ? "MKT" : "LMT";
+    o["limit"] = num(r.limit_price);
+    o["tif"] = "DAY";
+    o["order_ref"] = r.order_ref;
+    return o;
+}
+
+market::OrderRequest request_from_json(const QJsonObject& o) {
+    market::OrderRequest r;
+    r.broker = o["broker"].toString();
+    r.account = o["account"].toString();
+    const auto in = o["instrument"].toObject();
+    r.instrument.id = in["id"].toInteger();
+    r.instrument.code = in["symbol"].toString();
+    r.instrument.exchange = in["exchange"].toString("US");
+    r.instrument.name = in["name"].toString();
+    r.instrument.kind = kind_from(in["kind"].toString());
+    r.instrument.currency = in["currency"].toString("USD");
+    r.instrument.multiplier = in["multiplier"].toDouble(1);
+    if (r.instrument.is_option()) {
+        r.instrument.underlying = in["underlying"].toInteger();
+        r.instrument.expiry = QDate::fromString(in["expiry"].toString(), Qt::ISODate);
+        r.instrument.strike = num_from(in["strike"]);
+        const QString right = in["right"].toString();
+        if (!right.isEmpty()) r.instrument.right = right.at(0);
+        r.instrument.option_root = in["root"].toString();
+    }
+    const auto c = o["contract"].toObject();
+    r.contract.ref = c["ref"].toString();
+    r.contract.tradable = c["tradable"].toBool();
+    r.contract.standard = c["standard"].toBool(true);
+    r.contract.multiplier = c["multiplier"].toDouble(1);
+    for (const auto& t : c["ladder"].toArray()) {
+        const auto a = t.toArray();
+        if (a.size() == 2) r.contract.ladder.tiers.push_back({a[0].toDouble(), a[1].toDouble()});
+    }
+    r.side = o["side"].toString() == "SELL" ? market::Side::Sell : market::Side::Buy;
+    r.quantity = o["quantity"].toDouble();
+    r.type = o["type"].toString() == "MKT" ? market::OrderType::Market : market::OrderType::Limit;
+    r.limit_price = num_from(o["limit"]);
+    r.tif = market::Tif::Day;
+    r.order_ref = o["order_ref"].toString();
+    return r;
+}
+
+QByteArray payload_hash(market::OrderOp::Kind kind, const market::OrderRequest& r, const QString& broker_order_id) {
+    QJsonObject o;
+    o["kind"] = op_kind_name(kind);
+    o["request"] = request_to_json(r);
+    o["broker_order_id"] = broker_order_id;
+    return QCryptographicHash::hash(QJsonDocument(o).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex();
+}
+
+// ================================================================ OrderJournal
+OrderJournal::OrderJournal(store::UserStore& user) : user_(user) {}
+
+bool OrderJournal::record_op(const market::OrderOp& op, Millis now, const QJsonObject& acks) {
+    if (fail_next_) {
+        fail_next_ = false;
+        return false;
+    }
+    QJsonObject payload;
+    payload["kind"] = op_kind_name(op.kind);
+    payload["request"] = request_to_json(op.request);
+    payload["broker_order_id"] = op.broker_order_id;
+    payload["replaces_ref"] = op.replaces_ref;
+    bool inserted = false;
+    const bool committed = user_.writer().run([&](store::Db& db) {
+        auto s = db.prepare(
+            "INSERT INTO order_op (op_id, kind, order_ref, replaces_ref, profile, broker, account, paper, broker_order_id, "
+            "connection_generation, payload_json, payload_hash, acks_json, created_at) "
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)");
+        s.bind(1, op.op_id).bind(2, op_kind_name(op.kind)).bind(3, op.request.order_ref);
+        if (op.replaces_ref.isEmpty()) s.bind_null(4);
+        else s.bind(4, op.replaces_ref);
+        s.bind(5, op.profile).bind(6, op.request.broker).bind(7, op.account).bind(8, paper_name(op.paper));
+        if (op.broker_order_id.isEmpty()) s.bind_null(9);
+        else s.bind(9, op.broker_order_id);
+        s.bind(10, qint64(op.connection_generation)).bind(11, text_of(payload)).bind(12, QString::fromLatin1(op.payload_hash));
+        s.bind(13, text_of(acks)).bind(14, now);
+        inserted = s.run();
+    });
+    return inserted && committed;
+}
+
+void OrderJournal::mark_dispatched(const QString& op_id, Millis at, const QString& broker_order_id) {
+    user_.writer().post([op_id, at, broker_order_id](store::Db& db) {
+        auto s = db.prepare("UPDATE order_op SET dispatched_at = ?1, broker_order_id = COALESCE(?2, broker_order_id) WHERE op_id = ?3");
+        s.bind(1, at);
+        if (broker_order_id.isEmpty()) s.bind_null(2);
+        else s.bind(2, broker_order_id);
+        s.bind(3, op_id).run();
+    });
+}
+
+void OrderJournal::append_update(const QString& order_ref, const market::OrderUpdate& u) {
+    QJsonObject raw;
+    if (!u.message.isEmpty()) raw["message"] = u.message;
+    if (u.warning_only) raw["warning"] = true;
+    if (!u.app_owned) raw["outside"] = true;
+    if (u.replaced_by) raw["replaced_by"] = u.replaced_by->order_ref;
+    if (u.details) {
+        raw["symbol"] = u.details->symbol;
+        raw["side"] = u.details->side == market::Side::Buy ? "BUY" : "SELL";
+        raw["quantity"] = u.details->quantity;
+        raw["type"] = u.details->type == market::OrderType::Market ? "MKT" : "LMT";
+        raw["limit"] = num(u.details->limit_price);
+    }
+    const QString source = u.source.isEmpty() ? QString("order_status") : u.source;
+    const Millis at = u.time ? u.time : QDateTime::currentMSecsSinceEpoch();
+    const QString state = u.warning_only ? QString() : order_state_key(u.state);
+    user_.writer().post([=](store::Db& db) {
+        auto s = db.prepare(
+            "INSERT INTO order_event (order_ref, source, state, broker_status, filled, avg_fill, at, raw_json, account, "
+            "broker_order_id, perm_ref) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)");
+        s.bind(1, order_ref).bind(2, source);
+        if (state.isEmpty()) s.bind_null(3);
+        else s.bind(3, state);
+        if (u.broker_status.isEmpty()) s.bind_null(4);
+        else s.bind(4, u.broker_status);
+        s.bind(5, u.filled).bind(6, u.avg_fill > 0 ? u.avg_fill : kNaN).bind(7, at).bind(8, text_of(raw)).bind(9, u.account);
+        if (u.handle.broker_order_id.isEmpty()) s.bind_null(10);
+        else s.bind(10, u.handle.broker_order_id);
+        if (u.perm_ref.isEmpty()) s.bind_null(11);
+        else s.bind(11, u.perm_ref);
+        s.run();
+    });
+}
+
+void OrderJournal::append_execution(const QString& order_ref, const market::Execution& x) {
+    user_.writer().post([=](store::Db& db) {
+        auto s = db.prepare(
+            "INSERT OR IGNORE INTO order_event (order_ref, source, exec_id, qty, price, at, account, broker_order_id, perm_ref, "
+            "corrects, raw_json) VALUES (?1, 'execution', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)");
+        QJsonObject raw;
+        raw["symbol"] = x.symbol;
+        raw["side"] = x.side == market::Side::Buy ? "BUY" : "SELL";
+        if (x.cum_qty > 0) raw["cum_qty"] = x.cum_qty;
+        s.bind(1, order_ref).bind(2, x.exec_id).bind(3, x.qty).bind(4, x.price).bind(5, x.time).bind(6, x.account);
+        if (x.broker_order_id.isEmpty()) s.bind_null(7);
+        else s.bind(7, x.broker_order_id);
+        if (x.perm_ref.isEmpty()) s.bind_null(8);
+        else s.bind(8, x.perm_ref);
+        if (x.corrects.isEmpty()) s.bind_null(9);
+        else s.bind(9, x.corrects);
+        s.bind(10, text_of(raw)).run();
+        if (x.commission) {
+            auto c = db.prepare(
+                "INSERT OR IGNORE INTO order_event (order_ref, source, exec_id, commission, at, account) "
+                "VALUES (?1, 'commission', ?2, ?3, ?4, ?5)");
+            c.bind(1, order_ref).bind(2, x.exec_id).bind(3, *x.commission).bind(4, x.time).bind(5, x.account).run();
+        }
+    });
+}
+
+void OrderJournal::record_preview(const market::OrderRequest& r, const market::OrderPreview& p, Millis now) {
+    QJsonObject res;
+    res["ok"] = p.ok;
+    if (p.init_margin_change) res["init_margin_change"] = *p.init_margin_change;
+    if (p.maint_margin_change) res["maint_margin_change"] = *p.maint_margin_change;
+    if (p.equity_with_loan) res["equity_with_loan"] = *p.equity_with_loan;
+    if (p.commission_min) res["commission_min"] = *p.commission_min;
+    if (p.commission_max) res["commission_max"] = *p.commission_max;
+    res["currency"] = p.currency;
+    res["warning"] = p.warning;
+    res["message"] = p.message;
+    const QString payload = text_of(request_to_json(r));
+    const QString result = text_of(res);
+    user_.writer().post([=](store::Db& db) {
+        auto s = db.prepare("INSERT INTO order_preview (payload_json, result_json, at) VALUES (?1, ?2, ?3)");
+        s.bind(1, payload).bind(2, result).bind(3, now).run();
+    });
+}
+
+QVector<JournalOrder> OrderJournal::load() {
+    flush();
+    std::lock_guard lock(user_.mutex());
+    auto& db = user_.db();
+    std::map<QString, JournalOrder> orders;
+    QVector<QString> order;  // first-seen order
+    {
+        auto s = db.prepare(
+            "SELECT order_ref, kind, replaces_ref, broker, account, paper, broker_order_id, payload_json, created_at, dispatched_at "
+            "FROM order_op ORDER BY created_at, rowid");
+        while (s.step()) {
+            const QString ref = s.text(0);
+            auto [it, fresh] = orders.try_emplace(ref);
+            auto& o = it->second;
+            if (fresh) {
+                order.push_back(ref);
+                o.order_ref = ref;
+                o.created_at = s.i64(8);
+            }
+            const QString kind = s.text(1);
+            if (!s.is_null(2)) o.replaces_ref = s.text(2);
+            o.broker = s.text(3);
+            o.account = s.text(4);
+            o.paper = paper_from_name(s.text(5));
+            if (!s.is_null(6)) o.broker_order_id = s.text(6);
+            if (kind != "cancel") {
+                o.request = request_from_json(obj_of(s.text(7))["request"].toObject());
+                o.max_quantity = std::max(o.max_quantity, o.request.quantity);
+            }
+            o.last_op_kind = kind;
+            o.last_op_dispatched = !s.is_null(9);
+            o.updated_at = std::max(o.updated_at, s.i64(8));
+        }
+    }
+    {
+        auto s = db.prepare(
+            "SELECT order_ref, source, state, broker_status, exec_id, qty, price, commission, at, raw_json, broker_order_id, "
+            "perm_ref, corrects, account FROM order_event ORDER BY id");
+        std::map<QString, std::map<QString, market::Execution>> execs;
+        std::map<QString, std::map<QString, double>> commissions;
+        QSet<QString> corrected;
+        while (s.step()) {
+            const QString ref = s.text(0);
+            auto it = orders.find(ref);
+            if (it == orders.end()) continue;  // orders from outside the app come back with the broker's reconciliation
+            auto& o = it->second;
+            const QString source = s.text(1);
+            if (!s.is_null(10)) o.broker_order_id = s.text(10);
+            if (!s.is_null(11)) o.perm_ref = s.text(11);
+            o.updated_at = std::max(o.updated_at, s.i64(8));
+            if (source == "execution") {
+                market::Execution x;
+                x.order_ref = ref;
+                x.exec_id = s.text(4);
+                x.qty = s.f64(5);
+                x.price = s.f64(6);
+                x.time = s.i64(8);
+                x.account = s.text(13);
+                x.corrects = s.is_null(12) ? QString() : s.text(12);
+                const auto raw = obj_of(s.text(9));
+                x.symbol = raw["symbol"].toString();
+                x.side = raw["side"].toString() == "SELL" ? market::Side::Sell : market::Side::Buy;
+                if (!x.corrects.isEmpty()) corrected.insert(x.corrects);
+                execs[ref][x.exec_id] = x;
+            } else if (source == "commission") {
+                commissions[ref][s.text(4)] = s.f64(7);
+            } else {
+                if (!s.is_null(2))
+                    if (auto st = order_state_from_key(s.text(2))) {
+                        const auto f = fold_state(o.state.value_or(OrderState::Submitting), o.state_from_error, *st, source);
+                        o.state = f.state;
+                        o.state_from_error = f.from_error;
+                    }
+                if (!s.is_null(3)) o.broker_status = s.text(3);
+                const auto raw = obj_of(s.text(9));
+                if (raw.contains("message")) o.message = raw["message"].toString();
+            }
+        }
+        for (auto& [ref, list] : execs) {
+            auto& o = orders[ref];
+            double qty = 0, value = 0;
+            for (auto& [id, x] : list) {
+                if (corrected.contains(id)) continue;
+                if (auto c = commissions[ref].find(id); c != commissions[ref].end()) {
+                    x.commission = c->second;
+                    o.commission += c->second;
+                    o.has_commission = true;
+                }
+                qty += x.qty;
+                value += x.qty * x.price;
+                o.executions.push_back(x);
+            }
+            o.filled = qty;
+            o.avg_fill = qty > 0 ? value / qty : 0;
+            // An execution is evidence the order exists: it outranks a Rejected that only an error report said.
+            if (qty > 0 && o.state == OrderState::Rejected && o.state_from_error) {
+                o.state = OrderState::PartiallyFilled;
+                o.state_from_error = false;
+            }
+        }
+    }
+    QVector<JournalOrder> out;
+    for (const auto& ref : order) out.push_back(orders[ref]);
+    return out;
+}
+
+std::optional<OrderJournal::Current> OrderJournal::current(const QString& order_ref) {
+    flush();
+    std::lock_guard lock(user_.mutex());
+    auto s = user_.db().prepare("SELECT state, broker_status, filled, avg_fill FROM order_current WHERE order_ref = ?1");
+    s.bind(1, order_ref);
+    if (!s.step()) return std::nullopt;
+    return Current{s.text(0), s.text(1), s.f64(2), s.f64(3)};
+}
+
+int OrderJournal::op_count(const QString& order_ref) {
+    flush();
+    std::lock_guard lock(user_.mutex());
+    auto s = order_ref.isEmpty() ? user_.db().prepare("SELECT count(*) FROM order_op")
+                                 : user_.db().prepare("SELECT count(*) FROM order_op WHERE order_ref = ?1");
+    if (!order_ref.isEmpty()) s.bind(1, order_ref);
+    return s.step() ? int(s.i64(0)) : 0;
+}
+
+void OrderJournal::flush() { user_.writer().flush(); }
+
+}  // namespace swa::orders

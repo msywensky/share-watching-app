@@ -72,10 +72,11 @@ swa_module(swa_market SOURCES market/market.cpp market/market.hpp market/provide
   market/black_scholes.cpp market/black_scholes.hpp market/net.cpp market/net.hpp
   market/reconnect.cpp market/reconnect.hpp market/live_alloc.cpp market/live_alloc.hpp
   market/msgpack.cpp market/msgpack.hpp market/sip.cpp market/sip.hpp market/registry.cpp market/registry.hpp market/nasdaq.cpp market/nasdaq.hpp
+  market/message_bucket.cpp market/message_bucket.hpp
   DEPS swa_hub swa_store Qt6::Network Qt6::Concurrent)
-swa_module(swa_demo SOURCES demo/demo.cpp demo/demo.hpp DEPS swa_market Qt6::Concurrent)
+swa_module(swa_demo SOURCES demo/demo.cpp demo/demo.hpp demo/demo_broker.cpp demo/demo_broker.hpp DEPS swa_market Qt6::Concurrent)
 # L3.5: IB adapters (client, pacer, contracts, providers) on the protocol core
-swa_module(swa_ib SOURCES ib/ib.hpp ib/ib_client.hpp ib/ib_client.cpp ib/ib_entry.cpp ib/ib_pacer.hpp ib/ib_pacer.cpp ib/ib_contracts.hpp ib/ib_contracts.cpp
+swa_module(swa_ib SOURCES ib/ib_orders.hpp ib/ib_orders.cpp ib/ib.hpp ib/ib_client.hpp ib/ib_client.cpp ib/ib_entry.cpp ib/ib_pacer.hpp ib/ib_pacer.cpp ib/ib_contracts.hpp ib/ib_contracts.cpp
   ib/ib_history.hpp ib/ib_history.cpp ib/ib_live.hpp ib/ib_live.cpp ib/ib_symbols.hpp ib/ib_symbols.cpp
   ib/ib_options.hpp ib/ib_options.cpp ib/ib_account.hpp ib/ib_account.cpp DEPS swa_market swa_ibproto Qt6::Network)
 # L3.5: Alpaca market data (REST + WebSocket stream)
@@ -105,12 +106,15 @@ target_compile_definitions(swa_scripting PRIVATE
   SWA_SDK_CXX_COMPILER="${CMAKE_CXX_COMPILER}" SWA_SDK_C_COMPILER="${CMAKE_C_COMPILER}"
   SWA_CMAKE_COMMAND="${CMAKE_COMMAND}" SWA_NINJA_COMMAND="${SWA_NINJA_PATH}")
 swa_module(swa_portfolio SOURCES portfolio/portfolio.cpp portfolio/portfolio.hpp DEPS swa_history)
+swa_module(swa_trading SOURCES trading/journal.cpp trading/journal.hpp trading/order_service.cpp trading/order_service.hpp
+  DEPS swa_market)
 swa_module(swa_chart SOURCES chart/chart_types.cpp chart/chart_view.cpp chart/chart_types.hpp chart/chart_view.hpp
   DEPS swa_history Qt6::Widgets)
 # L7
 swa_module(swa_ui SOURCES ui/dialogs.cpp ui/panels.cpp ui/chart_window.cpp ui/script_editor.cpp ui/main_window.cpp ui/live_table_model.cpp ui/live_table_model.hpp ui/ui_font.cpp ui/ui_font.hpp ui/link_button.cpp ui/link_button.hpp ui/chart_prefs.cpp ui/chart_prefs.hpp ui/option_chain.cpp ui/option_chain.hpp ui/portfolio_panel.cpp ui/portfolio_panel.hpp
+  ui/order_ticket.cpp ui/order_ticket.hpp ui/orders_panel.cpp ui/orders_panel.hpp
   ui/app_context.hpp ui/dialogs.hpp ui/panels.hpp ui/chart_window.hpp ui/script_editor.hpp ui/main_window.hpp
-  DEPS swa_chart swa_indicators swa_scripting swa_portfolio swa_options ads::qtadvanceddocking-qt6 Qt6::Widgets)
+  DEPS swa_chart swa_indicators swa_scripting swa_portfolio swa_trading swa_options ads::qtadvanceddocking-qt6 Qt6::Widgets)
 # L8: composition root
 add_library(swa_app_lib STATIC app/live.cpp app/live.hpp)
 target_include_directories(swa_app_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

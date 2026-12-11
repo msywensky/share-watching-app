@@ -27,6 +27,9 @@ struct ResolvedContract {
     ibproto::Contract contract;  // exact: con_id, local symbol, trading class, multiplier, ...
     double min_tick{0};
     QString market_rule_ids;     // comma-separated, one per valid exchange; the SMART one is chosen by the caller
+    QString valid_exchanges;     // comma-separated, in the same order as market_rule_ids
+    // The price-increment rule for an exchange (SMART for orders); 0 when unknown.
+    int market_rule_for(const QString& exchange) const;
     QString liquid_hours, trading_hours, time_zone_id;
     qint64 under_con_id{0};
     QString sec_type() const { return contract.sec_type; }
