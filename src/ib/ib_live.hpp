@@ -45,7 +45,15 @@ inline constexpr int BidSize = 0, Bid = 1, Ask = 2, AskSize = 3, Last = 4, LastS
 inline constexpr int DelayedBid = 66, DelayedAsk = 67, DelayedLast = 68, DelayedBidSize = 69, DelayedAskSize = 70,
                      DelayedLastSize = 71, DelayedHigh = 72, DelayedLow = 73, DelayedVolume = 74, DelayedClose = 75,
                      DelayedOpen = 76, DelayedLastTimestamp = 88;
+// Options: open interest (generic tick 101; the call or put tick by the contract's right, or the plain one) and
+// IB's model computation (tickOptionComputation), the source of IV and greeks.
+inline constexpr int OpenInterest = 22, CallOpenInterest = 27, PutOpenInterest = 28;
+inline constexpr int ModelOption = 13, DelayedModelOption = 83;
 }  // namespace tick
+
+// Generic ticks for a streaming option: option volume (100), open interest (101), option implied volatility (106).
+// A snapshot never carries any (IB refuses them with error 321): it has no open interest.
+inline constexpr const char* kOptionGenericTicks = "100,101,106";
 
 // The fields one market data line (or snapshot) has delivered so far.
 struct TickFields {
@@ -67,6 +75,13 @@ struct RtVolume {
     Millis time{0};
 };
 std::optional<RtVolume> parse_rt_volume(const QString& s);
+
+// Option ticks (Phase 6) into an OptionTick that holds only what the tick sets; the fields it does not set stay
+// invalid, so merging it changes nothing else. Each returns whether it set a field. IB's "no value" (-1) is not a
+// value. IV and greeks come from IB's model computation only (origin BrokerModel).
+bool option_price_tick(hub::OptionTick& out, int type, double value, Millis now, hub::FieldOrigin origin);
+bool option_size_tick(hub::OptionTick& out, int type, double value, QChar right, Millis now, hub::FieldOrigin origin);
+bool option_computation_tick(hub::OptionTick& out, const ibproto::OptionComputation& c, Millis now);
 
 class IbLiveProvider final : public QObject, public market::ILiveProvider {
     Q_OBJECT
@@ -138,6 +153,9 @@ private:
         BarRec forming;            // keepUpToDate: the bar still forming (t = 0: none)
         Millis last_final{0};      // the last bar time published as final
         bool feed_live{false};     // FeedStatus published as live/delayed
+        // An option's fields so far. IB sends each field in its own message and the chain's subscription keeps only
+        // the newest payload per interval, so every update publishes all of them (merging unchanged ones is a no-op).
+        hub::OptionTick opt;
     };
     struct Snap {
         InstrumentId id{0};
@@ -146,6 +164,9 @@ private:
         int req_id{-1};
         bool done{false};
         quint64 batch{0};
+        bool option{false};
+        QChar right;               // an option's right ('C' or 'P'; null when unknown)
+        hub::OptionTick opt;       // an option's fields, published together when the snapshot ends
     };
     struct SnapBatch {
         QVector<market::SnapshotResult> results;
@@ -178,6 +199,8 @@ private:
     void on_tick_size(const ibproto::TickSize& t);
     void on_tick_string(const ibproto::TickString& t);
     void on_tick_by_tick(const ibproto::TickByTick& t);
+    void on_option_computation(const ibproto::OptionComputation& c);
+    void publish_option(InstrumentId id, hub::OptionTick t, quint64 generation);
     void on_req_params(int req_id);
     void on_data_type(int req_id, int type);
     void on_bars(const ibproto::HistoricalData& d);

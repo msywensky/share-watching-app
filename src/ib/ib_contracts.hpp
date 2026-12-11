@@ -47,6 +47,12 @@ public:
     // Call on the GUI thread (the cache is read and written there). `done` always runs later on the GUI thread,
     // never inside resolve(), whether the answer comes from the cache, from IB or is nothing.
     void resolve(const Instrument& in, std::function<void(std::optional<ResolvedContract>)> done, qint64 max_age_ms = 24LL * 3600 * 1000);
+    // Every answer to one contract request (an option chain's expiry: strike and right left blank), uncached.
+    // `done` runs later on the GUI thread with ok = false when IB refused the request or the connection was lost.
+    using Details = std::vector<ibproto::ContractDetails>;
+    void details(const ibproto::Contract& asked, std::function<void(Details, bool ok)> done);
+    // A resolved contract from one answer; the routing exchange is the one asked for.
+    static ResolvedContract from_details(const ibproto::ContractDetails& d, const QString& asked_exchange);
     int requests_sent() const { return requests_; }
 
 private:
@@ -56,6 +62,7 @@ private:
         std::vector<ibproto::ContractDetails> got;
         std::function<void(std::optional<store::BrokerContractRow>)> complete;
         Instrument instrument;
+        std::function<void(Details, bool)> all;  // details(): every answer, not one exact match
     };
     void fail_all();
     void finish(int req_id, bool ok);

@@ -13,6 +13,7 @@
 #include "ib/ib_contracts.hpp"
 #include "ib/ib_history.hpp"
 #include "ib/ib_live.hpp"
+#include "ib/ib_options.hpp"
 #include "ib/ib_symbols.hpp"
 
 namespace swa::ib {
@@ -45,6 +46,7 @@ public:
         lo.delayed_fallback = cfg.delayed_data;
         live_ = std::make_unique<IbLiveProvider>(client_, *contracts_, *ctx.hub, *ctx.calendar, lo, &history_->pacer(), ctx.user);
         symbols_ = std::make_unique<IbSymbolProvider>(client_, std::make_unique<market::QtHttpTransport>(ctx.parent));
+        chain_ = std::make_unique<IbOptionChainProvider>(client_, *contracts_, *cache_, *ctx.calendar);
         // A calendar asked for before the connection is ready is fetched once it is.
         client_.on_ready([this](ibproto::Connection&) {
             QMetaObject::invokeMethod(history_.get(), [this] {
@@ -59,6 +61,7 @@ public:
     market::IHistoryProvider* history() override { return history_.get(); }
     market::ILiveProvider* live() override { return live_.get(); }
     market::ISymbolProvider* symbols() override { return symbols_.get(); }
+    market::IOptionChainProvider* chain() override { return chain_.get(); }
     QString feed() const override { return {}; }
     IbClient& client() { return client_; }
 
@@ -104,6 +107,7 @@ private:
     std::unique_ptr<IbHistoryProvider> history_;
     std::unique_ptr<IbLiveProvider> live_;
     std::unique_ptr<IbSymbolProvider> symbols_;
+    std::unique_ptr<IbOptionChainProvider> chain_;
     QVector<CalendarRequest> calendar_waiting_;  // GUI thread
 };
 
@@ -157,7 +161,7 @@ market::BrokerEntry registry_entry() {
     market::BrokerEntry e;
     e.id = kId;
     e.name = "Interactive Brokers";
-    e.features = market::History | market::Live;  // OptionChain, Account and Orders are added by Phases 6 to 8
+    e.features = market::History | market::Live | market::OptionChain;  // Account and Orders are added by Phases 7 and 8
     e.default_rank = 0;  // wins over Alpaca when configured
     e.fields = {
         {"host", "Host", "127.0.0.1",

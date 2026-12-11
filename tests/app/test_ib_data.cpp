@@ -174,12 +174,13 @@ TEST_CASE("IB history requests: bar sizes, a UTC end time and a duration that co
     CHECK(H::duration(t - 30 * kDay, t, SourceInterval::H1) == "30 D");
     CHECK(H::duration(t - 400 * kDay, t, SourceInterval::D1) == "2 Y");
     CHECK(H::duration(t - 3650 * kDay, t, SourceInterval::D1) == "10 Y");
-    // Starting maximum ranges per request (plan, Phase 5).
+    CHECK(H::duration(t - 10950 * kDay, t, SourceInterval::D1) == "30 Y");
+    // Starting maximum ranges per request: the longest durations measured on paper TWS (0009).
     IbRig rig({}, false);
-    CHECK(rig.history->max_range_days(SourceInterval::M1) == 7);
-    CHECK(rig.history->max_range_days(SourceInterval::M5) == 30);
-    CHECK(rig.history->max_range_days(SourceInterval::H1) == 180);
-    CHECK(rig.history->max_range_days(SourceInterval::D1) == 3650);
+    CHECK(rig.history->max_range_days(SourceInterval::M1) == 30);
+    CHECK(rig.history->max_range_days(SourceInterval::M5) == 180);
+    CHECK(rig.history->max_range_days(SourceInterval::H1) == 730);
+    CHECK(rig.history->max_range_days(SourceInterval::D1) == 10950);
     CHECK(rig.history->feed(Instrument{}) == "ib");
     CHECK(rig.history->session_scope(rig.stock("TESTA")) == "extended");
 }
@@ -823,7 +824,8 @@ TEST_CASE("a typed search asks reqMatchingSymbols at most once a second; a newer
     CHECK(symbols.requests_sent() == 2);
 }
 
-TEST_CASE("the IB instance provides history, live data and symbols, and its calendar waits for the connection", "[ib][calendar]") {
+TEST_CASE("the IB instance provides history, live data, symbols and the option chain; its calendar waits for the connection",
+          "[ib][calendar]") {
     swa_test::FakeIbServer server;
     REQUIRE(server.listen());
     server.on_frame = [&server](const QList<QByteArray>& f) {
@@ -844,6 +846,9 @@ TEST_CASE("the IB instance provides history, live data and symbols, and its cale
     CHECK(inst->history());
     CHECK(inst->live());
     CHECK(inst->symbols());
+    REQUIRE(inst->chain());  // Phase 6
+    CHECK(e.provides(market::OptionChain));
+    CHECK(inst->chain()->id() == "ib");
     CHECK(inst->history()->id() == "ib");
     std::optional<QVector<store::CalendarDay>> days;
     inst->fetch_calendar(QDate(2026, 12, 1), QDate(2026, 12, 11), [&](QVector<store::CalendarDay> d) { days = d; });

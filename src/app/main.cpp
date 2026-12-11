@@ -203,12 +203,24 @@ int main(int argc, char** argv) {
     }
     app::LiveCoordinator live(hub, master, live_bars, live_inst ? live_inst->live() : nullptr);
     live.set_quotes(&quotes);
-    // The option chain (Phase 3): contracts are cached in the history provider's market db, so the
-    // chain comes from the history provider (the demo in demo mode). Rows stream through the live
-    // provider like any other symbol.
+    // The option chain (Phases 3 and 6): Settings → Brokers "Use for: option chain", or the provider --demo, --alpaca
+    // or --ib forces; the demo chain in demo mode. Its contracts are stored in this run's market cache, keyed by
+    // provider, and its rows stream through the live provider like any other symbol (OCC codes for every provider).
+    const bool forced_provider = cli.isSet(demo_opt) || cli.isSet(alpaca_opt) || cli.isSet(ib_opt);
+    auto chain_choice = [&]() -> QString {
+        if (forced_provider || demo) return history_id;
+        const QString next = registry.selected(market::OptionChain, *user);
+        return registry.configured(next, *user) ? next : history_id;
+    };
     options::OptionChainService chain(hub, master, calendar);
-    const QString chain_id = history_inst && history_inst->chain() ? history_id : QString();
-    chain.set_provider(history_inst ? history_inst->chain() : nullptr);
+    QString chain_id = chain_choice();
+    market::BrokerInstance* chain_inst = instance(chain_id);
+    if (!chain_inst || !chain_inst->chain()) {
+        chain_inst = history_inst;
+        chain_id = history_inst && history_inst->chain() ? history_id : QString();
+    }
+    chain.set_provider(chain_inst ? chain_inst->chain() : nullptr);
+    qInfo().noquote() << "Option chain provider:" << (chain_id.isEmpty() ? QString("none") : chain_id);
     hub.publish(hub::OptionModelTopic{}, hub::OptionModel{ui::load_chart_prefs(*user).risk_free_rate_pct / 100.0});
     // The symbol master and the observed trading calendar: shortly after start-up, then daily.
     auto daily_refresh = [&master, &calendar, &history, history_inst, history_id] {
@@ -227,23 +239,48 @@ int main(int argc, char** argv) {
     daily_timer->setInterval(24 * 3600 * 1000);
     QObject::connect(daily_timer, &QTimer::timeout, &app, daily_refresh);
     daily_timer->start();
-    // Changing the live provider takes effect at once (a new generation; stale payloads are dropped);
+    // Changing the live or the chain provider takes effect at once (a new generation; stale payloads are dropped);
     // changing the history provider needs a restart (each has its own market cache).
-    auto apply_brokers = [&]() -> QString {
+    auto release = [&](const QString& old) {  // an instance no feature uses any more
+        if (old == history_id || old == live_id || old == chain_id) return;
+        if (auto it = instances.find(old); it != instances.end()) {
+            it->second->stop();
+            instances.erase(it);
+        }
+    };
+    auto apply_live = [&]() -> QString {
         QString next = registry.selected(market::Live, *user);
         if (!registry.configured(next, *user)) next = "demo";
-        if (cli.isSet(demo_opt) || cli.isSet(alpaca_opt) || cli.isSet(ib_opt) || next == live_id) return {};
+        if (forced_provider || next == live_id) return {};
         auto* inst = instance(next);
         if (!inst || !inst->live()) return {};
         live.set_provider(inst->live());
         const QString old = live_id;
         live_id = next;
-        if (old != history_id) {
-            instances[old]->stop();
-            instances.erase(old);
-        }
+        release(old);
         qInfo().noquote() << "Live provider switched to" << next;
         return "Live data now comes from " + registry.entry(next)->name + ".";
+    };
+    auto apply_chain = [&]() -> QString {
+        const QString next = chain_choice();
+        if (next == chain_id) return {};
+        auto* inst = instance(next);
+        if (!inst || !inst->chain()) {
+            release(next);
+            return {};
+        }
+        chain.set_provider(inst->chain());
+        const QString old = chain_id;
+        chain_id = next;
+        release(old);
+        qInfo().noquote() << "Option chain provider switched to" << next;
+        return "The option chain now comes from " + registry.entry(next)->name + ".";
+    };
+    auto apply_brokers = [&]() -> QString {
+        QStringList notes;
+        for (const QString& n : {apply_live(), apply_chain()})
+            if (!n.isEmpty()) notes << n;
+        return notes.join(" ");
     };
     // Symbols switched off in the Live symbols panel are remembered between sessions.
     hub.publish(hub::LiveMutedTopic{}, user->setting("live_muted", QStringList()).toStringList());
@@ -307,15 +344,19 @@ int main(int argc, char** argv) {
     ctx.option_capacity = [&instances, &live_id]() -> int {
         auto it = instances.find(live_id);
         if (it == instances.end() || !it->second->live()) return -1;
-        for (const auto& p : it->second->live()->pools())
+        const auto pools = it->second->live()->pools();
+        for (const auto& p : pools)
             if (p.id == "option_quotes") return p.capacity;
-        return -1;  // no separate option pool (the demo): unlimited for marking
+        for (const auto& p : pools)
+            if (p.id == "lines") return p.capacity;  // IB: options share the market data lines with stocks
+        return -1;  // no limit (the demo): unlimited for marking
     };
     ctx.data_source = demo ? QString("Demo (synthetic)")
                            : registry.entry(history_id)->name + (history_inst && !history_inst->feed().isEmpty() ? " · " + history_inst->feed() : QString());
-    ctx.brokers_changed = [&apply_brokers, &ctx, &live_id] {
+    ctx.brokers_changed = [&apply_brokers, &ctx, &live_id, &chain_id] {
         const QString msg = apply_brokers();
         ctx.live_provider = live_id;
+        ctx.chain_provider = chain_id;
         return msg;
     };
     ctx.rebuild_script = [&scripts, &builds](const QString& id) {

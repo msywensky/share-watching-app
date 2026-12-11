@@ -117,6 +117,12 @@ void IbContracts::finish(int req_id, bool ok) {
         p = std::move(it->second);
         pending_.erase(it);
     }
+    if (p.all) {
+        auto all = std::move(p.all);
+        for (auto& d : p.got) d.contract.exchange = p.asked.exchange;
+        QMetaObject::invokeMethod(qApp, [all = std::move(all), got = std::move(p.got), ok] { all(got, ok); }, Qt::QueuedConnection);
+        return;
+    }
     std::optional<ResolvedContract> best;
     if (ok) {
         // Exactly one answer, or the one whose local symbol is the one asked for. Anything else is ambiguous.
@@ -128,16 +134,7 @@ void IbContracts::finish(int req_id, bool ok) {
                 if (d.contract.local_symbol == p.asked.local_symbol) pick = pick ? nullptr : &d;
         }
         if (pick && pick->contract.con_id > 0) {
-            ResolvedContract rc;
-            rc.contract = pick->contract;
-            rc.contract.exchange = p.asked.exchange;  // the answer carries the routing exchange we asked for
-            rc.min_tick = pick->min_tick;
-            rc.market_rule_ids = pick->market_rule_ids;
-            rc.liquid_hours = pick->liquid_hours;
-            rc.trading_hours = pick->trading_hours;
-            rc.time_zone_id = pick->time_zone_id;
-            rc.under_con_id = pick->under_con_id;
-            best = rc;
+            best = from_details(*pick, p.asked.exchange);
         } else {
             qWarning().noquote() << "IB: contract for" << p.symbol << "is" << (p.got.empty() ? "unknown" : "ambiguous") << "(" << p.got.size() << "answers)";
         }
@@ -148,6 +145,43 @@ void IbContracts::finish(int req_id, bool ok) {
     QMetaObject::invokeMethod(qApp, [complete = std::move(complete), row] { complete(row); }, Qt::QueuedConnection);
 }
 
+ResolvedContract IbContracts::from_details(const ibproto::ContractDetails& d, const QString& asked_exchange) {
+    ResolvedContract rc;
+    rc.contract = d.contract;
+    rc.contract.exchange = asked_exchange;  // the answer carries the routing exchange we asked for
+    rc.min_tick = d.min_tick;
+    rc.market_rule_ids = d.market_rule_ids;
+    rc.liquid_hours = d.liquid_hours;
+    rc.trading_hours = d.trading_hours;
+    rc.time_zone_id = d.time_zone_id;
+    rc.under_con_id = d.under_con_id;
+    return rc;
+}
+
+void IbContracts::details(const ibproto::Contract& asked, std::function<void(Details, bool)> done) {
+    auto once = std::make_shared<std::atomic<bool>>(false);
+    auto finish_once = [done = std::move(done), once](Details got, bool ok) {
+        if (!once->exchange(true)) done(std::move(got), ok);
+    };
+    client_.post(
+        [this, asked, finish_once](ibproto::Connection& c) {
+            const int id = c.next_request_id();
+            {
+                std::lock_guard l(m_);
+                Pending p;
+                p.symbol = asked.symbol + " " + asked.sec_type + " " + asked.last_trade_or_month;
+                p.asked = asked;
+                p.all = finish_once;
+                pending_[id] = std::move(p);
+            }
+            ++requests_;
+            c.send(ibproto::encode_req_contract_data(id, asked));
+        },
+        [finish_once] {
+            QMetaObject::invokeMethod(qApp, [finish_once] { finish_once({}, false); }, Qt::QueuedConnection);
+        });
+}
+
 void IbContracts::fail_all() {
     std::unordered_map<int, Pending> all;
     {
@@ -155,6 +189,10 @@ void IbContracts::fail_all() {
         all.swap(pending_);
     }
     for (auto& [id, p] : all) {
+        if (p.all) {
+            QMetaObject::invokeMethod(qApp, [fn = std::move(p.all)] { fn({}, false); }, Qt::QueuedConnection);
+            continue;
+        }
         auto complete = std::move(p.complete);
         QMetaObject::invokeMethod(qApp, [complete = std::move(complete)] { complete(std::nullopt); }, Qt::QueuedConnection);
     }

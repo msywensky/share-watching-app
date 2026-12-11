@@ -7,8 +7,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Share Watching App (SWA) is a Qt 6 / C++20 desktop charting app being rebuilt around **Alpaca** and
 **Interactive Brokers** (option chains, a broker-only portfolio, single-leg trading):
 `docs/ib-alpaca-trading-plan.md` is the phased plan and the source of truth for that work, recorded in
-`docs/decisions/0009-…` (accepted). **Phases 1 to 4 are done (the Phase 4 macOS Gateway run is still to record); Phase 5 (IB stock data:
-history, live, symbols, calendar in `swa_ib`) is in progress on `feat/phase-5`**: EODHD, the gap filler and FX are gone;
+`docs/decisions/0009-…` (accepted). **Phases 1 to 5 are built (the Phase 4 macOS Gateway run, and the Phase 5 measurements that need real-time stock data, are still to
+record); Phase 6 (the IB option chain: `IbOptionChainProvider`, option rows in `IbLiveProvider`) is in progress on `feat/phase-6`**: EODHD, the gap filler and FX are gone;
 Alpaca provides stock history, live streams, symbols (with the Nasdaq Trader files) and the calendar;
 providers are chosen through `market::BrokerRegistry` (Demo, Alpaca, IB; IB is the default once "Connect at start" is on). Without Alpaca
 keys the app runs in demo mode. Follow the plan's phase order and decisions.
@@ -61,7 +61,7 @@ build\bin\swa_tests.exe --list-tests
 ```
 
 - App tests are split by area: `tests/app/test_<area>.cpp` (`base`, `market`, `history`, `live`,
-  `portfolio`, `scripting`, `ui`, `alpaca`, `options`, `ibproto`, `ib`, `ib_data`, `ib_measure`, `perf`), with `test_main.cpp` (entry point, offscreen `QApplication`).
+  `portfolio`, `scripting`, `ui`, `alpaca`, `options`, `ibproto`, `ib`, `ib_data`, `ib_options`, `ib_measure`, `perf`), with `test_main.cpp` (entry point, offscreen `QApplication`).
   Sentence-style names and `[tag]`s. Shared fixtures are in `tests/app/test_support.hpp` (namespace
   `swa_test`, inline): `TempStores` (temp SQLite stores), `spin(ms)` (pump the Qt event loop), scripted
   history providers (`ScriptedHistory`, `NoMinuteHistory`, ...), `FakeLive` (an `ILiveProvider` that

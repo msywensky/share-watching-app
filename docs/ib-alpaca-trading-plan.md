@@ -748,7 +748,7 @@ trading), 127.0.0.1 trusted.
    - `endDateTime` is sent as **UTC `yyyyMMdd-HH:mm:ss`**, with one documented exception: `keepUpToDate=true` requests must leave it **empty**.
    - `whatToShow` is TRADES for stocks. Option charts (and with them MIDPOINT history) are deferred; the series namespace keeps its `price_basis` column so they can be added later without a schema change.
    - Interval sizes: 1m → "1 min", 5m → "5 mins", 1h → "1 hour", 1d → "1 day".
-   - Starting `max_range_days`: M1 = 7, M5 = 30, H1 = 180, D1 = 3650. Tuned against TWS; error 162 "too large" halves the segment.
+   - Starting `max_range_days`: M1 = 30, M5 = 180, H1 = 730, D1 = 10950 (the longest paper TWS accepted, 0009 measurements; first guess 7/30/180/3650). Error 162 "too large" halves the segment.
    - `reqHeadTimestamp` runs once per instrument and is stored in `instrument.earliest_t`. Ranges before it are recorded as covered and empty, so they are never requested.
    - Daily bars come back as `yyyyMMdd`. Map them with `MarketCalendar::daily_bar_time`.
    - The newest bars are provisional, as today (`kFinaliseMs`).
@@ -801,6 +801,9 @@ trading), 127.0.0.1 trusted.
 ## Phase 6: IB option chain provider
 
 Goal: the Phase 3 chain window runs on IB, streaming within the line capacity.
+
+_Status: built against the fake server (decision 0009, "Phase 6 as built"); the exit criteria on TWS paper, Windows
+and the Mac mini, are the owner's. The chain provider now follows "Use for: option chain" and switches at once._
 
 1. **`IbOptionChainProvider : IOptionChainProvider`**
    - `expiries()` uses `reqSecDefOptParams(underlying conId)`, filtered to exchange SMART, returning every trading class as an option root. The default class comes from the shared `default_root()` (Phase 3).

@@ -12,6 +12,7 @@
 
 #include "ib/ib_history.hpp"
 #include "ibproto/ib_errors.hpp"
+#include "market/symbology.hpp"
 #include "store/stores.hpp"
 
 namespace swa::ib {
@@ -87,6 +88,70 @@ std::optional<RtVolume> parse_rt_volume(const QString& s) {
     return r;
 }
 
+// ================================================================ option ticks
+bool option_price_tick(hub::OptionTick& out, int type, double value, Millis now, hub::FieldOrigin origin) {
+    hub::OptionField* f = nullptr;
+    bool zero_ok = false;  // a bid of 0 is real (nobody bids); IB's -1 is no value
+    switch (type) {
+    case tick::Bid:
+    case tick::DelayedBid: f = &out.bid; zero_ok = true; break;
+    case tick::Ask:
+    case tick::DelayedAsk: f = &out.ask; break;
+    case tick::Last:
+    case tick::DelayedLast: f = &out.last; break;
+    case tick::Close:
+    case tick::DelayedClose: f = &out.previous_close; break;
+    default: return false;
+    }
+    if (!std::isfinite(value) || value < 0 || (value == 0 && !zero_ok)) return false;
+    *f = {value, now, origin};
+    return true;
+}
+
+bool option_size_tick(hub::OptionTick& out, int type, double value, QChar right, Millis now, hub::FieldOrigin origin) {
+    hub::OptionField* f = nullptr;
+    switch (type) {
+    case tick::Volume:
+    case tick::DelayedVolume: f = &out.volume; break;
+    case tick::OpenInterest: f = &out.open_interest; break;
+    // Generic tick 101 reports open interest as the call or the put figure: only the contract's own counts.
+    case tick::CallOpenInterest: if (right == 'C') f = &out.open_interest; break;
+    case tick::PutOpenInterest: if (right == 'P') f = &out.open_interest; break;
+    default: return false;
+    }
+    if (!f || !std::isfinite(value) || value < 0) return false;
+    *f = {value, now, origin};
+    return true;
+}
+
+bool option_computation_tick(hub::OptionTick& out, const ibproto::OptionComputation& c, Millis now) {
+    // The model computation; the bid/ask/last computations (10-12) are IB's IVs of single prices.
+    if (c.tick_type != tick::ModelOption && c.tick_type != tick::DelayedModelOption) return false;
+    bool any = false;
+    auto set = [&](hub::OptionField& f, const std::optional<double>& v) {
+        if (!v || !std::isfinite(*v)) return;
+        f = {*v, now, hub::FieldOrigin::BrokerModel};
+        any = true;
+    };
+    set(out.iv, c.implied_vol);
+    set(out.delta, c.delta);
+    set(out.gamma, c.gamma);
+    set(out.theta, c.theta);
+    set(out.vega, c.vega);
+    set(out.model_price, c.opt_price);
+    set(out.und_price, c.und_price);
+    return any;
+}
+
+namespace {
+QChar right_of(const Instrument& in) {
+    if (!in.is_option()) return {};
+    if (in.right == 'C' || in.right == 'P') return in.right;
+    const auto occ = market::symbology::parse_occ(in.code);
+    return occ ? occ->right : QChar();
+}
+}  // namespace
+
 // ================================================================ provider
 IbLiveProvider::IbLiveProvider(IbClient& client, IbContracts& contracts, hub::DataHub& hub, market::MarketCalendar& cal, Options opts,
                                IbPacer* pacer, store::UserStore* user, QObject* parent)
@@ -115,6 +180,10 @@ IbLiveProvider::IbLiveProvider(IbClient& client, IbContracts& contracts, hub::Da
     client_.on_message(ibproto::msg_in::TickGeneric, [](ibproto::FieldReader& r) {
         ibproto::TickGeneric t;
         ibproto::decode_tick_generic(r, t);  // e.g. a halt notice: not used yet
+    });
+    client_.on_message(ibproto::msg_in::TickOptionComputation, [this](ibproto::FieldReader& r) {
+        ibproto::OptionComputation c;
+        if (ibproto::decode_tick_option_computation(r, c)) on_option_computation(c);
     });
     client_.on_message(ibproto::msg_in::TickSnapshotEnd, [this](ibproto::FieldReader& r) {
         int id = 0;
@@ -338,10 +407,6 @@ void IbLiveProvider::resolve_and_subscribe(InstrumentId id) {
         std::lock_guard l(m_);
         auto it = subs_.find(id);
         if (it == subs_.end() || it->resolving || it->contract || it->refused) return;
-        if (it->in.is_option()) {  // option quotes from IB come with the option chain (Phase 6)
-            it->state = market::SubState::Suspended;
-            return;
-        }
         it->resolving = true;
         in = it->in;
     }
@@ -387,11 +452,13 @@ void IbLiveProvider::subscribe(InstrumentId id, int delay_ms) {
         if (!self) return;
         ibproto::Contract contract;
         int mkt = -1, tbt = -1;
+        bool option = false;
         {
             std::lock_guard l(self->m_);
             auto it = self->subs_.find(id);
             if (it == self->subs_.end() || !it->contract || it->refused) return;
             contract = *it->contract;
+            option = it->in.is_option();
             if (it->mkt_id < 0) {
                 mkt = it->mkt_id = c.next_request_id();
                 self->by_req_.insert(mkt, {id, ReqKind::Mkt});
@@ -401,9 +468,10 @@ void IbLiveProvider::subscribe(InstrumentId id, int delay_ms) {
                 self->by_req_.insert(tbt, {id, ReqKind::Tbt});
             }
         }
-        // RTVolume (233) for trades; never a regulatory snapshot (billed per request).
+        // Stocks: RTVolume (233) for trades. Options: volume, open interest and implied volatility. Never a
+        // regulatory snapshot (billed per request).
         if (mkt >= 0) {
-            c.send(ibproto::encode_req_mkt_data(mkt, contract, "233", false));
+            c.send(ibproto::encode_req_mkt_data(mkt, contract, option ? QString(kOptionGenericTicks) : QString("233"), false));
             ++self->requests_;
         }
         if (tbt >= 0) {
@@ -533,6 +601,7 @@ void IbLiveProvider::on_lost() {
             it->state = market::SubState::Desired;
             it->forming = {};
             it->feed_live = false;
+            it->opt = {};  // the new connection sends every field again
             ids.push_back(it.key());
         }
         by_req_.clear();
@@ -554,23 +623,36 @@ void IbLiveProvider::on_tick_price(const ibproto::TickPrice& t) {
     InstrumentId id = 0;
     std::uint8_t changed = 0;
     bool trade = false;
+    hub::OptionTick opt;
+    bool opt_changed = false;
+    quint64 gen = 0;
     {
         std::lock_guard l(m_);
         const auto ref = by_req_.constFind(t.req_id);
         if (ref == by_req_.constEnd()) return;
         if (ref->kind == ReqKind::Snap) {
             for (auto& s : snaps_)
-                if (s.req_id == t.req_id) s.f.apply_price(t.tick_type, t.price, now);
+                if (s.req_id == t.req_id) {
+                    if (s.option) option_price_tick(s.opt, t.tick_type, t.price, now, hub::FieldOrigin::Snapshot);
+                    else s.f.apply_price(t.tick_type, t.price, now);
+                }
             return;
         }
         if (ref->kind != ReqKind::Mkt) return;
         auto it = subs_.find(ref->id);
         if (it == subs_.end()) return;
         id = ref->id;
-        changed = it->f.apply_price(t.tick_type, t.price, now);
+        if (it->in.is_option()) {
+            opt_changed = option_price_tick(it->opt, t.tick_type, t.price, now, hub::FieldOrigin::Stream);
+            opt = it->opt;
+            gen = generation_;
+        } else {
+            changed = it->f.apply_price(t.tick_type, t.price, now);
         // Without RTVolume (delayed data has none) the last price is the trade; never while tick-by-tick runs.
         trade = (changed & TickFields::LastPrice) && !it->seen_rtvolume && it->tbt_id < 0 && (it->channels & market::Trades);
+        }
     }
+    if (opt_changed) publish_option(id, opt, gen);
     publish_changes(id, changed);
     if (trade) publish_trade(id, price_or_nan(t.price), kNaN, now, hub::TradeUpdatesLast);
 }
@@ -579,22 +661,68 @@ void IbLiveProvider::on_tick_size(const ibproto::TickSize& t) {
     const Millis now = now_ms();
     InstrumentId id = 0;
     std::uint8_t changed = 0;
+    hub::OptionTick opt;
+    bool opt_changed = false;
+    quint64 gen = 0;
     {
         std::lock_guard l(m_);
         const auto ref = by_req_.constFind(t.req_id);
         if (ref == by_req_.constEnd()) return;
         if (ref->kind == ReqKind::Snap) {
             for (auto& s : snaps_)
-                if (s.req_id == t.req_id) s.f.apply_size(t.tick_type, t.size, now);
+                if (s.req_id == t.req_id) {
+                    if (s.option) option_size_tick(s.opt, t.tick_type, t.size, s.right, now, hub::FieldOrigin::Snapshot);
+                    else s.f.apply_size(t.tick_type, t.size, now);
+                }
             return;
         }
         if (ref->kind != ReqKind::Mkt) return;
         auto it = subs_.find(ref->id);
         if (it == subs_.end()) return;
         id = ref->id;
-        changed = it->f.apply_size(t.tick_type, t.size, now);
+        if (it->in.is_option()) {
+            opt_changed = option_size_tick(it->opt, t.tick_type, t.size, right_of(it->in), now, hub::FieldOrigin::Stream);
+            opt = it->opt;
+            gen = generation_;
+        } else {
+            changed = it->f.apply_size(t.tick_type, t.size, now);
+        }
     }
+    if (opt_changed) publish_option(id, opt, gen);
     publish_changes(id, changed);
+}
+
+void IbLiveProvider::on_option_computation(const ibproto::OptionComputation& c) {
+    const Millis now = now_ms();
+    InstrumentId id = 0;
+    hub::OptionTick opt;
+    quint64 gen = 0;
+    {
+        std::lock_guard l(m_);
+        const auto ref = by_req_.constFind(c.req_id);
+        if (ref == by_req_.constEnd()) return;
+        if (ref->kind == ReqKind::Snap) {
+            for (auto& s : snaps_)
+                if (s.req_id == c.req_id && s.option) option_computation_tick(s.opt, c, now);
+            return;
+        }
+        if (ref->kind != ReqKind::Mkt) return;
+        auto it = subs_.find(ref->id);
+        if (it == subs_.end() || !it->in.is_option()) return;
+        if (!option_computation_tick(it->opt, c, now)) return;
+        opt = it->opt;
+        id = ref->id;
+        gen = generation_;
+    }
+    publish_option(id, opt, gen);
+}
+
+void IbLiveProvider::publish_option(InstrumentId id, hub::OptionTick t, quint64 generation) {
+    if (!id) return;
+    t.instrument = id;
+    t.provider = kId;
+    t.generation = generation;
+    hub_.publish(hub::OptionTickTopic{id}, t);
 }
 
 void IbLiveProvider::on_tick_string(const ibproto::TickString& t) {
@@ -1014,10 +1142,12 @@ void IbLiveProvider::pump_snapshots() {
             s.id = q.in.id;
             s.missing = q.missing;
             s.batch = q.batch;
+            s.option = q.in.is_option();
+            s.right = right_of(q.in);
             snaps_.insert(token, s);
         }
-        if (q.in.is_option() || now_ms() > q.deadline) {  // option snapshots come with the chain (Phase 6)
-            finish_snapshot(token, false, q.in.is_option() ? market::FetchError::Unavailable : market::FetchError::Disconnected);
+        if (now_ms() > q.deadline) {
+            finish_snapshot(token, false, market::FetchError::Disconnected);
             continue;
         }
         QPointer<IbLiveProvider> self(this);
@@ -1078,7 +1208,12 @@ void IbLiveProvider::finish_snapshot(quint64 token, bool ok, market::FetchError 
         const int rid = s.req_id;  // timed out, or refused: make sure IB holds nothing for it
         client_.post([rid](ibproto::Connection& c) { c.send(ibproto::encode_cancel_mkt_data(rid)); });
     }
-    if (ok) {
+    if (ok && s.option) {
+        // Everything the snapshot carried, at once; no open interest (a snapshot has no generic ticks).
+        hub::OptionTick t = s.opt;
+        t.snapshot = true;
+        publish_option(s.id, t, gen);
+    } else if (ok) {
         const TickFields& f = s.f;
         const Millis now = now_ms();
         if ((channels & market::Trades) && std::isfinite(f.last)) {
