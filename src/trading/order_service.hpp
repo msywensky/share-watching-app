@@ -15,6 +15,7 @@
 
 #include <atomic>
 #include <functional>
+#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
@@ -173,7 +174,7 @@ public:
     std::optional<Draft> amend_draft(const QString& order_ref, double total_quantity, double limit_price) const;
 
     // ---- orders
-    const std::vector<TrackedOrder>& orders() const { return orders_; }
+    const std::deque<TrackedOrder>& orders() const { return orders_; }
     const TrackedOrder* order(const QString& order_ref) const;
     int unknown_count() const;
     void reconcile(const QString& broker = {});  // all brokers when empty
@@ -250,7 +251,8 @@ private:
     OrderJournal& journal_;
     store::UserStore* user_;
     std::vector<std::unique_ptr<Broker>> brokers_;
-    std::vector<TrackedOrder> orders_;
+    // A deque: push_back keeps every TrackedOrder address valid, so a pointer held across a push stays valid.
+    std::deque<TrackedOrder> orders_;
     Env env_;
     Limits limits_;
     int freshness_ms_{15000};

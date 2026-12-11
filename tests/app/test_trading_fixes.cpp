@@ -475,3 +475,27 @@ TEST_CASE("the estimate of an order's price is the service's, at any quote age",
     rig.have_quote = false;
     CHECK_FALSE(rig.svc->estimate_price(TradeRig::stock(), Side::Buy).has_value());
 }
+
+// ================================================================ E1: an order's address survives later orders
+TEST_CASE("an order's address stays valid while many more orders are added", "[trading][storage]") {
+    TradeRig rig;
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(r.sent);
+    const auto* first = rig.svc->order(r.order_ref);
+    REQUIRE(first);
+    // Unknown orders reported from outside the app are each added to the book: 500 pushes.
+    for (int i = 0; i < 500; ++i) {
+        market::OrderUpdate u;
+        u.handle = {"demo", QString("ext-%1").arg(i), QString("x%1").arg(i)};
+        u.state = OrderState::Working;
+        u.source = "order_status";
+        u.account = "DEMO001";
+        u.app_owned = false;
+        u.time = QDateTime::currentMSecsSinceEpoch();
+        rig.hub.publish(market::OrdersTopic{"demo"}, u);
+    }
+    REQUIRE(rig.spin_until([&] { return rig.svc->orders().size() >= 501; }, 5000));
+    CHECK(first == rig.svc->order(r.order_ref));
+    CHECK(first->order_ref == r.order_ref);
+    CHECK(first->state == OrderState::Working);
+}
