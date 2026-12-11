@@ -188,6 +188,9 @@ public:
     double available_to_close(const QString& broker, const QString& account, const QString& symbol,
                               const QString& exclude_ref = {}) const;
     std::optional<market::MarketQuote> quote(const Instrument& in) const;
+    // The price an order is estimated at (its cost, before a fill): the executable side at any age, else the mid or the
+    // last. The ticket shows it; validation uses the same rule.
+    std::optional<double> estimate_price(const Instrument& in, market::Side side) const;
 
 Q_SIGNALS:
     void orders_changed();

@@ -41,11 +41,14 @@ Phase 7 is based on `main`. PRs target `msywensky/share-watching-app` `main`; th
   `validate_order()` is not in this benchmark yet: it needs a resolved contract in the synthetic journal.
 - **Exit:** baseline recorded; the test is green and not part of the default suite (tag `[.bench]`, hidden).
 
-### Phase 1: one freshness rule
+### Phase 1: one estimate rule
 
-- Add `OrderService::estimate_price(const Instrument&, Side)` using the service's `freshness_ms_` and `now()`.
-- `src/ui/order_ticket.cpp` (the market-order cost estimate) calls it. Remove the `15000` literal and `wall_now()`.
-- Test: changing the freshness setting changes the ticket's estimate.
+- **Correction found while starting (2026-12-11):** `price_for()` with `Strictness::Estimate` ignores the freshness
+  argument; an estimate uses the executable side at any age. So the ticket's `15000` was never a second rule that could
+  disagree with the service. The real problem was that the ticket computed the estimate itself.
+- Add `OrderService::estimate_price(const Instrument&, Side)`, which calls `price_for` with `Estimate` on the service's
+  quote and clock. The ticket's cost estimate (`on_preview`) calls it; the `15000` literal and `wall_now()` go away there.
+- Test: the estimate is the service's, at any quote age, and absent when there is no quote.
 - **Exit:** no freshness literal in `src/ui`; suite green.
 
 ### Phase 2: stable order storage
