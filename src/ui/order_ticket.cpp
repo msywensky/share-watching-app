@@ -461,6 +461,8 @@ void OrderTicket::watch_quote() {
     quote_sub_.reset();
     feed_sub_.reset();
     if (!ctx_.hub || !in_.id) return;
+    // A stock's price is QuoteService's, held while the ticket shows it; an option's is its own tick topic.
+    quote_hold_ = !in_.is_option() && ctx_.quotes ? ctx_.quotes->hold(in_) : history::QuoteWatch{};
     const int channels = hub::QuotesChannel | hub::TradesChannel;
     auto on_quote = [this] {
         refresh_quote();
@@ -481,7 +483,17 @@ void OrderTicket::hideEvent(QHideEvent* e) {
     QWidget::hideEvent(e);
     quote_sub_.reset();  // a closed ticket holds no demand
     feed_sub_.reset();
+    quote_hold_.release();
     age_timer_.stop();
+}
+
+void OrderTicket::showEvent(QShowEvent* e) {
+    QWidget::showEvent(e);
+    // Shown again with an instrument chosen: the subscriptions and the price hold were let go on hide.
+    if (in_.id) {
+        watch_quote();
+        refresh_quote();
+    }
 }
 
 void OrderTicket::refresh_quote() {

@@ -653,3 +653,37 @@ TEST_CASE("chain rows beyond the stream capacity are primed once and never rotat
     spin(300);
     for (int k = 1; k <= 3; ++k) CHECK(primed().value(rig.ids[k]) == 1);
 }
+
+TEST_CASE("a quote hold keeps an instrument's price while it lasts, and the price goes with the last hold", "[live][quotes]") {
+    TempStores ts;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    history::QuoteService quotes(hub, cal);
+    const Instrument in = stock(6, "XYZ");  // not on any watchlist: only holds bring it in
+    auto trade = [&](double price) {
+        hub::TradeEvent e;
+        e.instrument = 6;
+        e.price = price;
+        e.updates = hub::TradeUpdatesLast;
+        e.time = 1000;
+        hub.publish(hub::TradeTopic{6}, e);
+        spin(150);
+    };
+    trade(20);
+    CHECK_FALSE(quotes.snapshot(6));  // nothing holds it: no price in the store
+    {
+        auto first = quotes.hold(in);
+        trade(21);
+        REQUIRE(quotes.snapshot(6));
+        CHECK(quotes.snapshot(6)->last == 21);
+        {
+            auto second = quotes.hold(in);
+            trade(22);
+            CHECK(quotes.snapshot(6)->last == 22);
+        }
+        trade(23);  // the first hold still keeps it
+        CHECK(quotes.snapshot(6)->last == 23);
+    }
+    trade(24);
+    CHECK_FALSE(quotes.snapshot(6));  // the last hold ended
+}

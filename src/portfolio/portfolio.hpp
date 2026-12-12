@@ -30,6 +30,7 @@
 #include <optional>
 #include <vector>
 
+#include "history/history.hpp"
 #include "hub/hub.hpp"
 #include "market/broker.hpp"
 
@@ -122,6 +123,8 @@ public:
     void set_live(bool on);
     bool live() const { return live_; }
     void set_freshness_ms(int ms) { freshness_ms_ = ms > 0 ? ms : kDefaultFreshnessMs; }
+    // The stock prices come from QuoteService: each stock feed holds its instrument (null: none).
+    void set_quotes(history::QuoteService* quotes) { quotes_ = quotes; }
     int freshness_ms() const { return freshness_ms_; }
     void refresh_marks();  // re-evaluates every mark against the clock (once a second while live)
     void set_clock(std::function<Millis()> now) { now_ = std::move(now); }  // tests
@@ -147,6 +150,7 @@ private:
     };
     struct Feed {  // live inputs per instrument, while live
         hub::Subscription demand, feed_status;
+        history::QuoteWatch hold;  // a stock: its price while the feed runs
         MarkInputs in;
     };
 
@@ -167,6 +171,7 @@ private:
     int freshness_ms_{kDefaultFreshnessMs};
     std::function<Millis()> now_;
     std::map<InstrumentId, Feed> feeds_;
+    history::QuoteService* quotes_{nullptr};
     QHash<QString, std::optional<Instrument>> resolved_;  // by symbol
     QTimer tick_;
 };

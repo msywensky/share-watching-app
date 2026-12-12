@@ -13,6 +13,7 @@
 #include <memory>
 
 #include "base/types.hpp"
+#include "history/history.hpp"
 #include "hub/hub.hpp"
 #include "store/stores.hpp"
 #include "ui/app_context.hpp"
@@ -64,6 +65,7 @@ public:
         Millis flash_until{0};
         bool flash_up{true};
         hub::Subscription snap_sub;
+        history::QuoteWatch hold;  // the instrument's price, while the row is listed
         hub::Subscription demand;
         // Option rows (Phase 3): their values come from OptionTickTopic, not the stock snapshot.
         hub::OptionTick otick;

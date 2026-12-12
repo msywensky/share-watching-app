@@ -16,6 +16,7 @@
 
 #include <optional>
 
+#include "history/history.hpp"
 #include "hub/hub.hpp"
 #include "market/broker.hpp"
 #include "trading/order_service.hpp"
@@ -114,6 +115,7 @@ Q_SIGNALS:
 
 protected:
     void hideEvent(QHideEvent* e) override;
+    void showEvent(QShowEvent* e) override;
 
 private:
     void rebuild_accounts(const QString& broker, const QString& account, bool keep_choice);
@@ -146,6 +148,7 @@ private:
     QHash<QString, QCheckBox*> ack_boxes_;
     QHash<QString, QWidget*> issue_widgets_;  // "<level>:<code>" -> its label or checkbox, kept across revalidations
     hub::Subscription quote_sub_, feed_sub_;
+    history::QuoteWatch quote_hold_;  // the stock's price, while the ticket is shown (none for an option: its ticks come from the hub)
     QTimer age_timer_;
     QString last_ref_;
 

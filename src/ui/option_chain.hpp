@@ -11,6 +11,7 @@
 #include <QWidget>
 
 #include "base/types.hpp"
+#include "history/history.hpp"
 #include "hub/hub.hpp"
 #include "ui/app_context.hpp"
 #include "ui/live_table_model.hpp"
@@ -120,6 +121,7 @@ private:
     void columns_menu();
 
     AppContext& ctx_;
+    history::QuoteWatch quote_hold_;  // the underlying's price, while the chain follows it
     options::OptionChainService* svc_;
     OptionChainModel* model_{nullptr};
     QTableView* table_{nullptr};

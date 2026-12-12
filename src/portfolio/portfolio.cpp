@@ -353,6 +353,10 @@ void BrokerPortfolioService::update_feeds() {
                 in.last_stream = q.last_origin == hub::FieldOrigin::Stream;
                 on_inputs(id);
             }, hub::Throttle::latest(250), hub::PortfolioDemand);
+            const auto row = std::find_if(rows_.begin(), rows_.end(), [id](const PositionRow& r) {
+                return r.instrument && r.instrument->id == id;
+            });
+            if (quotes_ && row != rows_.end()) f.hold = quotes_->hold(*row->instrument);
         }
         f.feed_status = hub_.subscribe(hub::FeedStatusTopic{id}, this, [this, id](const hub::FeedStatus& s) {
             auto it = feeds_.find(id);

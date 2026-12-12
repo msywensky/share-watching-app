@@ -1380,6 +1380,11 @@ void QuoteService::unwatch(InstrumentId id) {
     w_.erase(it);
 }
 
+QuoteWatch QuoteService::hold(const Instrument& in) {
+    watch(in);
+    return QuoteWatch(this, in.id);
+}
+
 std::optional<hub::QuoteSnapshot> QuoteService::snapshot(InstrumentId id) const {
     auto it = w_.find(id);
     if (it == w_.end()) return std::nullopt;

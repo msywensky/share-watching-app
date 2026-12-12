@@ -586,14 +586,13 @@ void WatchlistPanel::reload() {
     } else {
         list_id_ = lists.front().id;
     }
-    for (const auto& old : model_->rows()) ctx_.quotes->unwatch(old->in.id);
     std::vector<std::unique_ptr<WatchlistModel::Row>> rows;
     for (const auto& it : ctx_.user->watch_items(list_id_)) {
         auto row = std::make_unique<WatchlistModel::Row>();
         row->item = it;
         if (auto in = ctx_.master->resolve(it.symbol)) row->in = *in;
         else continue;
-        ctx_.quotes->watch(row->in);
+        row->hold = ctx_.quotes->hold(row->in);  // released with the row
         rows.push_back(std::move(row));
     }
     model_->reset_rows(std::move(rows));
@@ -629,7 +628,7 @@ void WatchlistPanel::add_symbol(const Instrument& in) {
     auto row = std::make_unique<WatchlistModel::Row>();
     row->item = it;
     row->in = in;
-    ctx_.quotes->watch(in);
+    row->hold = ctx_.quotes->hold(in);
     subscribe_row(*row);
     model_->append(std::move(row));
     demand_timer_.start();
@@ -697,8 +696,7 @@ void WatchlistPanel::context_menu(const QPoint& p) {
         demand_timer_.start();
     } else if (chosen == remove) {
         ctx_.user->remove_watch_item(row.item.id);
-        ctx_.quotes->unwatch(row.in.id);
-        model_->remove(r);
+        model_->remove(r);  // destroying the row releases its quote hold
         demand_timer_.start();
     }
 }
