@@ -311,6 +311,10 @@ int main(int argc, char** argv) {
     // only reads.
     orders::OrderJournal order_journal(*user);
     orders::OrderService orders(hub, order_journal, user.get());
+    // The portfolio's executions are the order service's (one copy); its list changes whenever an order does.
+    broker_portfolio.set_executions_source([&orders](const QString& broker) { return orders.executions_of(broker); });
+    QObject::connect(&orders, &orders::OrderService::orders_changed, &broker_portfolio,
+                     &portfolio::BrokerPortfolioService::executions_changed);
     {
         orders::OrderService::Env env;
         env.regular_session = [&calendar](const Instrument& in, Millis t) { return calendar.is_open(in.exchange, t, SessionMode::Regular); };

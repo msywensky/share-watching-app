@@ -281,7 +281,7 @@ void OrderJournal::record_preview(const market::OrderRequest& r, const market::O
     });
 }
 
-QVector<JournalOrder> OrderJournal::load(Millis since) {
+QVector<JournalOrder> OrderJournal::load(Millis since, const QString& order_ref) {
     flush();
     std::lock_guard lock(user_.mutex());
     auto& db = user_.db();
@@ -297,8 +297,8 @@ QVector<JournalOrder> OrderJournal::load(Millis since) {
     {
         auto s = db.prepare(
             "SELECT order_ref, kind, replaces_ref, broker, account, paper, broker_order_id, payload_json, created_at, dispatched_at "
-            "FROM order_op WHERE " + kept + " ORDER BY created_at, rowid");
-        s.bind(1, since);
+            "FROM order_op WHERE " + kept + " AND (?2 = '' OR order_ref = ?2) ORDER BY created_at, rowid");
+        s.bind(1, since).bind(2, order_ref);
         while (s.step()) {
             const QString ref = s.text(0);
             auto [it, fresh] = orders.try_emplace(ref);
@@ -327,8 +327,8 @@ QVector<JournalOrder> OrderJournal::load(Millis since) {
         auto s = db.prepare(
             "SELECT order_ref, source, state, broker_status, exec_id, qty, price, commission, at, raw_json, broker_order_id, "
             "perm_ref, corrects, account FROM order_event WHERE order_ref IN (SELECT order_ref FROM order_op WHERE " + kept +
-            ") ORDER BY id");
-        s.bind(1, since);
+            " AND (?2 = '' OR order_ref = ?2)) ORDER BY id");
+        s.bind(1, since).bind(2, order_ref);
         std::map<QString, std::map<QString, market::Execution>> execs;
         std::map<QString, std::map<QString, double>> commissions;
         QSet<QString> corrected;
@@ -398,12 +398,16 @@ QVector<JournalOrder> OrderJournal::load(Millis since) {
 }
 
 std::optional<OrderJournal::Current> OrderJournal::current(const QString& order_ref) {
-    flush();
-    std::lock_guard lock(user_.mutex());
-    auto s = user_.db().prepare("SELECT state, broker_status, filled, avg_fill FROM order_current WHERE order_ref = ?1");
-    s.bind(1, order_ref);
-    if (!s.step()) return std::nullopt;
-    return Current{s.text(0), s.text(1), s.f64(2), s.f64(3)};
+    // The same replay as load(), for this order alone: the state is the fold of its events, not order_current's last status.
+    const auto orders = load(0, order_ref);
+    if (orders.isEmpty()) return std::nullopt;
+    const JournalOrder& j = orders.first();
+    Current c;
+    c.state = j.state ? market::order_state_key(*j.state) : QString();
+    c.broker_status = j.broker_status;
+    c.filled = j.filled;
+    c.avg_fill = j.filled > 0 ? j.avg_fill : kNaN;  // no fill, no average (what order_current showed)
+    return c;
 }
 
 int OrderJournal::op_count(const QString& order_ref) {

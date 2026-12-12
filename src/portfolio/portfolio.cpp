@@ -87,14 +87,7 @@ void BrokerPortfolioService::add_account(market::IBrokerAccount* account) {
     brokers_.push_back(b);
     b->status_sub = hub_.subscribe(hub::BrokerStatusTopic{id}, this, [this, id](const hub::BrokerStatus& s) { on_status(id, s); });
     b->positions_sub = hub_.subscribe(market::PositionsTopic{id}, this,
-                                      [this, id](const market::PositionList& p) { on_positions(id, p.positions); });
-    b->executions_sub = hub_.subscribe(market::ExecutionsTopic{id}, this, [this, id](const market::Execution& e) {
-        auto* br = broker(id);
-        if (!br || e.exec_id.isEmpty()) return;
-        if (!e.corrects.isEmpty()) br->executions.remove(e.corrects);  // a broker's correction replaces the original
-        br->executions.insert(e.exec_id, e);  // the same exec id again (e.g. with its commission) replaces it
-        Q_EMIT executions_changed();
-    }, hub::Throttle::ordered());
+                                      [this, id](const market::PositionList&) { on_positions(id); });
     account->start();
 }
 
@@ -125,11 +118,8 @@ void BrokerPortfolioService::on_status(const QString& id, const hub::BrokerStatu
     for (const auto& a : s.accounts) {
         if (b->summary_subs.count(a.account)) continue;
         const QString acct = a.account;
-        b->summary_subs.emplace(acct, hub_.subscribe(market::AccountSummaryTopic{id, acct}, this, [this, id, acct](const market::AccountSummary& sum) {
-            if (auto* br = broker(id)) {
-                br->summaries.insert(acct, sum);
-                Q_EMIT summary_changed();
-            }
+        b->summary_subs.emplace(acct, hub_.subscribe(market::AccountSummaryTopic{id, acct}, this, [this, id](const market::AccountSummary&) {
+            if (broker(id)) Q_EMIT summary_changed();  // the value itself is the hub's last value (account_summary)
         }));
     }
     if (before != after || was != (s.state == "connected")) {
@@ -143,16 +133,18 @@ void BrokerPortfolioService::on_status(const QString& id, const hub::BrokerStatu
     }
 }
 
-void BrokerPortfolioService::on_positions(const QString& id, const QVector<market::Position>& p) {
-    auto* b = broker(id);
-    if (!b) return;
-    b->positions = p;
+void BrokerPortfolioService::on_positions(const QString& id) {
+    if (!broker(id)) return;
     rebuild_rows();
+}
+
+QVector<market::Position> BrokerPortfolioService::positions_of(const QString& id) const {
+    return hub_.last(market::PositionsTopic{id}).value_or(market::PositionList{}).positions;
 }
 
 std::optional<Instrument> BrokerPortfolioService::resolve(const market::Position& p) {
     if (!p.kind) return std::nullopt;  // other kinds: the broker's values only
-    if (auto it = resolved_.constFind(p.symbol); it != resolved_.cend()) return *it;
+    // Looked up in the instrument master each time (no cache of its own): the master is the one copy of the metadata.
     std::optional<Instrument> in = master_.resolve(p.symbol);
     if (!in && *p.kind != InstrumentKind::Option) {  // a stock the symbol list doesn't have yet
         Instrument s;
@@ -161,7 +153,6 @@ std::optional<Instrument> BrokerPortfolioService::resolve(const market::Position
         s.currency = p.currency;
         if (const InstrumentId id = master_.ensure(s)) in = master_.by_id(id);
     }
-    resolved_.insert(p.symbol, in);
     return in;
 }
 
@@ -171,7 +162,7 @@ void BrokerPortfolioService::rebuild_rows() {
     for (const auto& r : rows_) marks.insert(r.broker + '\x1f' + r.pos.account + '\x1f' + r.pos.symbol, {r.mark, r.delayed});
     std::vector<PositionRow> next;
     for (const auto& b : brokers_)
-        for (const auto& p : b->positions) {
+        for (const auto& p : positions_of(b->id)) {
             PositionRow r;
             r.broker = b->id;
             r.pos = p;
@@ -209,12 +200,7 @@ void BrokerPortfolioService::set_selected(const QString& key) {
 }
 
 std::optional<market::AccountSummary> BrokerPortfolioService::account_summary(const QString& id, const QString& account) const {
-    for (const auto& b : brokers_)
-        if (b->id == id) {
-            const auto it = b->summaries.constFind(account);
-            if (it != b->summaries.cend()) return *it;
-        }
-    return std::nullopt;
+    return hub_.last(market::AccountSummaryTopic{id, account});
 }
 
 SummaryView BrokerPortfolioService::summary() const {
@@ -281,8 +267,9 @@ std::optional<double> BrokerPortfolioService::pct_of_net_liq(const PositionRow& 
 
 QVector<market::Execution> BrokerPortfolioService::executions() const {
     QVector<market::Execution> out;
+    if (!executions_source_) return out;
     for (const auto& b : brokers_)
-        for (const auto& e : b->executions)
+        for (const auto& e : executions_source_(b->id))
             if (selected_.isEmpty() || b->id + "/" + e.account == selected_) out.push_back(e);
     std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.time != b.time ? a.time > b.time : a.exec_id > b.exec_id; });
     return out;
@@ -320,6 +307,7 @@ void BrokerPortfolioService::update_feeds() {
             return r.instrument && r.instrument->id == id && r.instrument->is_option();
         });
         Feed& f = feeds_[id];
+        f.option = option;
         // The demand subscription is also where the values come from: Portfolio priority (the lowest), with quotes.
         if (option) {
             f.demand = hub_.subscribe(hub::OptionTickTopic{id}, this, [this, id](const hub::OptionTick& t) {
@@ -340,19 +328,9 @@ void BrokerPortfolioService::update_feeds() {
                 on_inputs(id);
             }, hub::Throttle::latest(250), hub::PortfolioDemand, hub::QuotesChannel | hub::TradesChannel);
         } else {
-            f.demand = hub_.subscribe(hub::SnapshotTopic{id}, this, [this, id](const hub::QuoteSnapshot& q) {
-                auto it = feeds_.find(id);
-                if (it == feeds_.end()) return;
-                auto& in = it->second.in;
-                in.bid = q.bid;
-                in.ask = q.ask;
-                in.quote_time = q.quote_time;
-                in.quote_stream = q.quote_origin == hub::FieldOrigin::Stream;
-                in.last = q.last;
-                in.last_time = q.time;
-                in.last_stream = q.last_origin == hub::FieldOrigin::Stream;
-                on_inputs(id);
-            }, hub::Throttle::latest(250), hub::PortfolioDemand);
+            // The snapshot is only the trigger here: the prices are read from it when a mark is made (inputs_of).
+            f.demand = hub_.subscribe(hub::SnapshotTopic{id}, this, [this, id](const hub::QuoteSnapshot&) { on_inputs(id); },
+                                      hub::Throttle::latest(250), hub::PortfolioDemand);
             const auto row = std::find_if(rows_.begin(), rows_.end(), [id](const PositionRow& r) {
                 return r.instrument && r.instrument->id == id;
             });
@@ -370,7 +348,7 @@ void BrokerPortfolioService::update_feeds() {
 void BrokerPortfolioService::on_inputs(InstrumentId id) {
     const auto f = feeds_.find(id);
     if (f == feeds_.end() || !live_) return;
-    const MarkInputs& in = f->second.in;
+    const MarkInputs in = inputs_of(f->second, id);
     const auto mark = mark_from(in, now_(), freshness_ms_);
     for (int i = 0; i < int(rows_.size()); ++i) {
         auto& r = rows_[size_t(i)];
@@ -382,6 +360,23 @@ void BrokerPortfolioService::on_inputs(InstrumentId id) {
         r.delayed = in.delayed;
         Q_EMIT row_changed(i);
     }
+}
+
+MarkInputs BrokerPortfolioService::inputs_of(const Feed& f, InstrumentId id) const {
+    if (f.option) return f.in;  // an option: its ticks, merged (an option has no quote snapshot)
+    // A stock: the prices are QuoteService's snapshot, read here and not copied into the feed.
+    MarkInputs in;
+    if (const auto q = hub_.last(hub::SnapshotTopic{id})) {
+        in.bid = q->bid;
+        in.ask = q->ask;
+        in.quote_time = q->quote_time;
+        in.quote_stream = q->quote_origin == hub::FieldOrigin::Stream;
+        in.last = q->last;
+        in.last_time = q->time;
+        in.last_stream = q->last_origin == hub::FieldOrigin::Stream;
+    }
+    in.delayed = f.in.delayed;  // from the feed status
+    return in;
 }
 
 void BrokerPortfolioService::refresh_marks() {
