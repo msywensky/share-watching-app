@@ -1,0 +1,769 @@
+{
+  "name": "Share Watching App data model (ORM)",
+  "format_version": 1,
+  "notation": "Object-Role Modeling. Entities have reference modes. Fact types are binary, read from the first role to the second. A uniqueness constraint on a role: each instance of that role occurs at most once. A mandatory role: every instance of its entity takes part. 'logical' links have no foreign key and are kept consistent by code only.",
+  "source": {
+    "migrations": "src/store/stores.cpp (kMarketMigrations, kUserMigrations)",
+    "journal": "src/trading/journal.cpp",
+    "databases": {
+      "market-<provider>.db": "one per provider (demo, alpaca, ib)",
+      "user2.db": "user state and the order journal"
+    },
+    "schema_version": {
+      "market": 2,
+      "user": 2
+    },
+    "checked_against_commit": "8bca147",
+    "checked_against": "main at 8bca147: the migrations match the live databases on the developer machine (PRAGMA user_version = 2 for both). The journal's read path (load) filters by time and by order_op rows; see observations."
+  },
+  "maintenance": "Keep this file in step with the schema, see CLAUDE.md, 'Data model'.",
+  "entities": [
+    {
+      "store": "market",
+      "name": "Instrument",
+      "kind": "entity",
+      "reference_mode": "Id",
+      "table": "instrument",
+      "note": "Stocks, ETFs and options. Options are the subtype 'Option'."
+    },
+    {
+      "store": "market",
+      "name": "Option",
+      "kind": "subtype",
+      "supertype": "Instrument",
+      "discriminator": "instrument.kind = 'option'",
+      "table": "instrument",
+      "note": "Not enforced by a CHECK constraint."
+    },
+    {
+      "store": "market",
+      "name": "Series",
+      "kind": "entity",
+      "reference_mode": "Id",
+      "table": "series",
+      "note": "One price history for an instrument at one interval, feed, price basis, session scope and adjustment."
+    },
+    {
+      "store": "market",
+      "name": "Bar",
+      "kind": "entity",
+      "reference_mode": [
+        "Series",
+        "Time"
+      ],
+      "table": "bar",
+      "note": "A minute, hour or day bar."
+    },
+    {
+      "store": "market",
+      "name": "Coverage",
+      "kind": "entity",
+      "reference_mode": [
+        "Series",
+        "FromTime",
+        "Status"
+      ],
+      "table": "coverage",
+      "note": "Time ranges of a series already stored."
+    },
+    {
+      "store": "market",
+      "name": "ChainFetch",
+      "kind": "entity",
+      "reference_mode": [
+        "Provider",
+        "Feed",
+        "Underlying",
+        "Expiry",
+        "Root"
+      ],
+      "table": "chain_fetch",
+      "note": "Option chain loaded for one underlying, expiry and root; reused on the trading day it was fetched."
+    },
+    {
+      "store": "market",
+      "name": "CalendarDay",
+      "kind": "entity",
+      "reference_mode": [
+        "Date"
+      ],
+      "table": "calendar_day",
+      "note": "Standalone."
+    },
+    {
+      "store": "market",
+      "name": "NegativeCache",
+      "kind": "entity",
+      "reference_mode": [
+        "Key"
+      ],
+      "table": "negative_cache",
+      "note": "Failed lookup key until expires_at. Standalone."
+    },
+    {
+      "store": "market",
+      "name": "InstrumentIndex",
+      "kind": "derived",
+      "reference_mode": null,
+      "table": "instrument_fts",
+      "note": "FTS5 index over instrument.symbol and name, kept by triggers."
+    },
+    {
+      "store": "user",
+      "name": "Watchlist",
+      "kind": "entity",
+      "reference_mode": "Id",
+      "table": "watchlist",
+      "note": ""
+    },
+    {
+      "store": "user",
+      "name": "WatchItem",
+      "kind": "entity",
+      "reference_mode": "Id",
+      "table": "watch_item",
+      "note": "Deleted with its watchlist (ON DELETE CASCADE)."
+    },
+    {
+      "store": "market (external)",
+      "name": "Instrument",
+      "kind": "external",
+      "reference_mode": null,
+      "table": "instrument",
+      "note": "Referred to by WatchItem by id, in a different file. Rows load by symbol."
+    },
+    {
+      "store": "user",
+      "name": "TrustedPlugin",
+      "kind": "entity",
+      "reference_mode": [
+        "Path",
+        "Sha256"
+      ],
+      "table": "trusted_plugin",
+      "note": "Standalone."
+    },
+    {
+      "store": "user",
+      "name": "BrokerContract",
+      "kind": "entity",
+      "reference_mode": [
+        "Broker",
+        "Symbol"
+      ],
+      "table": "broker_contract",
+      "note": "Standalone."
+    },
+    {
+      "store": "user",
+      "name": "Setting",
+      "kind": "entity",
+      "reference_mode": [
+        "Key"
+      ],
+      "table": "setting",
+      "note": "Standalone."
+    },
+    {
+      "store": "user",
+      "name": "Workspace",
+      "kind": "entity",
+      "reference_mode": [
+        "Name"
+      ],
+      "table": "workspace",
+      "note": "Standalone."
+    },
+    {
+      "store": "user",
+      "name": "LayoutTemplate",
+      "kind": "entity",
+      "reference_mode": [
+        "Symbol"
+      ],
+      "table": "layout_template",
+      "note": "Standalone."
+    },
+    {
+      "store": "user",
+      "name": "Script",
+      "kind": "entity",
+      "reference_mode": [
+        "Id"
+      ],
+      "table": "script",
+      "note": "Standalone."
+    },
+    {
+      "store": "user",
+      "name": "Order",
+      "kind": "derived",
+      "reference_mode": [
+        "OrderRef"
+      ],
+      "table": "order_current (view over order_op)",
+      "note": "Not stored. Grouped by order_ref."
+    },
+    {
+      "store": "user",
+      "name": "OrderOp",
+      "kind": "entity",
+      "reference_mode": [
+        "OpId"
+      ],
+      "table": "order_op",
+      "note": "One place, amend or cancel operation, recorded before transmit."
+    },
+    {
+      "store": "user",
+      "name": "OrderEvent",
+      "kind": "entity",
+      "reference_mode": [
+        "Id"
+      ],
+      "table": "order_event",
+      "note": "One broker status, execution, commission or local event."
+    },
+    {
+      "store": "user",
+      "name": "Execution",
+      "kind": "subtype",
+      "supertype": "OrderEvent",
+      "discriminator": "order_event.source = 'execution'",
+      "table": "order_event",
+      "note": ""
+    },
+    {
+      "store": "user",
+      "name": "OrderPreview",
+      "kind": "entity",
+      "reference_mode": [
+        "Id"
+      ],
+      "table": "order_preview",
+      "note": "Standalone."
+    }
+  ],
+  "value_types": [
+    {
+      "name": "Id",
+      "sql_type": "INTEGER",
+      "where": "instrument.id, series.id, watchlist.id, watch_item.id, order_event.id, order_preview.id",
+      "note": "SQLite rowid."
+    },
+    {
+      "name": "Symbol",
+      "sql_type": "TEXT, NOCASE",
+      "where": "instrument.symbol, watch_item.symbol, broker_contract.symbol, layout_template.symbol",
+      "note": ""
+    },
+    {
+      "name": "Kind",
+      "sql_type": "TEXT",
+      "where": "instrument.kind",
+      "note": "stock | etf | option (InstrumentKind)."
+    },
+    {
+      "name": "Interval",
+      "sql_type": "TEXT",
+      "where": "series.interval",
+      "note": "Named by source_name()."
+    },
+    {
+      "name": "Time",
+      "sql_type": "INTEGER",
+      "where": "bar.t, coverage.from_t, to_t, order_event.at, order_op.created_at",
+      "note": "UTC milliseconds since the epoch."
+    },
+    {
+      "name": "Date",
+      "sql_type": "TEXT",
+      "where": "calendar_day.date, instrument.expiry, chain_fetch.expiry, option_oi.oi_date",
+      "note": "ISO yyyy-mm-dd."
+    },
+    {
+      "name": "Price",
+      "sql_type": "REAL",
+      "where": "bar.o/h/l/c, order_event.price, avg_fill",
+      "note": ""
+    },
+    {
+      "name": "Right",
+      "sql_type": "TEXT",
+      "where": "instrument.opt_right",
+      "note": "C or P."
+    },
+    {
+      "name": "OpId",
+      "sql_type": "TEXT",
+      "where": "order_op.op_id, order_event.op_id",
+      "note": "App-generated id."
+    },
+    {
+      "name": "OrderRef",
+      "sql_type": "TEXT",
+      "where": "order_op.order_ref, order_event.order_ref, replaces_ref",
+      "note": "Groups the operations and events of one order."
+    },
+    {
+      "name": "OrderState",
+      "sql_type": "TEXT",
+      "where": "order_event.state",
+      "note": "The 12 values of OrderState, stored as lowercase keys: draft, previewed, submitting, working, partially_filled, pending_replace, replaced, pending_cancel, filled, cancelled, rejected, unknown (market::order_state_key)."
+    },
+    {
+      "name": "Source",
+      "sql_type": "TEXT",
+      "where": "order_event.source",
+      "note": "order_status, open_order, completed_order, execution, commission, error, local."
+    },
+    {
+      "name": "ExecId",
+      "sql_type": "TEXT",
+      "where": "order_event.exec_id",
+      "note": "Unique per source."
+    },
+    {
+      "name": "Json",
+      "sql_type": "TEXT",
+      "where": "payload_json, raw_json, acks_json, config, detail_json, data, result_json",
+      "note": "Documents; not queried by column."
+    }
+  ],
+  "fact_types": [
+    {
+      "id": "F01",
+      "store": "market",
+      "reading": "Instrument has Symbol",
+      "roles": "Instrument, Symbol",
+      "uniqueness": "1:1",
+      "mandatory": "Instrument",
+      "storage": "instrument.symbol NOT NULL UNIQUE COLLATE NOCASE",
+      "note": "Case-insensitive identity."
+    },
+    {
+      "id": "F02",
+      "store": "market",
+      "reading": "Instrument has Kind",
+      "roles": "Instrument, Kind",
+      "uniqueness": "each Instrument has one Kind",
+      "mandatory": "Instrument",
+      "storage": "instrument.kind NOT NULL",
+      "note": "stock | etf | option."
+    },
+    {
+      "id": "F03",
+      "store": "market",
+      "reading": "Instrument has Name, PrimaryExchange, Currency, Multiplier",
+      "roles": "Instrument, value",
+      "uniqueness": "each Instrument one of each",
+      "mandatory": "Multiplier",
+      "storage": "name, primary_exchange, currency DEFAULT 'USD', multiplier NOT NULL DEFAULT 1",
+      "note": "Name is indexed by the FTS table."
+    },
+    {
+      "id": "F04",
+      "store": "market",
+      "reading": "Option is on underlying Instrument",
+      "roles": "Option, Instrument (self)",
+      "uniqueness": "each Option at most one underlying",
+      "mandatory": "no",
+      "storage": "instrument.underlying_id REFERENCES instrument(id)",
+      "note": "Self-referencing fact on Instrument."
+    },
+    {
+      "id": "F05",
+      "store": "market",
+      "reading": "Option has Expiry, Strike, Right, OptionRoot",
+      "roles": "Option, value",
+      "uniqueness": "each Option one of each",
+      "mandatory": "no (domain rule)",
+      "storage": "instrument.expiry (TEXT), strike, opt_right, option_root: all nullable",
+      "note": "No CHECK ties these to kind = option."
+    },
+    {
+      "id": "F06",
+      "store": "market",
+      "reading": "Instrument has Series",
+      "roles": "Instrument, Series",
+      "uniqueness": "each Series has one Instrument",
+      "mandatory": "Series",
+      "storage": "series.instrument_id NOT NULL REFERENCES instrument(id)",
+      "note": "Part of the unique key of F07."
+    },
+    {
+      "id": "F07",
+      "store": "market",
+      "reading": "Series is at Interval, Feed, PriceBasis, SessionScope, Adjustment",
+      "roles": "Series, value",
+      "uniqueness": "six-role unique key on series",
+      "mandatory": "all",
+      "storage": "series.interval, feed, price_basis, session_scope, adjustment: all NOT NULL",
+      "note": "UNIQUE (instrument_id, interval, feed, price_basis, session_scope, adjustment)."
+    },
+    {
+      "id": "F08",
+      "store": "market",
+      "reading": "Series has Bar",
+      "roles": "Series, Bar",
+      "uniqueness": "each Bar has one Series",
+      "mandatory": "Bar",
+      "storage": "bar.series_id NOT NULL, no REFERENCES clause",
+      "note": "Bar is keyed (series_id, t) WITHOUT ROWID."
+    },
+    {
+      "id": "F09",
+      "store": "market",
+      "reading": "Bar has Time, Open, High, Low, Close, Volume, Status",
+      "roles": "Bar, value",
+      "uniqueness": "each Bar one of each",
+      "mandatory": "Time, Open, High, Low, Close, Status",
+      "storage": "bar.t, o, h, l, c, status NOT NULL; v nullable",
+      "note": "Time is UTC milliseconds."
+    },
+    {
+      "id": "F10",
+      "store": "market",
+      "reading": "Series has Coverage",
+      "roles": "Series, Coverage",
+      "uniqueness": "each Coverage has one Series",
+      "mandatory": "Coverage",
+      "storage": "coverage.series_id NOT NULL, no REFERENCES clause",
+      "note": "Coverage is keyed (series_id, from_t, status)."
+    },
+    {
+      "id": "F11",
+      "store": "market",
+      "reading": "Coverage has ToTime, FetchedAt",
+      "roles": "Coverage, value",
+      "uniqueness": "each Coverage one of each",
+      "mandatory": "ToTime, Status",
+      "storage": "coverage.to_t NOT NULL, fetched_at nullable",
+      "note": ""
+    },
+    {
+      "id": "F12",
+      "store": "market",
+      "reading": "Instrument has ChainFetch",
+      "roles": "Instrument, ChainFetch",
+      "uniqueness": "each ChainFetch has one underlying",
+      "mandatory": "ChainFetch",
+      "storage": "chain_fetch.underlying_id NOT NULL REFERENCES instrument(id)",
+      "note": "Keyed (provider, feed, underlying, expiry, root)."
+    },
+    {
+      "id": "F13",
+      "store": "market",
+      "reading": "ChainFetch has Provider, Feed, Expiry, Root, FetchedAt",
+      "roles": "ChainFetch, value",
+      "uniqueness": "key of F12",
+      "mandatory": "all",
+      "storage": "chain_fetch columns; fetched_at NOT NULL",
+      "note": ""
+    },
+    {
+      "id": "F14",
+      "store": "market",
+      "reading": "Option has OpenInterest and OIDate",
+      "roles": "Option, value",
+      "uniqueness": "one row per option",
+      "mandatory": "no",
+      "storage": "option_oi.instrument_id PRIMARY KEY REFERENCES instrument(id); open_interest, oi_date",
+      "note": "Optional 1:1 with Option."
+    },
+    {
+      "id": "F15",
+      "store": "market",
+      "reading": "CalendarDay has OpenMinute, CloseMinute, Source",
+      "roles": "CalendarDay, value",
+      "uniqueness": "keyed by Date",
+      "mandatory": "all",
+      "storage": "calendar_day.date PRIMARY KEY (ISO text)",
+      "note": "Standalone."
+    },
+    {
+      "id": "F16",
+      "store": "market",
+      "reading": "NegativeCache has ExpiresAt",
+      "roles": "NegativeCache, value",
+      "uniqueness": "keyed by Key",
+      "mandatory": "all",
+      "storage": "negative_cache.key PRIMARY KEY, expires_at",
+      "note": "Standalone. Written by MarketStore::negative_put."
+    },
+    {
+      "id": "F17",
+      "store": "market",
+      "reading": "Instrument is indexed by Symbol and Name",
+      "roles": "Instrument, FTS index",
+      "uniqueness": "derived",
+      "mandatory": "n/a",
+      "storage": "instrument_fts (FTS5, content = instrument) and triggers instrument_ai, _ad, _au",
+      "note": "Derived index, not a fact the app states."
+    },
+    {
+      "id": "F18",
+      "store": "user",
+      "reading": "Watchlist has Name, Position",
+      "roles": "Watchlist, value",
+      "uniqueness": "keyed by Id",
+      "mandatory": "Name",
+      "storage": "watchlist.name NOT NULL, position DEFAULT 0",
+      "note": ""
+    },
+    {
+      "id": "F19",
+      "store": "user",
+      "reading": "Watchlist has WatchItem",
+      "roles": "Watchlist, WatchItem",
+      "uniqueness": "each WatchItem in one Watchlist",
+      "mandatory": "WatchItem",
+      "storage": "watch_item.list_id NOT NULL REFERENCES watchlist(id) ON DELETE CASCADE",
+      "note": ""
+    },
+    {
+      "id": "F20",
+      "store": "user",
+      "reading": "WatchItem has Symbol, DisplayName, Decimals, Position, Config",
+      "roles": "WatchItem, value",
+      "uniqueness": "each WatchItem one of each",
+      "mandatory": "Symbol",
+      "storage": "watch_item.symbol NOT NULL; display_name, decimals DEFAULT -1, position, config (JSON text)",
+      "note": ""
+    },
+    {
+      "id": "F21",
+      "store": "user",
+      "reading": "WatchItem refers to Instrument",
+      "roles": "WatchItem, Instrument (other store)",
+      "uniqueness": "at most one",
+      "mandatory": "no",
+      "storage": "watch_item.instrument_id INTEGER, no REFERENCES clause",
+      "note": "Logical: ids are per market file. Rows load by symbol."
+    },
+    {
+      "id": "F22",
+      "store": "user",
+      "reading": "Setting has Value",
+      "roles": "Setting, value",
+      "uniqueness": "keyed by Key",
+      "mandatory": "Value",
+      "storage": "setting.key PRIMARY KEY, value",
+      "note": ""
+    },
+    {
+      "id": "F23",
+      "store": "user",
+      "reading": "TrustedPlugin has TrustedAt",
+      "roles": "TrustedPlugin, value",
+      "uniqueness": "keyed by (Path, Sha256)",
+      "mandatory": "TrustedAt",
+      "storage": "trusted_plugin PRIMARY KEY (path, sha256)",
+      "note": ""
+    },
+    {
+      "id": "F24",
+      "store": "user",
+      "reading": "Workspace has Data, SavedAt",
+      "roles": "Workspace, value",
+      "uniqueness": "keyed by Name",
+      "mandatory": "all",
+      "storage": "workspace.name PRIMARY KEY, data, saved_at",
+      "note": ""
+    },
+    {
+      "id": "F25",
+      "store": "user",
+      "reading": "Script has Dir, CreatedAt",
+      "roles": "Script, value",
+      "uniqueness": "keyed by Id",
+      "mandatory": "all",
+      "storage": "script.id PRIMARY KEY, dir, created_at",
+      "note": ""
+    },
+    {
+      "id": "F26",
+      "store": "user",
+      "reading": "LayoutTemplate has Data, SavedAt",
+      "roles": "LayoutTemplate, value",
+      "uniqueness": "keyed by Symbol",
+      "mandatory": "all",
+      "storage": "layout_template.symbol PRIMARY KEY, data, saved_at",
+      "note": ""
+    },
+    {
+      "id": "F27",
+      "store": "user",
+      "reading": "BrokerContract has Ref, Tradable, DetailJson, FetchedAt",
+      "roles": "BrokerContract, value",
+      "uniqueness": "keyed by (Broker, Symbol)",
+      "mandatory": "Ref optional",
+      "storage": "broker_contract PRIMARY KEY (broker, symbol COLLATE NOCASE)",
+      "note": ""
+    },
+    {
+      "id": "F28",
+      "store": "orders",
+      "reading": "Order has OrderOp",
+      "roles": "Order (derived), OrderOp",
+      "uniqueness": "each OrderOp has one order_ref",
+      "mandatory": "OrderOp",
+      "storage": "order_op.order_ref NOT NULL, index order_op_ref",
+      "note": "Logical link (no key on Order)."
+    },
+    {
+      "id": "F29",
+      "store": "orders",
+      "reading": "OrderOp has Kind, Profile, Broker, Account, Paper, ClientId, BrokerOrderId, PermId, ConnectionGeneration, PayloadJson, PayloadHash, AcksJson, CreatedAt, DispatchedAt",
+      "roles": "OrderOp, value",
+      "uniqueness": "keyed by OpId",
+      "mandatory": "Kind, CreatedAt",
+      "storage": "order_op.op_id PRIMARY KEY; kind NOT NULL (place | amend | cancel); created_at NOT NULL; dispatched_at nullable",
+      "note": "Written by OrderJournal::record_op before transmit."
+    },
+    {
+      "id": "F30",
+      "store": "orders",
+      "reading": "OrderOp replaces Order (ReplacesRef)",
+      "roles": "OrderOp, Order",
+      "uniqueness": "optional",
+      "mandatory": "no",
+      "storage": "order_op.replaces_ref (no REFERENCES clause)",
+      "note": "Written for amends."
+    },
+    {
+      "id": "F31",
+      "store": "orders",
+      "reading": "Order has OrderEvent",
+      "roles": "Order (derived), OrderEvent",
+      "uniqueness": "none",
+      "mandatory": "OrderEvent",
+      "storage": "order_event.order_ref, index order_event_ref (order_ref, id)",
+      "note": "Logical link. Events exist for outside orders too (raw_json.outside)."
+    },
+    {
+      "id": "F32",
+      "store": "orders",
+      "reading": "OrderOp has OrderEvent (OpId)",
+      "roles": "OrderOp, OrderEvent",
+      "uniqueness": "each OrderEvent at most one OrderOp",
+      "mandatory": "no",
+      "storage": "order_event.op_id: declared, never written",
+      "note": "Logical link that the code does not populate."
+    },
+    {
+      "id": "F33",
+      "store": "orders",
+      "reading": "OrderEvent has Source, State, BrokerStatus, Filled, Remaining, AvgFill, ExecId, Qty, Price, Commission, At, RawJson, Account, BrokerOrderId, PermRef",
+      "roles": "OrderEvent, value",
+      "uniqueness": "UNIQUE (source, exec_id)",
+      "mandatory": "Source, At",
+      "storage": "order_event columns; source NOT NULL",
+      "note": "source: order_status | open_order | completed_order | execution | commission | error | local."
+    },
+    {
+      "id": "F34",
+      "store": "orders",
+      "reading": "OrderEvent is an Execution",
+      "roles": "Execution (subtype), OrderEvent",
+      "uniqueness": "n/a",
+      "mandatory": "n/a",
+      "storage": "order_event rows with source = 'execution'",
+      "note": "Carries ExecId, Qty, Price, Commission."
+    },
+    {
+      "id": "F35",
+      "store": "orders",
+      "reading": "OrderEvent corrects OrderEvent",
+      "roles": "OrderEvent, OrderEvent (self)",
+      "uniqueness": "each correction names one exec",
+      "mandatory": "no",
+      "storage": "order_event.corrects, index order_event_corrects",
+      "note": "Written for executions (append_execution). order_current ignores executions that a correction replaces."
+    },
+    {
+      "id": "F36",
+      "store": "orders",
+      "reading": "Order has State, Filled, AvgFill, CreatedAt, UpdatedAt",
+      "roles": "Order (derived)",
+      "uniqueness": "derived, from the view",
+      "mandatory": "n/a",
+      "storage": "view order_current",
+      "note": "State: latest non-null state. Filled and AvgFill: unreplaced executions."
+    },
+    {
+      "id": "F37",
+      "store": "orders",
+      "reading": "OrderPreview has PayloadJson, ResultJson, At",
+      "roles": "OrderPreview, value",
+      "uniqueness": "keyed by Id",
+      "mandatory": "all",
+      "storage": "order_preview: id PRIMARY KEY, payload_json, result_json, at",
+      "note": "Standalone."
+    }
+  ],
+  "constraints": [
+    {
+      "kind": "Primary keys",
+      "detail": "instrument.id; series.id; bar (series_id, t); coverage (series_id, from_t, status); chain_fetch (provider, feed, underlying_id, expiry, root); option_oi.instrument_id; negative_cache.key; calendar_day.date; setting.key; watchlist.id; watch_item.id; trusted_plugin (path, sha256); workspace.name; script.id; layout_template.symbol; broker_contract (broker, symbol); order_op.op_id; order_event.id; order_preview.id"
+    },
+    {
+      "kind": "Unique",
+      "detail": "instrument.symbol (NOCASE); series (instrument_id, interval, feed, price_basis, session_scope, adjustment); order_event (source, exec_id)"
+    },
+    {
+      "kind": "Foreign keys (enforced)",
+      "detail": "instrument.underlying_id → instrument; series.instrument_id → instrument; chain_fetch.underlying_id → instrument; option_oi.instrument_id → instrument; watch_item.list_id → watchlist (ON DELETE CASCADE)"
+    },
+    {
+      "kind": "Logical links (no foreign key)",
+      "detail": "bar.series_id; coverage.series_id; watch_item.instrument_id (other file); order_op.replaces_ref; order_event.order_ref; order_event.op_id; order_event.corrects"
+    },
+    {
+      "kind": "CHECK constraints",
+      "detail": "None in either store. Option-only columns are not tied to kind = 'option' by the database."
+    },
+    {
+      "kind": "Triggers",
+      "detail": "instrument_ai, instrument_ad, instrument_au keep instrument_fts in step with instrument."
+    },
+    {
+      "kind": "Views",
+      "detail": "order_current: derived order state, filled quantity, average fill and times, grouped by order_ref over order_op rows."
+    },
+    {
+      "kind": "Versions",
+      "detail": "Both files report PRAGMA user_version = 2 (checked on this machine: user2.db, market-alpaca.db). Migrations: stores.cpp, kMarketMigrations and kUserMigrations."
+    }
+  ],
+  "observations": [
+    {
+      "title": "Instrument id in the watchlist is not a key.",
+      "detail": "watch_item.instrument_id refers to ids inside one market file, and the same instrument has a different id in each provider's file. Watchlist rows load by symbol (panels.cpp, reload path: master->resolve(symbol)). The stored id is never read as a key. Either drop the column or document it as a cache."
+    },
+    {
+      "title": "Option-only columns are not constrained.",
+      "detail": "expiry, strike, opt_right and option_root are nullable and no CHECK ties them to kind = 'option'. A malformed option row is accepted by the database; the app is the only guard."
+    },
+    {
+      "title": "Journal links are enforced by code, not by keys.",
+      "detail": "order_op.replaces_ref, order_event.order_ref, order_event.op_id and order_event.corrects have no REFERENCES clause. A row can point at a missing order or operation."
+    },
+    {
+      "title": "order_event.op_id is never written.",
+      "detail": "No INSERT into order_event names op_id (journal.cpp). The column exists only in the schema, so the link from an event to its operation is missing. Either write it or drop it."
+    },
+    {
+      "title": "Outside orders are kept out of the journal.",
+      "detail": "The journal records events for orders the app did not place and marks them raw_json.outside = true (journal.cpp, around line 209). On load, events are read only for orders that have an order_op row (the kept filter in journal.cpp, load()); the code comment says such orders come back from the broker's reconciliation. order_current groups order_op rows, so it omits them too. Confirm that the reconciliation path restores them. Read from the code, not run against a live account."
+    },
+    {
+      "title": "bar and coverage depend on code for cascades.",
+      "detail": "Neither table has a foreign key to series. The store deletes their rows by hand when it removes an instrument (stores.cpp, around lines 682 to 694). Any new delete path that forgets the children leaves orphan bars."
+    },
+    {
+      "title": "Live sign-off is outside the model.",
+      "detail": "trading.ini (the data folder) holds live_signed_off. The app reads it and never writes it, so no table and no key guards it."
+    }
+  ]
+}
