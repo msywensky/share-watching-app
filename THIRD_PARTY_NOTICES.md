@@ -44,4 +44,9 @@ the wire format, so message layouts were taken from two sources (decision 0009, 
 (2) `ib_async` 2.1.0, a reference only (not linked or vendored): BSD 2-Clause, Copyright (c) 2019-2023
 Ewald de Wit, Copyright (c) 2024 Matt Stancliff. Its licence text is reproduced in
 `docs/licenses/ib_async-BSD-2-Clause.txt`.
+(3) `rust-ibapi` (Rust, wboayue/rust-ibapi, MIT, Copyright (c) 2022 Wil Boayue), a reference only (not linked or
+vendored). Its `docs/wire-facts/orders.md` records behaviour observed by its author on paper Gateway and TWS sessions
+(servers 220 to 226). Only those observed facts are used (for example, that a whatIf answer can come in two frames, and
+that an order sent without `transmit` is held). Only that document was read: no source file from it was read or copied. Its licence
+text is in `docs/licenses/rust-ibapi-MIT.txt`.
 
