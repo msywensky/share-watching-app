@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: Apache-2.0
+// Phase 0 of docs/trading-cleanup-plan.md: what the order path costs with a year of synthetic orders. Hidden: run with
+//   swa_tests "[.bench]"
+// and read the printed timings (they are the baseline for Phases 4 and 5; not a pass/fail test). Synthetic only.
+#include "test_support.hpp"
+
+#include <chrono>
+#include <cstdio>
+
+#include "demo/demo_broker.hpp"
+#include "trading/journal.hpp"
+#include "trading/order_service.hpp"
+
+using namespace swa;
+using namespace swa_test;
+using market::OrderState;
+
+namespace {
+
+constexpr Millis kT0 = 1'800'000'000'000;
+
+// `n` orders, each placed and acknowledged; every other one is also partly filled.
+void fill_journal(orders::OrderJournal& journal, int n) {
+    for (int i = 0; i < n; ++i) {
+        const QString ref = QString("ref-%1").arg(i);
+        const Millis t = kT0 + Millis(i) * 1000;
+        market::OrderOp op;
+        op.op_id = QString("op-%1").arg(i);
+        op.kind = market::OrderOp::Place;
+        op.profile = "demo";
+        op.account = "DEMO001";
+        op.paper = market::PaperFlag::Paper;
+        op.request.broker = "demo";
+        op.request.account = "DEMO001";
+        op.request.order_ref = ref;
+        op.request.instrument.code = QString("S%1").arg(i % 500);
+        op.request.side = i % 2 ? market::Side::Sell : market::Side::Buy;
+        op.request.type = market::OrderType::Limit;
+        op.request.quantity = 10;
+        op.request.limit_price = 10.0;
+        journal.record_op(op, t, {});
+        journal.mark_dispatched(op.op_id, t, QString::number(i + 1));
+        market::OrderUpdate u;
+        u.handle = {"demo", ref, QString::number(i + 1)};
+        u.state = OrderState::Working;
+        u.source = "order_status";
+        u.account = "DEMO001";
+        u.app_owned = true;
+        u.time = t;
+        journal.append_update(ref, u);
+        if (i % 2) {
+            u.state = OrderState::PartiallyFilled;
+            u.filled = 4;
+            u.time = t + 1;
+            journal.append_update(ref, u);
+        }
+    }
+    journal.flush();
+}
+
+double ms_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+}  // namespace
+
+TEST_CASE("the order path's costs with a year of synthetic orders (baseline)", "[.bench]") {
+    for (const int n : {1000, 10000, 50000}) {
+        QTemporaryDir dir;
+        auto user = store::UserStore::open(dir.path() + "/user.db");
+        hub::DataHub hub;
+        orders::OrderJournal journal(*user);
+        fill_journal(journal, n);
+
+        auto t0 = std::chrono::steady_clock::now();
+        const auto loaded = journal.load();
+        const double load_ms = ms_since(t0);
+
+        t0 = std::chrono::steady_clock::now();
+        auto svc = std::make_unique<orders::OrderService>(hub, journal, user.get());
+        const double start_ms = ms_since(t0);
+        std::printf("[bench] n=%d journal load %.1f ms (%lld orders), service start %.1f ms (%zu orders)\n", n, load_ms,
+                    static_cast<long long>(loaded.size()), start_ms, svc->orders().size());
+        std::fflush(stdout);
+
+        // A fill burst through the live path: 10,000 updates to the orders this service holds.
+        demo::DemoBroker::Options o;
+        o.fill_interval_ms = 0;
+        demo::DemoBroker broker(hub, o);
+        broker.start();
+        svc->add_router(&broker);
+        constexpr int kUpdates = 10000;
+        const QString last = QString("ref-%1").arg((kUpdates - 1) % n);
+        t0 = std::chrono::steady_clock::now();
+        for (int k = 0; k < kUpdates; ++k) {
+            market::OrderUpdate u;
+            u.handle = {"demo", QString("ref-%1").arg(k % n), QString::number(k % n + 1)};
+            u.state = OrderState::PartiallyFilled;
+            u.filled = 1 + k / n;  // monotone per order, so each update is new evidence
+            u.source = "order_status";
+            u.account = "DEMO001";
+            u.app_owned = true;
+            u.time = kT0 + Millis(n) * 1000 + k;
+            hub.publish(market::OrdersTopic{"demo"}, u);
+        }
+        const double burst_ms = [&] {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+            while (std::chrono::steady_clock::now() < deadline) {
+                spin(5);
+                if (const auto* o = svc->order(last); o && o->filled() >= 1 + (kUpdates - 1) / n) break;
+            }
+            return ms_since(t0);
+        }();
+        std::printf("[bench] n=%d fill burst of %d updates: %.1f ms\n", n, kUpdates, burst_ms);
+        std::fflush(stdout);
+        svc.reset();  // before the broker it routes to
+        broker.stop();
+        SUCCEED();
+    }
+}
