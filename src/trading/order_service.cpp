@@ -271,6 +271,12 @@ double OrderService::available_to_close(const QString& broker_id, const QString&
     return std::max(0.0, std::abs(*pos) - held_back);
 }
 
+std::optional<double> OrderService::estimate_price(const Instrument& in, market::Side side) const {
+    const auto q = quote(in);
+    if (!q) return std::nullopt;
+    return market::price_for(*q, side, market::Strictness::Estimate, now(), freshness_ms_).price;
+}
+
 std::optional<market::MarketQuote> OrderService::quote(const Instrument& in) const {
     if (env_.quote) return env_.quote(in);
     if (!in.id) return std::nullopt;

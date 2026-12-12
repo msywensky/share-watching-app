@@ -693,11 +693,8 @@ void OrderTicket::on_preview() {
     preview_->show();
     preview_->setText("Asking the broker for a preview…");
     QPointer<OrderTicket> self(this);
-    const auto q = svc_->quote(in_);
     double price = d.request.limit_price;
-    if (!std::isfinite(price) && q) {
-        if (auto pc = market::price_for(*q, d.request.side, market::Strictness::Estimate, wall_now(), 15000); pc.price) price = *pc.price;
-    }
+    if (!std::isfinite(price)) price = svc_->estimate_price(in_, d.request.side).value_or(kNaN);
     const double mult = d.request.contract.multiplier > 0 ? d.request.contract.multiplier : 1;
     const double cost = std::isfinite(price) ? d.request.quantity * price * mult : kNaN;
     svc_->preview(d.request, [self, cost](market::OrderPreview p) {

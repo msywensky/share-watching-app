@@ -465,3 +465,13 @@ TEST_CASE("a quote time-stamped in the future is not fresh, beyond a small clock
     CHECK_FALSE(sell().price.has_value());
     CHECK(market::price_for(q, Side::Sell, Strictness::Estimate, now, 5000).price == 10.00);
 }
+
+// ================================================================ D1: one estimate rule for the ticket and the service
+TEST_CASE("the estimate of an order's price is the service's, at any quote age", "[trading][quote]") {
+    TradeRig rig;
+    rig.quote_age = 60'000;  // a minute old: an estimate doesn't need a fresh quote
+    CHECK(rig.svc->estimate_price(TradeRig::stock(), Side::Buy) == 10.05);
+    CHECK(rig.svc->estimate_price(TradeRig::stock(), Side::Sell) == 10.00);
+    rig.have_quote = false;
+    CHECK_FALSE(rig.svc->estimate_price(TradeRig::stock(), Side::Buy).has_value());
+}
