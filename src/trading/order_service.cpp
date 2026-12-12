@@ -692,7 +692,6 @@ SubmitResult OrderService::send(const Draft& d, const QJsonObject& acks, const Q
         if (replace) o.replaces = target->order_ref;
         orders_.push_back(o);
         if (replace) {
-            target = find(d.target_ref);  // the push may have moved it
             if (!pending_state(target->state)) target->before_change = target->state;
             target->replaced_by = o.order_ref;
             target->amend_waiting = true;
