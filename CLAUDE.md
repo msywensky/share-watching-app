@@ -144,7 +144,15 @@ run on a `market::FeedThread` each; parsing goes to the thread pool (`Qt6::Concu
 to each store's `StoreWriter`. Bars, trades and orders use ordered queued hub delivery; latest-value
 throttling is for display only. Never block the GUI thread.
 
-## Data model
+## Data model and runtime model
+
+**Mandatory architectural constraints.** `docs/data-model/orm.json` (the SQLite stores) and
+`docs/RUNTIME_MODEL.md` (what the program holds in memory: owners, writer threads, synchronization, and how each
+object maps to the stores) are binding for every edit. Read both before changing a store, a migration, the order
+path, a broker adapter, or any state a panel shows. Companion file: `docs/RUNTIME_MODEL.md`
+
+A change that adds, moves or re-owns runtime state must update `RUNTIME_MODEL.md` in the same change. Order state
+changes only through the order service's one apply rule; no UI panel or broker adapter writes it.
 
 `docs/data-model/orm.json` is the ORM model of the SQLite stores (entities, fact types, value types,
 constraints and observations, each with its storage location). Read it before working on a store, a migration,
