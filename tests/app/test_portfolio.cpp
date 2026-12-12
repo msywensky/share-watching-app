@@ -218,19 +218,15 @@ TEST_CASE("short stock and short option marks have the right sign", "[portfolio]
     REQUIRE(s);
     REQUIRE(o);
     CHECK(rig.row(occ)->instrument->is_option());
-    CHECK(rig.hub.demand_priority("optiontick", QString::number(o)) == hub::PortfolioDemand);
+    CHECK(rig.hub.demand_priority("snapshot", QString::number(o)) == hub::PortfolioDemand);
     rig.quote(s, 27.9, 28.1, 28, rig.now - 1000);
     const auto* r = rig.row("TESTC");
     REQUIRE(r->live());
     CHECK(*r->market_value() == Approx(-560));  // -20 x 28
     CHECK(*r->unrealised() == Approx(40));      // (28 - 30) x -20: the short gained
 
-    hub::OptionTick t;
-    t.instrument = o;
-    t.bid = {3.4, rig.now - 1000, hub::FieldOrigin::Stream};
-    t.ask = {3.6, rig.now - 1000, hub::FieldOrigin::Stream};
-    rig.hub.publish(hub::OptionTickTopic{o}, t);
-    spin(300);
+    // An option's price is QuoteService's snapshot (fed from its OptionTickTopic there, tested in test_history).
+    rig.quote(o, 3.4, 3.6, 3.5, rig.now - 1000);
     r = rig.row(occ);
     REQUIRE(r->live());
     CHECK(*r->market_value() == Approx(-1050));  // -3 x 3.5 x 100

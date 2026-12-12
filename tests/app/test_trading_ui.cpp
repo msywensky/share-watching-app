@@ -238,7 +238,7 @@ TEST_CASE("double-clicking Ask in the chain opens a Buy ticket at the ask, Bid a
     CHECK(u.ticket->limit_box()->value() == Catch::Approx(1.20));
     REQUIRE(wait_for([&] { return u.ticket->contract_resolved(); }));
     // The ticket holds its own demand while open.
-    CHECK(u.hub.demand_priority("optiontick", QString::number(call.id)) == hub::TicketDemand);
+    CHECK(u.hub.demand_priority("snapshot", QString::number(call.id)) == hub::TicketDemand);
     // Bid: the same ticket, reused, now a Sell at the bid.
     Q_EMIT p.view()->doubleClicked(m->index(row, bid_col));
     CHECK(u.ticket->side_box()->currentData().toInt() == int(market::Side::Sell));

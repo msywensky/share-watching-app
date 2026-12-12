@@ -307,35 +307,15 @@ void BrokerPortfolioService::update_feeds() {
             return r.instrument && r.instrument->id == id && r.instrument->is_option();
         });
         Feed& f = feeds_[id];
-        f.option = option;
-        // The demand subscription is also where the values come from: Portfolio priority (the lowest), with quotes.
-        if (option) {
-            f.demand = hub_.subscribe(hub::OptionTickTopic{id}, this, [this, id](const hub::OptionTick& t) {
-                auto it = feeds_.find(id);
-                if (it == feeds_.end()) return;
-                auto& in = it->second.in;
-                if (t.bid.valid() && t.ask.valid()) {
-                    in.bid = t.bid.value;
-                    in.ask = t.ask.value;
-                    in.quote_time = std::max(t.bid.time, t.ask.time);
-                    in.quote_stream = t.bid.origin == hub::FieldOrigin::Stream && t.ask.origin == hub::FieldOrigin::Stream;
-                }
-                if (t.last.valid()) {
-                    in.last = t.last.value;
-                    in.last_time = t.last.time;
-                    in.last_stream = t.last.origin == hub::FieldOrigin::Stream;
-                }
-                on_inputs(id);
-            }, hub::Throttle::latest(250), hub::PortfolioDemand, hub::QuotesChannel | hub::TradesChannel);
-        } else {
-            // The snapshot is only the trigger here: the prices are read from it when a mark is made (inputs_of).
-            f.demand = hub_.subscribe(hub::SnapshotTopic{id}, this, [this, id](const hub::QuoteSnapshot&) { on_inputs(id); },
-                                      hub::Throttle::latest(250), hub::PortfolioDemand);
-            const auto row = std::find_if(rows_.begin(), rows_.end(), [id](const PositionRow& r) {
-                return r.instrument && r.instrument->id == id;
-            });
-            if (quotes_ && row != rows_.end()) f.hold = quotes_->hold(*row->instrument);
-        }
+        // The demand is also the trigger: Portfolio priority (the lowest). The prices are QuoteService's snapshot for
+        // stocks and options alike (read when a mark is made, inputs_of). An option's demand asks for quotes and trades.
+        const int channels = option ? (hub::QuotesChannel | hub::TradesChannel) : -1;
+        f.demand = hub_.subscribe(hub::SnapshotTopic{id}, this, [this, id](const hub::QuoteSnapshot&) { on_inputs(id); },
+                                  hub::Throttle::latest(250), hub::PortfolioDemand, channels);
+        const auto row = std::find_if(rows_.begin(), rows_.end(), [id](const PositionRow& r) {
+            return r.instrument && r.instrument->id == id;
+        });
+        if (quotes_ && row != rows_.end()) f.hold = quotes_->hold(*row->instrument);
         f.feed_status = hub_.subscribe(hub::FeedStatusTopic{id}, this, [this, id](const hub::FeedStatus& s) {
             auto it = feeds_.find(id);
             if (it == feeds_.end()) return;
@@ -363,8 +343,7 @@ void BrokerPortfolioService::on_inputs(InstrumentId id) {
 }
 
 MarkInputs BrokerPortfolioService::inputs_of(const Feed& f, InstrumentId id) const {
-    if (f.option) return f.in;  // an option: its ticks, merged (an option has no quote snapshot)
-    // A stock: the prices are QuoteService's snapshot, read here and not copied into the feed.
+    // The prices are QuoteService's snapshot, read here and not copied into the feed.
     MarkInputs in;
     if (const auto q = hub_.last(hub::SnapshotTopic{id})) {
         in.bid = q->bid;

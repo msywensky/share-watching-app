@@ -306,31 +306,19 @@ std::optional<double> OrderService::estimate_price(const Instrument& in, market:
 std::optional<market::MarketQuote> OrderService::quote(const Instrument& in) const {
     if (env_.quote) return env_.quote(in);
     if (!in.id) return std::nullopt;
+    // Stocks and options alike: QuoteService's snapshot, which exists while a consumer holds the instrument (the
+    // order ticket, a position in the portfolio). An option's bid, ask and last come from its OptionTickTopic.
     market::MarketQuote q;
-    if (in.is_option()) {
-        const auto t = hub_.last(hub::OptionTickTopic{in.id});
-        if (!t) return std::nullopt;
-        q.bid = t->bid.value;
-        q.ask = t->ask.value;
-        q.last = t->last.value;
-        q.bid_time = t->bid.time;
-        q.ask_time = t->ask.time;
-        q.last_time = t->last.time;
-        q.stream = !t->snapshot && t->bid.origin == hub::FieldOrigin::Stream && t->ask.origin == hub::FieldOrigin::Stream;
-        q.delayed = t->delayed;
-        q.provider = t->provider;
-    } else {
-        const auto s = hub_.last(hub::SnapshotTopic{in.id});
-        if (!s) return std::nullopt;
-        q.bid = s->bid;
-        q.ask = s->ask;
-        q.last = s->last;
-        q.bid_time = q.ask_time = s->quote_time;
-        q.last_time = s->time;
-        q.stream = s->quote_origin == hub::FieldOrigin::Stream;
-        q.delayed = s->quote_delayed;
-        q.provider = s->provider;
-    }
+    const auto s = hub_.last(hub::SnapshotTopic{in.id});
+    if (!s) return std::nullopt;
+    q.bid = s->bid;
+    q.ask = s->ask;
+    q.last = s->last;
+    q.bid_time = q.ask_time = s->quote_time;
+    q.last_time = s->time;
+    q.stream = s->quote_origin == hub::FieldOrigin::Stream;
+    q.delayed = s->quote_delayed;
+    q.provider = s->provider;
     if (const auto f = hub_.last(hub::FeedStatusTopic{in.id}); f && f->state == "delayed") q.delayed = true;
     return q;
 }

@@ -128,7 +128,7 @@ public:
     void set_live(bool on);
     bool live() const { return live_; }
     void set_freshness_ms(int ms) { freshness_ms_ = ms > 0 ? ms : kDefaultFreshnessMs; }
-    // The stock prices come from QuoteService: each stock feed holds its instrument (null: none).
+    // The prices come from QuoteService: each feed holds its instrument, stock or option (null: none).
     void set_quotes(history::QuoteService* quotes) { quotes_ = quotes; }
     int freshness_ms() const { return freshness_ms_; }
     void refresh_marks();  // re-evaluates every mark against the clock (once a second while live)
@@ -154,10 +154,8 @@ private:
     };
     struct Feed {  // live inputs per instrument, while live
         hub::Subscription demand, feed_status;
-        history::QuoteWatch hold;  // a stock: its price while the feed runs
-        bool option{false};
-        // An option's inputs, merged from its ticks (an option has no quote snapshot). A stock's prices are read from
-        // QuoteService's snapshot (inputs_of); only its delayed flag is kept here.
+        history::QuoteWatch hold;  // the instrument's price (a stock or an option) while the feed runs
+        // Prices come from QuoteService's snapshot (inputs_of); only the delayed flag from the feed status is kept here.
         MarkInputs in;
     };
 

@@ -1304,12 +1304,33 @@ QuoteService::QuoteService(hub::DataHub& hub, market::MarketCalendar& cal, QObje
     generation_sub_ = hub_.subscribe(hub::LiveGenerationTopic{}, this, [this](const quint64& g) { generation_ = g; });
 }
 
+namespace {
+
+// An option's quote origin: Stream only when both sides stream; otherwise the origin of the side that does not.
+hub::FieldOrigin option_quote_origin(const hub::OptionTick& t) {
+    const bool bid = t.bid.valid(), ask = t.ask.valid();
+    if (!bid && !ask) return hub::FieldOrigin::None;
+    if (bid && ask) {
+        if (t.bid.origin == hub::FieldOrigin::Stream && t.ask.origin == hub::FieldOrigin::Stream) return hub::FieldOrigin::Stream;
+        return t.bid.origin != hub::FieldOrigin::Stream ? t.bid.origin : t.ask.origin;
+    }
+    return bid ? t.bid.origin : t.ask.origin;
+}
+
+}  // namespace
+
 void QuoteService::watch(const Instrument& in) {
     auto& w = w_[in.id];
     if (w.refs++ > 0) return;
     w.in = in;
     w.snap.instrument = in.id;
     const InstrumentId id = in.id;
+    if (in.is_option()) {
+        // Greeks and model fields are not part of the price snapshot: they stay on OptionTickTopic. Not throttled: the
+        // order checks read this snapshot, and only held options (a few) are subscribed.
+        w.option = hub_.subscribe(hub::OptionTickTopic{id}, this, [this, id](const hub::OptionTick& t) { on_option_tick(id, t); });
+        return;
+    }
     w.trade = hub_.subscribe(hub::TradeTopic{id}, this, [this, id](const hub::TradeEvent& e) {
         auto it = w_.find(id);
         if (it == w_.end() || !std::isfinite(e.price) || hub::stale_generation(e.generation, generation_)) return;
@@ -1370,6 +1391,37 @@ void QuoteService::watch(const Instrument& in) {
         s.generation = st.generation;
         publish(id);
     }, hub::Throttle::ordered());
+}
+
+void QuoteService::on_option_tick(InstrumentId id, const hub::OptionTick& t) {
+    auto it = w_.find(id);
+    if (it == w_.end() || hub::stale_generation(t.generation, generation_)) return;
+    auto& s = it->second.snap;
+    if (t.bid.valid() || t.ask.valid()) {
+        const Millis when = std::max(t.bid.valid() ? t.bid.time : Millis{0}, t.ask.valid() ? t.ask.time : Millis{0});
+        const hub::FieldOrigin origin = option_quote_origin(t);
+        // A snapshot quote older than a stream quote never overwrites it.
+        if (!(origin == hub::FieldOrigin::Snapshot && s.quote_origin == hub::FieldOrigin::Stream && when <= s.quote_time)) {
+            s.bid = t.bid.valid() ? t.bid.value : kNaN;
+            s.ask = t.ask.valid() ? t.ask.value : kNaN;
+            s.quote_time = when;
+            s.quote_origin = origin;
+            s.quote_delayed = t.delayed;
+        }
+    }
+    if (t.last.valid() && !(t.last.origin == hub::FieldOrigin::Snapshot && s.last_origin == hub::FieldOrigin::Stream && t.last.time <= s.time)) {
+        s.last = t.last.value;
+        s.time = t.last.time;
+        s.last_origin = t.last.origin;
+    }
+    if (t.volume.valid()) s.volume = t.volume.value;
+    if (t.previous_close.valid()) s.previous_close = t.previous_close.value;
+    s.live = s.quote_origin == hub::FieldOrigin::Stream;
+    s.stale = false;
+    s.source = s.quote_origin == hub::FieldOrigin::Stream ? "stream" : "snapshot";
+    s.provider = t.provider;
+    s.generation = t.generation;
+    publish(id);
 }
 
 void QuoteService::unwatch(InstrumentId id) {
