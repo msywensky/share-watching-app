@@ -133,6 +133,15 @@ PriceCheck price_for(const MarketQuote& q, Side side, Strictness strictness, Mil
     return {exec, {}};
 }
 
+QString op_problem(const OrderOp& op, quint64 current_generation, const QString& blocked, Millis now, Millis deadline,
+                   const QString& late) {
+    if (op.connection_generation != current_generation) return QObject::tr("The connection changed since the order was confirmed.");
+    if (!blocked.isEmpty()) return blocked;
+    if (deadline > 0 && now > deadline) return late;
+    if (op.still_valid) return op.still_valid();
+    return {};
+}
+
 QString fetch_error_text(FetchError e) {
     switch (e) {
     case FetchError::None: return {};

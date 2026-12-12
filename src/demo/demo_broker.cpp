@@ -137,19 +137,12 @@ void DemoBroker::dispatch_now(const market::OrderOp& op, std::function<void(mark
         done({false, {}, "not connected"});
         return;
     }
-    if (op.connection_generation != generation_) {
-        done({false, {}, "the connection changed since the order was confirmed"});
+    if (const QString why = market::op_problem(op, generation_, {}, now_ms(), op.deadline,
+                                               QObject::tr("The order waited too long and was not sent."));
+        !why.isEmpty()) {
+        done({false, {}, why});
         return;
     }
-    if (op.deadline > 0 && QDateTime::currentMSecsSinceEpoch() > op.deadline) {
-        done({false, {}, "the order waited too long and was not sent"});
-        return;
-    }
-    if (op.still_valid)
-        if (const QString why = op.still_valid(); !why.isEmpty()) {
-            done({false, {}, why});
-            return;
-        }
     ++dispatched_;
     const bool ack = !faults_.drop_acks;
     switch (op.kind) {
