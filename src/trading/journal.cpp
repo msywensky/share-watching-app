@@ -281,16 +281,22 @@ void OrderJournal::record_preview(const market::OrderRequest& r, const market::O
     });
 }
 
-QVector<JournalOrder> OrderJournal::load() {
+QVector<JournalOrder> OrderJournal::load(Millis since) {
     flush();
     std::lock_guard lock(user_.mutex());
     auto& db = user_.db();
+    // ?1 = since (0: no restriction). Kept: an order with no state or a state that is not final, or placed since `since`.
+    const QString kept =
+        "(?1 <= 0 OR order_ref IN (SELECT order_ref FROM order_current WHERE state IS NULL "
+        "OR state NOT IN ('filled', 'cancelled', 'rejected', 'replaced')) "
+        "OR order_ref IN (SELECT order_ref FROM order_op WHERE created_at >= ?1))";
     std::map<QString, JournalOrder> orders;
     QVector<QString> order;  // first-seen order
     {
         auto s = db.prepare(
             "SELECT order_ref, kind, replaces_ref, broker, account, paper, broker_order_id, payload_json, created_at, dispatched_at "
-            "FROM order_op ORDER BY created_at, rowid");
+            "FROM order_op WHERE " + kept + " ORDER BY created_at, rowid");
+        s.bind(1, since);
         while (s.step()) {
             const QString ref = s.text(0);
             auto [it, fresh] = orders.try_emplace(ref);
@@ -318,7 +324,9 @@ QVector<JournalOrder> OrderJournal::load() {
     {
         auto s = db.prepare(
             "SELECT order_ref, source, state, broker_status, exec_id, qty, price, commission, at, raw_json, broker_order_id, "
-            "perm_ref, corrects, account FROM order_event ORDER BY id");
+            "perm_ref, corrects, account FROM order_event WHERE order_ref IN (SELECT order_ref FROM order_op WHERE " + kept +
+            ") ORDER BY id");
+        s.bind(1, since);
         std::map<QString, std::map<QString, market::Execution>> execs;
         std::map<QString, std::map<QString, double>> commissions;
         QSet<QString> corrected;

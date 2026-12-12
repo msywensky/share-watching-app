@@ -42,9 +42,10 @@ public:
     QVariant headerData(int section, Qt::Orientation o, int role) const override;
 
     void set_view(Tab tab, const QString& account_key);  // "" = all accounts
+    void set_show_earlier(bool on);  // Filled and Closed show every day, not only today
     void rebuild();
     void on_order_changed(const QString& ref);
-    static bool in_tab(const orders::TrackedOrder& o, Tab tab, Millis now);
+    static bool in_tab(const orders::TrackedOrder& o, Tab tab, Millis now, bool earlier = false);
     int count(Tab tab, const QString& account_key) const;
     const orders::TrackedOrder* order(int row) const;
     QString cell_text(int row, const QString& column) const;
@@ -53,6 +54,7 @@ public:
 private:
     orders::OrderService* svc_;
     Tab tab_{Working};
+    bool earlier_{false};
     QString account_;
     std::vector<QString> refs_;
 };

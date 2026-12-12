@@ -27,6 +27,12 @@ constexpr double kThroughPct = 0.05;
 constexpr double kWideSpreadPct = 0.10;
 constexpr Millis kKeepFinishedMs = 3 * 86400000LL;  // finished orders loaded at start (the dock shows today's)
 
+// The first moment of the calendar year (local time) that `t` falls in: a restart reads orders placed from then on.
+Millis start_of_year(Millis t) {
+    const int year = QDateTime::fromMSecsSinceEpoch(t).date().year();
+    return QDateTime(QDate(year, 1, 1), QTime(0, 0)).toMSecsSinceEpoch();
+}
+
 QString new_id() { return QUuid::createUuid().toString(QUuid::WithoutBraces); }
 QString money(double v) { return QLocale(QLocale::English).toString(v, 'f', 2); }
 QString qty_text(double v) { return QLocale(QLocale::English).toString(v, 'g', 12); }
@@ -91,7 +97,7 @@ OrderService::OrderService(hub::DataHub& hub, OrderJournal& journal, store::User
         limits_.market_quote_max_age_s =
             std::clamp(user_->setting("trading_market_quote_max_age_s", limits_.market_quote_max_age_s).toInt(), 1, 15);
     }
-    load_journal();
+    load_journal(true);
 }
 
 OrderService::~OrderService() = default;
@@ -1227,9 +1233,19 @@ void OrderService::mark_resolved(const QString& order_ref) {
     changed(*o);
 }
 
-void OrderService::load_journal() {
+void OrderService::show_earlier() {
+    load_journal(false);
+    Q_EMIT orders_changed();
+}
+
+void OrderService::load_journal(bool startup) {
     const Millis t = now();
-    for (const auto& j : journal_.load()) {
+    // At startup only this year's orders (and the unfinished ones) are read; show_earlier reads the rest.
+    const Millis since = startup ? start_of_year(t) : 0;
+    QSet<QString> in_memory;
+    for (const auto& o : orders_) in_memory.insert(o.order_ref);
+    for (const auto& j : journal_.load(since)) {
+        if (in_memory.contains(j.order_ref)) continue;
         TrackedOrder o;
         o.order_ref = j.order_ref;
         o.broker = j.broker;
@@ -1248,7 +1264,7 @@ void OrderService::load_journal() {
         for (const auto& x : j.executions) o.executions[x.exec_id] = x;
         const auto st = j.state.value_or(OrderState::Submitting);
         if (terminal(st)) {
-            if (t - j.updated_at > kKeepFinishedMs) continue;
+            if (startup && t - j.updated_at > kKeepFinishedMs) continue;
             o.state = st;
         } else {
             // Not proven filled, cancelled or rejected: Unknown until the broker's reconciliation says otherwise.

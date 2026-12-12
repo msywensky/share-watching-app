@@ -6,6 +6,8 @@
 
 #include "trading_rig.hpp"
 
+#include "ui/orders_panel.hpp"
+
 using namespace swa;
 using namespace swa_test;
 using market::OrderState;
@@ -528,4 +530,90 @@ TEST_CASE("only broker evidence outranks a Rejected that an error report said", 
     CHECK_FALSE(orders::outranks_error_rejection(S::Working, true));
     CHECK_FALSE(orders::outranks_error_rejection(S::Rejected, false));
     CHECK_FALSE(orders::outranks_error_rejection(S::Unknown, false));
+}
+
+// ================================================================ P4: the restart reads this year's orders
+namespace {
+
+// An order placed at `at` and acknowledged; `end` (if any) ends it at `at` + 1 ms.
+void write_order(orders::OrderJournal& j, const QString& ref, Millis at, std::optional<OrderState> end) {
+    market::OrderOp op;
+    op.op_id = ref + "-op";
+    op.kind = market::OrderOp::Place;
+    op.profile = "demo";
+    op.account = "DEMO1";
+    op.paper = market::PaperFlag::Paper;
+    op.request.broker = "demo";
+    op.request.account = "DEMO1";
+    op.request.order_ref = ref;
+    op.request.instrument.code = "S1";
+    op.request.side = Side::Buy;
+    op.request.type = market::OrderType::Limit;
+    op.request.quantity = 10;
+    op.request.limit_price = 10.0;
+    j.record_op(op, at, {});
+    j.mark_dispatched(op.op_id, at, "7");
+    market::OrderUpdate u;
+    u.handle = {"demo", ref, "7"};
+    u.state = OrderState::Working;
+    u.source = "order_status";
+    u.account = "DEMO1";
+    u.app_owned = true;
+    u.time = at;
+    j.append_update(ref, u);
+    if (end) {
+        u.state = *end;
+        u.time = at + 1;
+        j.append_update(ref, u);
+    }
+}
+
+}  // namespace
+
+TEST_CASE("the journal's restart read skips a final order from before the year; load(0) reads every order", "[trading][journal]") {
+    QTemporaryDir dir;
+    auto user = store::UserStore::open(dir.path() + "/user.db");
+    orders::OrderJournal journal(*user);
+    const Millis last_year = QDateTime(QDate(2026, 6, 1), QTime(12, 0)).toMSecsSinceEpoch();
+    const Millis this_year = QDateTime(QDate(2027, 1, 15), QTime(12, 0)).toMSecsSinceEpoch();
+    const Millis year_start = QDateTime(QDate(2027, 1, 1), QTime(0, 0)).toMSecsSinceEpoch();
+    write_order(journal, "old-final", last_year, OrderState::Cancelled);
+    write_order(journal, "old-open", last_year, std::nullopt);
+    write_order(journal, "new-final", this_year, OrderState::Cancelled);
+    journal.flush();
+    auto refs = [](const auto& loaded) {
+        QSet<QString> s;
+        for (const auto& o : loaded) s.insert(o.order_ref);
+        return s;
+    };
+    CHECK(refs(journal.load(year_start)) == QSet<QString>{"old-open", "new-final"});
+    CHECK(refs(journal.load()) == QSet<QString>{"old-final", "old-open", "new-final"});
+}
+
+TEST_CASE("a restart leaves a finished order from an earlier year in the journal; show_earlier reads it in", "[trading][journal]") {
+    TradeRig rig;
+    const Millis last_year = QDateTime(QDate(2026, 6, 1), QTime(12, 0)).toMSecsSinceEpoch();
+    write_order(*rig.journal, "old-final", last_year, OrderState::Cancelled);
+    rig.journal->flush();
+    rig.restart();
+    CHECK(rig.svc->order("old-final") == nullptr);
+    rig.svc->show_earlier();
+    REQUIRE(rig.svc->order("old-final"));
+    CHECK(rig.svc->order("old-final")->state == OrderState::Cancelled);
+    rig.svc->show_earlier();  // a second call changes nothing
+    CHECK(rig.svc->orders().size() == 1);
+}
+
+TEST_CASE("the Filled and Closed tabs list earlier days only with Show earlier orders on", "[trading][ui]") {
+    const Millis now = QDateTime(QDate(2027, 1, 15), QTime(12, 0)).toMSecsSinceEpoch();
+    orders::TrackedOrder filled;
+    filled.state = OrderState::Filled;
+    filled.created = filled.updated = now - 2 * 86400000LL;
+    orders::TrackedOrder cancelled = filled;
+    cancelled.state = OrderState::Cancelled;
+    using Tab = ui::OrdersModel::Tab;
+    CHECK_FALSE(ui::OrdersModel::in_tab(filled, Tab::Filled, now));
+    CHECK(ui::OrdersModel::in_tab(filled, Tab::Filled, now, true));
+    CHECK_FALSE(ui::OrdersModel::in_tab(cancelled, Tab::Closed, now));
+    CHECK(ui::OrdersModel::in_tab(cancelled, Tab::Closed, now, true));
 }
