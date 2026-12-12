@@ -599,9 +599,8 @@ Alpaca SIP.
 
 ## Phase 3: Options (instruments, chain service, Option Chain window) on demo and Alpaca
 
-**Status: implemented** on branch `feat/phase-3` (tests in `tests/app/test_options.cpp`, plus `[alpaca][options]`,
-`[live][options]` and the 200-row `[perf]` case). The Alpaca exit criteria need the owner's run with real keys
-on Windows, Linux and macOS. Deviations, also in decision 0002: the market cache moves to schema version 2
+Tests: `tests/app/test_options.cpp`, plus `[alpaca][options]`, `[live][options]` and the 200-row `[perf]` case.
+Deviations (also in decision 0002): the market cache moves to schema version 2
 (`chain_fetch` and `option_oi` tables: the per-day contract cache and open interest survive restarts);
 `OptionTick` gains `previous_close`; the chain's contracts come from the history provider (they're cached in
 its market db), and its rows stream through the live provider; `--option-chain` opens the window at start-up
@@ -705,7 +704,7 @@ release pipelines. Revisit after Step 0 and Phase 5.
   types. Nothing in `swa_market` or above includes an `ibproto` header except through `swa_ib`.
 - A CMake check fails the build if `swa_ibproto` links anything other than Qt.
 
-**Step 0: go/no-go spike, before the adapter design is committed.** *Status: passed on Windows against paper IB Gateway 10.50 on 2026-12-09 (server version 178, text protocol); results and provenance in 0009. TWS itself was not tested (the owner uses IBKR Desktop). The macOS run is still to do.* A fake server only confirms the
+**Step 0: go/no-go spike, before the adapter design is committed.** A fake server only confirms the
 client's own assumptions, not compatibility with current TWS/Gateway. So first, on a supported **paper**
 TWS or Gateway build, prove that the permitted public references are enough for the chosen protocol
 version and messages: the handshake, one contract-details request, one historical-data request, and one
@@ -751,7 +750,7 @@ trading), 127.0.0.1 trusted.
 
 ## Phase 5: IB stock data (history, live, symbols, calendar)
 
-*Status: implemented on `feat/phase-5` (2026-12-10) and tested against the scripted fake server; the measurements in item 7 and the exit criteria against paper TWS/Gateway (Windows and the Mac mini) are still to do. As built, provisional choices and open measurements: 0009, "Phase 5 as built".*
+Provisional choices and measurements as built: decision 0009, "Phase 5 as built".
 
 1. **`IbHistoryProvider : IHistoryProvider`**
    - `fetch(in, iv, from, to)` becomes `reqHistoricalData(end=to, duration, barSize, whatToShow, useRTH=0 for stocks / 1 for options, formatDate=2)`. Bars outside `[from, to)` are trimmed.
@@ -812,8 +811,7 @@ trading), 127.0.0.1 trusted.
 
 Goal: the Phase 3 chain window runs on IB, streaming within the line capacity.
 
-_Status: built against the fake server (decision 0009, "Phase 6 as built"); the exit criteria on TWS paper, Windows
-and the Mac mini, are the owner's. The chain provider now follows "Use for: option chain" and switches at once._
+The chain provider follows "Use for: option chain" and switches at once. As built: decision 0009, "Phase 6 as built".
 
 1. **`IbOptionChainProvider : IOptionChainProvider`**
    - `expiries()` uses `reqSecDefOptParams(underlying conId)`, filtered to exchange SMART, returning every trading class as an option root. The default class comes from the shared `default_root()` (Phase 3).
@@ -837,8 +835,7 @@ and the Mac mini, are the owner's. The chain provider now follows "Use for: opti
 
 ## Phase 7: Broker portfolio (IB)
 
-_Status: built against the fake server (decision 0009, "Phase 7 as built"); the message check and the exit criteria on
-TWS paper, Windows and the Mac mini, are the owner's._
+As built: decision 0009, "Phase 7 as built".
 
 On Windows and the Mac mini, the app connects to TWS or Gateway on loopback. On Linux, the panel stays
 "Connect a broker" unless TWS or Gateway runs on that machine (IB's Linux build, on loopback) or the app
@@ -891,8 +888,7 @@ reaches one through a protected connection (Alpaca positions are a future phase)
 
 ## Phase 8: Single-leg trading (limit and market)
 
-_Status: built against the demo broker and the fake server (decision 0009, "Phase 8 as built"); the paper exit
-criteria on TWS, Windows and the Mac mini, and the live sign-off are the owner's._
+As built: decision 0009, "Phase 8 as built".
 
 Paper trading is accepted in this phase. **Live enablement is a separate step** (item 9) that needs
 the crash and dispatch gates below and the owner's explicit sign-off.

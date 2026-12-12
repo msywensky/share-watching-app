@@ -5,15 +5,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Project state
 
 Share Watching App (SWA) is a Qt 6 / C++20 desktop charting app being rebuilt around **Alpaca** and
-**Interactive Brokers** (option chains, a broker-only portfolio, single-leg trading):
-`docs/ib-alpaca-trading-plan.md` is the phased plan and the source of truth for that work, recorded in
-`docs/decisions/0009-…` (accepted). **Phases 1 to 7 are built (the Phase 4 macOS Gateway run, the Phase 5 measurements that need real-time stock data, and
-the Phase 6 and 7 TWS checks are still to record); Phase 8 (single-leg trading: `OrderJournal`, `OrderService`,
-`DemoBroker`, `IbOrderRouter`, the order ticket and the Orders window) is in progress on `feat/phase-8`**: EODHD, the
-gap filler and FX are gone;
-Alpaca provides stock history, live streams, symbols (with the Nasdaq Trader files) and the calendar;
-providers are chosen through `market::BrokerRegistry` (Demo, Alpaca, IB; IB is the default once "Connect at start" is on). Without Alpaca
-keys the app runs in demo mode. Follow the plan's phase order and decisions.
+**Interactive Brokers** (option chains, a broker-only portfolio, single-leg trading).
+
+- **Phase state** (what is built, merged, and still waiting on the owner's checks): `docs/STATUS.md`. Update it in the
+  same change whenever a phase changes state.
+- **Phase scope** (what each phase must do; the source of truth for that work): `docs/ib-alpaca-trading-plan.md`.
+  Recorded decisions: `docs/decisions/0009-…`.
+
+EODHD, the gap filler and FX are gone. Alpaca provides stock history, live streams, symbols (with the Nasdaq Trader
+files) and the calendar. Providers are chosen through `market::BrokerRegistry` (Demo, Alpaca, IB; IB is the default once
+"Connect at start" is on). Without Alpaca keys the app runs in demo mode. Follow the plan's phase order and decisions.
 
 Design decisions and deviations from the original design live in `docs/decisions/` (0002 lists the
 implementation choices: GUI-thread networking, one SQLite connection per database, `QT_NO_KEYWORDS`, …).
@@ -56,7 +57,7 @@ ctest --test-dir build --output-on-failure -LE perf   # both (ctest sets offscre
 ctest --test-dir build -L perf                # the [perf] load test: 5,000 msg/s for 60 s (hidden tag)
 $env:SWA_IB_LIVE_PORT = "4002"; build\bin\swa_tests.exe "[.ib-live]"       # optional: one handshake against a real paper Gateway/TWS (no order)
 $env:SWA_IB_LIVE_PORT = "4002"; build\bin\swa_tests.exe "[.ib-measure]"    # optional: the 0009 measurements on paper (app closed; prints a report)
-$env:SWA_IB_LIVE_PORT = "7497"; build\bin\swa_tests.exe "a real paper TWS reports the portfolio messages"  # optional: Phase 7 account messages (read-only; SWA_IB_WAIT_FILL_S=120 to watch a TWS fill)
+$env:SWA_IB_LIVE_PORT = "7497"; build\bin\swa_tests.exe "a real paper TWS reports the portfolio messages"  # optional: account messages (read-only; SWA_IB_WAIT_FILL_S=120 to watch a TWS fill)
 
 build\bin\swa_tests.exe "[history]"                                     # one tag
 build\bin\swa_tests.exe "coverage subtraction and range splitting"      # one test case by name
@@ -89,7 +90,7 @@ build\bin\ShareWatchingApp.exe --build-indicators --demo   # build and load ever
 Other options: `--ib` / `--ib-port <port>` (use TWS or IB Gateway on this computer for stock history and live data, cache `market-ib.db`),
 `--option-chain` (open the Option Chain window), `--data-dir`, `--layout 2x2`, `--chart-type`, `--fresh-workspace`, `--prebuilt-indicators`
 (no compiler), `--screenshot-delay`. `--screenshot` is the standard smoke test for UI changes. Log:
-`bin/logs/swa.log` (keys redacted by `base::redact()`). Trading (Phase 8) is off until switched on per account in Settings →
+`bin/logs/swa.log` (keys redacted by `base::redact()`). Trading is off until switched on per account in Settings →
 Trading; `--demo` trades against the synthetic demo broker. Live accounts stay unavailable unless `trading.ini` in the data
 folder has `[trading] live_signed_off=true`: the owner's sign-off, which the app reads and never writes.
 
@@ -110,7 +111,7 @@ Two halves:
    | L0 | `swa_base` (types, `Instrument`, `BarRec`, paths, logging/redaction, `SecretStore`) |
    | L1 | `swa_hub` (`hub::DataHub`: typed pub/sub topics and live-demand priorities) |
    | L2 | `swa_store` (SQLite: market cache db and user db, `PRAGMA user_version` migrations) |
-   | L3 / L3.5 | `swa_market` (provider interfaces, US calendars, instrument master, symbology, `RequestScheduler`, `ResourceAllocator`, `SnapshotRotator`, `FeedThread`, `BrokerRegistry`, `msgpack`, Nasdaq symbol files), `swa_demo` (synthetic provider, load generator), `swa_alpaca` (REST + MessagePack stream); `swa_ibproto` (IB wire protocol, Qt only) and `swa_ib` (IB adapters) from Phase 4, decision 0010 |
+   | L3 / L3.5 | `swa_market` (provider interfaces, US calendars, instrument master, symbology, `RequestScheduler`, `ResourceAllocator`, `SnapshotRotator`, `FeedThread`, `BrokerRegistry`, `msgpack`, Nasdaq symbol files), `swa_demo` (synthetic provider, load generator), `swa_alpaca` (REST + MessagePack stream); `swa_ibproto` (IB wire protocol, Qt only) and `swa_ib` (IB adapters), decision 0010 |
    | L4 | `swa_history` (`HistoryService`, `LiveBarBuilder`, `QuoteService`, transforms), `swa_options` (`OptionChainService`) |
    | L5–L6 | `swa_indicators`, `swa_scripting`, `swa_portfolio`, `swa_trading` (`OrderJournal`, `OrderService`; namespace `swa::orders`), `swa_chart` |
    | L7 | `swa_ui` (main window, ADS docks, panels, dialogs, chart windows, script editor) |

@@ -1,30 +1,54 @@
 # Share Watching App
 
 An open-source (Apache-2.0) native desktop application for watching and analysing US shares, ETFs
-and options, with **Interactive Brokers** and **Alpaca** as its data sources and brokers.
+and options, with **Interactive Brokers** (IB) and **Alpaca** as its data sources and brokers.
 
 ## Status
 
 The app is being rebuilt around Interactive Brokers and Alpaca, with option chains, a broker-only
-portfolio and single-leg trading (`docs/ib-alpaca-trading-plan.md`, decision 0009). **Phase 2 is
-done:** **Alpaca** stock data (history, live streams, symbols, trading calendar) on Windows, Linux and
-macOS, with providers chosen in Settings → Brokers. Without an Alpaca key the app runs in **demo mode**
-(synthetic data). Option chains arrive in Phase 3 and Interactive Brokers in Phase 4.
+portfolio and single-leg trading. The phase-by-phase state, and the checks still waiting on the owner, are in
+[`docs/STATUS.md`](docs/STATUS.md). The scope of each phase is in `docs/ib-alpaca-trading-plan.md`.
+
+Without an Alpaca or IB connection the app runs in **demo mode** (synthetic data). The IB client is
+written from IB's public protocol documentation; it contains no IB SDK code.
 
 - Requirements trace: `docs/requirements-traceability.md`. Decisions: `docs/decisions/`.
+- Data model and runtime model: `docs/data-model/orm.json` and `docs/RUNTIME_MODEL.md`.
+- Contributing and licensing: `CONTRIBUTING.md`, `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`.
 
 ## Features
 
 - **Provider-neutral data layer**: history, symbol, live, option-chain, account and order
-  interfaces that the IB and Alpaca providers implement; a shared request scheduler (priorities,
-  de-duplication, rate limits, retries) and reconnect policy. **Streams first**: live values come
-  from streams, granted within each provider's stream capacity by priority (charts, then the
-  watchlist); the rest is refreshed by snapshots. Only what is visible asks for live data, and
-  streaming connections decode on their own threads.
-- **Local historical store** (SQLite, WAL, FTS5) per provider, with typed coverage-based
-  read-through. Re-opening a chart costs zero requests. Intervals 1m–1M are derived locally
-  (session-anchored) on the NYSE calendar (holidays, early closes), and **Tools → Data Browser**
-  queries the store like the API.
+  interfaces, with Alpaca and IB as providers and a synthetic demo provider. Providers are chosen in
+  **Tools → Settings → Brokers**, and "Use for" picks one per feature. A shared request scheduler
+  (priorities, de-duplication, rate limits, retries) and a reconnect policy sit underneath.
+  **Streams first**: live values come from streams, granted within each provider's stream capacity by
+  priority (charts, then the watchlist); the rest is refreshed by snapshots. Only what is visible asks
+  for live data, and streaming connections decode on their own threads.
+- **Local historical store** (SQLite, WAL, FTS5) with typed coverage-based read-through. Re-opening a
+  chart costs zero requests. Intervals 1m–1M are derived locally (session-anchored) on the NYSE
+  calendar (holidays, early closes), and **Tools → Data Browser** queries the store like the API.
+- **Option chains**: **View → Option chain** (or `--option-chain`) shows a stock's chain with dropdowns
+  for the expiry (M = monthly, W = weekly, with days to expiry) and for how many strikes, and can centre
+  the strikes on the last price. Contracts stream within the provider's quote capacity; the rest show as
+  not streaming.
+- **Broker portfolio** (IB): positions and account values come from the broker only. Manual
+  transactions, CSV import and the cost-basis engine were removed. Positions are marked from the live
+  stream where the market data allows it; delayed data never gives a live mark.
+- **Single-leg trading** (off until you switch it on):
+  - Turn it on per account in **Settings → Trading**. The page only appears when a broker that can trade
+    is registered; every order still needs a confirmation.
+  - Open the ticket from a chart's right-click menu (**Trade SYMBOL…**) or from the option chain. Orders
+    are single-leg, limit or market, DAY only. The ticket previews the order (IB's `whatIf`: commission,
+    margin change and equity after the order) before it is confirmed.
+  - Per-account limits on contracts, shares and notional value apply before anything is sent.
+  - **View → Orders** lists Working, Filled, Closed and Unknown orders. An order is Unknown when the app
+    has not had a clear answer from the broker (for example, no acknowledgement within 10 seconds); it
+    blocks a duplicate of itself until you resolve it with **Mark resolved**. Orders survive restarts, and
+    orders placed outside the app are shown read-only.
+  - `--demo` trades against a synthetic demo broker.
+  - **Live accounts stay unavailable** until the owner signs off: the app reads
+    `live_signed_off` from the `[trading]` section of `trading.ini` in the data folder and never writes it.
 - **Up to 20 chart windows** (dock, tab, split, float) with layout presets and symbol-link groups.
 - **Layers** are containers: indicator layers hold indicators, trigger layers hold triggers and
   drawings layers hold drawings, beside the chart layer (Bars, Candles, Hollow, Volume Candles, Line,
@@ -55,12 +79,11 @@ macOS, with providers chosen in Settings → Brokers. Without an Alpaca key the 
   each indicator's inputs and values. A `</>` button opens the C++ source.
 - **Script editor**: syntax highlighting, Ctrl+B to build, a problems list and **hot reload**.
 - **Triggers** (rule builder or indicator alert conditions), **drawings** anchored to time and price,
-  and a **watchlist**. The **portfolio** comes from the broker (Phase 7); until then it asks you to
-  connect one. The Watchlist, Portfolio and Trigger events are windows of their own that can be
-  moved, tabbed, floated and closed independently (View menu to reopen them).
-- **Demo mode**: synthetic US instruments (DEMO1, DEMO2, DEMOETF) and a synthetic live feed with
-  bid/ask, offline, with no account. Demo data is always labelled synthetic and is kept in a separate
-  cache.
+  and a **watchlist**. The Watchlist, Portfolio, Orders and Trigger events are windows of their own that
+  can be moved, tabbed, floated and closed independently (View menu to reopen them).
+- **Demo mode**: synthetic US instruments (DEMO1, DEMO2, DEMOETF), a synthetic live feed with bid/ask,
+  a synthetic option chain and a synthetic broker, offline, with no account. Demo data is always labelled
+  synthetic and is kept in a separate cache.
 
 ## Building (Windows, MinGW — the verified configuration)
 
@@ -99,7 +122,7 @@ The built-in indicator modules in `share/swa/plugins` are built during the app b
 itself; without one, built-in indicators load the shipped modules and only your own scripts need a
 compiler. The test executables in `bin` are not needed to run the app.
 
-The framework alone (no Qt) builds with `-DSWA_BUILD_APP=OFF`.
+The framework alone (no Qt) builds with `-DSWA_BUILD_APP=OFF` (or `cmake --preset framework-only`).
 
 ## Building (Windows, MSVC)
 
@@ -127,18 +150,22 @@ prompt, it loads the environment of the matching `vcvars64.bat` itself.
 
 ## Building (Linux and macOS)
 
-The same CMake project (GCC ≥ 12, Clang ≥ 16 or AppleClang) with Qt 6.8 and Qt WebSockets:
+The same CMake project (GCC ≥ 12, Clang ≥ 16 or AppleClang) with Qt 6.8 and Qt WebSockets. The
+executable is `build/bin/ShareWatchingApp`.
 
 ```bash
 ./buildlinux.sh          # Linux: needs libsecret-1-dev and pkg-config; QT_DIR=<qt>/gcc_64 if Qt isn't found
 ./buildlinux.sh test     # build, then run the tests (not the 60 s load test)
-./buildmac.sh            # macOS: Homebrew Qt, CMake and Ninja
+./buildmac.sh            # macOS: Homebrew Qt (brew --prefix qt), CMake and Ninja
 ```
+
+On Linux, a Wayland session runs the app through XWayland, so windows can float; set
+`QT_QPA_PLATFORM=wayland` to use native Wayland instead (then windows cannot float).
 
 API secrets go to the OS keychain through QtKeychain (libsecret on Linux, Keychain on macOS), used
 from the system or fetched during configure (`-DSWA_QTKEYCHAIN=AUTO|FETCH|OFF`). On macOS an unsigned
 local build may ask for Keychain access again after a rebuild: choose **Always Allow**. CI builds
-and tests all three platforms; running on a Linux desktop and on Apple Silicon is still to be
+and tests all three platforms. Running the app on a Linux desktop and on Apple Silicon is still to be
 confirmed (decision 0009).
 
 ### Packaging for macOS
@@ -162,23 +189,67 @@ That job needs the repository secrets `MACOS_CERT_P12` (base64 of the exported D
 ## Running
 
 ```powershell
-build\bin\ShareWatchingApp.exe --demo          # synthetic offline data, no account
-build\bin\ShareWatchingApp.exe --build-indicators --demo   # build and load every indicator, then exit
+build\bin\ShareWatchingApp.exe --demo                       # synthetic offline data, no account
+build\bin\ShareWatchingApp.exe --build-indicators --demo    # build and load every indicator, then exit
 ```
 
-**Alpaca**: enter the API key ID and secret (paper or live keys both give market data), the market
-data plan (Basic: IEX, 30 streamed symbols; Algo Trader Plus: SIP) and the rate limit in
+On macOS and Linux, run `build/bin/ShareWatchingApp` the same way.
+
+### Alpaca
+
+Enter the API key ID and secret (paper or live keys both give market data), the market data plan
+(Basic: IEX, 30 streamed symbols; Algo Trader Plus: SIP) and the rate limit in
 **Tools → Settings → Brokers → Alpaca**, then **Test connection**. The secret is kept in the OS keychain
 (Windows Credential Manager, macOS Keychain, libsecret), never in a file; Alpaca's
 `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY` environment variables are read when nothing is stored.
 With keys set, Alpaca is the default for stock history and live data; "Use for" picks a provider per
-feature. `--alpaca` forces Alpaca (demo mode with a note when there is no key); `--ib` is a
-placeholder until Phase 4. Alpaca allows one stock stream per account: a second instance streaming
-with the same account is refused and refreshes its watchlist by snapshots instead.
+feature. `--alpaca` forces Alpaca (demo mode with a note when there is no key). Alpaca allows one stock
+stream per account: a second instance streaming with the same account is refused and refreshes its
+watchlist by snapshots instead.
 
-Other options: `--symbol DEMO1 --interval 5m --indicators swa.vwap,swa.rsi --layout 2x2
---chart-type heikin_ashi --data-dir <dir> --screenshot out.png`, and `--prebuilt-indicators` (use
-the shipped built-in modules and no compiler, as on a PC without one).
+### Interactive Brokers
+
+Run TWS or IB Gateway on this computer, then in its settings (TWS: **Edit → Global Configuration → API →
+Settings**) turn on *Enable ActiveX and Socket Clients*, leave *Read-Only API* off (it is only needed for
+trading), and add `127.0.0.1` to *Trusted IPs*. In **Tools → Settings → Brokers → Interactive Brokers**:
+
+| Port | Application |
+|---|---|
+| 7497 | TWS paper (the default) |
+| 7496 | TWS live |
+| 4002 | IB Gateway paper |
+| 4001 | IB Gateway live |
+
+Turn on **Connect at start** to use IB for stock history, live data, option chains and the portfolio;
+**Test connection** checks the link. `--ib` uses IB for one run, whatever "Connect at start" says, and
+`--ib-port <port>` picks the port for that run.
+
+The IB connection is plain, unencrypted TCP. The app connects to loopback by default; a remote host
+is refused unless **Allow a remote host** is on, and a remote connection should go through a protected
+transport such as an SSH tunnel to loopback. Each app instance needs its own client ID.
+
+### Command-line options
+
+```powershell
+build\bin\ShareWatchingApp.exe --symbol DEMO1 --interval 5m --indicators swa.vwap,swa.rsi --layout 2x2 `
+      --chart-type heikin_ashi --data-dir <dir> --screenshot out.png --exit-after 10000
+```
+
+| Option | Meaning |
+|---|---|
+| `--demo` | demo mode: synthetic data and a synthetic broker, with a separate cache |
+| `--alpaca` | Alpaca for stock history and live data |
+| `--ib`, `--ib-port <port>` | IB (TWS or IB Gateway on this computer) for stock history and live data, for this run |
+| `--option-chain` | open the Option Chain window |
+| `--symbol <s>`, `--interval <i>` | open a symbol in the active window, at an interval |
+| `--indicators <ids>` | add indicators (comma-separated ids) to the active window |
+| `--layout <preset>`, `--chart-type <key>` | layout preset (`1`, `2x2`, `2x4`, …) and chart type for the active window |
+| `--data-dir <dir>` | data directory (default: the per-user app data folder) |
+| `--fresh-workspace` | ignore the saved workspace |
+| `--prebuilt-indicators` | use the shipped built-in modules and no compiler |
+| `--build-indicators` | build and load every indicator script, then exit |
+| `--screenshot <file>`, `--screenshot-delay <ms>` | save a PNG of the main window after the delay (default 8000 ms) |
+| `--exit-after <ms>` | quit after this many milliseconds |
 
 On first start SWA builds every indicator script (built-ins and yours) with the detected C++
 toolchain, CMake and Ninja (about 10 s for the seven built-ins), then caches the modules by source
@@ -212,10 +283,33 @@ and read source before you build it.
 
 ## Tests
 
+Catch2 tests, run through CTest or directly:
+
 ```powershell
-build\bin\ntf_tests.exe     # NTF: golden vectors, rollback, time zones, built-ins, plugin ABI
-build\bin\swa_tests.exe     # SWA: store, history, live pipeline, calendar, search, transforms, UI
+build\bin\ntf_tests.exe                                  # NTF: golden vectors, rollback, time zones, built-ins, plugin ABI
+$env:QT_QPA_PLATFORM = "offscreen"; build\bin\swa_tests.exe   # SWA: store, history, live, options, IB, trading, UI
+ctest --test-dir build --output-on-failure -LE perf      # both suites, without the load test
+ctest --test-dir build -L perf                           # the 60 s load test (5,000 messages a second)
+build\bin\swa_tests.exe --list-tests                     # every test case
 ```
+
+Tests use synthetic fixtures only; the repository holds no market data, keys or recorded vendor responses.
+
+Hidden tests that need a paper TWS or IB Gateway are off by default. They read the port from
+`SWA_IB_LIVE_PORT` (4002 for Gateway, 7497 for TWS):
+
+```powershell
+$env:SWA_IB_LIVE_PORT = "4002"; build\bin\swa_tests.exe "[.ib-live]"      # one connection handshake, no order
+$env:SWA_IB_LIVE_PORT = "4002"; build\bin\swa_tests.exe "[.ib-measure]"   # the decision 0009 measurements (close the app first)
+$env:SWA_IB_LIVE_PORT = "7497"; build\bin\swa_tests.exe "a real paper TWS reports the portfolio messages"   # read-only
+```
+
+## Documentation
+
+- `docs/ib-alpaca-trading-plan.md`: the phased plan, the source of truth for the rebuild.
+- `docs/decisions/`: design decisions and the deviations from the original design.
+- `docs/requirements-traceability.md`: requirements mapped to code and tests.
+- `CONTRIBUTING.md`: how to contribute, and the clean-room rule for the IB client.
 
 ## Licence
 
