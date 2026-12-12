@@ -42,6 +42,8 @@ struct TradeRig {
     bool stream{true}, delayed{false}, have_quote{true}, session{true};
     bool session_known{true};  // false: the calendar can't say whether the regular session is open
     bool hub_quotes{false};    // true: OrderService reads quotes through its own path (the hub), not the injected function
+    // The instrument lookup of the store this app runs on (what main.cpp gives OrderService). Unset: stored ids are kept.
+    std::function<std::optional<Instrument>(const Instrument&)> master_lookup;
     QString broker_id{"demo"}, account{"DEMO001"};
 
     explicit TradeRig(demo::DemoBroker::Options o = {}) {
@@ -89,6 +91,7 @@ struct TradeRig {
             if (!session_known) return std::nullopt;
             return session;
         };
+        env.current_instrument = master_lookup;
         return env;
     }
     // From here OrderService::quote() reads what the providers published on the hub (SnapshotTopic, OptionTickTopic,

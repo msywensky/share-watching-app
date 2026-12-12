@@ -766,10 +766,6 @@
       "detail": "trading.ini (the data folder) holds live_signed_off. The app reads it and never writes it, so no table and no key guards it."
     },
     {
-      "title": "Restored orders keep a stale instrument id.",
-      "detail": "The journal stores each order's instrument id in its payload (request_to_json writes in[\"id\"]), and request_from_json restores it unchanged. load_journal (order_service.cpp) does not resolve the instrument by symbol against the current master. Quote lookups and the live-market check key on that id, so a restored order can be checked against another instrument's quote after a provider switch or a rebuilt cache. Resolve by code at restore. Found by reading the code; not reproduced."
-    },
-    {
       "title": "order_current can disagree with the in-memory order state.",
       "detail": "order_current takes the latest state-bearing event (stores.cpp, the order_current view). The in-memory state uses fold_state, which keeps a final state against a later non-error status and lets broker evidence outrank a Rejected that came from an error (journal.hpp). After Filled, a late Working status shows as working in the view and as filled in memory. Found by reading the code; not reproduced. See docs/RUNTIME_MODEL.md section 4.4."
     }

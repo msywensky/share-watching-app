@@ -1087,3 +1087,35 @@ TEST_CASE("the delayed flag a provider publishes reaches the snapshot the order 
     REQUIRE(rig.spin_until([&] { return rig.svc->quote(stock) && !rig.svc->quote(stock)->delayed; }, 2000));
     CHECK(has(rig.issues(rig.place(stock, Side::Buy, 10)), "market.quote", Issue::Pass));
 }
+
+TEST_CASE("a restored order takes the instrument the current store knows, by code", "[trading][journal]") {
+    TradeRig rig;
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(r.sent);
+    // The store was rebuilt, so the same symbol has another id now.
+    rig.master_lookup = [](const Instrument& stored) -> std::optional<Instrument> {
+        Instrument in = stored;
+        in.id = 77;
+        return in;
+    };
+    rig.restart();
+    const auto* o = rig.svc->order(r.order_ref);
+    REQUIRE(o);
+    CHECK(o->request.instrument.id == 77);
+    CHECK(o->request.instrument.code == "DEMO1");
+}
+
+TEST_CASE("a restored order the current store doesn't know keeps no instrument id and can't be amended", "[trading][journal]") {
+    TradeRig rig;
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(r.sent);
+    rig.master_lookup = [](const Instrument&) -> std::optional<Instrument> { return std::nullopt; };
+    rig.restart();
+    const auto* o = rig.svc->order(r.order_ref);
+    REQUIRE(o);
+    CHECK(o->request.instrument.id == 0);
+    CHECK(o->request.instrument.code == "DEMO1");  // still shown by its symbol
+    const auto d = rig.svc->amend_draft(r.order_ref, 12, 9.10);
+    REQUIRE(d);
+    CHECK(has(rig.svc->validate(*d), "order.instrument", Issue::Refusal));
+}

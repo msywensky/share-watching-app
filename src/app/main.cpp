@@ -314,6 +314,7 @@ int main(int argc, char** argv) {
     {
         orders::OrderService::Env env;
         env.regular_session = [&calendar](const Instrument& in, Millis t) { return calendar.is_open(in.exchange, t, SessionMode::Regular); };
+        env.current_instrument = [&master](const Instrument& stored) { return master.resolve(stored.code); };
         orders.set_env(env);
         QSettings signoff(base::Paths::data_dir() + "/trading.ini", QSettings::IniFormat);
         orders.set_live_signed_off(signoff.value("trading/live_signed_off", false).toBool());
