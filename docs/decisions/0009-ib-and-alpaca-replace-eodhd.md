@@ -350,9 +350,12 @@ Findings worth keeping:
 |---|---|---|---|---|
 | IB Gateway | 10.50 | Windows 11 | 178 | Handshake, reference data, history, market data (delayed), account queries, a what-if order preview and contract resolution all pass (`[.ib-live]`) |
 | TWS | not tested | Windows | | The owner runs IBKR Desktop, which does not host the API socket. Gateway is the tested host; it serves the same API |
-| IB Gateway or TWS | | macOS (Mac mini) | | To do: the owner runs `[.ib-live]` and `--ib` after merging, then this row is filled in |
+| IB Gateway | 10.50 | macOS 26.6.2 (MacBook Pro, M1 Pro) | 178 | 2026-12-12, paper: handshake, account requests, what-if preview, contract resolution and the portfolio messages pass (`[.ib-live]`). Not passed: reference data, history and market data, which returned error 162 ("Trading TWS session is connected from a different IP address") while the owner was logged into the live account. Not run: orders |
+| IB Gateway or TWS | | macOS (Mac mini) | | To do: the owner runs `[.ib-live]` and `--ib` on the Mac mini, then this row is filled in |
 
-Still to confirm on the owner's machines: the macOS run above. The Gateway listened on all interfaces
+On the MacBook the positionEnd frame at server 178 carried only its version field (`62|1`), the same as the decoder expects. An earlier failure of the portfolio test came from its counting handlers, which did not read their frames; this was fixed in the test and not in the decoder.
+
+Still to confirm on the owner's machines: the Mac mini run above. The Gateway listened on all interfaces
 (`0.0.0.0`), not only loopback; the owner may restrict it in the Gateway settings.
 
 ## Phase 5 as built (IB stock data; in progress)

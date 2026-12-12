@@ -488,7 +488,8 @@ TEST_CASE("a real paper TWS reports the portfolio messages", "[.ib-live]") {
         } else if (p.contract.sec_type == "STK") ++counts->stk_positions;
         else ++counts->other_positions;
     });
-    client.on_message(msg_in::PositionEnd, [counts](FieldReader&) {
+    client.on_message(msg_in::PositionEnd, [counts](FieldReader& r) {
+        r.skip_rest();  // a counter: the frame is read by the adapter, and the connection checks it was read
         std::lock_guard l(counts->m);
         ++counts->n["positionEnd"];
         counts->positions_done = true;
@@ -503,10 +504,10 @@ TEST_CASE("a real paper TWS reports the portfolio messages", "[.ib-live]") {
             counts->opt_price = p.market_price;
         }
     });
-    client.on_message(msg_in::AccountValue, [counts](FieldReader&) { counts->add("updateAccountValue"); });
-    client.on_message(msg_in::AccountSummary, [counts](FieldReader&) { counts->add("accountSummary"); });
-    client.on_message(msg_in::AccountSummaryEnd, [counts](FieldReader&) { counts->add("accountSummaryEnd"); });
-    client.on_message(msg_in::AccountDownloadEnd, [counts](FieldReader&) { counts->add("accountDownloadEnd"); });
+    client.on_message(msg_in::AccountValue, [counts](FieldReader& r) { r.skip_rest(); counts->add("updateAccountValue"); });
+    client.on_message(msg_in::AccountSummary, [counts](FieldReader& r) { r.skip_rest(); counts->add("accountSummary"); });
+    client.on_message(msg_in::AccountSummaryEnd, [counts](FieldReader& r) { r.skip_rest(); counts->add("accountSummaryEnd"); });
+    client.on_message(msg_in::AccountDownloadEnd, [counts](FieldReader& r) { r.skip_rest(); counts->add("accountDownloadEnd"); });
     client.on_message(msg_in::Pnl, [counts](FieldReader& r) {
         Pnl p;
         if (!decode_pnl(r, p)) return;
@@ -534,8 +535,8 @@ TEST_CASE("a real paper TWS reports the portfolio messages", "[.ib-live]") {
             counts->exec_time_shape = shape;
         }
     });
-    client.on_message(msg_in::ExecDetailsEnd, [counts](FieldReader&) { counts->add("execDetailsEnd"); });
-    client.on_message(msg_in::CommissionReport, [counts](FieldReader&) { counts->add("commissionReport"); });
+    client.on_message(msg_in::ExecDetailsEnd, [counts](FieldReader& r) { r.skip_rest(); counts->add("execDetailsEnd"); });
+    client.on_message(msg_in::CommissionReport, [counts](FieldReader& r) { r.skip_rest(); counts->add("commissionReport"); });
     QString closed;
     client.on_lost([&closed] { closed = "lost"; });
     ib::IbAccount account(client, hub);
