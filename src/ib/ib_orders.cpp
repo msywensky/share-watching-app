@@ -96,6 +96,7 @@ IbOrderRouter::IbOrderRouter(IbClient& client, IbContracts& contracts, hub::Data
         {
             std::lock_guard l(m_);
             previews.swap(previews_);
+            preview_partial_.clear();
             refs_.clear();  // open orders refill it when the next connection reports them
             acked_.clear();
         }
@@ -327,6 +328,7 @@ void IbOrderRouter::preview(const market::OrderRequest& req, std::function<void(
                         if (it == self->previews_.end()) return;
                         cb = it->second;
                         self->previews_.erase(it);
+                        self->preview_partial_.erase(id);
                     }
                     market::OrderPreview p;
                     p.message = tr("TWS didn't answer the preview.");
@@ -485,14 +487,6 @@ void IbOrderRouter::on_order_status(const ibproto::OrderStatus& s) {
 void IbOrderRouter::on_open_order(const ibproto::OpenOrder& oo, bool completed) {
     const auto& o = oo.order;
     if (!completed && o.what_if) {
-        std::function<void(market::OrderPreview)> cb;
-        {
-            std::lock_guard l(m_);
-            auto it = previews_.find(o.order_id);
-            if (it == previews_.end()) return;
-            cb = it->second;
-            previews_.erase(it);
-        }
         market::OrderPreview p;
         p.ok = true;
         p.init_margin_change = oo.state.init_margin_change;
@@ -502,6 +496,36 @@ void IbOrderRouter::on_open_order(const ibproto::OpenOrder& oo, bool completed) 
         p.commission_max = oo.state.max_commission ? oo.state.max_commission : oo.state.commission;
         p.currency = oo.state.commission_currency;
         p.warning = oo.state.warning_text;
+        // IB can answer a whatIf in two frames: the first with the status and any warning, the second, 0 to 80 ms later,
+        // with the margins and the commission currency. The first alone is not the answer: wait for the second, briefly.
+        const bool answered = p.init_margin_change || p.maint_margin_change || p.equity_with_loan || !p.currency.isEmpty();
+        std::function<void(market::OrderPreview)> cb;
+        bool first_frame = false;
+        {
+            std::lock_guard l(m_);
+            auto it = previews_.find(o.order_id);
+            if (it == previews_.end()) return;
+            if (answered) {
+                cb = it->second;
+                previews_.erase(it);
+                preview_partial_.erase(o.order_id);
+            } else {
+                first_frame = !preview_partial_.contains(o.order_id);
+                preview_partial_[o.order_id] = p;
+            }
+        }
+        if (!answered) {
+            if (first_frame) {
+                QPointer<IbOrderRouter> self(this);
+                QMetaObject::invokeMethod(this, [self, id = o.order_id] {
+                    if (!self) return;
+                    QTimer::singleShot(self->preview_margin_wait_ms_, self.data(), [self, id] {
+                        if (self) self->finish_partial_preview(id);
+                    });
+                }, Qt::QueuedConnection);
+            }
+            return;
+        }
         QMetaObject::invokeMethod(this, [cb, p] { cb(p); }, Qt::QueuedConnection);
         return;
     }
@@ -563,6 +587,7 @@ void IbOrderRouter::on_error(const ibproto::ErrorMsg& e) {
             preview = true;
             cb = it->second;
             previews_.erase(it);
+            preview_partial_.erase(e.id);
         } else if (refs_.contains(e.id)) {
             ref = refs_.value(e.id);
             acked = acked_.contains(e.id);
@@ -656,6 +681,22 @@ void IbOrderRouter::finish_reconcile(bool ok, const QString& message) {
     if (rec->completed) r.sources << tr("completed orders (as far back as TWS keeps)");
     if (rec->execs) r.sources << tr("executions (today's, or as many days as TWS keeps)");
     for (auto& w : rec->waiting) w(r);
+}
+
+void IbOrderRouter::finish_partial_preview(int order_id) {
+    std::function<void(market::OrderPreview)> cb;
+    market::OrderPreview p;
+    {
+        std::lock_guard l(m_);
+        auto it = previews_.find(order_id);
+        auto part = preview_partial_.find(order_id);
+        if (it == previews_.end() || part == preview_partial_.end()) return;  // answered already (the margins came, or an error)
+        cb = it->second;
+        p = part->second;
+        previews_.erase(it);
+        preview_partial_.erase(part);
+    }
+    cb(p);  // no margins: the ticket shows none, as for an outside-hours answer
 }
 
 }  // namespace swa::ib

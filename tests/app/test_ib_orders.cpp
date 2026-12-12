@@ -406,6 +406,55 @@ TEST_CASE("an IB preview uses whatIf and reads the margin answer", "[ib][orders]
     CHECK(p->message.contains("201"));
 }
 
+TEST_CASE("a whatIf answer in two frames is answered with the margins of the second", "[ib][orders][preview]") {
+    // IB's first frame of a whatIf answer: the status and any warning, with no margins and no commission currency.
+    constexpr const char* kMargins[] = {"1033147.92", "115.03", "104.57", "114.01", "1033261.93"};
+    auto without_margins = [&](QList<QByteArray> f) {
+        for (auto& field : f)
+            for (const char* m : kMargins)
+                if (field == m) field = "";
+        if (const int at = f.indexOf("1.3"); at >= 0) f[at + 1] = "";  // the commission currency follows the commissions
+        return f;
+    };
+    OrderRig rig;
+    rig.router->set_margin_wait_ms(300);
+    bool second_frame = false;
+    rig.script = [&](const QList<QByteArray>& f) {
+        if (f.value(0) != "3" || f.value(kWhatIf) != "1") return;
+        const auto full = open_order_frame(f.value(1).toInt(), rig.client_id, f.value(kPlaceRef), "PreSubmitted", true);
+        rig.server.send_frame(without_margins(full));
+        if (second_frame) rig.server.send_frame(full);
+    };
+    const auto bc = rig.resolve("TESTA");
+
+    SECTION("the frame with the margins that follows is the answer, given once") {
+        second_frame = true;
+        int answers = 0;
+        std::optional<market::OrderPreview> p;
+        rig.router->preview(rig.place_op(bc, "two").request, [&](market::OrderPreview x) {
+            ++answers;
+            p = x;
+        });
+        REQUIRE(wait_for([&] { return p.has_value(); }));
+        CHECK(p->ok);
+        CHECK(p->init_margin_change.has_value());
+        REQUIRE(p->commission_min);
+        CHECK(*p->commission_min == Catch::Approx(1.0));
+        swa_test::spin(500);  // past the wait: no second answer
+        CHECK(answers == 1);
+    }
+
+    SECTION("with no frame after the first, it is answered after the wait, without margins") {
+        std::optional<market::OrderPreview> p;
+        rig.router->preview(rig.place_op(bc, "one").request, [&](market::OrderPreview x) { p = x; });
+        REQUIRE(wait_for([&] { return p.has_value(); }));
+        CHECK(p->ok);
+        CHECK_FALSE(p->init_margin_change.has_value());
+        REQUIRE(p->commission_min);  // what TWS sent is kept
+        CHECK(*p->commission_min == Catch::Approx(1.0));
+    }
+}
+
 TEST_CASE("IB reconciliation reads open and completed orders and the executions", "[ib][orders]") {
     OrderRig rig;
     rig.script = [&](const QList<QByteArray>& f) {
