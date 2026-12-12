@@ -961,8 +961,13 @@ TEST_CASE("a market order is not sent when the regular-session check changed bet
 TEST_CASE("a delayed quote read through the order service's own quote path refuses a live market order", "[trading][validate][quotes]") {
     TradeRig rig;
     rig.use_hub_quotes();
+    swa_test::TempStores ts;
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    history::QuoteService quotes(rig.hub, cal);
     const auto stock = TradeRig::stock();
     const auto option = TradeRig::option();
+    // An option's price is QuoteService's snapshot, built from its OptionTickTopic while it is held (as a ticket holds it).
+    const auto option_price = quotes.hold(option);
     auto stock_quote = [&](bool delayed_flag, bool streamed = true) {
         hub::QuoteSnapshot snap;
         snap.instrument = stock.id;
@@ -983,6 +988,11 @@ TEST_CASE("a delayed quote read through the order service's own quote path refus
         t.delayed = delayed_flag;
         t.provider = "test";
         rig.hub.publish(hub::OptionTickTopic{option.id}, t);
+        // QuoteService takes the tick on the event loop: wait until its snapshot shows it.
+        REQUIRE(rig.spin_until([&] {
+            const auto s = quotes.snapshot(option.id);
+            return s && s->quote_delayed == delayed_flag && std::isfinite(s->bid);
+        }));
     };
     auto feed = [&](InstrumentId id, const QString& state) { rig.hub.publish(hub::FeedStatusTopic{id}, hub::FeedStatus{id, state, {}}); };
     const auto stock_order = rig.place(stock, Side::Buy, 10);
@@ -990,7 +1000,8 @@ TEST_CASE("a delayed quote read through the order service's own quote path refus
 
     SECTION("with nothing published there is no quote") {
         CHECK_FALSE(rig.svc->quote(stock));
-        CHECK_FALSE(rig.svc->quote(option));
+        const auto q = rig.svc->quote(option);  // held, but no tick yet: the snapshot has no bid or ask
+        CHECK_FALSE((q && std::isfinite(q->bid)));
     }
     SECTION("live: a fresh stream quote passes (the control)") {
         stock_quote(false);

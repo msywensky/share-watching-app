@@ -148,7 +148,7 @@ private:
     QHash<QString, QCheckBox*> ack_boxes_;
     QHash<QString, QWidget*> issue_widgets_;  // "<level>:<code>" -> its label or checkbox, kept across revalidations
     hub::Subscription quote_sub_, feed_sub_;
-    history::QuoteWatch quote_hold_;  // the stock's price, while the ticket is shown (none for an option: its ticks come from the hub)
+    history::QuoteWatch quote_hold_;  // the instrument's price (stock or option), while the ticket is shown
     QTimer age_timer_;
     QString last_ref_;
 

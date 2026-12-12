@@ -687,3 +687,73 @@ TEST_CASE("a quote hold keeps an instrument's price while it lasts, and the pric
     trade(24);
     CHECK_FALSE(quotes.snapshot(6));  // the last hold ended
 }
+
+TEST_CASE("an option's price comes from its tick while it is held; greeks stay on the tick", "[live][quotes][options]") {
+    TempStores ts;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    history::QuoteService quotes(hub, cal);
+    Instrument opt;
+    opt.id = 7;
+    opt.code = "QQQ260116C00500000";
+    opt.exchange = "USOPT";
+    opt.kind = InstrumentKind::Option;
+    opt.multiplier = 100;
+    auto tick = [&](hub::FieldOrigin o, Millis t, double bid, double ask, quint64 g = 0) {
+        hub::OptionTick k;
+        k.instrument = 7;
+        k.bid = {bid, t, o};
+        k.ask = {ask, t, o};
+        k.last = {bid + 0.05, t, o};
+        k.volume = {120, t, o};
+        k.previous_close = {1.9, t, hub::FieldOrigin::Snapshot};
+        k.iv = {0.31, t, hub::FieldOrigin::BrokerModel};  // a Greek: not copied into the snapshot
+        k.delta = {0.52, t, hub::FieldOrigin::BrokerModel};
+        k.provider = "test";
+        k.generation = g;
+        hub.publish(hub::OptionTickTopic{7}, k);
+        spin(20);
+    };
+    const Millis now = QDateTime::currentMSecsSinceEpoch();
+
+    SECTION("nothing is published for an option nobody holds") {
+        tick(hub::FieldOrigin::Stream, now, 1.00, 1.05);
+        CHECK_FALSE(quotes.snapshot(7));
+    }
+    SECTION("held: the tick's prices, origin and provider are the snapshot") {
+        {
+            auto hold = quotes.hold(opt);
+            tick(hub::FieldOrigin::Stream, now, 1.00, 1.05);
+            REQUIRE(quotes.snapshot(7));
+            const auto s = *quotes.snapshot(7);
+            CHECK(s.bid == 1.00);
+            CHECK(s.ask == 1.05);
+            CHECK(s.last == Catch::Approx(1.05));
+            CHECK(s.volume == 120);
+            CHECK(s.previous_close == 1.9);
+            CHECK(s.quote_time == now);
+            CHECK(s.quote_origin == hub::FieldOrigin::Stream);
+            CHECK(s.live);
+            CHECK(s.source == "stream");
+            CHECK(s.provider == "test");
+            CHECK_FALSE(s.quote_delayed);
+        }
+        CHECK_FALSE(quotes.snapshot(7));  // the last hold ended
+    }
+    SECTION("a snapshot quote is not live, and never overwrites a newer stream quote") {
+        auto hold = quotes.hold(opt);
+        tick(hub::FieldOrigin::Stream, now, 1.00, 1.05);
+        tick(hub::FieldOrigin::Snapshot, now - 1000, 2.00, 2.05);  // older snapshot quote: ignored
+        CHECK(quotes.snapshot(7)->bid == 1.00);
+        tick(hub::FieldOrigin::Snapshot, now + 1000, 2.00, 2.05);  // newer: taken, but no longer a stream quote
+        CHECK(quotes.snapshot(7)->bid == 2.00);
+        CHECK_FALSE(quotes.snapshot(7)->live);
+    }
+    SECTION("a tick from a previous generation is dropped") {
+        auto hold = quotes.hold(opt);
+        hub.publish(hub::LiveGenerationTopic{}, quint64(4));
+        spin(20);
+        tick(hub::FieldOrigin::Stream, now, 3.00, 3.05, 3);
+        CHECK_FALSE(quotes.snapshot(7)->bid == 3.00);
+    }
+}

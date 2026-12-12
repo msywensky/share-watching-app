@@ -225,8 +225,9 @@ private:
 class QuoteWatch;
 
 // Owner: GUI thread. Keeps a SnapshotTopic value per watched instrument from the stream (TradeTopic,
-// QuoteTopic) and the SessionBar channel (SessionTopic). Opens no history. A snapshot value older
-// than a stream value never overwrites it.
+// QuoteTopic) and the SessionBar channel (SessionTopic). An option's price fields (bid, ask, last, volume,
+// previous close) come from its OptionTickTopic instead; its Greeks and model fields stay on OptionTickTopic.
+// Opens no history. A snapshot value older than a stream value never overwrites it.
 class QuoteService : public QObject {
     Q_OBJECT
 public:
@@ -245,8 +246,10 @@ private:
         Instrument in;
         int refs{0};
         hub::QuoteSnapshot snap;
-        hub::Subscription trade, quote, session;
+        hub::Subscription trade, quote, session;  // stocks
+        hub::Subscription option;                 // options: OptionTickTopic
     };
+    void on_option_tick(InstrumentId id, const hub::OptionTick& t);
     void publish(InstrumentId id);
     hub::DataHub& hub_;
     market::MarketCalendar& cal_;

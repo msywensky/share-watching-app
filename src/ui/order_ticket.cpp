@@ -461,19 +461,15 @@ void OrderTicket::watch_quote() {
     quote_sub_.reset();
     feed_sub_.reset();
     if (!ctx_.hub || !in_.id) return;
-    // A stock's price is QuoteService's, held while the ticket shows it; an option's is its own tick topic.
-    quote_hold_ = !in_.is_option() && ctx_.quotes ? ctx_.quotes->hold(in_) : history::QuoteWatch{};
+    // The price (a stock's or an option's) is QuoteService's, held while the ticket shows it.
+    quote_hold_ = ctx_.quotes ? ctx_.quotes->hold(in_) : history::QuoteWatch{};
     const int channels = hub::QuotesChannel | hub::TradesChannel;
     auto on_quote = [this] {
         refresh_quote();
         revalidate();
     };
-    if (in_.is_option())
-        quote_sub_ = ctx_.hub->subscribe(hub::OptionTickTopic{in_.id}, this, [on_quote](const hub::OptionTick&) { on_quote(); },
-                                         hub::Throttle::latest(250), hub::TicketDemand, channels);
-    else
-        quote_sub_ = ctx_.hub->subscribe(hub::SnapshotTopic{in_.id}, this, [on_quote](const hub::QuoteSnapshot&) { on_quote(); },
-                                         hub::Throttle::latest(250), hub::TicketDemand, channels);
+    quote_sub_ = ctx_.hub->subscribe(hub::SnapshotTopic{in_.id}, this, [on_quote](const hub::QuoteSnapshot&) { on_quote(); },
+                                     hub::Throttle::latest(250), hub::TicketDemand, channels);
     feed_sub_ = ctx_.hub->subscribe(hub::FeedStatusTopic{in_.id}, this, [on_quote](const hub::FeedStatus&) { on_quote(); },
                                     hub::Throttle::latest(250));
     age_timer_.start();

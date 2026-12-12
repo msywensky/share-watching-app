@@ -91,6 +91,9 @@ set by a decision, the decision is named. The data model and runtime terms are d
   Alpaca's root tell a standard option from an adjusted one.
 - **Pool.** A capacity for streams that the allocator divides between demands. A shared pool (such as IB's market data
   lines) is never allocated twice (`market::ResourceAllocator`).
+- **Price hold.** A consumer's claim on an instrument's price (`history::QuoteWatch`, from `QuoteService::hold`). The
+  price snapshot exists only while something holds the instrument: the order ticket while it shows it, and each portfolio
+  position, stock or option (decision 0012).
 - **Provider.** An implementation of one of the provider interfaces: `IHistoryProvider`, `ISymbolProvider`,
   `ILiveProvider`, `IOptionChainProvider`, `IBrokerAccount`, or `IOrderRouter` (`src/market/`).
 - **Snapshot.** A one-off quote for an instrument that has no stream. `SnapshotRotator` refreshes the snapshots fairly and
