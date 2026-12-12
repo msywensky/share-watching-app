@@ -362,6 +362,104 @@ TEST_CASE("a real paper TWS accepts the single-version handshake", "[.ib-live]")
     conn.close();
 }
 
+// Hidden: places one real limit order on a paper account, rests it for two seconds, and cancels it. Run with
+// SWA_IB_LIVE_PORT=<port> and "[.ib-live]" (the name below, to run only this). It refuses anything but a DU (paper)
+// account and prints no account id. The order is one AAPL share at $1.00, far below the market, so it rests and
+// cannot fill. Whatever happens, an order still resting when the test ends is cancelled again on the way out.
+TEST_CASE("a real paper TWS takes a limit order, rests it two seconds, and cancels it", "[.ib-live]") {
+    const int port = qEnvironmentVariableIntValue("SWA_IB_LIVE_PORT");
+    if (port <= 0) SKIP("SWA_IB_LIVE_PORT is not set");
+    Connection conn;
+    bool is_ready = false;
+    QString why;
+    QObject::connect(&conn, &Connection::ready, &conn, [&] { is_ready = true; });
+    QObject::connect(&conn, &Connection::closed, &conn, [&](const QString& r, bool) { why = r; });
+    int order_id = -1;
+    QHash<int, QString> status;  // order id -> the latest status TWS reported for it
+    ErrorMsg rejection;          // the error TWS sent for our order, if any (202 is the cancel's)
+    QObject::connect(&conn, &Connection::error_received, &conn, [&](const ErrorMsg& e) {
+        if (order_id > 0 && e.id == order_id) rejection = e;
+    });
+    conn.on(msg_in::OrderStatus, [&](FieldReader& r) {
+        OrderStatus s;
+        if (decode_order_status(r, s)) status[s.order_id] = s.status;
+    });
+    conn.on(msg_in::OpenOrder, [&](FieldReader& r) {
+        OpenOrder oo;
+        if (decode_open_order(r, oo)) status[oo.order.order_id] = oo.state.status;
+    });
+    Connection::Options o;
+    o.client_id = 95;
+    conn.open("127.0.0.1", quint16(port), o);
+    for (int i = 0; i < 100 && !is_ready && why.isEmpty(); ++i) swa_test::spin(100);
+    INFO("closed: " << why.toStdString());
+    REQUIRE(is_ready);
+    REQUIRE_FALSE(conn.accounts().isEmpty());
+    const QString account = conn.accounts().first();
+    REQUIRE(account.startsWith("DU"));  // paper only
+
+    bool cancelled = false;
+    struct CancelOnExit {  // declared after conn: runs before it closes
+        Connection& conn;
+        int& order_id;
+        bool& cancelled;
+        ~CancelOnExit() {
+            if (order_id > 0 && !cancelled && conn.state() == Connection::State::Ready) {
+                conn.send(encode_cancel_order(order_id));
+                swa_test::spin(3000);
+            }
+        }
+    } on_exit{conn, order_id, cancelled};
+
+    OrderParams p;
+    p.action = "BUY";
+    p.quantity = 1;
+    p.order_type = "LMT";
+    p.lmt_price = 1.00;
+    p.tif = "DAY";
+    p.account = account;
+    p.order_ref = "swa-live-test";
+    p.transmit = true;
+    p.outside_rth = false;
+    Contract c;
+    c.con_id = 0;
+    c.symbol = "AAPL";
+    c.local_symbol = "AAPL";
+    c.sec_type = "STK";
+    c.exchange = "SMART";
+    c.primary_exchange = "NASDAQ";
+    c.currency = "USD";
+
+    order_id = conn.next_request_id();
+    REQUIRE(order_id > 0);
+    const auto placed = encode_place_order(order_id, c, p, false);
+    REQUIRE(placed);
+    REQUIRE(conn.send(*placed));
+    auto settled = [&] {
+        const QString st = status.value(order_id);
+        return (!st.isEmpty() && st != "PendingSubmit" && st != "ApiPending") || rejection.id == order_id;
+    };
+    for (int i = 0; i < 150 && !settled(); ++i) swa_test::spin(100);
+    INFO("status " << status.value(order_id).toStdString() << ", error " << rejection.code << " " << rejection.text.toStdString());
+    REQUIRE((status.value(order_id) == "PreSubmitted" || status.value(order_id) == "Submitted"));
+
+    swa_test::spin(2000);  // rests two seconds
+    REQUIRE(conn.state() == Connection::State::Ready);
+    REQUIRE(conn.send(encode_cancel_order(order_id)));
+    auto done_cancelling = [&] {
+        const QString st = status.value(order_id);
+        return st == "Cancelled" || st == "ApiCancelled" || rejection.code == 202 || rejection.code == 161;
+    };
+    for (int i = 0; i < 100 && !done_cancelling(); ++i) swa_test::spin(100);
+    swa_test::spin(500);
+    INFO("after cancel: status " << status.value(order_id).toStdString() << ", last error " << rejection.code << " "
+                                 << rejection.text.toStdString());
+    const QString final_status = status.value(order_id);
+    CHECK((final_status == "Cancelled" || final_status == "ApiCancelled"));
+    CHECK(rejection.code != 161);  // "not in a cancellable state": TWS had already ended it
+    cancelled = final_status == "Cancelled" || final_status == "ApiCancelled";
+}
+
 // ---------------------------------------------------------------- reference data and history
 
 namespace {

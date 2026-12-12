@@ -55,6 +55,9 @@ public:
     // An op that waited longer than this for its contract (IbContracts has no timeout of its own) is refused, not sent
     // late: it was confirmed under conditions that may no longer hold. The confirmation's own lifetime, 30 s.
     void set_dispatch_max_age_ms(int ms) { dispatch_max_age_ms_ = ms; }
+    // A whatIf answer can come in two frames: the margins follow the first, by up to a few hundred ms. The first alone is
+    // answered after this long, without margins (tests set it short).
+    void set_margin_wait_ms(int ms) { preview_margin_wait_ms_ = ms; }
 
 private:
     struct Rec {  // one reconciliation
@@ -71,6 +74,7 @@ private:
     // GUI thread.
     void publish(market::OrderUpdate u);
     void finish_reconcile(bool ok, const QString& message);
+    void finish_partial_preview(int order_id);  // the margin frame never came: answer with the first frame
     void with_contract(const market::OrderRequest& r, std::function<void(std::optional<ibproto::Contract>)> fn);
     void ladder_for(int rule, double min_tick, std::function<void(market::TickLadder)> fn);
     QString ref_of(int order_id) const;
@@ -82,7 +86,7 @@ private:
     IbContracts& contracts_;
     hub::DataHub& hub_;
     int client_id_;
-    int preview_timeout_ms_{10000}, reconcile_timeout_ms_{15000};
+    int preview_timeout_ms_{10000}, reconcile_timeout_ms_{15000}, preview_margin_wait_ms_{1500};
     int dispatch_max_age_ms_{30000};
     std::atomic<bool> read_only_{false}, link_down_{false};
 
@@ -90,6 +94,7 @@ private:
     QHash<int, QString> refs_;                                        // order id -> the app's order_ref (cleared when the connection is lost)
     QSet<int> acked_;                                                 // order ids IB has reported on: an error about one is not a rejection
     std::map<int, std::function<void(market::OrderPreview)>> previews_;  // whatIf order id -> callback
+    std::map<int, market::OrderPreview> preview_partial_;             // whatIf order id -> its first frame, when that had no margins
 
     // GUI thread.
     QHash<QString, ibproto::Contract> contracts_by_ref_;              // conId -> the contract orders are sent for

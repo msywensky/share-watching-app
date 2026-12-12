@@ -694,7 +694,7 @@ SubmitResult OrderService::send(const Draft& d, const QJsonObject& acks, const Q
         o.state = OrderState::Submitting;
         o.created = o.updated = t;
         if (replace) o.replaces = target->order_ref;
-        orders_.push_back(o);
+        add_order(o);
         if (replace) {
             if (!pending_state(target->state)) target->before_change = target->state;
             target->replaced_by = o.order_ref;
@@ -827,10 +827,22 @@ const TrackedOrder* OrderService::order(const QString& order_ref) const {
     return nullptr;
 }
 
+TrackedOrder& OrderService::add_order(TrackedOrder o) {
+    orders_.push_back(std::move(o));
+    TrackedOrder& added = orders_.back();
+    if (!by_ref_.contains(added.order_ref)) by_ref_.insert(added.order_ref, &added);  // the first with a ref wins
+    track_unknown(added);
+    return added;
+}
+
+void OrderService::track_unknown(const TrackedOrder& o) {
+    if (o.state == OrderState::Unknown && !o.resolved) unknown_refs_.insert(o.order_ref);
+    else unknown_refs_.remove(o.order_ref);
+}
+
 TrackedOrder* OrderService::find(const QString& ref) {
-    for (auto& o : orders_)
-        if (o.order_ref == ref) return &o;
-    return nullptr;
+    const auto it = by_ref_.constFind(ref);
+    return it == by_ref_.constEnd() ? nullptr : it.value();
 }
 
 TrackedOrder* OrderService::match(const QString& broker_id, const QString& order_ref, const QString& broker_order_id,
@@ -852,14 +864,11 @@ TrackedOrder* OrderService::match(const QString& broker_id, const QString& order
     return nullptr;
 }
 
-int OrderService::unknown_count() const {
-    int n = 0;
-    for (const auto& o : orders_) n += o.state == OrderState::Unknown && !o.resolved;
-    return n;
-}
+int OrderService::unknown_count() const { return int(unknown_refs_.size()); }
 
 void OrderService::changed(const TrackedOrder& o) {
     bump_epoch();
+    track_unknown(o);
     Q_EMIT order_changed(o.order_ref);
     Q_EMIT orders_changed();
     Q_EMIT unknown_changed(unknown_count());
@@ -905,10 +914,17 @@ void OrderService::ack_timeout(const QString& ref) {
     if (!o) return;
     if (o->state == OrderState::Submitting || o->state == OrderState::PendingReplace || o->state == OrderState::PendingCancel) {
         qWarning().noquote() << "Order" << ref << "not acknowledged within 10 s: Unknown";
+        // A cancel TWS never confirmed may have reached it: ask the broker where the order stands now, not at the next check.
+        const bool cancel_unconfirmed = o->state == OrderState::PendingCancel;
+        const QString broker = o->broker;
         // The wait is over; what was asked is not forgotten: an amend that may still land keeps counting (pending_amend).
         o->amend_waiting = false;
         o->pending_cancel = false;
-        set_state(*o, OrderState::Unknown, tr("No acknowledgement from the broker within 10 s. Not resent: check again or resolve it."));
+        set_state(*o, OrderState::Unknown,
+                  cancel_unconfirmed
+                      ? tr("The cancel wasn't confirmed within 10 s. Asking the broker where the order stands; it may still be working.")
+                      : tr("No acknowledgement from the broker within 10 s. Not resent: check again or resolve it."));
+        if (cancel_unconfirmed) reconcile(broker);
     }
 }
 
@@ -1025,8 +1041,7 @@ void OrderService::on_update(const QString& broker_id, const market::OrderUpdate
         n.created = n.updated = u.time ? u.time : now();
         n.request.broker = broker_id;
         n.request.account = u.account;
-        orders_.push_back(n);
-        o = &orders_.back();
+        o = &add_order(n);
     }
     if (!u.handle.broker_order_id.isEmpty()) o->broker_order_id = u.handle.broker_order_id;
     if (!u.perm_ref.isEmpty()) o->perm_ref = u.perm_ref;
@@ -1164,8 +1179,7 @@ void OrderService::on_execution(const QString& broker_id, const market::Executio
         n.request.account = x.account;
         n.state = OrderState::Filled;
         n.created = n.updated = x.time;
-        orders_.push_back(n);
-        o = &orders_.back();
+        o = &add_order(n);
     }
     if (!x.corrects.isEmpty()) o->executions.erase(x.corrects);
     market::Execution e = x;
@@ -1279,7 +1293,7 @@ void OrderService::load_journal(bool startup) {
             if (j.last_op_kind == "amend") o.pending_amend = j.request;
             if (j.max_quantity > j.request.quantity) o.net_floor = j.max_quantity;
         }
-        orders_.push_back(o);
+        add_order(o);
     }
 }
 
