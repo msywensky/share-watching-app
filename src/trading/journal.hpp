@@ -82,7 +82,9 @@ public:
     void append_execution(const QString& order_ref, const market::Execution& x);
     void record_preview(const market::OrderRequest& r, const market::OrderPreview& p, Millis now);
 
-    QVector<JournalOrder> load();
+    // The orders to read: every order that is not yet final, and every order placed since `since`. A final order placed
+    // before `since` stays in the journal; load(0) reads every order.
+    QVector<JournalOrder> load(Millis since = 0);
     // order_current's view of one order (tests and the Orders dock's journal check).
     struct Current {
         QString state, broker_status;

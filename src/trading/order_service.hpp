@@ -193,6 +193,10 @@ public:
     // last. The ticket shows it; validation uses the same rule.
     std::optional<double> estimate_price(const Instrument& in, market::Side side) const;
 
+    // The finished orders from before this year stay in the journal at a restart; this reads them in (the Orders panel's
+    // "Show earlier orders"). Orders already in memory are not changed.
+    void show_earlier();
+
 Q_SIGNALS:
     void orders_changed();
     void order_changed(const QString& order_ref);
@@ -215,7 +219,7 @@ private:
     TrackedOrder* find(const QString& ref);
     TrackedOrder* match(const QString& broker, const QString& order_ref, const QString& broker_order_id, const QString& perm_ref,
                         const QString& account);
-    void load_journal();
+    void load_journal(bool startup);
     void on_status(const QString& broker, const hub::BrokerStatus& s);
     void on_update(const QString& broker, const market::OrderUpdate& u);
     void on_execution(const QString& broker, const market::Execution& x);

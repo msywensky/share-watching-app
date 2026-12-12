@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ui/orders_panel.hpp"
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDateTime>
 #include <QHBoxLayout>
@@ -64,15 +65,15 @@ OrdersModel::OrdersModel(orders::OrderService* svc, QObject* parent) : LiveTable
 int OrdersModel::rowCount(const QModelIndex& parent) const { return parent.isValid() ? 0 : int(refs_.size()); }
 int OrdersModel::columnCount(const QModelIndex& parent) const { return parent.isValid() ? 0 : int(columns().size()); }
 
-bool OrdersModel::in_tab(const orders::TrackedOrder& o, Tab tab, Millis now) {
+bool OrdersModel::in_tab(const orders::TrackedOrder& o, Tab tab, Millis now, bool earlier) {
     const Millis when = std::max(o.updated, o.created);
     switch (tab) {
     case Working: return o.working() && o.state != OrderState::Unknown;
-    case Filled: return o.state == OrderState::Filled && same_day(when, now);
+    case Filled: return o.state == OrderState::Filled && (earlier || same_day(when, now));
     case Closed:
         return (o.state == OrderState::Cancelled || o.state == OrderState::Rejected || o.state == OrderState::Replaced ||
                 (o.state == OrderState::Unknown && o.resolved)) &&
-               same_day(when, now);
+               (earlier || same_day(when, now));
     case Unknown: return o.state == OrderState::Unknown && !o.resolved;
     }
     return false;
@@ -82,8 +83,13 @@ int OrdersModel::count(Tab tab, const QString& account_key) const {
     if (!svc_) return 0;
     const Millis now = wall_now();
     int n = 0;
-    for (const auto& o : svc_->orders()) n += (account_key.isEmpty() || key_of(o) == account_key) && in_tab(o, tab, now);
+    for (const auto& o : svc_->orders()) n += (account_key.isEmpty() || key_of(o) == account_key) && in_tab(o, tab, now, earlier_);
     return n;
+}
+
+void OrdersModel::set_show_earlier(bool on) {
+    earlier_ = on;
+    rebuild();
 }
 
 void OrdersModel::set_view(Tab tab, const QString& account_key) {
@@ -100,7 +106,7 @@ void OrdersModel::rebuild() {
         const Millis now = wall_now();
         std::vector<const orders::TrackedOrder*> list;
         for (const auto& o : svc_->orders())
-            if ((account_.isEmpty() || key_of(o) == account_) && in_tab(o, tab_, now)) list.push_back(&o);
+            if ((account_.isEmpty() || key_of(o) == account_) && in_tab(o, tab_, now, earlier_)) list.push_back(&o);
         std::sort(list.begin(), list.end(), [](auto* a, auto* b) { return a->created > b->created; });  // newest first
         for (auto* o : list) refs_.push_back(o->order_ref);
     }
@@ -110,7 +116,7 @@ void OrdersModel::rebuild() {
 void OrdersModel::on_order_changed(const QString& ref) {
     const auto it = std::find(refs_.begin(), refs_.end(), ref);
     const auto* o = svc_ ? svc_->order(ref) : nullptr;
-    const bool belongs = o && (account_.isEmpty() || key_of(*o) == account_) && in_tab(*o, tab_, wall_now());
+    const bool belongs = o && (account_.isEmpty() || key_of(*o) == account_) && in_tab(*o, tab_, wall_now(), earlier_);
     if (it == refs_.end() || !belongs) {
         if ((it == refs_.end()) != !belongs) rebuild();  // joined or left this tab
         return;
@@ -223,6 +229,17 @@ OrdersPanel::OrdersPanel(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
     v->addWidget(tabs_);
     table_ = new QTableView(this);
     model_ = new OrdersModel(svc_, this);
+    // Off: the Filled and Closed tabs show today's orders. On: they show every day the journal still has (a restart
+    // leaves the earlier finished orders in the journal, so turning this on reads them in).
+    auto* earlier = new QCheckBox("Show earlier orders", this);
+    earlier->setObjectName("orders_show_earlier");
+    earlier->setToolTip("Also list the Filled and Closed orders from earlier days");
+    top->insertWidget(2, earlier);
+    connect(earlier, &QCheckBox::toggled, this, [this](bool on) {
+        if (on && svc_) svc_->show_earlier();
+        model_->set_show_earlier(on);
+        refresh_counts();
+    });
     table_->setModel(model_);
     table_->setSelectionBehavior(QAbstractItemView::SelectRows);
     table_->setSelectionMode(QAbstractItemView::SingleSelection);
