@@ -291,6 +291,7 @@ int main(int argc, char** argv) {
     // The broker portfolio (Phase 7): the account of every running instance that has one (IB, when "Connect at start"
     // is on or with --ib). Positions are marked live from the stream while the Portfolio panel is shown.
     portfolio::BrokerPortfolioService broker_portfolio(hub, master);
+    broker_portfolio.set_quotes(&quotes);
     broker_portfolio.set_freshness_ms(user->setting("portfolio_mark_freshness_s", 15).toInt() * 1000);
     {
         QStringList hints;

@@ -9,6 +9,7 @@
 #include <QJsonObject>
 #include <QMap>
 #include <QObject>
+#include <QPointer>
 #include <QSet>
 #include <QTimer>
 
@@ -18,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <utility>
 
 #include <trading/data/market_data.hpp>
 #include <trading/time/session.hpp>
@@ -220,6 +222,8 @@ private:
 };
 
 // ---------------------------------------------------------------- quotes for panels
+class QuoteWatch;
+
 // Owner: GUI thread. Keeps a SnapshotTopic value per watched instrument from the stream (TradeTopic,
 // QuoteTopic) and the SessionBar channel (SessionTopic). Opens no history. A snapshot value older
 // than a stream value never overwrites it.
@@ -232,6 +236,9 @@ public:
     std::optional<hub::QuoteSnapshot> snapshot(InstrumentId id) const;
     // The channels a demand still lacks for this instrument (for SnapshotRotator priming).
     std::uint8_t missing_channels(InstrumentId id, std::uint8_t wanted) const;
+    // The one way to need a price: a consumer holds the instrument while it shows or uses it. The
+    // snapshot exists only while someone holds it, so every price comes from this store.
+    QuoteWatch hold(const Instrument& in);
 
 private:
     struct W {
@@ -246,6 +253,34 @@ private:
     std::map<InstrumentId, W> w_;
     hub::Subscription generation_sub_;
     quint64 generation_{0};
+};
+
+// A hold on one instrument's quote (QuoteService::hold). Move-only; the hold ends when it is destroyed
+// or replaced, so a panel that drops an instrument releases it without bookkeeping.
+class QuoteWatch {
+public:
+    QuoteWatch() = default;
+    QuoteWatch(QuoteService* quotes, InstrumentId id) : quotes_(quotes), id_(id) {}
+    QuoteWatch(QuoteWatch&& o) noexcept : quotes_(std::exchange(o.quotes_, nullptr)), id_(o.id_) {}
+    QuoteWatch& operator=(QuoteWatch&& o) noexcept {
+        if (this != &o) {
+            release();
+            quotes_ = std::exchange(o.quotes_, nullptr);
+            id_ = o.id_;
+        }
+        return *this;
+    }
+    QuoteWatch(const QuoteWatch&) = delete;
+    QuoteWatch& operator=(const QuoteWatch&) = delete;
+    ~QuoteWatch() { release(); }
+    void release() {
+        if (quotes_) quotes_->unwatch(id_);
+        quotes_ = nullptr;
+    }
+
+private:
+    QPointer<QuoteService> quotes_;  // the app's QuoteService outlives its holders; a QPointer makes that safe
+    InstrumentId id_{0};
 };
 
 // ---------------------------------------------------------------- LocalApi (design §6.6)

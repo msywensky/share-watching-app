@@ -437,7 +437,10 @@ void OptionChainPanel::set_link_group(int g) { link_btn_->set_group(g); }
 
 void OptionChainPanel::follow(const Instrument& in) {
     if (!svc_ || !in.valid()) return;
-    svc_->set_underlying(in);
+    svc_->set_underlying(in);  // an option resolves to its underlying here
+    // The price comes from QuoteService like every other price. The new hold is taken before the old one
+    // is released, so an unchanged underlying never drops out of the store.
+    quote_hold_ = ctx_.quotes && svc_->underlying().valid() ? ctx_.quotes->hold(svc_->underlying()) : history::QuoteWatch{};
     symbol_->setText(svc_->underlying().symbol());
 }
 

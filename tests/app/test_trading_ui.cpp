@@ -247,6 +247,43 @@ TEST_CASE("double-clicking Ask in the chain opens a Buy ticket at the ask, Bid a
     CHECK(u.hub.demand_priority("optiontick", QString::number(call.id)) != hub::TicketDemand);
 }
 
+// No watchlist shows AAA here, so only the price holds of the chain and the ticket bring it to QuoteService.
+static hub::TradeEvent print(const Instrument& in, double price) {
+    hub::TradeEvent e;
+    e.instrument = in.id;
+    e.price = price;
+    e.updates = hub::TradeUpdatesLast;
+    e.time = QDateTime::currentMSecsSinceEpoch();
+    e.provider = "test";
+    return e;
+}
+
+TEST_CASE("the option chain centres on a stock's price though no watchlist shows the stock", "[trading][ui]") {
+    TradeUi u;
+    ui::OptionChainPanel p(u.ctx);
+    p.resize(1000, 500);
+    p.show();
+    p.follow(u.aaa);
+    REQUIRE(wait_for([&] { return u.chain.rows().size() == 5; }));
+    u.hub.publish(hub::TradeTopic{u.aaa.id}, print(u.aaa, 104));  // strikes 90..110 by 5: nearest 105
+    REQUIRE(wait_for([&] { return u.chain.underlying_last() == 104; }));
+    CHECK(u.chain.centre_strike() == 105);
+}
+
+TEST_CASE("the order ticket holds a stock's price while it is open and lets go when it closes", "[trading][ui]") {
+    TradeUi u;
+    REQUIRE(ui::trading_available(u.ctx));
+    u.open(ui::TicketRequest::Side::Buy, 3);
+    REQUIRE(u.ticket->isVisible());
+    u.hub.publish(hub::TradeTopic{u.aaa.id}, print(u.aaa, 117));
+    REQUIRE(wait_for([&] {
+        const auto s = u.quotes.snapshot(u.aaa.id);
+        return s && s->last == 117;
+    }));
+    u.ticket->close();
+    CHECK_FALSE(u.quotes.snapshot(u.aaa.id));  // no holder left: the snapshot is gone
+}
+
 TEST_CASE("a demo order goes from the ticket through preview and confirmation to a fill, then closes", "[trading][ui]") {
     TradeUi u;
     u.open(ui::TicketRequest::Side::Buy, 3);
