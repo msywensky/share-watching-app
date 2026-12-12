@@ -15,11 +15,11 @@ checked against a live broker, unless the row says so.
 |---|---|---|---|---|
 | 1 | Remove EODHD, the gap filler, FX and non-US code; new schema; US-only demo | Done | #3, 2026-12-07 | none recorded |
 | 2 | Alpaca stock data (history, live, symbols, calendar) | Done | #5, 2026-12-08 | none recorded |
-| 3 | Options: instruments, chain service, Option Chain window (demo and Alpaca) | Built | #11, 2026-12-08 | Alpaca exit criteria with real keys on Windows, Linux and macOS (owner) |
-| 4 | Clean-room IB client (`src/ib/`) | Built; Step 0 passed on Windows; the macOS handshake passed on a MacBook Pro (M1 Pro), 2026-12-12 | #15, 2026-12-09 | On the Mac mini (the owner's machine for the exit criteria): the handshake, and `--ib` against paper TWS or Gateway logging the server version and accounts. Then the Mac mini row of the version matrix in 0009. TWS itself was not tested: the owner uses IBKR Desktop |
+| 3 | Options: instruments, chain service, Option Chain window (demo and Alpaca) | Built | #11, 2026-12-08 | Alpaca exit criteria with real keys on Windows and Linux (owner). On macOS, 2026-12-12: the chain loads for SPY (20 strikes, streaming); the expiry and strike changes are not yet checked |
+| 4 | Clean-room IB client (`src/ib/`) | Built; Step 0 passed on Windows. On a MacBook Pro (M1 Pro), 2026-12-12, against paper Gateway: handshake, account requests, what-if preview and contract resolution pass | #15, 2026-12-09 | Reference data, history and market data on a clean paper session (not passed on 2026-12-12; see Last checked). The `--ib` app check. The Mac mini row of the version matrix in 0009 (owner). TWS itself was not tested: the owner uses IBKR Desktop |
 | 5 | IB stock data (history, live, symbols, calendar) | Built against the fake server | #19, 2026-12-10 | Measurements (plan item 7) and exit criteria on paper TWS or Gateway, Windows and the Mac mini (owner) |
 | 6 | IB option chain | Built against the fake server | #26, 2026-12-10 | Exit criteria on TWS paper, Windows and the Mac mini (owner) |
-| 7 | Broker portfolio (IB) | Built against the fake server | #29, 2026-12-10 | The message check and the exit criteria on TWS paper, Windows and the Mac mini (owner). The read-only check is `SWA_IB_LIVE_PORT=7497 … "a real paper TWS reports the portfolio messages"` |
+| 7 | Broker portfolio (IB) | Built against the fake server | #29, 2026-12-10 | The message check and the exit criteria on TWS paper, Windows and the Mac mini (owner). The read-only check is `SWA_IB_LIVE_PORT=7497 … "a real paper TWS reports the portfolio messages"`; it passed on the MacBook against paper Gateway on 2026-12-12 |
 | 8 | Single-leg trading (limit and market) | Built against the demo broker and the fake server | #31, 2026-12-11 | Paper exit criteria on TWS, Windows and the Mac mini (owner). Live enablement (plan item 9) is a separate step that needs the owner's sign-off |
 | 9 | IB-versus-Alpaca comparison | Not started | — | The thresholds for dropping Alpaca must be agreed before this phase collects results (plan) |
 
@@ -39,8 +39,17 @@ PR numbers are for `msywensky/share-watching-app`. Dates are the merge dates on 
 Checked against `main` at `7c90276` (2026-12-12). The phase rows come from the merged history and the plan. The
 "still to do" items are as the plan recorded them on 2026-12-11, except where a row says otherwise.
 
-- **2026-12-12, Phase 4, macOS:** `swa_tests "a real paper TWS accepts the single-version handshake"` (read-only, places no
-  order) passed against IB Gateway 10.50 on port 4002, on a MacBook Pro (M1 Pro) running macOS 26.6.2. The server version
-  matched the expected 178 and the accounts were paper (`DU`). The app's own log from the session last night
-  (`build/bin/logs/swa.log`) has no IB connection: that session ran without `--ib` and with no broker accounts. The
-  app-level `--ib` check on the Mac mini is still to run.
+- **2026-12-12, Phase 4, macOS (MacBook Pro, M1 Pro, macOS 26.6.2, IB Gateway 10.50, paper, server 178):**
+  - Pass (read-only tests, `[.ib-live]`): the handshake, account requests, the what-if preview and order queries, and
+    contract resolution (stock and option). The portfolio message check (Phase 7) also passes after a test fix that
+    made its counting handlers read their frames (PR #45).
+  - Not passed: reference data and history, and market data. Both returned error 162, "Trading TWS session is connected
+    from a different IP address", and the app showed "not subscribed to market data packages for API". The owner had
+    logged into the live account on IBKR during the session; that login is the probable cause. Not confirmed.
+  - Not run: the `--ib` app check with data (it connects, but no data arrives for the same reason), and any order test
+    (Phase 8 needs regular trading hours and the owner's go-ahead).
+  - After the owner logged into the live account, the Gateway restarted on the live port (4001) and the paper port
+    (4002) stopped answering, so the paper tests could not run. The owner reports the paper servers are down.
+  - The Mac mini is still to run.
+- **2026-12-12, Phase 3, macOS:** the Alpaca option chain loads for SPY (paper keys, plan algo_trader_plus, feed sip) and
+  streams 40 contracts. Expiry and strike changes were not checked.
