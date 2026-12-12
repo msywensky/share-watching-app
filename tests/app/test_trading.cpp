@@ -1119,3 +1119,27 @@ TEST_CASE("a restored order the current store doesn't know keeps no instrument i
     REQUIRE(d);
     CHECK(has(rig.svc->validate(*d), "order.instrument", Issue::Refusal));
 }
+
+TEST_CASE("the journal reports an order's state as the app holds it, also after a late status", "[trading][journal]") {
+    TradeRig rig;
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 10.05));
+    REQUIRE(r.sent);
+    const QString id = rig.order(r.order_ref).broker_order_id;
+    rig.broker->fill(id, 4, 10.00);
+    rig.broker->fill(id, 6, 10.05);
+    REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Filled; }));
+    // A late status after the fill: the app keeps Filled, and the journal must say the same.
+    market::OrderUpdate late;
+    late.handle = {"demo", r.order_ref, id};
+    late.state = OrderState::Working;
+    rig.hub.publish(market::OrdersTopic{"demo"}, late);
+    spin(30);
+    REQUIRE(rig.order(r.order_ref).state == OrderState::Filled);
+    const auto cur = rig.journal->current(r.order_ref);
+    REQUIRE(cur);
+    CHECK(cur->state == market::order_state_key(OrderState::Filled));
+    CHECK(cur->filled == 10);
+    // The journal's replay agrees with the app after a restart too.
+    rig.restart();
+    CHECK(rig.order(r.order_ref).state == OrderState::Filled);
+}

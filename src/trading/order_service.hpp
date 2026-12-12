@@ -179,6 +179,8 @@ public:
 
     // ---- orders
     const std::deque<TrackedOrder>& orders() const { return orders_; }
+    // Every execution of a broker's orders, as the orders hold them (corrections applied, commissions merged).
+    QVector<market::Execution> executions_of(const QString& broker_id) const;
     const TrackedOrder* order(const QString& order_ref) const;
     int unknown_count() const;
     void reconcile(const QString& broker = {});  // all brokers when empty
@@ -213,12 +215,16 @@ private:
         market::IOrderRouter* router{nullptr};
         QString id;
         hub::BrokerStatus status;
-        market::PositionList positions;
+        // A fingerprint of the holdings of the last positions publish. The list itself is the hub's last value
+        // (positions_of): the service keeps no copy of it, only what it needs to tell a holding change from a mark change.
+        QByteArray holdings_key;
         quint64 reconciled_generation{0};
         Millis last_reconcile{0};
         hub::Subscription status_sub, positions_sub, orders_sub, executions_sub;
     };
     Broker* broker(const QString& id) const;
+    // The broker's last published positions (empty and incomplete until it publishes).
+    market::PositionList positions_of(const QString& broker_id) const;
     Millis now() const;
     TrackedOrder* find(const QString& ref);
     TrackedOrder* match(const QString& broker, const QString& order_ref, const QString& broker_order_id, const QString& perm_ref,

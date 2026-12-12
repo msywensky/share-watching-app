@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "trading/order_service.hpp"
 
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDebug>
 #include <QJsonObject>
@@ -126,16 +127,22 @@ void OrderService::set_limits(const Limits& l) {
 
 namespace {
 
-// Whether two position lists hold the same quantities. Marks and the as-of time change on almost every publish, and they
-// don't change what an order is checked against: only a holding, the list's completeness or its connection does.
-bool same_holdings(const market::PositionList& a, const market::PositionList& b) {
-    if (a.complete != b.complete || a.generation != b.generation || a.positions.size() != b.positions.size()) return false;
-    for (qsizetype i = 0; i < a.positions.size(); ++i) {
-        const auto& x = a.positions[i];
-        const auto& y = b.positions[i];
-        if (x.account != y.account || x.symbol != y.symbol || x.qty != y.qty) return false;
+// A fingerprint of what an order is checked against in a position list: its completeness, its connection and each
+// holding's account, symbol and quantity. Marks and the as-of time change on almost every publish, and they don't change
+// the check, so they are left out. Two lists with the same fingerprint are the same for every check.
+QByteArray holdings_key(const market::PositionList& p) {
+    QCryptographicHash h(QCryptographicHash::Sha256);
+    h.addData(QByteArray::number(p.complete ? 1 : 0));
+    h.addData(QByteArray::number(qulonglong(p.generation)));
+    for (const auto& x : p.positions) {
+        h.addData(x.account.toUtf8());
+        h.addData(QByteArray("\x1f"));
+        h.addData(x.symbol.toUtf8());
+        h.addData(QByteArray("\x1f"));
+        h.addData(QByteArray::number(x.qty, 'g', 17));
+        h.addData(QByteArray("\n"));
     }
-    return true;
+    return h.result();
 }
 
 }  // namespace
@@ -149,8 +156,9 @@ void OrderService::add_router(market::IOrderRouter* router) {
     b->status_sub = hub_.subscribe(hub::BrokerStatusTopic{id}, this, [this, id](const hub::BrokerStatus& s) { on_status(id, s); });
     b->positions_sub = hub_.subscribe(market::PositionsTopic{id}, this, [this, id](const market::PositionList& p) {
         if (auto* br = broker(id)) {
-            if (!same_holdings(br->positions, p)) bump_epoch();
-            br->positions = p;
+            const QByteArray key = holdings_key(p);
+            if (key != br->holdings_key) bump_epoch();
+            br->holdings_key = key;
         }
     });
     b->orders_sub = hub_.subscribe(market::OrdersTopic{id}, this, [this, id](const market::OrderUpdate& u) { on_update(id, u); },
@@ -242,17 +250,23 @@ void OrderService::on_status(const QString& id, const hub::BrokerStatus& s) {
 }
 
 // ================================================================ positions and quotes
+market::PositionList OrderService::positions_of(const QString& broker_id) const {
+    return hub_.last(market::PositionsTopic{broker_id}).value_or(market::PositionList{});
+}
+
 bool OrderService::positions_complete(const QString& broker_id) const {
     auto* b = broker(broker_id);
-    if (!b || !b->positions.complete) return false;
+    if (!b) return false;
+    const auto list = positions_of(broker_id);
+    if (!list.complete) return false;
     // A list from an earlier connection is not this one's: it must carry the router's current generation.
-    return b->status.state == "connected" && b->positions.generation == b->router->connection_generation();
+    return b->status.state == "connected" && list.generation == b->router->connection_generation();
 }
 
 std::optional<double> OrderService::position(const QString& broker_id, const QString& account, const QString& symbol) const {
     if (!positions_complete(broker_id)) return std::nullopt;
     double qty = 0;
-    for (const auto& p : broker(broker_id)->positions.positions)
+    for (const auto& p : positions_of(broker_id).positions)
         if (p.account == account && p.symbol.compare(symbol, Qt::CaseInsensitive) == 0) qty += p.qty;
     return qty;
 }
@@ -266,7 +280,7 @@ double OrderService::available_to_close(const QString& broker_id, const QString&
     // yet, so it stays in the netting until a complete list as of a later time arrives. Local receipt times against the
     // list's local as-of time: the broker's own execution clock (second resolution, its own skew) never takes part. A
     // fill with no receipt time (a replay, or read from the journal) was in the list this connection started with.
-    const Millis as_of = broker(broker_id)->positions.time;
+    const Millis as_of = positions_of(broker_id).time;
     double held_back = 0;
     for (const auto& o : orders_) {
         if (o.broker != broker_id || o.account != account) continue;
@@ -1208,8 +1222,14 @@ void OrderService::on_execution(const QString& broker_id, const market::Executio
         o->state = OrderState::Unknown;
     }
     if (!terminal(o->state) && o->state != OrderState::PendingCancel && o->state != OrderState::PendingReplace) {
-        if (filled + kEps >= o->request.quantity && o->request.quantity > 0) o->state = OrderState::Filled;
-        else if (filled > 0) o->state = OrderState::PartiallyFilled;
+        if (filled > 0) {
+            // The same rule as the journal's replay (fold_state), so the app and a restart agree.
+            const OrderState evidence = filled + kEps >= o->request.quantity && o->request.quantity > 0 ? OrderState::Filled
+                                                                                                          : OrderState::PartiallyFilled;
+            const StateFold f = fold_state(o->state, o->final_from_error, evidence, "execution");
+            o->state = f.state;
+            o->final_from_error = f.from_error;
+        }
         o->resolved = false;
         if (terminal(o->state)) clear_pending_amend(*o);
     }
@@ -1319,6 +1339,18 @@ void OrderService::load_journal(bool startup) {
         }
         add_order(o);
     }
+}
+
+}  // namespace swa::orders
+
+namespace swa::orders {
+
+QVector<market::Execution> OrderService::executions_of(const QString& broker_id) const {
+    QVector<market::Execution> out;
+    for (const auto& o : orders_)
+        if (o.broker == broker_id)
+            for (const auto& [id, x] : o.executions) out.push_back(x);
+    return out;
 }
 
 }  // namespace swa::orders

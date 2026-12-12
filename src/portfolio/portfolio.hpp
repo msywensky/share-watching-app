@@ -118,6 +118,11 @@ public:
     std::optional<double> pct_of_net_liq(const PositionRow& r) const;
     // Executions in the selected view, newest first.
     QVector<market::Execution> executions() const;
+    // Where a broker's executions come from: the order service, which holds every execution once per order. The
+    // portfolio keeps no copy of its own.
+    void set_executions_source(std::function<QVector<market::Execution>(const QString& broker)> executions_of) {
+        executions_source_ = std::move(executions_of);
+    }
 
     // While true (the Portfolio panel is shown), positions hold Portfolio demand and get live marks.
     void set_live(bool on);
@@ -138,28 +143,32 @@ Q_SIGNALS:
 
 private:
     QStringList hints_;
+    // What the portfolio holds per broker is only what it needs to subscribe: positions, summaries and executions are read
+    // from the hub's last values and the order service (see the accessors).
     struct Broker {
         market::IBrokerAccount* account{nullptr};
         QString id;
         hub::BrokerStatus status;
-        QVector<market::Position> positions;
-        QHash<QString, market::AccountSummary> summaries;  // by account
-        QHash<QString, market::Execution> executions;      // by exec id
-        hub::Subscription status_sub, positions_sub, executions_sub;
+        hub::Subscription status_sub, positions_sub;
         std::map<QString, hub::Subscription> summary_subs;
     };
     struct Feed {  // live inputs per instrument, while live
         hub::Subscription demand, feed_status;
         history::QuoteWatch hold;  // a stock: its price while the feed runs
+        bool option{false};
+        // An option's inputs, merged from its ticks (an option has no quote snapshot). A stock's prices are read from
+        // QuoteService's snapshot (inputs_of); only its delayed flag is kept here.
         MarkInputs in;
     };
 
     Broker* broker(const QString& id);
     void on_status(const QString& id, const hub::BrokerStatus& s);
-    void on_positions(const QString& id, const QVector<market::Position>& p);
+    void on_positions(const QString& id);
+    QVector<market::Position> positions_of(const QString& id) const;  // the broker's last published positions
     void rebuild_rows();
     void update_feeds();
     void on_inputs(InstrumentId id);
+    MarkInputs inputs_of(const Feed& f, InstrumentId id) const;
     std::optional<Instrument> resolve(const market::Position& p);
 
     hub::DataHub& hub_;
@@ -172,7 +181,7 @@ private:
     std::function<Millis()> now_;
     std::map<InstrumentId, Feed> feeds_;
     history::QuoteService* quotes_{nullptr};
-    QHash<QString, std::optional<Instrument>> resolved_;  // by symbol
+    std::function<QVector<market::Execution>(const QString&)> executions_source_;
     QTimer tick_;
 };
 
