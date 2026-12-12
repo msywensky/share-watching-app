@@ -32,6 +32,7 @@ namespace swa::market {
 struct HttpRequest {
     QUrl url;
     QList<QPair<QByteArray, QByteArray>> headers;
+    int timeout_ms{60000};  // the whole transfer; a longer one fails with status 0 (a network error)
     QByteArray header(const QByteArray& name) const;  // case-insensitive; empty if absent
 };
 
@@ -72,7 +73,8 @@ struct SchedulerRules {
     double burst{30};          // token bucket size
     int max_in_flight{6};
     int max_retries{3};        // network errors and 5xx
-    int retry_base_ms{1000};   // back-off: base, 2 x base, 4 x base, ...
+    int retry_base_ms{1000};   // the wait before a retry: base, then 2 x base, 4 x base, ... (see retry_exponential)
+    bool retry_exponential{true};  // false: every retry waits retry_base_ms
     int default_pause_s{60};   // 429 without Retry-After or X-RateLimit-Reset
     int max_pause_s{120};      // a reset time further ahead than this is treated as this
     // Share of the token bucket kept for Interactive requests (opening a chart or chain): other

@@ -34,7 +34,7 @@ void QtHttpTransport::get(const HttpRequest& request, std::function<void(HttpRes
     req.setRawHeader("Accept", "application/json");
     req.setHeader(QNetworkRequest::UserAgentHeader, user_agent_);
     for (const auto& [k, v] : request.headers) req.setRawHeader(k, v);
-    req.setTransferTimeout(60000);
+    req.setTransferTimeout(request.timeout_ms);
     QNetworkReply* reply = nam_->get(req);
     const QString host = request.url.host();
     QObject::connect(reply, &QNetworkReply::sslErrors, reply, [host](const QList<QSslError>& errors) {
@@ -192,7 +192,7 @@ void RequestScheduler::dispatch(Request r) {
             paused_until_ = now() + pause_ms;
             requeue_front(std::move(r));
         } else if ((resp.status == 0 || resp.status >= 500) && r.attempts < rules_.max_retries) {
-            const int delay = rules_.retry_base_ms << r.attempts;
+            const int delay = rules_.retry_exponential ? rules_.retry_base_ms << r.attempts : rules_.retry_base_ms;
             ++r.attempts;
             QTimer::singleShot(delay, this, [this, r = std::move(r)]() mutable {
                 requeue_front(std::move(r));

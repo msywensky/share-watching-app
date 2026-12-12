@@ -76,6 +76,10 @@ TEST_CASE("the Basic plan never uses SIP; capacities follow the plan", "[alpaca]
     CHECK(c.trading_host().contains("paper"));
     // The interactive reserve is set for the account's scheduler.
     CHECK(c.scheduler_rules().interactive_reserve > 0);
+    // A failed or stalled request is retried twice, 100 ms apart.
+    CHECK(c.scheduler_rules().max_retries == 2);
+    CHECK(c.scheduler_rules().retry_base_ms == 100);
+    CHECK_FALSE(c.scheduler_rules().retry_exponential);
 }
 
 TEST_CASE("Alpaca HTTP statuses and stream errors map to fetch errors", "[alpaca][errors]") {
@@ -233,6 +237,24 @@ TEST_CASE("background requests leave the interactive reserve; a 429 pauses until
     s3s.submit(std::move(r3), [](const market::HttpResponse&) {});
     wait_for([&] { return s3s.paused_until() > 0; });
     CHECK(s3s.paused_until() - QDateTime::currentMSecsSinceEpoch() <= 30000);
+}
+
+TEST_CASE("Alpaca REST requests give up after 20 seconds", "[alpaca][pager]") {
+    auto t = std::make_unique<FakeHttp>();
+    auto shared = t->shared;
+    int seen = -1;
+    shared->handler = [&](const market::HttpRequest& rq) {
+        seen = rq.timeout_ms;
+        return http(200, R"({"bars":{},"next_page_token":null})");
+    };
+    const alpaca::Config cfg = alpaca_test_config();
+    market::RequestScheduler sched(std::move(t), cfg.scheduler_rules());
+    alpaca::Pager pager(sched, cfg);
+    bool done = false;
+    pager.run(alpaca::Endpoint::Bars, QUrlQuery("symbols=SYNA&timeframe=1Min"), market::Interactive, "bars",
+              [](const QByteArray&) { return QString(); }, [&](const market::HttpResponse&, int) { done = true; });
+    wait_for([&] { return done; });
+    CHECK(seen == 20000);
 }
 
 TEST_CASE("the pager follows next_page_token and stops on the last page", "[alpaca][pager]") {
