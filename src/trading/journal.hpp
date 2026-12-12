@@ -21,8 +21,6 @@ class UserStore;
 namespace swa::orders {
 
 QString op_kind_name(market::OrderOp::Kind k);
-QString order_state_key(market::OrderState s);  // stable names stored in the journal ("working", "filled", ...)
-std::optional<market::OrderState> order_state_from_key(const QString& key);
 QString paper_name(market::PaperFlag p);
 market::PaperFlag paper_from_name(const QString& s);
 
@@ -46,6 +44,9 @@ struct StateFold {
 StateFold fold_state(market::OrderState cur, bool cur_from_error, market::OrderState event, const QString& source);
 // Working, PartiallyFilled or Filled: states that say the order exists at the broker.
 bool is_working_evidence(market::OrderState s);
+// Whether an event outranks a Rejected that only an error report said: IB's 202 (Cancelled) does, and so does broker
+// evidence that the order exists (a working or filled state; pass event_is_error false for an execution). Other errors don't.
+bool outranks_error_rejection(market::OrderState event, bool event_is_error);
 
 // One order as the journal knows it, for start-up.
 struct JournalOrder {

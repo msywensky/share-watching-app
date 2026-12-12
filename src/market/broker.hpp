@@ -117,7 +117,9 @@ enum class OrderState : std::uint8_t {
     Draft, Previewed, Submitting, Working, PartiallyFilled, PendingReplace, Replaced,
     PendingCancel, Filled, Cancelled, Rejected, Unknown
 };
-QString order_state_name(OrderState s);
+QString order_state_name(OrderState s);  // the label the UI shows
+QString order_state_key(OrderState s);   // the stable name the journal stores ("working", "filled", ...)
+std::optional<OrderState> order_state_from_key(const QString& key);
 bool order_state_terminal(OrderState s);  // Filled, Cancelled, Rejected, Replaced
 
 // An order as the broker describes it (for orders from outside the app and for reconciliation).
@@ -174,6 +176,11 @@ struct OrderPreview {
     std::optional<double> commission_min, commission_max;
     QString currency, warning, message;
 };
+
+// A usable price: finite and above zero.
+inline bool valid_price(double v) { return std::isfinite(v) && v > 0; }
+// A whole number of shares or contracts, within the comparison tolerance.
+inline bool whole_number(double v) { return std::abs(v - std::round(v)) < kEps; }
 
 struct OrderOp {
     enum Kind : std::uint8_t { Place, Amend, Cancel };

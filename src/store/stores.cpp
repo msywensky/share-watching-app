@@ -110,7 +110,6 @@ CREATE VIEW order_current AS
   FROM order_op o GROUP BY o.order_ref;
 )SQL"};
 
-Millis now_ms() { return QDateTime::currentMSecsSinceEpoch(); }
 
 QString json_text(const QJsonObject& o) { return QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)); }
 QJsonObject json_obj(const QString& s) { return QJsonDocument::fromJson(s.toUtf8()).object(); }

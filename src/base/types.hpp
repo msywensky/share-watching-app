@@ -21,6 +21,10 @@ using InstrumentId = qint64;  // local integer key (instrument.id)
 using Millis = qint64;        // UTC epoch milliseconds
 
 inline constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+// Tolerance for comparing prices and quantities.
+inline constexpr double kEps = 1e-9;
+// The wall clock in UTC epoch milliseconds: the one clock the app reads for timestamps and deadlines.
+inline Millis now_ms() { return QDateTime::currentMSecsSinceEpoch(); }
 
 // Chart intervals (design §9.2).
 enum class Interval : std::uint8_t { M1, M2, M3, M5, M10, M15, M30, M45, H1, H2, H3, H4, D1, W1, MN1 };

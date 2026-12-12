@@ -24,7 +24,6 @@ using market::OrderState;
 
 namespace {
 
-Millis now_ms() { return QDateTime::currentMSecsSinceEpoch(); }
 constexpr int kRuleWaitMs = 5000;
 
 // Notices about an order that leave it as it was: attribute warnings and the 2100 range's status messages.

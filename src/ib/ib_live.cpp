@@ -19,7 +19,6 @@ namespace swa::ib {
 
 namespace {
 
-Millis now_ms() { return QDateTime::currentMSecsSinceEpoch(); }
 
 // IB sends -1 (or 0) for a price it does not have (no bid, for example).
 double price_or_nan(double v) { return std::isfinite(v) && v > 0 ? v : kNaN; }

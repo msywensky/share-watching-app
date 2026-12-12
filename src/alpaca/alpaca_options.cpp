@@ -29,7 +29,6 @@ using market::msgpack::Value;
 using market::msgpack::Writer;
 
 namespace {
-Millis now_ms() { return QDateTime::currentMSecsSinceEpoch(); }
 double num(const Value* v) { return v ? v->to_double(kNaN) : kNaN; }
 QString text(const Value* v) { return v ? v->to_string() : QString(); }
 Millis stamp(const Value* v) { return v ? v->to_millis() : 0; }

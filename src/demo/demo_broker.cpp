@@ -15,8 +15,6 @@ using market::OrderState;
 using market::Side;
 
 namespace {
-Millis now_ms() { return QDateTime::currentMSecsSinceEpoch(); }
-constexpr double kEps = 1e-9;
 }  // namespace
 
 DemoBroker::DemoBroker(hub::DataHub& hub, Options opts, QObject* parent)

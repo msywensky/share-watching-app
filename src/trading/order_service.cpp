@@ -23,13 +23,11 @@ namespace {
 
 constexpr Millis kConfirmationMs = 30000;
 constexpr Millis kDuplicateMs = 5000;
-constexpr double kEps = 1e-9;
 constexpr double kThroughPct = 0.05;
 constexpr double kWideSpreadPct = 0.10;
 constexpr Millis kKeepFinishedMs = 3 * 86400000LL;  // finished orders loaded at start (the dock shows today's)
 
 QString new_id() { return QUuid::createUuid().toString(QUuid::WithoutBraces); }
-bool whole(double v) { return std::abs(v - std::round(v)) < kEps; }
 QString money(double v) { return QLocale(QLocale::English).toString(v, 'f', 2); }
 QString qty_text(double v) { return QLocale(QLocale::English).toString(v, 'g', 12); }
 QString side_text(Side s) { return s == Side::Buy ? "buy" : "sell"; }
@@ -421,8 +419,8 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
         add(Issue::Refusal, "quantity", tr("Enter a quantity above zero."));
         return out;
     }
-    if (option && (!whole(r.quantity) || r.quantity < 1)) add(Issue::Refusal, "quantity.whole", tr("Options trade in whole contracts."));
-    if (!option && !whole(r.quantity)) add(Issue::Refusal, "quantity.whole", tr("Shares must be a whole number."));
+    if (option && (!market::whole_number(r.quantity) || r.quantity < 1)) add(Issue::Refusal, "quantity.whole", tr("Options trade in whole contracts."));
+    if (!option && !market::whole_number(r.quantity)) add(Issue::Refusal, "quantity.whole", tr("Shares must be a whole number."));
     const double mult = r.contract.multiplier > 0 ? r.contract.multiplier : std::max(1.0, r.instrument.multiplier);
     const Millis t = now();
     const auto q = quote(r.instrument);
@@ -1171,7 +1169,8 @@ void OrderService::on_execution(const QString& broker_id, const market::Executio
     journal_.append_execution(o->order_ref, e);
     // Fill evidence moves an order forward (never back from a final state; a Rejected that only an error said gives way).
     const double filled = o->filled();
-    if (o->state == OrderState::Rejected && o->final_from_error && filled > 0) {
+    if (o->state == OrderState::Rejected && o->final_from_error && filled > 0 &&
+        outranks_error_rejection(OrderState::PartiallyFilled, false)) {  // an execution is broker evidence
         o->final_from_error = false;
         o->state = OrderState::Unknown;
     }

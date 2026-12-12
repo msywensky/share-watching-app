@@ -26,7 +26,6 @@ namespace {
 constexpr qint64 kDay = 86400000LL;
 // Bars ending less than this long ago are provisional (the provider may still correct them).
 constexpr qint64 kFinaliseMs = 30LL * 60000;
-Millis now_ms() { return QDateTime::currentMSecsSinceEpoch(); }
 
 BarRec merge(BarRec a, const BarRec& b) {
     a.h = std::max(a.h, b.h);
