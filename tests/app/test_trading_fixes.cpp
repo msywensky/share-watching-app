@@ -249,7 +249,9 @@ TEST_CASE("a cancel refused while an amend is pending leaves the amend pending, 
         publish(rig, u);  // names neither, and both are pending: neither is undone
         CHECK(rig.order(r.order_ref).state == OrderState::PendingCancel);
         // The wait runs out, and the broker is asked: the order is still working there, so it's Working again.
-        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state != OrderState::PendingCancel; }, 2000));
+        // The wait ends in Unknown first; the broker's answer to the reconciliation makes it Working. Wait for that answer
+        // (the check used to run as soon as the state left PendingCancel, before the answer arrived).
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Working; }, 3000));
         CHECK(rig.order(r.order_ref).state == OrderState::Working);
     }
 }

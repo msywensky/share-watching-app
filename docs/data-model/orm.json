@@ -13,8 +13,8 @@
       "market": 2,
       "user": 2
     },
-    "checked_against_commit": "b12624c",
-    "checked_against": "main at b12624c (schema unchanged since 8bca147): the migrations match the live databases on the developer machine (PRAGMA user_version = 2 for both). The journal's read path (load) filters by time and by order_op rows; see observations."
+    "checked_against_commit": "623df85",
+    "checked_against": "fix/restore-instrument-by-code at 623df85 (main at b12624c; schema unchanged since 8bca147): the migrations match the live databases on the developer machine (PRAGMA user_version = 2 for both). The journal read path now takes an order_ref filter, and OrderJournal::current folds the events (fold_state) instead of reading the order_current view; see observations."
   },
   "maintenance": "Keep this file in step with the schema, see CLAUDE.md, 'Data model'.",
   "entities": [
@@ -689,7 +689,7 @@
       "uniqueness": "derived, from the view",
       "mandatory": "n/a",
       "storage": "view order_current",
-      "note": "State: latest non-null state. Filled and AvgFill: unreplaced executions."
+      "note": "State: the latest reported status (not the order state; OrderJournal::current replays the events). Filled and AvgFill: unreplaced executions."
     },
     {
       "id": "F37",
@@ -754,8 +754,8 @@
       "detail": "No INSERT into order_event names op_id (journal.cpp). The column exists only in the schema, so the link from an event to its operation is missing. Either write it or drop it."
     },
     {
-      "title": "Outside orders are kept out of the journal.",
-      "detail": "The journal records events for orders the app did not place and marks them raw_json.outside = true (journal.cpp, around line 209). On load, events are read only for orders that have an order_op row (the kept filter in journal.cpp, load()); the code comment says such orders come back from the broker's reconciliation. order_current groups order_op rows, so it omits them too. Confirm that the reconciliation path restores them. Read from the code, not run against a live account."
+      "title": "Outside orders are runtime-only, by design.",
+      "detail": "The journal records their events (raw_json.outside = true, journal.cpp, around line 209) but never reads them back: load() reads events only for orders that have an order_op row. They live in memory and return from broker reconciliation at start. This is by design: an order_op row is a commit made before this app transmits, and an outside order was never transmitted by it. Open: whether outside working orders count against available_to_close (RUNTIME_MODEL.md 4.1)."
     },
     {
       "title": "bar and coverage depend on code for cascades.",
@@ -766,8 +766,8 @@
       "detail": "trading.ini (the data folder) holds live_signed_off. The app reads it and never writes it, so no table and no key guards it."
     },
     {
-      "title": "order_current can disagree with the in-memory order state.",
-      "detail": "order_current takes the latest state-bearing event (stores.cpp, the order_current view). The in-memory state uses fold_state, which keeps a final state against a later non-error status and lets broker evidence outrank a Rejected that came from an error (journal.hpp). After Filled, a late Working status shows as working in the view and as filled in memory. Found by reading the code; not reproduced. See docs/RUNTIME_MODEL.md section 4.4."
+      "title": "order_current holds the last reported status, not the order state.",
+      "detail": "order_current.state is the latest state event (stores.cpp, the order_current view). The order state is the fold of its events (fold_state): the app uses it, and so do the replay in OrderJournal::load and OrderJournal::current. The two differ after a late status: Filled, then a late Working, shows as working in the view and stays filled in the app. Nothing reads the view's state now; OrderJournal::current replays the events instead. See docs/RUNTIME_MODEL.md 4.4(b)."
     }
   ]
 }

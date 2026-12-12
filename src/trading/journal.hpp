@@ -83,9 +83,10 @@ public:
     void record_preview(const market::OrderRequest& r, const market::OrderPreview& p, Millis now);
 
     // The orders to read: every order that is not yet final, and every order placed since `since`. A final order placed
-    // before `since` stays in the journal; load(0) reads every order.
-    QVector<JournalOrder> load(Millis since = 0);
-    // order_current's view of one order (tests and the Orders dock's journal check).
+    // before `since` stays in the journal; load(0) reads every order. With `order_ref`, only that order.
+    QVector<JournalOrder> load(Millis since = 0, const QString& order_ref = {});
+    // One order's state as the journal's events fold to it: the same replay load() does, so it is what the running app
+    // holds. (order_current keeps the last reported status, which is not the order's state; see RUNTIME_MODEL.md 4.4(b).)
     struct Current {
         QString state, broker_status;
         double filled{0};

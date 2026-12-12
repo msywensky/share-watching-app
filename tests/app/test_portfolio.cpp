@@ -57,9 +57,12 @@ struct PortfolioRig {
     FakeAccount account;
     portfolio::BrokerPortfolioService svc{hub, master};
     Millis now{1'800'000'000'000};
+    // The fills the order service holds for broker "tb" (the portfolio reads them from there, not from the hub).
+    QVector<market::Execution> fills;
 
     explicit PortfolioRig(const QStringList& accounts = {"DU0000001", "DU0000002"}) {
         svc.set_clock([this] { return now; });
+        svc.set_executions_source([this](const QString& broker) { return broker == "tb" ? fills : QVector<market::Execution>{}; });
         svc.add_account(&account);
         connect_accounts(accounts);
     }
@@ -305,7 +308,8 @@ TEST_CASE("accounts in different currencies show mixed currencies instead of a t
     CHECK(*rig.svc.pct_of_net_liq(*rig.row("TESTA")) == Approx(1.0));
 }
 
-TEST_CASE("executions merge by id, keep their commission and follow the account filter", "[portfolio]") {
+// Merging by exec id, corrections and commissions are the order service's (test_trading); the portfolio shows what it holds.
+TEST_CASE("the portfolio lists its broker's fills newest first and follows the account filter", "[portfolio]") {
     PortfolioRig rig;
     market::Execution e;
     e.account = "DU0000001";
@@ -314,15 +318,15 @@ TEST_CASE("executions merge by id, keep their commission and follow the account 
     e.qty = 10;
     e.price = 100;
     e.time = rig.now - 1000;
-    rig.hub.publish(market::ExecutionsTopic{"tb"}, e);
-    e.commission = 1.05;
-    rig.hub.publish(market::ExecutionsTopic{"tb"}, e);  // the same fill, now with its commission
+    e.commission = 1.05;  // the fill as the order service merged it, with its commission
+    rig.fills.push_back(e);
     market::Execution f = e;
     f.exec_id = "0002";
     f.account = "DU0000002";
     f.commission.reset();
     f.time = rig.now;
-    rig.hub.publish(market::ExecutionsTopic{"tb"}, f);
+    rig.fills.push_back(f);
+    Q_EMIT rig.svc.executions_changed();
     spin(30);
     auto list = rig.svc.executions();
     REQUIRE(list.size() == 2);
@@ -428,7 +432,8 @@ TEST_CASE("the Portfolio panel shows the broker's positions, summary and fills, 
     e.qty = 2;
     e.price = 1.2345;
     e.time = rig.now;
-    rig.hub.publish(market::ExecutionsTopic{"tb"}, e);
+    rig.fills.push_back(e);
+    Q_EMIT rig.svc.executions_changed();
     spin(30);
     REQUIRE(panel.transactions()->rowCount() == 1);
     CHECK(panel.transactions()->item(0, 2)->text() == "TESTA 18 Dec 26 200 C");
