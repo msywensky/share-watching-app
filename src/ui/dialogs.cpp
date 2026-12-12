@@ -1252,10 +1252,9 @@ SettingsDialog::SettingsDialog(AppContext& ctx, QWidget* parent) : QDialog(paren
     tabs_ = tabs;
     brokers_ = new BrokersPage(ctx_);
     tabs->addTab(brokers_, "Brokers");
-    if (ctx_.orders && ctx_.orders->has_router()) {
-        trading_ = new TradingPage(ctx_);
-        tabs->addTab(trading_, "Trading");
-    }
+    // Always shown: with no connected broker that can trade, the page says so and lists no accounts.
+    trading_ = new TradingPage(ctx_);
+    tabs->addTab(trading_, "Trading");
     auto* disp = new QWidget();
     auto* pf = new QFormLayout(disp);
     theme_ = new QComboBox(disp);
@@ -1502,7 +1501,13 @@ TradingPage::TradingPage(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
         bl->addWidget(cb);
         ++n;
     }
-    if (n == 0) bl->addWidget(new QLabel("No broker account yet. Connect a broker in Settings → Brokers.", box));
+    if (n == 0) {
+        const bool can_trade = svc && svc->has_router();
+        bl->addWidget(new QLabel(can_trade ? "No broker account yet. Connect a broker in Settings → Brokers."
+                                           : "No connected broker can place orders yet. Connect Interactive Brokers in "
+                                             "Settings → Brokers (Connect at start) to trade.",
+                                 box));
+    }
     v->addWidget(box);
     auto* lim = new QGroupBox("Limits per order", this);
     auto* lf = new QFormLayout(lim);
