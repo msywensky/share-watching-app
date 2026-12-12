@@ -861,6 +861,7 @@ TEST_CASE("a remote IB connection refuses every order, at the router and in the 
         op.paper = market::PaperFlag::Paper;
         op.request.broker = "ib";
         op.request.account = "DU0000001";
+        op.request.instrument.id = 1;  // a journal order always names its instrument (the store's id)
         op.request.instrument.code = "TESTA";
         op.request.contract.ref = "111";
         op.request.contract.tradable = true;

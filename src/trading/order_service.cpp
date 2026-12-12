@@ -104,7 +104,15 @@ OrderService::~OrderService() = default;
 
 Millis OrderService::now() const { return env_.now ? env_.now() : QDateTime::currentMSecsSinceEpoch(); }
 
-void OrderService::set_env(Env env) { env_ = std::move(env); }
+void OrderService::set_env(Env env) {
+    env_ = std::move(env);
+    // The constructor has already read the journal, before any environment was set: the orders it restored take the
+    // instruments this store knows now. Idempotent: an id is re-resolved from its code and kind each time.
+    for (auto& o : orders_) {
+        o.request = current_request(o.request);
+        if (o.pending_amend) o.pending_amend = current_request(*o.pending_amend);
+    }
+}
 
 void OrderService::set_limits(const Limits& l) {
     limits_ = l;
@@ -358,6 +366,11 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
         }
         if (!target->app_owned) {
             add(Issue::Refusal, "order.outside", tr("This order was placed outside the app; only the app that placed it can change it."));
+            return out;
+        }
+        if (d.kind == market::OrderOp::Amend && !target->request.instrument.valid()) {
+            add(Issue::Refusal, "order.instrument",
+                tr("This order's symbol isn't in the current symbol list, so it can't be changed here. Cancel it instead."));
             return out;
         }
         if (target->state == OrderState::Unknown) {
@@ -1252,6 +1265,17 @@ void OrderService::show_earlier() {
     Q_EMIT orders_changed();
 }
 
+market::OrderRequest OrderService::current_request(market::OrderRequest r) const {
+    if (!env_.current_instrument) return r;
+    // Matched by code and kind: the stored id belongs to the store that wrote the journal, not necessarily this one.
+    const auto now_in = env_.current_instrument(r.instrument);
+    if (now_in && now_in->kind == r.instrument.kind && now_in->code.compare(r.instrument.code, Qt::CaseInsensitive) == 0)
+        r.instrument = *now_in;
+    else
+        r.instrument.id = 0;  // not known here: no quote, no live price check, no amend
+    return r;
+}
+
 void OrderService::load_journal(bool startup) {
     const Millis t = now();
     // At startup only this year's orders (and the unfinished ones) are read; show_earlier reads the rest.
@@ -1265,7 +1289,7 @@ void OrderService::load_journal(bool startup) {
         o.broker = j.broker;
         o.account = j.account;
         o.paper = j.paper;
-        o.request = j.request;
+        o.request = current_request(j.request);
         o.broker_order_id = j.broker_order_id;
         o.perm_ref = j.perm_ref;
         o.broker_status = j.broker_status;
@@ -1290,7 +1314,7 @@ void OrderService::load_journal(bool startup) {
                                          : tr("Sent before the app stopped; waiting for the broker to confirm its state.");
             // The last amend may or may not have reached the broker: the larger of what was placed and what was asked
             // counts in the netting until the broker's details say (the order shows the amend, as it was last sent).
-            if (j.last_op_kind == "amend") o.pending_amend = j.request;
+            if (j.last_op_kind == "amend") o.pending_amend = o.request;
             if (j.max_quantity > j.request.quantity) o.net_floor = j.max_quantity;
         }
         add_order(o);

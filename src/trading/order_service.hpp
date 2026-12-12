@@ -121,6 +121,10 @@ public:
         std::function<Millis()> now;
         std::function<std::optional<market::MarketQuote>(const Instrument&)> quote;  // default: the hub's last values
         std::function<std::optional<bool>(const Instrument&, Millis)> regular_session;  // nullopt = unknown (refused)
+        // The instrument a journal order names, as the current instrument master knows it (matched by code and kind).
+        // An id is local to one store file, so a restored order takes this one. nullopt: this store doesn't know the
+        // symbol, so the order keeps no instrument id: it can't be priced or amended. Unset: the stored one is kept.
+        std::function<std::optional<Instrument>(const Instrument&)> current_instrument;
     };
     // Crash points for the crash gate (tests): returning true stops the path there, as a killed process would.
     enum class CrashPoint { AfterIntent, AfterTransmit };
@@ -220,6 +224,8 @@ private:
     TrackedOrder* match(const QString& broker, const QString& order_ref, const QString& broker_order_id, const QString& perm_ref,
                         const QString& account);
     void load_journal(bool startup);
+    // A journal request with its instrument resolved against the current store (see Env::current_instrument).
+    market::OrderRequest current_request(market::OrderRequest r) const;
     void on_status(const QString& broker, const hub::BrokerStatus& s);
     void on_update(const QString& broker, const market::OrderUpdate& u);
     void on_execution(const QString& broker, const market::Execution& x);

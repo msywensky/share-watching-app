@@ -176,7 +176,14 @@ Items 1 and 3 are not implemented. They are the consolidation work in §5.
 
 These two findings are new. They are not in `orm.json` yet. Both come from reading the code, not from a run.
 
-**(a) Instrument id restored from the journal.** `request_to_json` stores `in["id"] = r.instrument.id`
+**(a) Instrument id restored from the journal. Fixed on `fix/restore-instrument-by-code` (not yet merged).** Restored orders
+are resolved by code and kind against the current store: `OrderService::current_request` and `Env::current_instrument`,
+set from `main.cpp`. The constructor reads the journal before any environment exists, so `set_env` re-resolves the
+restored orders. A symbol the store doesn't know keeps no id: its quote is absent, and an amend is refused with
+`order.instrument`. Tests: "a restored order takes the instrument the current store knows, by code" and "a restored
+order the current store doesn't know keeps no instrument id and can't be amended".
+
+Original finding: `request_to_json` stores `in["id"] = r.instrument.id`
 (`journal.cpp`, `request_to_json`). `request_from_json` restores it unchanged (`r.instrument.id = in["id"]`).
 `load_journal` copies `j.request` into the `TrackedOrder` without resolving the instrument against the current master
 (`order_service.cpp:1255`). Quote lookups key on `instrument.id`: `OrderService::quote` (`order_service.cpp`) reads
