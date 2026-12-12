@@ -441,6 +441,33 @@ TEST_CASE("the request scheduler keeps to its rate and pauses after a 429", "[sc
     CHECK(tp->calls[3].req.url.path() == "/r0");  // the refused one is retried first
 }
 
+TEST_CASE("a request that keeps failing is tried max_retries + 1 times, each retry after the same fixed wait", "[scheduler]") {
+    auto t = std::make_unique<ManualTransport>();
+    auto* tp = t.get();
+    market::SchedulerRules rules;
+    rules.retry_base_ms = 20;
+    rules.max_retries = 2;
+    rules.retry_exponential = false;
+    market::RequestScheduler s(std::move(t), rules);
+    int status = -99, calls = 0;
+    s.submit(sched_req("down"), [&](const market::HttpResponse& r) {
+        status = r.status;
+        ++calls;
+    });
+    QElapsedTimer clock;
+    clock.start();
+    spin(5);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        for (int i = 0; i < 200 && tp->open.empty(); ++i) spin(5);
+        REQUIRE(!tp->open.empty());
+        tp->answer(0, 0);  // network error
+    }
+    CHECK(tp->calls.size() == 3);
+    CHECK(status == 0);
+    CHECK(calls == 1);
+    CHECK(clock.elapsed() >= 40);  // two waits of 20 ms
+}
+
 TEST_CASE("the request scheduler retries network errors and server errors, not client errors", "[scheduler]") {
     auto t = std::make_unique<ManualTransport>();
     auto* tp = t.get();

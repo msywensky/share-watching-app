@@ -131,7 +131,9 @@ a generation; payloads from an older one are dropped.
 All REST calls go through one `market::RequestScheduler` per Alpaca account (the plan's published
 limit, a registry setting defaulting to 200 per minute; 20% of the token bucket kept for
 interactive requests; a 429 pauses until `Retry-After`, else `X-RateLimit-Reset`, capped at
-120 s). Paging is one `alpaca::Pager`, configured per endpoint:
+120 s). A REST request that takes longer than 20 s (`alpaca::kRequestTimeoutMs`) fails as a network error, and a
+network error or 5xx is retried twice, 100 ms apart (a fixed wait, `SchedulerRules::retry_exponential` off). Paging is
+one `alpaca::Pager`, configured per endpoint:
 
 | Use | Host | Path | Paging | Limit |
 |---|---|---|---|---|

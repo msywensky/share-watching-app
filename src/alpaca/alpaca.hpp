@@ -47,6 +47,7 @@ inline constexpr const char* kId = "alpaca";
 inline constexpr int kSnapshotBatch = 100;  // symbols per /v2/stocks/snapshots call
 inline constexpr int kBarsBatch = 50;       // symbols per multi-symbol /v2/stocks/bars call
 inline constexpr int kOptionSnapshotBatch = 100;  // contract symbols per /v1beta1/options/snapshots call (the endpoint's limit)
+inline constexpr int kRequestTimeoutMs = 20000;  // a REST request that takes longer fails (then the scheduler retries it)
 
 // ---------------------------------------------------------------- configuration
 struct Config {

@@ -86,7 +86,10 @@ market::SchedulerRules Config::scheduler_rules() const {
     r.rate_per_minute = std::max(10, rate_per_minute);
     r.burst = std::max(5.0, r.rate_per_minute / 10.0);
     r.max_in_flight = 6;
-    r.max_retries = 3;
+    // A stalled or failed request is retried twice, 100 ms apart (a fixed wait, not back-off).
+    r.max_retries = 2;
+    r.retry_base_ms = 100;
+    r.retry_exponential = false;
     r.default_pause_s = 60;
     r.interactive_reserve = 0.2;
     return r;
@@ -191,6 +194,7 @@ void Pager::page(Endpoint e, QUrlQuery query, int priority, QString label, QStri
     r.build = [u, cfg](const market::RequestScheduler::Request&) {
         market::HttpRequest h;
         h.url = u;
+        h.timeout_ms = kRequestTimeoutMs;  // a stalled request fails in 20 s and is retried (scheduler_rules)
         h.headers = cfg->auth_headers();  // built at dispatch time: credentials are current
         return h;
     };
