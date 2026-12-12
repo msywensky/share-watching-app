@@ -257,6 +257,12 @@ private:
     std::vector<std::unique_ptr<Broker>> brokers_;
     // A deque: push_back keeps every TrackedOrder address valid, so a pointer held across a push stays valid.
     std::deque<TrackedOrder> orders_;
+    // Indexes over orders_ (orders are never removed, so a pointer into it stays valid). by_ref_ finds an order by its
+    // ref; unknown_refs_ holds the refs of the unknown orders that the Orders dock counts.
+    QHash<QString, TrackedOrder*> by_ref_;
+    QSet<QString> unknown_refs_;
+    TrackedOrder& add_order(TrackedOrder o);
+    void track_unknown(const TrackedOrder& o);
     Env env_;
     Limits limits_;
     int freshness_ms_{15000};

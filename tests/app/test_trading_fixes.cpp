@@ -617,3 +617,33 @@ TEST_CASE("the Filled and Closed tabs list earlier days only with Show earlier o
     CHECK_FALSE(ui::OrdersModel::in_tab(cancelled, Tab::Closed, now));
     CHECK(ui::OrdersModel::in_tab(cancelled, Tab::Closed, now, true));
 }
+
+// ================================================================ P5: the unknown count and the ref index
+namespace {
+
+int recount_unknown(const orders::OrderService& svc) {
+    int n = 0;
+    for (const auto& o : svc.orders()) n += o.state == OrderState::Unknown && !o.resolved;
+    return n;
+}
+
+}  // namespace
+
+TEST_CASE("the unknown count equals the unknown orders through an unacknowledged order, a resolution and a restart", "[trading][counts]") {
+    TradeRig rig;
+    demo::DemoBroker::Faults hold;
+    hold.hold_dispatch = true;  // never sent: the acknowledgement times out and the order is Unknown
+    rig.broker->set_faults(hold);
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(r.sent);
+    const QString ref = r.order_ref;
+    REQUIRE(rig.spin_until([&] { return rig.order(ref).state == OrderState::Unknown; }, 3000));
+    CHECK(rig.svc->unknown_count() == 1);
+    CHECK(rig.svc->unknown_count() == recount_unknown(*rig.svc));
+    rig.restart();  // the journal's load adds the order back as Unknown
+    CHECK(rig.svc->unknown_count() == 1);
+    CHECK(rig.svc->unknown_count() == recount_unknown(*rig.svc));
+    rig.svc->mark_resolved(ref);
+    CHECK(rig.svc->unknown_count() == 0);
+    CHECK(rig.svc->unknown_count() == recount_unknown(*rig.svc));
+}
