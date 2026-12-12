@@ -69,9 +69,11 @@ IbOrderRouter::IbOrderRouter(IbClient& client, IbContracts& contracts, hub::Data
     });
     client_.on_message(msg_in::ExecDetails, [this](FieldReader& r) {
         Execution e;
-        if (!decode_exec_details(r, e) || e.order_id <= 0 || e.client_id != client_id_) return;
+        if (!decode_exec_details(r, e) || e.order_id <= 0) return;
+        // Every order id IB reports raises our next id, whichever client placed the order (the rule is for all of them).
         const int floor = e.order_id + 1;
         client_.post([floor](Connection& c) { c.raise_next_id(floor); });
+        if (e.client_id != client_id_) return;
     });
     client_.on_message(msg_in::ExecDetailsEnd, [this](FieldReader& r) {
         int req = 0;
@@ -456,9 +458,12 @@ void IbOrderRouter::dispatch(const market::OrderOp& op, std::function<void(marke
 
 // ================================================================ incoming (feed thread)
 void IbOrderRouter::on_order_status(const ibproto::OrderStatus& s) {
-    if (s.order_id > 0 && own(s.client_id)) {
+    // Every order id IB reports raises our next id, whichever client placed the order.
+    if (s.order_id > 0) {
         const int floor = s.order_id + 1;
         client_.post([floor](ibproto::Connection& c) { c.raise_next_id(floor); });
+    }
+    if (s.order_id > 0 && own(s.client_id)) {
         std::lock_guard l(m_);
         acked_.insert(s.order_id);  // IB knows this order: an error about it later is not a rejection
     }
@@ -500,9 +505,12 @@ void IbOrderRouter::on_open_order(const ibproto::OpenOrder& oo, bool completed) 
         QMetaObject::invokeMethod(this, [cb, p] { cb(p); }, Qt::QueuedConnection);
         return;
     }
-    if (o.order_id > 0 && own(o.client_id)) {
+    // Every order id IB reports raises our next id, whichever client placed the order (reqAllOpenOrders returns others').
+    if (o.order_id > 0) {
         const int floor = o.order_id + 1;
         client_.post([floor](ibproto::Connection& c) { c.raise_next_id(floor); });
+    }
+    if (o.order_id > 0 && own(o.client_id)) {
         std::lock_guard l(m_);
         acked_.insert(o.order_id);
         if (!o.order_ref.isEmpty()) refs_.insert(o.order_id, o.order_ref);

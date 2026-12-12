@@ -788,13 +788,13 @@ TEST_CASE("the order id floor is raised above every id seen again after a reconn
         REQUIRE(r.sent);
         CHECK(r.broker_order_id.toInt() > 520);
     }
-    SECTION("another client's ids don't raise it") {
+    SECTION("another client's ids raise it too: a new id must exceed every id IB reports") {
         const int before = rig.updates.size();
         rig.server.send_frame(status_frame(900, "Submitted", 0, rig.client_id + 1));
         REQUIRE(wait_for([&] { return rig.updates.size() > before; }));
         const auto r = rig.dispatch(rig.place_op(bc, "ref-b"));
         REQUIRE(r.sent);
-        CHECK(r.broker_order_id.toInt() < 900);
+        CHECK(r.broker_order_id.toInt() > 900);
     }
 }
 
