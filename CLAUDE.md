@@ -144,6 +144,15 @@ run on a `market::FeedThread` each; parsing goes to the thread pool (`Qt6::Concu
 to each store's `StoreWriter`. Bars, trades and orders use ordered queued hub delivery; latest-value
 throttling is for display only. Never block the GUI thread.
 
+## Data model
+
+`docs/data-model/orm.json` is the ORM model of the SQLite stores (entities, fact types, value types,
+constraints and observations, each with its storage location). Read it before working on a store, a migration,
+or any code that reads or writes a table. **Keep it up to date:** any change to a migration in
+`src/store/stores.cpp`, to a table or column the code reads or writes, to a `user_version`, or to the order
+journal (`src/trading/journal.cpp`) must update `orm.json` in the same change. Re-check its observations, and
+drop any that the change resolves. Note the commit it was checked against in `source`.
+
 ## Conventions
 
 - SWA targets compile with `QT_NO_KEYWORDS`: write `Q_SIGNALS`, `Q_SLOTS`, `Q_EMIT` (NTF uses
