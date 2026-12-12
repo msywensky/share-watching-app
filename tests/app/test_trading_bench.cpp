@@ -118,3 +118,77 @@ TEST_CASE("the order path's costs with a year of synthetic orders (baseline)", "
         SUCCEED();
     }
 }
+
+namespace {
+
+// `n` orders placed in 2025 and cancelled (finished in an earlier year), then 1,000 open orders from this year.
+void fill_history(orders::OrderJournal& journal, int n) {
+    const Millis last_year = QDateTime(QDate(2025, 6, 1), QTime(12, 0)).toMSecsSinceEpoch();
+    const Millis now = QDateTime::currentMSecsSinceEpoch();
+    for (int i = 0; i < n + 1000; ++i) {
+        const bool old = i < n;
+        const QString ref = QString("ref-%1").arg(i);
+        const Millis t = old ? last_year + Millis(i) * 1000 : now - 3600000 + Millis(i);
+        market::OrderOp op;
+        op.op_id = QString("op-%1").arg(i);
+        op.kind = market::OrderOp::Place;
+        op.profile = "demo";
+        op.account = "DEMO001";
+        op.paper = market::PaperFlag::Paper;
+        op.request.broker = "demo";
+        op.request.account = "DEMO001";
+        op.request.order_ref = ref;
+        op.request.instrument.code = QString("S%1").arg(i % 500);
+        op.request.side = i % 2 ? market::Side::Sell : market::Side::Buy;
+        op.request.type = market::OrderType::Limit;
+        op.request.quantity = 10;
+        op.request.limit_price = 10.0;
+        journal.record_op(op, t, {});
+        journal.mark_dispatched(op.op_id, t, QString::number(i + 1));
+        market::OrderUpdate u;
+        u.handle = {"demo", ref, QString::number(i + 1)};
+        u.state = OrderState::Working;
+        u.source = "order_status";
+        u.account = "DEMO001";
+        u.app_owned = true;
+        u.time = t;
+        journal.append_update(ref, u);
+        if (old) {
+            u.state = OrderState::Cancelled;
+            u.time = t + 1;
+            journal.append_update(ref, u);
+        }
+    }
+    journal.flush();
+}
+
+}  // namespace
+
+TEST_CASE("a restart with a year of finished history reads this year's orders, not the earlier finished ones (Phase 4)", "[.bench]") {
+    for (const int n : {10000, 50000}) {
+        QTemporaryDir dir;
+        auto user = store::UserStore::open(dir.path() + "/user.db");
+        hub::DataHub hub;
+        orders::OrderJournal journal(*user);
+        fill_history(journal, n);
+        const Millis year_start = QDateTime(QDate(QDate::currentDate().year(), 1, 1), QTime(0, 0)).toMSecsSinceEpoch();
+
+        auto t0 = std::chrono::steady_clock::now();
+        const auto restart_read = journal.load(year_start);
+        const double read_ms = ms_since(t0);
+
+        t0 = std::chrono::steady_clock::now();
+        const auto everything = journal.load();
+        const double all_ms = ms_since(t0);
+
+        t0 = std::chrono::steady_clock::now();
+        auto svc = std::make_unique<orders::OrderService>(hub, journal, user.get());
+        const double start_ms = ms_since(t0);
+        std::printf("[bench] history n=%d: restart read %.1f ms (%lld orders), read of all %.1f ms (%lld), service start %.1f ms (%zu orders)\n",
+                    n, read_ms, static_cast<long long>(restart_read.size()), all_ms, static_cast<long long>(everything.size()),
+                    start_ms, svc->orders().size());
+        std::fflush(stdout);
+        CHECK(restart_read.size() == 1000);
+        CHECK(everything.size() == n + 1000);
+    }
+}

@@ -286,9 +286,11 @@ QVector<JournalOrder> OrderJournal::load(Millis since) {
     std::lock_guard lock(user_.mutex());
     auto& db = user_.db();
     // ?1 = since (0: no restriction). Kept: an order with no state or a state that is not final, or placed since `since`.
+    // "Final" is the last state-bearing event's state (what order_current shows), found with one pass over the events.
     const QString kept =
-        "(?1 <= 0 OR order_ref IN (SELECT order_ref FROM order_current WHERE state IS NULL "
-        "OR state NOT IN ('filled', 'cancelled', 'rejected', 'replaced')) "
+        "(?1 <= 0 OR order_ref NOT IN (SELECT e.order_ref FROM order_event e "
+        "WHERE e.id IN (SELECT MAX(id) FROM order_event WHERE state IS NOT NULL GROUP BY order_ref) "
+        "AND e.state IN ('filled', 'cancelled', 'rejected', 'replaced')) "
         "OR order_ref IN (SELECT order_ref FROM order_op WHERE created_at >= ?1))";
     std::map<QString, JournalOrder> orders;
     QVector<QString> order;  // first-seen order
