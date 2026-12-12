@@ -13,8 +13,8 @@
       "market": 2,
       "user": 2
     },
-    "checked_against_commit": "8bca147",
-    "checked_against": "main at 8bca147: the migrations match the live databases on the developer machine (PRAGMA user_version = 2 for both). The journal's read path (load) filters by time and by order_op rows; see observations."
+    "checked_against_commit": "b12624c",
+    "checked_against": "main at b12624c (schema unchanged since 8bca147): the migrations match the live databases on the developer machine (PRAGMA user_version = 2 for both). The journal's read path (load) filters by time and by order_op rows; see observations."
   },
   "maintenance": "Keep this file in step with the schema, see CLAUDE.md, 'Data model'.",
   "entities": [
@@ -764,6 +764,14 @@
     {
       "title": "Live sign-off is outside the model.",
       "detail": "trading.ini (the data folder) holds live_signed_off. The app reads it and never writes it, so no table and no key guards it."
+    },
+    {
+      "title": "Restored orders keep a stale instrument id.",
+      "detail": "The journal stores each order's instrument id in its payload (request_to_json writes in[\"id\"]), and request_from_json restores it unchanged. load_journal (order_service.cpp) does not resolve the instrument by symbol against the current master. Quote lookups and the live-market check key on that id, so a restored order can be checked against another instrument's quote after a provider switch or a rebuilt cache. Resolve by code at restore. Found by reading the code; not reproduced."
+    },
+    {
+      "title": "order_current can disagree with the in-memory order state.",
+      "detail": "order_current takes the latest state-bearing event (stores.cpp, the order_current view). The in-memory state uses fold_state, which keeps a final state against a later non-error status and lets broker evidence outrank a Rejected that came from an error (journal.hpp). After Filled, a late Working status shows as working in the view and as filled in memory. Found by reading the code; not reproduced. See docs/RUNTIME_MODEL.md section 4.4."
     }
   ]
 }
