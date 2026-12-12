@@ -248,7 +248,9 @@ TEST_CASE("a cancel refused while an amend is pending leaves the amend pending, 
         u.refused = market::OrderUpdate::Refused::Unspecified;
         publish(rig, u);  // names neither, and both are pending: neither is undone
         CHECK(rig.order(r.order_ref).state == OrderState::PendingCancel);
-        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Unknown; }, 2000));
+        // The wait runs out, and the broker is asked: the order is still working there, so it's Working again.
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state != OrderState::PendingCancel; }, 2000));
+        CHECK(rig.order(r.order_ref).state == OrderState::Working);
     }
 }
 
@@ -646,4 +648,18 @@ TEST_CASE("the unknown count equals the unknown orders through an unacknowledged
     rig.svc->mark_resolved(ref);
     CHECK(rig.svc->unknown_count() == 0);
     CHECK(rig.svc->unknown_count() == recount_unknown(*rig.svc));
+}
+
+// ================================================================ C5: a cancel the broker doesn't confirm
+TEST_CASE("a cancel the broker doesn't confirm is checked with the broker at once", "[trading][cancel]") {
+    TradeRig rig;
+    const QString ref = closing_order(rig, 300, 100);  // a working sell above the market: it doesn't fill
+    demo::DemoBroker::Faults hold;
+    hold.hold_dispatch = true;  // the cancel is never sent, so the broker still has the order working
+    rig.broker->set_faults(hold);
+    const auto r = rig.svc->cancel(ref);
+    REQUIRE(r.sent);
+    // The acknowledgement times out; the reconciliation reads the broker's state at once, and the order is working there.
+    REQUIRE(rig.spin_until([&] { return rig.order(ref).state == OrderState::Working && !rig.order(ref).pending_cancel; }, 3000));
+    CHECK(rig.svc->unknown_count() == 0);
 }

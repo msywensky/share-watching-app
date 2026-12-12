@@ -914,10 +914,17 @@ void OrderService::ack_timeout(const QString& ref) {
     if (!o) return;
     if (o->state == OrderState::Submitting || o->state == OrderState::PendingReplace || o->state == OrderState::PendingCancel) {
         qWarning().noquote() << "Order" << ref << "not acknowledged within 10 s: Unknown";
+        // A cancel TWS never confirmed may have reached it: ask the broker where the order stands now, not at the next check.
+        const bool cancel_unconfirmed = o->state == OrderState::PendingCancel;
+        const QString broker = o->broker;
         // The wait is over; what was asked is not forgotten: an amend that may still land keeps counting (pending_amend).
         o->amend_waiting = false;
         o->pending_cancel = false;
-        set_state(*o, OrderState::Unknown, tr("No acknowledgement from the broker within 10 s. Not resent: check again or resolve it."));
+        set_state(*o, OrderState::Unknown,
+                  cancel_unconfirmed
+                      ? tr("The cancel wasn't confirmed within 10 s. Asking the broker where the order stands; it may still be working.")
+                      : tr("No acknowledgement from the broker within 10 s. Not resent: check again or resolve it."));
+        if (cancel_unconfirmed) reconcile(broker);
     }
 }
 
