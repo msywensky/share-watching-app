@@ -533,6 +533,12 @@ outgoing hook (so the rate limit stays out of the protocol layer) and `raise_nex
 - **Journal** (user database version 2): `order_event` gains `account`, `broker_order_id`, `perm_ref` and
   `corrects`; `order_current` leaves out executions a correction replaced. An op is committed (`StoreWriter::run`
   now reports whether the batch committed) before it is handed to the router; a failed commit sends nothing.
+- **Journal** (user database version 3, after the journey findings): the plan's `order_op.perm_id` is dropped. IB assigns
+  the permanent reference after the op is recorded, so it was never written; every event carries it in
+  `order_event.perm_ref`. `order_op.client_id` records the API client the op is sent as (IB), and the order service refuses
+  an amend or cancel of an order placed as another client, because an IB order id names an order only for its client.
+  `order_event.op_id` is the last op recorded for the order when the event was written, not the op the event answers
+  (`docs/RUNTIME_MODEL.md` §4.2). `order_event.remaining` keeps IB's figure for diagnosis; the app never reads it.
 - **OrderService**: the only validator, for places and amends, re-run at submit against the current state. A
   confirmation is bound to the payload hash, the connection generation, the account and its `PaperFlag`, and expires
   after 30 s. No acknowledgement within 10 s makes the order Unknown; a reconciliation runs once per connection

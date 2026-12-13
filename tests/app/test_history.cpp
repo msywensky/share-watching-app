@@ -109,8 +109,9 @@ TEST_CASE("store schemas start at version 1 and leave the legacy files untouched
         REQUIRE(f.open(QIODevice::ReadOnly));
         CHECK(f.readAll() == before[name]);
     }
-    // The user db is at version 2 (the order journal, Phase 8); the market db at 2 (the option chain cache, Phase 3).
-    for (const auto& [file, version] : {std::pair{QString(store::kUserDbFile), 2}, std::pair{QString(store::kDemoMarketDbFile), 2}}) {
+    // The user db is at version 3 (the order journal: Phase 8, then order_op.perm_id dropped); the market db at 2 (the option
+    // chain cache, Phase 3).
+    for (const auto& [file, version] : {std::pair{QString(store::kUserDbFile), 3}, std::pair{QString(store::kDemoMarketDbFile), 2}}) {
         auto db = store::Db::open(dir.path() + "/" + file, true);
         REQUIRE(db);
         CHECK(db->user_version() == version);
@@ -832,4 +833,34 @@ TEST_CASE("a chart reopened from the cache keeps every bar when the next bucket'
     CHECK(s->at(n - 2).t == bucket);  // the bucket before it is still there
     for (int i = 1; i < n; ++i) CHECK(s->at(i).t > s->at(i - 1).t);
     hist.close(key);
+}
+
+TEST_CASE("the user db's v3 migration drops order_op.perm_id and keeps the journal's rows", "[store][journal]") {
+    QTemporaryDir dir;
+    const QString path = dir.path() + "/" + store::kUserDbFile;
+    {
+        // A journal as v2 left it, reduced to the table the migration changes (synthetic rows).
+        auto db = store::Db::open(path);
+        REQUIRE(db);
+        REQUIRE(db->exec("CREATE TABLE order_op (op_id TEXT PRIMARY KEY, kind TEXT NOT NULL, order_ref TEXT NOT NULL, "
+                         "client_id INTEGER, broker_order_id TEXT, perm_id TEXT, created_at INTEGER NOT NULL);"
+                         "INSERT INTO order_op VALUES ('op-1', 'place', 'ref-1', NULL, '12', NULL, 1);"));
+        db->set_user_version(2);
+    }
+    auto user = store::UserStore::open(path);
+    REQUIRE(user);
+    std::lock_guard lock(user->mutex());
+    auto& db = user->db();
+    CHECK(db.user_version() == 3);
+    QStringList columns;
+    auto info = db.prepare("SELECT name FROM pragma_table_info('order_op')");
+    while (info.step()) columns << info.text(0);
+    CHECK_FALSE(columns.contains("perm_id"));
+    CHECK(columns.contains("client_id"));
+    auto row = db.prepare("SELECT op_id, order_ref, broker_order_id FROM order_op");
+    REQUIRE(row.step());
+    CHECK(row.text(0) == "op-1");
+    CHECK(row.text(1) == "ref-1");
+    CHECK(row.text(2) == "12");
+    CHECK(QFileInfo::exists(path + ".bak-v2"));  // the copy migrate() keeps of the version before
 }

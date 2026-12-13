@@ -263,7 +263,10 @@ deadline, about 8 s (`:682`). `TradingPage::save` also rewrites all four setting
   in `record_op`, `journal.cpp:178-190`), and `order_event.remaining` (`stores.cpp:75-76`; not bound in `append_update`,
   `journal.cpp:222-235`). `orm.json` F29 and F33 list them as facts. Observation 4 covers only `order_event.op_id`. **Fixed
   (batch 4, #54):** `orm.json` observation 4 ("Declared journal columns are never written") names all four columns; F29 and
-  F33 say so.
+  F33 say so. **Then used (owner's decision, #56):** `order_op.client_id` records the API client each op is sent as, and an
+  amend or cancel of an order placed as another client is refused (`order.client`); `order_event.op_id` carries the last op
+  recorded for the order; `order_event.remaining` keeps the broker's figure, for diagnosis; `order_op.perm_id` is dropped
+  (user version 3). The observation is removed.
 - **DOC-03.** `payload_hash` is computed at confirm over the draft (`order_service.cpp:561`, again at `:598`). For a place,
   the draft has no `order_ref` yet. `payload_json` is written with the new `order_ref` and `replaces_ref`, wrapped as `{kind,
   request, broker_order_id, replaces_ref}` (`journal.cpp:171-175`). So the hash can't be recomputed from the row.
@@ -456,5 +459,5 @@ Batches 1 to 4 (#51 to #54) fixed every finding they scheduled. In order, the re
 7. **DRY-08**: one `publish_for(...)` for the Alpaca router's eleven update builders. Independent of the rest.
 8. **DRY-11**: delete the dead `return` in the `ExecDetails` handler, with the next IB change.
 
-Waiting on the owner: the four journal columns that are never written (`orm.json` observation 4): write them, or drop them
-in a migration. Closed without a change: PERF-06 and Q-2.
+The four journal columns that were never written (DOC-02) are settled in #56: three are written and `order_op.perm_id` is
+dropped. Closed without a change: PERF-06 and Q-2.

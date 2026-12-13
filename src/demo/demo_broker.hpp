@@ -33,6 +33,7 @@ public:
         bool replace_mode{false};    // amend = replace with a new order (modify_keeps_id false)
         double cash{100000};
         int fill_interval_ms{500};   // how often working limit orders are checked against the market (0 = only on tick())
+        QString client_id;           // an API client id, as IB has (tests): each order is reported with the one it was placed as
     };
     struct Faults {
         bool drop_acks{false};       // no status after a place, amend or cancel (the order stays unacknowledged)
@@ -54,6 +55,7 @@ public:
     void set_faults(const Faults& f) { faults_ = f; }
     void set_paper_flag(market::PaperFlag p);  // tests: publish the account as Live or Unknown
     void set_blocked(const QString& why) { blocked_ = why; }
+    void set_client_id(const QString& id) { opts_.client_id = id; }  // tests: connect as another API client from now on
 
     // IBrokerAccount and IOrderRouter
     QString broker_id() const override { return opts_.id; }
@@ -65,6 +67,7 @@ public:
     quint64 connection_generation() const override { return generation_; }
     QString trading_blocked() const override;
     bool status_gates_trading() const override { return !faults_.status_separate; }
+    QString client_id() const override { return opts_.client_id; }
     void dispatch(const market::OrderOp& op, std::function<void(market::DispatchResult)> done) override;
     void reconcile(std::function<void(market::ReconcileResult)> done) override;
 
@@ -82,6 +85,7 @@ public:
 private:
     struct Order {
         QString id, order_ref, account;
+        QString client_id;  // the client it was placed as (IB reports that one, whoever asks)
         market::OrderRequest request;
         market::OrderState state{market::OrderState::Working};
         double filled{0}, value{0};

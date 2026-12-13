@@ -151,6 +151,7 @@ void DemoBroker::dispatch_now(const market::OrderOp& op, std::function<void(mark
         o.id = QString::number(next_id_++);
         o.order_ref = op.request.order_ref;
         o.account = op.account;
+        o.client_id = opts_.client_id;
         o.request = op.request;
         orders_[o.id] = o;
         last_id_ = o.id;
@@ -185,6 +186,7 @@ void DemoBroker::dispatch_now(const market::OrderOp& op, std::function<void(mark
             n.id = QString::number(next_id_++);
             n.order_ref = op.request.order_ref;
             n.account = op.account;
+            n.client_id = opts_.client_id;
             n.request = op.request;
             it->second.state = OrderState::Replaced;
             it->second.replaced_by = n.id;
@@ -297,6 +299,7 @@ void DemoBroker::execute(Order& o, double qty, double price) {
     x.received = x.time;
     x.broker_order_id = o.id;
     x.perm_ref = "p" + o.id;
+    x.client_id = o.client_id;
     x.cum_qty = o.filled;
     if (!opts_.replace_mode) x.commission = option ? 0.65 * qty : std::max(1.0, 0.005 * qty);
     execs_[x.exec_id] = x;
@@ -380,6 +383,8 @@ void DemoBroker::publish_order(const Order& o, const QString& source) {
     u.broker_status = market::order_state_name(o.state);
     u.account = o.account;
     u.perm_ref = "p" + o.id;
+    u.client_id = o.client_id;
+    u.remaining = std::max(0.0, o.request.quantity - o.filled);
     u.app_owned = true;
     market::OrderDetails d;
     d.symbol = o.request.instrument.code;

@@ -471,8 +471,10 @@ void IbOrderRouter::on_order_status(const ibproto::OrderStatus& s) {
     }
     market::OrderUpdate u;
     u.handle = {kId, own(s.client_id) ? ref_of(s.order_id) : QString(), id_text(s.order_id, s.client_id)};
+    if (s.order_id > 0) u.client_id = QString::number(s.client_id);
     u.state = map_status(s.status, s.filled);
     u.filled = s.filled;
+    u.remaining = s.remaining;
     u.avg_fill = s.avg_fill_price;
     u.broker_status = s.status;
     if (s.perm_id > 0) u.perm_ref = QString::number(s.perm_id);
@@ -542,6 +544,7 @@ void IbOrderRouter::on_open_order(const ibproto::OpenOrder& oo, bool completed) 
     market::OrderUpdate u;
     const bool mine = own(o.client_id) && !o.order_ref.isEmpty();
     u.handle = {kId, mine ? o.order_ref : QString(), o.order_id > 0 ? id_text(o.order_id, o.client_id) : QString()};
+    if (o.order_id > 0) u.client_id = QString::number(o.client_id);
     const QString status = completed && !oo.state.completed_status.isEmpty() ? oo.state.completed_status : oo.state.status;
     u.state = map_status(status, o.filled_quantity);
     if (completed && u.state == OrderState::Unknown) u.state = o.filled_quantity > 0 ? OrderState::Filled : OrderState::Cancelled;
@@ -608,6 +611,7 @@ void IbOrderRouter::on_error(const ibproto::ErrorMsg& e) {
     }
     market::OrderUpdate u;
     u.handle = {kId, ref, QString::number(e.id)};
+    u.client_id = QString::number(client_id_);  // an error names an order id of this client's
     u.message = QString("%1 (%2)").arg(e.text).arg(e.code);
     u.source = "error";
     u.time = now_ms();

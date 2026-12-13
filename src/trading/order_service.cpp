@@ -82,6 +82,7 @@ bool is_echo(const TrackedOrder& o, const market::OrderUpdate& u) {
     if (!u.broker_status.isEmpty() && u.broker_status != o.broker_status) return false;
     if (!u.handle.broker_order_id.isEmpty() && u.handle.broker_order_id != o.broker_order_id) return false;
     if (!u.perm_ref.isEmpty() && u.perm_ref != o.perm_ref) return false;
+    if (!u.client_id.isEmpty() && u.client_id != o.client_id) return false;
     if (!u.account.isEmpty() && u.account != o.account) return false;
     if (u.filled > o.status_filled + kEps) return false;
     if (!u.message.isEmpty() && u.message != o.message) return false;
@@ -434,6 +435,17 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
             add(Issue::Refusal, "order.outside", tr("This order was placed outside the app; only the app that placed it can change it."));
             return out;
         }
+        // An amend or cancel goes by the broker's order id, which names the order only for the client that placed it: sent as
+        // another client (the client id was changed since), it would reach that client's order with the same id, or none.
+        if (const auto* tb = broker(target->broker); tb && tb->router && !target->client_id.isEmpty()) {
+            if (const QString as = tb->router->client_id(); !as.isEmpty() && as != target->client_id) {
+                add(Issue::Refusal, "order.client",
+                    tr("This order was placed as API client %1, and the app now connects as client %2, so the broker would apply the "
+                       "change to a different order. Change it in the broker's own app, or set the client id back to %1.")
+                        .arg(target->client_id, as));
+                return out;
+            }
+        }
         if (d.kind == market::OrderOp::Amend && !target->request.instrument.valid()) {
             add(Issue::Refusal, "order.instrument",
                 tr("This order's symbol isn't in the current symbol list, so it can't be changed here. Cancel it instead."));
@@ -748,6 +760,7 @@ SubmitResult OrderService::send(const Draft& d, const QJsonObject& acks, const Q
     op.request.account = op.account;
     op.paper = paper;
     op.connection_generation = generation;
+    op.client_id = b->router->client_id();
     // The router must not write this op after the acknowledgement wait ends (the owner is then told it wasn't sent): it
     // refuses it, with an answer, before then. Wall clock, like the QTimer that ends the wait; a margin for the write.
     op.deadline = QDateTime::currentMSecsSinceEpoch() + ack_timeout_ms_ - std::min(2000, ack_timeout_ms_ / 5);
@@ -780,9 +793,12 @@ SubmitResult OrderService::send(const Draft& d, const QJsonObject& acks, const Q
         o.request = op.request;
         o.state = OrderState::Submitting;
         o.created = o.updated = t;
+        o.client_id = op.client_id;
+        o.last_op = op.op_id;
         if (replace) o.replaces = target->order_ref;
         add_order(o);
         if (replace) {
+            target->last_op = op.op_id;
             if (!pending_state(target->state)) target->before_change = target->state;
             target->replaced_by = o.order_ref;
             target->amend_waiting = true;
@@ -791,11 +807,13 @@ SubmitResult OrderService::send(const Draft& d, const QJsonObject& acks, const Q
         journal_local(o, OrderState::Submitting, {});
         changed(orders_.back());
     } else if (d.kind == market::OrderOp::Amend) {
+        target->last_op = op.op_id;
         if (!pending_state(target->state)) target->before_change = target->state;
         target->pending_amend = op.request;
         target->amend_waiting = true;
         if (target->state != OrderState::PendingCancel) set_state(*target, OrderState::PendingReplace);
     } else {
+        target->last_op = op.op_id;
         if (!pending_state(target->state)) target->before_change = target->state;
         target->pending_cancel = true;
         set_state(*target, OrderState::PendingCancel);
@@ -941,7 +959,7 @@ TrackedOrder* OrderService::find(const QString& ref) {
 }
 
 TrackedOrder* OrderService::match(const QString& broker_id, const QString& order_ref, const QString& broker_order_id,
-                                  const QString& perm_ref, const QString& account) {
+                                  const QString& perm_ref, const QString& account, const QString& client_id) {
     if (!order_ref.isEmpty())
         if (auto* o = find(order_ref); o && o->broker == broker_id) return o;
     for (auto& o : orders_) {
@@ -951,9 +969,11 @@ TrackedOrder* OrderService::match(const QString& broker_id, const QString& order
     for (auto& o : orders_) {
         if (o.broker != broker_id) continue;
         // Both sides naming a permanent reference must agree, whoever placed the order: a broker order id alone is
-        // only as unique as the client that issued it.
+        // only as unique as the client that issued it. So must both sides naming a client: an order placed as client 17
+        // keeps its id after the client id changes, and client 18's order with the same id is another order.
         if (!broker_order_id.isEmpty() && o.broker_order_id == broker_order_id && (account.isEmpty() || o.account == account) &&
-            (o.perm_ref.isEmpty() || perm_ref.isEmpty() || o.perm_ref == perm_ref))
+            (o.perm_ref.isEmpty() || perm_ref.isEmpty() || o.perm_ref == perm_ref) &&
+            (o.client_id.isEmpty() || client_id.isEmpty() || o.client_id == client_id))
             return &o;
     }
     return nullptr;
@@ -1005,7 +1025,7 @@ void OrderService::journal_local(const TrackedOrder& o, OrderState s, const QStr
     u.source = "local";
     u.app_owned = o.app_owned;  // an outside order's events are marked as such (raw_json.outside)
     u.time = now();
-    journal_.append_update(o.order_ref, u);
+    journal_.append_update(o.order_ref, u, o.last_op);
 }
 
 void OrderService::arm_ack_timer(const QString& ref) {
@@ -1149,7 +1169,7 @@ void OrderService::on_warning(TrackedOrder& o, const market::OrderUpdate& u) {
 }
 
 void OrderService::on_update(const QString& broker_id, const market::OrderUpdate& u) {
-    TrackedOrder* o = match(broker_id, u.handle.order_ref, u.handle.broker_order_id, u.perm_ref, u.account);
+    TrackedOrder* o = match(broker_id, u.handle.order_ref, u.handle.broker_order_id, u.perm_ref, u.account, u.client_id);
     if (!o && u.app_owned) o = restore(broker_id, u.handle.order_ref);
     if (!o) {
         // An order this app doesn't know: from outside the app (TWS, another client), shown read-only.
@@ -1161,6 +1181,7 @@ void OrderService::on_update(const QString& broker_id, const market::OrderUpdate
         n.account = u.account;
         n.paper = paper_of(broker_id, u.account);
         n.state = u.warning_only ? OrderState::Unknown : u.state;
+        n.client_id = u.client_id;
         n.final_from_error = n.state == OrderState::Rejected && u.source == "error";
         n.created = n.updated = u.time ? u.time : now();
         n.request.broker = broker_id;
@@ -1171,10 +1192,11 @@ void OrderService::on_update(const QString& broker_id, const market::OrderUpdate
     }
     if (!u.handle.broker_order_id.isEmpty()) o->broker_order_id = u.handle.broker_order_id;
     if (!u.perm_ref.isEmpty()) o->perm_ref = u.perm_ref;
+    if (!u.client_id.isEmpty()) o->client_id = u.client_id;
     if (!u.broker_status.isEmpty()) o->broker_status = u.broker_status;
     if (o->account.isEmpty()) o->account = u.account;
     if (!o->app_owned && u.details) apply_outside_details(*o, *u.details);
-    journal_.append_update(o->order_ref, u);
+    journal_.append_update(o->order_ref, u, o->last_op);
     if (u.warning_only) {
         on_warning(*o, u);
         return;
@@ -1294,7 +1316,7 @@ void OrderService::on_update(const QString& broker_id, const market::OrderUpdate
 
 void OrderService::on_execution(const QString& broker_id, const market::Execution& x) {
     if (x.exec_id.isEmpty()) return;
-    TrackedOrder* o = match(broker_id, x.order_ref, x.broker_order_id, x.perm_ref, x.account);
+    TrackedOrder* o = match(broker_id, x.order_ref, x.broker_order_id, x.perm_ref, x.account, x.client_id);
     if (!o) o = restore(broker_id, x.order_ref);
     if (!o) {
         TrackedOrder n;
@@ -1306,6 +1328,7 @@ void OrderService::on_execution(const QString& broker_id, const market::Executio
         n.paper = paper_of(broker_id, x.account);
         n.broker_order_id = x.broker_order_id;
         n.perm_ref = x.perm_ref;
+        n.client_id = x.client_id;
         n.request.instrument.code = x.symbol;
         n.request.side = x.side;
         n.request.broker = broker_id;
@@ -1335,7 +1358,8 @@ void OrderService::on_execution(const QString& broker_id, const market::Executio
     if (auto it = o->executions.find(x.exec_id); it != o->executions.end() && !e.commission) e.commission = it->second.commission;
     o->executions[x.exec_id] = e;
     if (!o->app_owned) o->request.quantity = std::max({o->request.quantity, x.cum_qty, o->filled()});
-    journal_.append_execution(o->order_ref, e);
+    if (o->client_id.isEmpty()) o->client_id = x.client_id;
+    journal_.append_execution(o->order_ref, e, o->last_op);
     // Fill evidence moves an order forward (never back from a final state; a Rejected that only an error said gives way).
     const OrderState before = o->state;
     const double filled = o->filled();
@@ -1455,6 +1479,8 @@ TrackedOrder OrderService::from_journal(const JournalOrder& j) const {
     o.request = current_request(j.request);
     o.broker_order_id = j.broker_order_id;
     o.perm_ref = j.perm_ref;
+    o.client_id = j.client_id;
+    o.last_op = j.last_op_id;
     o.broker_status = j.broker_status;
     o.message = j.message;
     o.replaces = j.replaces_ref;

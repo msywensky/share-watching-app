@@ -108,6 +108,12 @@ CREATE VIEW order_current AS
             AND NOT EXISTS (SELECT 1 FROM order_event c WHERE c.source = 'execution' AND c.corrects = x.exec_id)) AS avg_fill,
          MIN(o.created_at) AS created_at, MAX(o.created_at) AS updated_at
   FROM order_op o GROUP BY o.order_ref;
+)SQL",
+    // v3: order_op.perm_id goes. The broker's permanent reference arrives after the op is written (IB assigns permId once
+    // TWS has the order), so it was never written; every event carries it (order_event.perm_ref). order_op.client_id,
+    // order_event.op_id and order_event.remaining stay: they are written from this version on.
+    R"SQL(
+ALTER TABLE order_op DROP COLUMN perm_id;
 )SQL"};
 
 

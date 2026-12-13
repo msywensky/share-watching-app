@@ -102,6 +102,7 @@ struct Execution {
     std::optional<double> commission;  // brokers that don't report it leave it empty
     QString broker_order_id;  // the broker's order id (IB: the client's order id) for orders without the app's order_ref
     QString perm_ref;         // the broker's permanent order reference (IB permId; Alpaca: the order id)
+    QString client_id;        // the API client that placed the order, where the broker scopes order ids by client (IB)
     double cum_qty{0};        // cumulative quantity of the order after this execution, where reported
     // When this app's broker module received the execution live, on the local clock (never the broker's); 0 for a replay
     // (the answer to a request for earlier executions) or one read from the journal. OrderService keeps a closing fill in
@@ -143,6 +144,12 @@ struct OrderUpdate {
     QString broker_status, message;          // raw broker status, for display and the journal
     QString account;
     QString perm_ref;                        // the broker's permanent order reference, when known
+    // The API client that placed the order, where the broker scopes its order ids by client (IB's client id); empty for a
+    // broker that doesn't, and where the report doesn't say. A broker order id names an order only together with it.
+    QString client_id;
+    // What the broker says is still to fill, where its report carries it (IB's orderStatus). Journaled for diagnosis only:
+    // the app derives what remains from the quantity and the executions, and never reads this.
+    std::optional<double> remaining;
     // false for orders this app didn't place (entered in TWS, another API client): shown read-only.
     bool app_owned{true};
     std::optional<OrderDetails> details;     // where the broker sent them (open and completed orders)
@@ -197,6 +204,7 @@ struct OrderOp {
     quint64 connection_generation{0};
     QString broker_order_id;  // amend and cancel: the broker's id of the order they change
     QString replaces_ref;     // amend on a broker that replaces (modify_keeps_id false): the order it replaces
+    QString client_id;        // the API client the op is sent as (IOrderRouter::client_id); empty where the broker has none
     // Wall clock (ms since the epoch) after which the router must not transmit this op: it refuses it with a definite
     // answer instead of sending it late, after the owner has been told it wasn't sent. 0 = no deadline.
     Millis deadline{0};
@@ -316,6 +324,9 @@ public:
     // checks (its account read and its own order stream) returns false: its status topic is another connection (Alpaca's is
     // the market-data stream), and that connection's state must not refuse orders or hide positions.
     virtual bool status_gates_trading() const { return true; }
+    // The API client this router sends orders as, where the broker scopes order ids by client (IB's client id): an order
+    // placed as one client can't be changed by its id as another. Empty (the default) for a broker without clients.
+    virtual QString client_id() const { return {}; }
     // place / amend / cancel; called only by OrderService after the journal commit. Never retried,
     // de-duplicated or replayed: order traffic doesn't go through RequestScheduler. An op whose
     // connection_generation is no longer current, or whose deadline has passed, is refused, not sent. `done` reports the

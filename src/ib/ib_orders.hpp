@@ -43,6 +43,7 @@ public:
     void preview(const market::OrderRequest& req, std::function<void(market::OrderPreview)> done) override;
     quint64 connection_generation() const override;
     QString trading_blocked() const override;
+    QString client_id() const override { return QString::number(client_id_); }
     void dispatch(const market::OrderOp& op, std::function<void(market::DispatchResult)> done) override;
     void reconcile(std::function<void(market::ReconcileResult)> done) override;
 

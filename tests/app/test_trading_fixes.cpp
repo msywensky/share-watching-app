@@ -799,3 +799,242 @@ TEST_CASE("a cancel the broker doesn't confirm is checked with the broker at onc
     REQUIRE(rig.spin_until([&] { return rig.order(ref).state == OrderState::Working && !rig.order(ref).pending_cancel; }, 3000));
     CHECK(rig.svc->unknown_count() == 0);
 }
+
+// ================================================================ the journal's columns: op_id, client_id, remaining
+namespace {
+
+struct OpRow {
+    QString op_id, kind;
+};
+
+QVector<OpRow> op_rows(TradeRig& rig, const QString& where, const QString& ref) {
+    rig.journal->flush();
+    std::lock_guard lock(rig.user->mutex());
+    auto s = rig.user->db().prepare("SELECT op_id, kind FROM order_op WHERE " + where + " ORDER BY rowid");
+    s.bind(1, ref);
+    QVector<OpRow> out;
+    while (s.step()) out.push_back({s.text(0), s.text(1)});
+    return out;
+}
+
+// Each event's op_id, in the order the events were written ("NULL" for none).
+QStringList event_ops(TradeRig& rig, const QString& ref, const QString& source = {}) {
+    rig.journal->flush();
+    std::lock_guard lock(rig.user->mutex());
+    auto s = rig.user->db().prepare("SELECT op_id FROM order_event WHERE order_ref = ?1 AND (?2 = '' OR source = ?2) ORDER BY id");
+    s.bind(1, ref).bind(2, source);
+    QStringList out;
+    while (s.step()) out << (s.is_null(0) ? QString("NULL") : s.text(0));
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("each event is written under the last op the app recorded for its order", "[trading][journal]") {
+    TradeRig rig;
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(r.sent);
+    const QString ref = r.order_ref;
+    REQUIRE(rig.spin_until([&] { return rig.order(ref).state == OrderState::Working; }, 3000));
+    const auto place = op_rows(rig, "order_ref = ?1", ref);
+    REQUIRE(place.size() == 1);
+    CHECK(rig.order(ref).last_op == place[0].op_id);
+    const QStringList placed = event_ops(rig, ref);
+    REQUIRE(placed.size() >= 2);  // the local Submitting, then the broker's Working
+    for (const auto& id : placed) CHECK(id == place[0].op_id);
+
+    const auto amend = rig.svc->amend_draft(ref, 12, 9.00);
+    REQUIRE(amend);
+    REQUIRE(rig.send(*amend).sent);
+    REQUIRE(rig.spin_until([&] { return rig.order(ref).state == OrderState::Working && rig.order(ref).request.quantity == 12; }, 3000));
+    const auto ops = op_rows(rig, "order_ref = ?1", ref);
+    REQUIRE(ops.size() == 2);
+    CHECK(ops[1].kind == "amend");
+    const QStringList amended = event_ops(rig, ref).mid(placed.size());
+    REQUIRE_FALSE(amended.isEmpty());  // PendingReplace, then the broker's acknowledgement
+    for (const auto& id : amended) CHECK(id == ops[1].op_id);
+
+    // An execution goes under the op too (one the broker reports for the order: the demo's limit isn't reached).
+    market::Execution x;
+    x.account = rig.order(ref).account;
+    x.order_ref = ref;
+    x.exec_id = "test.x1";
+    x.symbol = "DEMO1";
+    x.side = Side::Buy;
+    x.qty = 2;
+    x.price = 9.00;
+    x.commission = 1.0;
+    x.time = QDateTime::currentMSecsSinceEpoch();
+    rig.hub.publish(market::ExecutionsTopic{"demo"}, x);
+    REQUIRE(rig.spin_until([&] { return rig.order(ref).filled() == 2; }, 3000));
+    CHECK(event_ops(rig, ref, "execution") == QStringList{ops[1].op_id});
+    CHECK(event_ops(rig, ref, "commission") == QStringList{ops[1].op_id});
+
+    REQUIRE(rig.svc->cancel(ref).sent);
+    REQUIRE(rig.spin_until([&] { return rig.order(ref).state == OrderState::Cancelled; }, 3000));
+    const auto all = op_rows(rig, "order_ref = ?1", ref);
+    REQUIRE(all.size() == 3);
+    CHECK(event_ops(rig, ref).last() == all[2].op_id);
+    CHECK_FALSE(event_ops(rig, ref).contains("NULL"));
+
+    rig.restart();  // the journal names the last op as the running app did
+    CHECK(rig.order(ref).last_op == all[2].op_id);
+}
+
+TEST_CASE("a replaced order writes its events under the replace, which is recorded under the replacement", "[trading][journal]") {
+    demo::DemoBroker::Options replace_mode;
+    replace_mode.replace_mode = true;
+    TradeRig rig(replace_mode);
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(r.sent);
+    const QString ref = r.order_ref;
+    REQUIRE(rig.spin_until([&] { return rig.order(ref).state == OrderState::Working; }, 3000));
+    const int before = int(event_ops(rig, ref).size());
+    const auto amend = rig.svc->amend_draft(ref, 12, 9.00);
+    REQUIRE(amend);
+    const auto sent = rig.send(*amend);
+    REQUIRE(sent.sent);
+    const QString new_ref = sent.order_ref;
+    REQUIRE(new_ref != ref);
+    REQUIRE(rig.spin_until([&] { return rig.order(ref).state == OrderState::Replaced && rig.order(new_ref).state == OrderState::Working; }, 3000));
+    const auto replace = op_rows(rig, "replaces_ref = ?1", ref);
+    REQUIRE(replace.size() == 1);
+    CHECK(op_rows(rig, "order_ref = ?1", new_ref).front().op_id == replace[0].op_id);  // the replacement's own place
+    for (const auto& id : event_ops(rig, ref).mid(before)) CHECK(id == replace[0].op_id);  // PendingReplace, Replaced
+    for (const auto& id : event_ops(rig, new_ref)) CHECK(id == replace[0].op_id);
+    CHECK(rig.order(ref).last_op == replace[0].op_id);
+
+    rig.restart();
+    CHECK(rig.order(ref).last_op == replace[0].op_id);
+    CHECK(rig.order(new_ref).last_op == replace[0].op_id);
+}
+
+TEST_CASE("an order from outside the app has no op on its events", "[trading][journal][outside]") {
+    TradeRig rig;
+    market::OrderUpdate u;
+    u.handle = {"demo", "", "900"};
+    u.perm_ref = "p900";
+    u.app_owned = false;
+    u.state = OrderState::Working;
+    u.account = "DEMO001";
+    u.source = "open_order";
+    u.time = QDateTime::currentMSecsSinceEpoch();
+    rig.hub.publish(market::OrdersTopic{"demo"}, u);
+    REQUIRE(rig.spin_until([&] { return rig.svc->order("ext:demo:p900") != nullptr; }, 3000));
+    CHECK(event_ops(rig, "ext:demo:p900") == QStringList{"NULL"});
+}
+
+TEST_CASE("each op records the API client it was sent as, and a change sent as another client is refused", "[trading][client]") {
+    demo::DemoBroker::Options as17;
+    as17.client_id = "17";
+    TradeRig rig(as17);
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(r.sent);
+    const QString ref = r.order_ref;
+    REQUIRE(rig.spin_until([&] { return rig.order(ref).state == OrderState::Working; }, 3000));
+    CHECK(rig.order(ref).client_id == "17");
+    {
+        rig.journal->flush();
+        std::lock_guard lock(rig.user->mutex());
+        auto s = rig.user->db().prepare("SELECT client_id, typeof(client_id) FROM order_op WHERE order_ref = ?1");
+        s.bind(1, ref);
+        REQUIRE(s.step());
+        CHECK(s.i64(0) == 17);
+        CHECK(s.text(1) == "integer");
+    }
+
+    // The app now connects as client 18 (the setting was changed): the order's id would name client 18's order, or none.
+    rig.broker->set_client_id("18");
+    auto refused = [&] {
+        const auto amend = rig.svc->amend_draft(ref, 12, 9.00);
+        REQUIRE(amend);
+        CHECK(has(rig.issues(*amend), "order.client", Issue::Refusal));
+        const auto c = rig.svc->cancel(ref);
+        CHECK_FALSE(c.sent);
+        CHECK(c.message.contains("client 17"));
+        CHECK(rig.svc->cancel_all_working("demo", "DEMO001").isEmpty());
+        CHECK(rig.journal->op_count(ref) == 1);  // nothing recorded
+    };
+    refused();
+    SECTION("after a restart too: the client is read from the journal before any report names it") {
+        rig.svc.reset();
+        rig.journal->flush();
+        rig.journal.reset();
+        rig.make_service();  // reads the journal; the hub delivers nothing until the event loop runs
+        CHECK(rig.order(ref).client_id == "17");
+        swa::orders::Draft d;
+        d.kind = market::OrderOp::Cancel;
+        d.target_ref = ref;
+        CHECK(has(rig.issues(d), "order.client", Issue::Refusal));
+        // The broker's reconcile then reports the order with the client that placed it.
+        REQUIRE(rig.spin_until([&] { return rig.order(ref).state == OrderState::Working; }, 3000));
+        CHECK(rig.order(ref).client_id == "17");
+        refused();
+    }
+    SECTION("connected as the client that placed it again, the change goes") {
+        rig.broker->set_client_id("17");
+        const auto amend = rig.svc->amend_draft(ref, 12, 9.00);
+        REQUIRE(amend);
+        CHECK_FALSE(has(rig.issues(*amend), "order.client", Issue::Refusal));
+        CHECK(rig.svc->cancel(ref).sent);
+    }
+}
+
+TEST_CASE("an order id reported for another client doesn't match an order the broker hasn't named by its permanent reference",
+          "[trading][client]") {
+    demo::DemoBroker::Options as17;
+    as17.client_id = "17";
+    TradeRig rig(as17);
+    demo::DemoBroker::Faults quiet;
+    quiet.drop_acks = true;  // the order is written (it has the broker's id) and no report names its permanent reference
+    rig.broker->set_faults(quiet);
+    rig.svc->set_ack_timeout_ms(5000);
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(r.sent);
+    const QString ref = r.order_ref;
+    REQUIRE(rig.spin_until([&] { return !rig.order(ref).broker_order_id.isEmpty(); }, 3000));
+    REQUIRE(rig.order(ref).perm_ref.isEmpty());
+    const QString id = rig.order(ref).broker_order_id;
+
+    market::OrderUpdate u;
+    u.handle = {"demo", "", id};
+    u.state = OrderState::Working;
+    u.account = rig.order(ref).account;
+    u.app_owned = false;
+    u.source = "open_order";
+    u.time = QDateTime::currentMSecsSinceEpoch();
+    u.client_id = "18";
+    u.perm_ref = "p-other";
+    rig.hub.publish(market::OrdersTopic{"demo"}, u);
+    REQUIRE(rig.spin_until([&] { return rig.svc->order("ext:demo:p-other") != nullptr; }, 3000));
+    CHECK(rig.order(ref).perm_ref.isEmpty());  // client 18's order with the same id is another order
+    CHECK(rig.order(ref).state == OrderState::Submitting);
+
+    u.client_id = "17";
+    u.perm_ref = "p-mine";
+    rig.hub.publish(market::OrdersTopic{"demo"}, u);
+    REQUIRE(rig.spin_until([&] { return rig.order(ref).perm_ref == "p-mine"; }, 3000));  // the same client's id is this order
+    CHECK(rig.order(ref).state == OrderState::Working);
+}
+
+TEST_CASE("the journal keeps what remains as the broker reports it, for diagnosis", "[trading][journal]") {
+    TradeRig rig;
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(r.sent);
+    REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Working; }, 3000));
+    rig.journal->flush();
+    std::lock_guard lock(rig.user->mutex());
+    auto s = rig.user->db().prepare("SELECT source, remaining FROM order_event WHERE order_ref = ?1 ORDER BY id");
+    s.bind(1, r.order_ref);
+    bool reported = false;
+    while (s.step()) {
+        if (s.text(0) == "local") {
+            CHECK(s.is_null(1));  // the app's own events have no broker figure
+        } else {
+            REQUIRE_FALSE(s.is_null(1));
+            CHECK(s.f64(1) == Catch::Approx(10));
+            reported = true;
+        }
+    }
+    CHECK(reported);
+}
