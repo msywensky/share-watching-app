@@ -286,7 +286,8 @@ QVector<JournalOrder> OrderJournal::load(Millis since, const QString& order_ref)
     std::lock_guard lock(user_.mutex());
     auto& db = user_.db();
     // ?1 = since (0: no restriction). Kept: an order with no state or a state that is not final, or placed since `since`.
-    // "Final" is the last state-bearing event's state (what order_current shows), found with one pass over the events.
+    // "Final" is the last state-bearing event's state (what order_current shows), found with one pass over the events, in
+    // the op statement only: the event statement reads the events of the orders that statement kept (PERF-04).
     const QString kept =
         "(?1 <= 0 OR order_ref NOT IN (SELECT e.order_ref FROM order_event e "
         "WHERE e.id IN (SELECT MAX(id) FROM order_event WHERE state IS NOT NULL GROUP BY order_ref) "
@@ -324,11 +325,21 @@ QVector<JournalOrder> OrderJournal::load(Millis since, const QString& order_ref)
         }
     }
     {
+        // The events of the orders read above: one order by its ref, every app order's for an unrestricted load (an outside
+        // order has no op), else the kept refs as one JSON array (index order_event_ref).
+        const QString which = !order_ref.isEmpty() ? QString("order_ref = ?1")
+                              : since <= 0         ? QString("order_ref IN (SELECT order_ref FROM order_op)")
+                                                   : QString("order_ref IN (SELECT value FROM json_each(?1))");
         auto s = db.prepare(
             "SELECT order_ref, source, state, broker_status, exec_id, qty, price, commission, at, raw_json, broker_order_id, "
-            "perm_ref, corrects, account FROM order_event WHERE order_ref IN (SELECT order_ref FROM order_op WHERE " + kept +
-            " AND (?2 = '' OR order_ref = ?2)) ORDER BY id");
-        s.bind(1, since).bind(2, order_ref);
+            "perm_ref, corrects, account FROM order_event WHERE " + which + " ORDER BY id");
+        if (!order_ref.isEmpty()) {
+            s.bind(1, order_ref);
+        } else if (since > 0) {
+            QJsonArray refs;
+            for (const auto& ref : order) refs.append(ref);
+            s.bind(1, QString::fromUtf8(QJsonDocument(refs).toJson(QJsonDocument::Compact)));
+        }
         std::map<QString, std::map<QString, market::Execution>> execs;
         std::map<QString, std::map<QString, double>> commissions;
         QSet<QString> corrected;

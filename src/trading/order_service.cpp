@@ -26,7 +26,6 @@ constexpr Millis kConfirmationMs = 30000;
 constexpr Millis kDuplicateMs = 5000;
 constexpr double kThroughPct = 0.05;
 constexpr double kWideSpreadPct = 0.10;
-constexpr Millis kKeepFinishedMs = 3 * 86400000LL;  // finished orders loaded at start (the dock shows today's)
 
 // The first moment of the calendar year (local time) that `t` falls in: a restart reads orders placed from then on.
 Millis start_of_year(Millis t) {
@@ -1418,14 +1417,14 @@ market::OrderRequest OrderService::current_request(market::OrderRequest r) const
 }
 
 void OrderService::load_journal(bool startup) {
-    const Millis t = now();
-    // At startup only this year's orders (and the unfinished ones) are read; show_earlier reads the rest.
-    const Millis since = startup ? start_of_year(t) : 0;
+    // At startup this year's orders and the unfinished ones are read, all of them (decision A of the cleanup plan; the
+    // portfolio's transactions are this year's executions, RUNTIME_MODEL.md D2). The Orders panel shows today's finished
+    // orders unless "Show earlier orders" is on; show_earlier reads the earlier years too (DEF-03).
+    const Millis since = startup ? start_of_year(now()) : 0;
     QSet<QString> in_memory;
     for (const auto& o : orders_) in_memory.insert(o.order_ref);
     for (const auto& j : journal_.load(since)) {
         if (in_memory.contains(j.order_ref)) continue;
-        if (startup && terminal(j.state.value_or(OrderState::Submitting)) && t - j.updated_at > kKeepFinishedMs) continue;
         const TrackedOrder& added = add_order(from_journal(j));
         order_keys_.insert(added.order_ref, order_key(added));  // as read: its first echo from the broker is no change
     }

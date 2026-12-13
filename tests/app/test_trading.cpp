@@ -141,6 +141,22 @@ TEST_CASE("covered closes count working, pending and Unknown closes and skip the
         CHECK(has(rig.issues(rig.place(stock, Side::Sell, 500, 31.00)), "close.over", Issue::Refusal));
         CHECK(has(rig.issues(rig.place(stock, Side::Sell, 400, 31.05)), "close.covered", Issue::Pass));
     }
+    SECTION("a working close entered outside the app counts too") {
+        // A sell working in TWS against the same position: the shares it may sell are not the app's to close (RUNTIME_MODEL.md
+        // §4.1; journey findings DOC-10).
+        market::OrderUpdate outside;
+        outside.handle = {"demo", {}, "903"};
+        outside.state = OrderState::Working;
+        outside.account = "DEMO001";
+        outside.perm_ref = "p903";
+        outside.app_owned = false;
+        outside.details = market::OrderDetails{"DEMO1", Side::Sell, 250, market::OrderType::Limit, 32.0, market::Tif::Day};
+        rig.hub.publish(market::OrdersTopic{"demo"}, outside);
+        REQUIRE(rig.spin_until([&] { return rig.svc->order("ext:demo:p903") != nullptr; }));
+        CHECK(rig.svc->available_to_close("demo", "DEMO001", "DEMO1") == 750);
+        CHECK(has(rig.issues(rig.place(stock, Side::Sell, 800, 31.00)), "close.over", Issue::Refusal));
+        CHECK(has(rig.issues(rig.place(stock, Side::Sell, 750, 31.00)), "close.covered", Issue::Pass));
+    }
     SECTION("an Unknown close still counts") {
         demo::DemoBroker::Faults f;
         f.drop_acks = true;
@@ -1339,9 +1355,9 @@ TEST_CASE("an unanswered replace doesn't leave the replaced order pending: the a
 
 TEST_CASE("a report of the app's own order that isn't in memory reads the order from the journal", "[trading][journal]") {
     TradeRig rig;
-    // An order the app placed and saw filled ten days ago (wall clock: a restart's cut-off runs on it): journaled as the
-    // running app would have, and not read back at the next start.
-    const Millis then = QDateTime::currentMSecsSinceEpoch() - 10 * 86400000LL;
+    // An order the app placed and saw filled last year (by the wall clock, which a restart's cut-off runs on): journaled as
+    // the running app would have, and not read back at the next start.
+    const Millis then = QDateTime(QDate(QDate::currentDate().year() - 1, 12, 1), QTime(12, 0)).toMSecsSinceEpoch();
     const QString ref = QUuid::createUuid().toString(QUuid::WithoutBraces);
     market::OrderOp op;
     op.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -1372,7 +1388,7 @@ TEST_CASE("a report of the app's own order that isn't in memory reads the order 
     rig.journal->append_update(ref, filled);
     rig.restart();
     REQUIRE(rig.svc->order(ref) == nullptr);
-    // The broker reports it among its completed orders (IB's go back further than the days a restart reads).
+    // The broker reports it among its completed orders.
     auto report = filled;
     report.source = "completed_order";
     report.time = QDateTime::currentMSecsSinceEpoch();

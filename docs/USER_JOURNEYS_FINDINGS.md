@@ -1,17 +1,18 @@
 # Stock trade entry: defects, duplication and efficiency findings
 
 **Status:** found while drawing [`USER_JOURNEYS.md`](USER_JOURNEYS.md), reading `feat/alpaca-trading-a0-a3` at `64dd520`,
-2026-12-13. Every `file:line` refers to that commit. Nothing was run: each finding comes from reading the code, with the
+2026-12-13. Every `file:line` refers to that commit, where the defect was found; `USER_JOURNEYS.md` and
+`RUNTIME_MODEL.md` cite the fixed code (`43f12e1`). Nothing was run: each finding comes from reading the code, with the
 scenario that would show it. A finding marked **needs a test** has not been reproduced.
 
 **Priority.** **P1**: can send a wrong order, lose a fill, or state something the owner acts on that isn't true. **P2**: the
 app shows the wrong thing on the order path, or its state after a restart differs from the running app's, while the order
 itself stays safe. **P3**: a minor defect, a cleanup, or a cost that grows with use. No P1 was found.
 
-**Fix batches.** The owner scheduled the fixes in four PRs: batch 1, user-facing correctness (DEF-01, DEF-02, DEF-06 with
-DRY-02, DEF-10); batch 2, echo deduplication and UI cost (DEF-05, PERF-01, PERF-02, PERF-03, PERF-05); batch 3, Alpaca and
-outside-order edge cases (DEF-04, DEF-07, DEF-08, DEF-09); batch 4, the documents and the start-up load (DOC-01 to DOC-10,
-DEF-03, PERF-04). The Status column follows them; each fixed finding says how it was fixed.
+**Fix batches.** The owner scheduled the fixes in four PRs: batch 1 (#51), user-facing correctness (DEF-01, DEF-02, DEF-06
+with DRY-02, DEF-10); batch 2 (#52), echo deduplication and UI cost (DEF-05, PERF-01, PERF-02, PERF-03, PERF-05); batch 3
+(#53), Alpaca and outside-order edge cases (DEF-04, DEF-07, DEF-08, DEF-09); batch 4 (#54), the documents and the start-up
+load (DOC-01 to DOC-10, DEF-03, PERF-04). The Status column follows them; each fixed finding says how it was fixed.
 
 **Before fixing.** Order-path changes go through `trading-safety-reviewer` as well as `code-reviewer` (CLAUDE.md). A change
 to what the journal writes updates `docs/data-model/orm.json`. A change to runtime state updates `docs/RUNTIME_MODEL.md`.
@@ -20,32 +21,32 @@ to what the journal writes updates `docs/data-model/orm.json`. A change to runti
 
 | Id | Pri | Finding | Main location | Status |
 |---|---|---|---|---|
-| DEF-01 | P2 | A refusal that comes back synchronously never reaches the ticket, which reports "Order sent" | `order_ticket.cpp:276-281`, `:752-762`; `order_service.cpp:762-800` | Fixed (batch 1) |
-| DEF-02 | P2 | The journal replay ignores fills shown only by executions, so `current()` and a restart disagree with the app | `order_service.cpp:1229-1237`; `journal.cpp:388-392` | Fixed (batch 1) |
-| DEF-03 | P3 | A restart keeps finished orders (and their executions) for 3 days, not for the year as documented | `order_service.cpp:29`, `:1329-1331` | Batch 4 |
-| DEF-04 | P3 | On a replacing broker, the old order's PendingReplace has no acknowledgement timer | `order_service.cpp:756-759` | Fixed (batch 3) |
-| DEF-05 | P3 | Any order update, even an unchanged echo, bumps the epoch and refuses every op still waiting to be written | `order_service.cpp:887-893`, `:1184` | Fixed (batch 2) |
-| DEF-06 | P3 | Cancel is offered for an order the broker can't identify yet; the op is journaled, then refused | `orders_panel.cpp:369-371`; `order_service.cpp:383-387` | Fixed (batch 1) |
-| DEF-07 | P3 | Alpaca reconcile fills carry no `order_ref` and can create a phantom outside order | `alpaca_trading.cpp:1165-1176` | Fixed (batch 3) |
-| DEF-08 | P3 | An app-owned update for an order not in memory is shown as "outside the app" | `order_service.cpp:1052-1053` | Fixed (batch 3) |
-| DEF-09 | P3 | The Unknown banner counts orders placed outside the app, and they can be "resolved" | `order_service.cpp:854-859` | Fixed (batch 3) |
-| DEF-10 | P3 | Changing the limits doesn't refuse an op confirmed under the old limits | `order_service.cpp:118-126` | Fixed (batch 1) |
-| DOC-01 | P3 | Alpaca writes `order_event.source = 'lookup'`, a value the model doesn't list | `alpaca_trading.cpp:1052` | Batch 4 |
-| DOC-02 | P3 | `order_op.client_id`, `order_op.perm_id` and `order_event.remaining` are never written | `stores.cpp:70-78`; `journal.cpp:178-190`, `:222-235` | Batch 4 |
-| DOC-03 | P3 | `payload_hash` is not the hash of `payload_json` | `order_service.cpp:561`; `journal.cpp:171-175` | Batch 4 |
-| DOC-04 | P3 | Outside orders' executions are journaled without `raw_json.outside` | `journal.cpp:244-247` | Batch 4 |
-| DOC-05 | P3 | `draft` and `previewed` are never taken by an order | `order_service.hpp:79` | Batch 4 |
-| DOC-06 | P3 | `RUNTIME_MODEL.md`'s line numbers are from `7c90276` | `docs/RUNTIME_MODEL.md` | Batch 4 |
-| DOC-07 | P3 | `RUNTIME_MODEL.md` §3 names `record_op` as the only blocking call; `flush()` blocks too | `journal.cpp:285`, `:422` | Batch 4 |
-| DOC-08 | P3 | `RUNTIME_MODEL.md` §2's list of the methods that change `TrackedOrder` is incomplete | `order_service.cpp` | Batch 4 |
-| DOC-09 | P3 | `orm.json` F30 says `replaces_ref` is written for amends; only for amends that replace | `order_service.cpp:683-690` | Batch 4 |
-| DOC-10 | P3 | `RUNTIME_MODEL.md` §4.1 Open item: settled by reading, still untested | `order_service.cpp:286-297` | Batch 4 |
-| DRY-01 … DRY-11 | P3 | Duplicated predicates, constants, keys and builders | see [Duplication](#duplication) | DRY-02, DRY-07: fixed (batch 1); the rest not scheduled |
-| PERF-01 | P3 | `OrderService::order()` scans the deque; the Orders table calls it per cell | `order_service.cpp:840-844` | Fixed (batch 2) |
-| PERF-02 | P3 | Every reconcile appends one `order_event` per reported order, changed or not | `order_service.cpp:1069` | Fixed (batch 2) |
-| PERF-03 | P3 | Every order change rebuilds the Portfolio Transactions table from scratch | `main.cpp:316-317`; `portfolio_panel.cpp:395-416` | Fixed (batch 2) |
-| PERF-04 | P3 | Start-up reads and parses the whole year's journal, then drops most of it | `journal.cpp:284-398`; `order_service.cpp:1307`, `:1329-1331` | Batch 4 |
-| PERF-05 | P3 | The Orders panel recounts all four tabs over every order on each change | `orders_panel.cpp:82-88`, `:340-346` | Fixed (batch 2) |
+| DEF-01 | P2 | A refusal that comes back synchronously never reaches the ticket, which reports "Order sent" | `order_ticket.cpp:276-281`, `:752-762`; `order_service.cpp:762-800` | Fixed (batch 1, #51) |
+| DEF-02 | P2 | The journal replay ignores fills shown only by executions, so `current()` and a restart disagree with the app | `order_service.cpp:1229-1237`; `journal.cpp:388-392` | Fixed (batch 1, #51) |
+| DEF-03 | P3 | A restart keeps finished orders (and their executions) for 3 days, not for the year as documented | `order_service.cpp:29`, `:1329-1331` | Fixed (batch 4, #54) |
+| DEF-04 | P3 | On a replacing broker, the old order's PendingReplace has no acknowledgement timer | `order_service.cpp:756-759` | Fixed (batch 3, #53) |
+| DEF-05 | P3 | Any order update, even an unchanged echo, bumps the epoch and refuses every op still waiting to be written | `order_service.cpp:887-893`, `:1184` | Fixed (batch 2, #52) |
+| DEF-06 | P3 | Cancel is offered for an order the broker can't identify yet; the op is journaled, then refused | `orders_panel.cpp:369-371`; `order_service.cpp:383-387` | Fixed (batch 1, #51) |
+| DEF-07 | P3 | Alpaca reconcile fills carry no `order_ref` and can create a phantom outside order | `alpaca_trading.cpp:1165-1176` | Fixed (batch 3, #53) |
+| DEF-08 | P3 | An app-owned update for an order not in memory is shown as "outside the app" | `order_service.cpp:1052-1053` | Fixed (batch 3, #53) |
+| DEF-09 | P3 | The Unknown banner counts orders placed outside the app, and they can be "resolved" | `order_service.cpp:854-859` | Fixed (batch 3, #53) |
+| DEF-10 | P3 | Changing the limits doesn't refuse an op confirmed under the old limits | `order_service.cpp:118-126` | Fixed (batch 1, #51) |
+| DOC-01 | P3 | Alpaca writes `order_event.source = 'lookup'`, a value the model doesn't list | `alpaca_trading.cpp:1052` | Fixed (batch 4, #54) |
+| DOC-02 | P3 | `order_op.client_id`, `order_op.perm_id` and `order_event.remaining` are never written | `stores.cpp:70-78`; `journal.cpp:178-190`, `:222-235` | Fixed (batch 4, #54) |
+| DOC-03 | P3 | `payload_hash` is not the hash of `payload_json` | `order_service.cpp:561`; `journal.cpp:171-175` | Fixed (batch 4, #54) |
+| DOC-04 | P3 | Outside orders' executions are journaled without `raw_json.outside` | `journal.cpp:244-247` | Fixed (batch 4, #54) |
+| DOC-05 | P3 | `draft` and `previewed` are never taken by an order | `order_service.hpp:79` | Fixed (batch 4, #54) |
+| DOC-06 | P3 | `RUNTIME_MODEL.md`'s line numbers are from `7c90276` | `docs/RUNTIME_MODEL.md` | Fixed (batch 4, #54) |
+| DOC-07 | P3 | `RUNTIME_MODEL.md` §3 names `record_op` as the only blocking call; `flush()` blocks too | `journal.cpp:285`, `:422` | Fixed (batch 4, #54) |
+| DOC-08 | P3 | `RUNTIME_MODEL.md` §2's list of the methods that change `TrackedOrder` is incomplete | `order_service.cpp` | Fixed (batch 4, #54) |
+| DOC-09 | P3 | `orm.json` F30 says `replaces_ref` is written for amends; only for amends that replace | `order_service.cpp:683-690` | Fixed (batch 4, #54) |
+| DOC-10 | P3 | `RUNTIME_MODEL.md` §4.1 Open item: settled by reading, still untested | `order_service.cpp:286-297` | Fixed (batch 4, #54) |
+| DRY-01 … DRY-11 | P3 | Duplicated predicates, constants, keys and builders | see [Duplication](#duplication) | DRY-02, DRY-07: fixed (batch 1, #51); the rest not scheduled |
+| PERF-01 | P3 | `OrderService::order()` scans the deque; the Orders table calls it per cell | `order_service.cpp:840-844` | Fixed (batch 2, #52) |
+| PERF-02 | P3 | Every reconcile appends one `order_event` per reported order, changed or not | `order_service.cpp:1069` | Fixed (batch 2, #52) |
+| PERF-03 | P3 | Every order change rebuilds the Portfolio Transactions table from scratch | `main.cpp:316-317`; `portfolio_panel.cpp:395-416` | Fixed (batch 2, #52) |
+| PERF-04 | P3 | Start-up reads and parses the whole year's journal, then drops most of it | `journal.cpp:284-398`; `order_service.cpp:1307`, `:1329-1331` | Fixed (batch 4, #54) |
+| PERF-05 | P3 | The Orders panel recounts all four tabs over every order on each change | `orders_panel.cpp:82-88`, `:340-346` | Fixed (batch 2, #52) |
 | PERF-06 | P3 | The confirmation hash serialises the request again at each step | `journal.cpp:155-161` | Not scheduled |
 
 ---
@@ -54,7 +55,7 @@ to what the journal writes updates `docs/data-model/orm.json`. A change to runti
 
 ### DEF-01 (P2) A synchronous refusal is lost by the ticket, which says "Order sent"
 
-**Status: fixed (batch 1).** `OrderService::send` notes a refusal the router gives inside `dispatch()` and returns it as
+**Status: fixed (batch 1, #51).** `OrderService::send` notes a refusal the router gives inside `dispatch()` and returns it as
 `SubmitResult{sent = false, message}` with the order's ref; the ticket shows it in red. `dispatch_failed` now names the op's
 own order (the replacement for a replace), which the ticket follows. The Orders panel keeps the refusal instead of writing
 "Cancel sent.". Tests: "a router that refuses before the transmit leaves nothing working" (`[trading][gate]`) and "the ticket
@@ -116,6 +117,11 @@ enough: a late status must meet the state in the order the events came.
 
 ### DEF-03 (P3) A restart keeps 3 days of finished orders, not the year
 
+**Status: fixed (batch 4, #54).** Decision A of `docs/trading-cleanup-plan.md` settles it: a restart reads open orders and
+every order of the current year. `load_journal` no longer drops finished orders older than 3 days (`kKeepFinishedMs` is
+gone), so D2 holds. The Orders panel still shows today's finished orders unless "Show earlier orders" is on. Test: "a restart
+reads every order finished this year, with its executions" (`[trading][journal]`).
+
 **What.** `load_journal(true)` reads from the start of the calendar year (`order_service.cpp:1307`). It then drops every
 finished order not updated for `kKeepFinishedMs` = 3 days (`:29`, `:1329-1331`), along with its executions. The Portfolio's
 Transactions tab reads `executions_of` (`:1353-1359`), so after a restart it lists 3 days of fills. `RUNTIME_MODEL.md` D2
@@ -126,7 +132,7 @@ rows. See PERF-04 for the read cost.
 
 ### DEF-04 (P3) The replaced order waits with no timer of its own
 
-**Status: fixed (batch 3).** When a replacement's wait ends and the order it replaces still shows PendingReplace,
+**Status: fixed (batch 3, #53).** When a replacement's wait ends and the order it replaces still shows PendingReplace,
 `ack_timeout` reconciles the broker, which reports where both stand. Test: "an unanswered replace doesn't leave the replaced
 order pending: the app asks the broker" (`[trading][amend]`).
 
@@ -144,7 +150,7 @@ cancelled. **Needs a test.**
 
 ### DEF-05 (P3) Unchanged order echoes refuse ops in flight
 
-**Status: fixed (batch 2).** `changed()` keeps a fingerprint per order of every field validation, the cancel rule and the
+**Status: fixed (batch 2, #52).** `changed()` keeps a fingerprint per order of every field validation, the cancel rule and the
 netting read (`order_key`), and bumps the epoch only when it moves. A message, a reconcile's sources or an echo no longer
 refuses an op waiting at a router. Test: "an unchanged report doesn't refuse an op waiting at the router; a changed order
 does" (`[trading][gate]`).
@@ -183,7 +189,7 @@ restoring local event. With DEF-01, the panel then shows "Cancel sent.".
 
 ### DEF-07 (P3) A phantom outside order from Alpaca's reconcile fills
 
-**Status: fixed (batch 3).** `reconcile_reads` holds the fills until both order reads have answered (or failed), then gives
+**Status: fixed (batch 3, #53).** `reconcile_reads` holds the fills until both order reads have answered (or failed), then gives
 each fill the app's order ref from those records (Alpaca order id to client id). Test: "reconcile publishes the fills after
 the order records, under the app's order ref" (`[alpaca][trading][orders]`), with the order reads answering after the fills
 read (`FakeHttp::Shared::delay`).
@@ -201,7 +207,7 @@ the order is the app's.
 
 ### DEF-08 (P3) An app-owned update for an order not in memory is shown as outside
 
-**Status: fixed (batch 3).** `on_update` (for an app-owned report) and `on_execution` (for one that names an order ref) call
+**Status: fixed (batch 3, #53).** `on_update` (for an app-owned report) and `on_execution` (for one that names an order ref) call
 `OrderService::restore`. It reads the order back from the journal through `from_journal`, the same build `load_journal` now
 uses, before the report is applied. Test: "a report of the app's own order that isn't in memory reads the order from the
 journal" (`[trading][journal]`).
@@ -217,7 +223,7 @@ applying the update.
 
 ### DEF-09 (P3) The Unknown banner counts outside orders
 
-**Status: fixed (batch 3).** `track_unknown` counts the app's own orders only, `mark_resolved` refuses an outside order, and
+**Status: fixed (batch 3, #53).** `track_unknown` counts the app's own orders only, `mark_resolved` refuses an outside order, and
 the Orders panel offers Mark resolved for the app's own orders only. An outside Unknown order is still listed, labelled
 "outside the app". Tests: "an Unknown order from outside the app isn't counted as the app's, and can't be marked resolved"
 (`[trading][outside]`) and "the Orders panel lists an outside Unknown order without the banner or Mark resolved"
@@ -232,7 +238,7 @@ the journal never reads back (`order_service.cpp:1284`; `journal.cpp:338`).
 
 ### DEF-10 (P3) Lowering a limit doesn't stop an op confirmed under the old one
 
-**Status: fixed (batch 1).** `set_limits` returns at once when nothing changed; otherwise it bumps the epoch and writes only
+**Status: fixed (batch 1, #51).** `set_limits` returns at once when nothing changed; otherwise it bumps the epoch and writes only
 the settings that changed. Test: "changing a trading limit refuses an op confirmed under the old limits" (`[trading][gate]`).
 
 **What.** `set_limits` doesn't call `bump_epoch()` (`order_service.cpp:118-126`). The comment at `order_service.hpp:240-241`
@@ -248,39 +254,50 @@ deadline, about 8 s (`:682`). `TradingPage::save` also rewrites all four setting
 ## Data model and documentation drift
 
 - **DOC-01.** `AlpacaOrderRouter::amend` publishes the replacement's rejection with `source = "lookup"`
-  (`alpaca_trading.cpp:1052`). `orm.json`'s `Source` value type and the comment on `OrderUpdate::source`
-  (`broker.hpp:149`) list `order_status, open_order, completed_order, execution, commission, error, local`. The value is
-  stored in `order_event.source`. `fold_state` treats it as neither `error` nor `local`, so that Rejected is final. Either
-  add `lookup` to both lists, or use `error` (outrankable) or `local`.
-- **DOC-02.** Columns declared and never written: `order_op.client_id` and `order_op.perm_id` (`stores.cpp:70-73`; not
-  bound in `record_op`, `journal.cpp:178-190`), and `order_event.remaining` (`stores.cpp:75-76`; not bound in
-  `append_update`, `journal.cpp:222-235`). `orm.json` F29 and F33 list them as facts. Observation 4 covers only
-  `order_event.op_id`.
+  (`alpaca_trading.cpp:1052`). `orm.json`'s `Source` value type and the comment on `OrderUpdate::source` (`broker.hpp:149`)
+  list `order_status, open_order, completed_order, execution, commission, error, local`. The value is stored in
+  `order_event.source`. `fold_state` treats it as neither `error` nor `local`, so that Rejected is final. Either add `lookup`
+  to both lists, or use `error` (outrankable) or `local`. **Fixed (batch 4, #54):** `orm.json`'s `Source` and the comment on
+  `OrderUpdate::source` list `lookup`; its Rejected stays final.
+- **DOC-02.** Columns declared and never written: `order_op.client_id` and `order_op.perm_id` (`stores.cpp:70-73`; not bound
+  in `record_op`, `journal.cpp:178-190`), and `order_event.remaining` (`stores.cpp:75-76`; not bound in `append_update`,
+  `journal.cpp:222-235`). `orm.json` F29 and F33 list them as facts. Observation 4 covers only `order_event.op_id`. **Fixed
+  (batch 4, #54):** `orm.json` observation 4 ("Declared journal columns are never written") names all four columns; F29 and
+  F33 say so.
 - **DOC-03.** `payload_hash` is computed at confirm over the draft (`order_service.cpp:561`, again at `:598`). For a place,
-  the draft has no `order_ref` yet. `payload_json` is written with the new `order_ref` and `replaces_ref`, wrapped as
-  `{kind, request, broker_order_id, replaces_ref}` (`journal.cpp:171-175`). So the hash can't be recomputed from the row.
+  the draft has no `order_ref` yet. `payload_json` is written with the new `order_ref` and `replaces_ref`, wrapped as `{kind,
+  request, broker_order_id, replaces_ref}` (`journal.cpp:171-175`). So the hash can't be recomputed from the row.
   `RUNTIME_MODEL.md` D6 says `payload_json` is "bound by `payload_hash`". Either hash what is stored, or say what the hash
-  covers.
-- **DOC-04.** `append_execution` writes no `raw_json.outside` (`journal.cpp:244-247`). Only status events carry it
-  (`:209`). `orm.json` F31 and `RUNTIME_MODEL.md` §1 imply all outside events are marked. Only the `ext:` prefix of
-  `order_ref` identifies these execution rows.
+  covers. **Fixed (batch 4, #54):** `RUNTIME_MODEL.md` D6 and `orm.json` F29 say what the hash covers and that it pins the
+  confirmation.
+- **DOC-04.** `append_execution` writes no `raw_json.outside` (`journal.cpp:244-247`). Only status events carry it (`:209`).
+  `orm.json` F31 and `RUNTIME_MODEL.md` §1 imply all outside events are marked. Only the `ext:` prefix of `order_ref`
+  identifies these execution rows. **Fixed (batch 4, #54):** `RUNTIME_MODEL.md` §1 and `orm.json` F31 say that only status
+  and local events carry the marker.
 - **DOC-05.** `OrderState::Draft` and `Previewed` (`broker.hpp:120`) are in `orm.json`'s 12 `OrderState` values. No
   `TrackedOrder` or `order_event` ever takes them. `Draft` is only the member initializer (`order_service.hpp:79`), and a
-  preview writes `order_preview` (`journal.cpp:265-282`). Say so in `orm.json`.
-- **DOC-06.** `RUNTIME_MODEL.md` cites lines at `7c90276`. `64dd520` moved them in `order_service.cpp` and `broker.hpp`.
-  The corrections the journeys need are in `USER_JOURNEYS.md` §7, RM-1.
-- **DOC-07.** `RUNTIME_MODEL.md` §3 calls `record_op` "the one blocking call" on the GUI thread. `OrderJournal::load` (and
-  so `current`) and `op_count` call `flush()`, which is `StoreWriter::run` (`journal.cpp:285`, `:414`, `:422`;
-  `stores.cpp:158`). `load` runs in the `OrderService` constructor and on "Show earlier orders".
+  preview writes `order_preview` (`journal.cpp:265-282`). Say so in `orm.json`. **Fixed (batch 4, #54):** `orm.json`'s
+  `OrderState` note says so.
+- **DOC-06.** `RUNTIME_MODEL.md` cites lines at `7c90276`. `64dd520` moved them in `order_service.cpp` and `broker.hpp`. The
+  corrections the journeys need are in `USER_JOURNEYS.md` §7, RM-1. **Fixed (batch 4, #54):** `RUNTIME_MODEL.md` cites
+  `43f12e1`, every reference checked against it.
+- **DOC-07.** `RUNTIME_MODEL.md` §3 calls `record_op` "the one blocking call" on the GUI thread. `OrderJournal::load` (and so
+  `current`) and `op_count` call `flush()`, which is `StoreWriter::run` (`journal.cpp:285`, `:414`, `:422`;
+  `stores.cpp:158`). `load` runs in the `OrderService` constructor and on "Show earlier orders". **Fixed (batch 4, #54):**
+  `RUNTIME_MODEL.md` §2 and §3 list `load`, `current` and `op_count` with `record_op`.
 - **DOC-08.** `RUNTIME_MODEL.md` §2 lists `set_state`, `on_update` and `on_execution` as the methods that change
   `TrackedOrder`. `send`, the dispatch callback, `ack_timeout`, `undo_pending`, `restore_pending`, `on_warning`,
   `mark_resolved`, the reconcile callback, `set_env` and `load_journal` do too. All are `OrderService` members on the GUI
-  thread, so the rule holds; the list doesn't.
-- **DOC-09.** `orm.json` F30: `replaces_ref` is "Written for amends". It is written only for amends on a broker that
-  replaces (`modify_keeps_id = false`, `order_service.cpp:683-690`); an IB amend leaves it NULL.
+  thread, so the rule holds; the list doesn't. **Fixed (batch 4, #54):** `RUNTIME_MODEL.md` §2 lists every member that
+  changes `TrackedOrder`.
+- **DOC-09.** `orm.json` F30: `replaces_ref` is "Written for amends". It is written only for amends on a broker that replaces
+  (`modify_keeps_id = false`, `order_service.cpp:683-690`); an IB amend leaves it NULL. **Fixed (batch 4, #54):** `orm.json`
+  F30 says when it is written.
 - **DOC-10.** `RUNTIME_MODEL.md` §4.1 (Open): outside orders "probably count" in `available_to_close`. They do: no
   `app_owned` filter (`order_service.cpp:286-297`). Add the test the Open item asks for (a working outside sell against a
-  long position), then close the item and `orm.json` observation 5's Open clause.
+  long position), then close the item and `orm.json` observation 5's Open clause. **Fixed (batch 4, #54):** the test is a
+  section of "covered closes count working, pending and Unknown closes and skip the size limits"; §4.1's item and observation
+  5 are closed.
 
 ---
 
@@ -306,7 +323,7 @@ deadline, about 8 s (`:682`). `TradingPage::save` also rewrites all four setting
 
 ### PERF-01 `OrderService::order()` is a linear scan, called per table cell
 
-**Status: fixed (batch 2).** `order()` reads `by_ref_`.
+**Status: fixed (batch 2, #52).** `order()` reads `by_ref_`.
 
 `order()` walks the deque (`order_service.cpp:840-844`). `find()` uses the `by_ref_` index (`:861-864`), and both return the
 first order with the ref, so `order()` can use the index with no change in behaviour. `OrdersModel::data` calls `order(row)`
@@ -315,7 +332,7 @@ repaint costs rows × columns × roles × N. With "Show earlier orders" on, N is
 
 ### PERF-02 The journal grows on every reconcile
 
-**Status: fixed (batch 2).** `on_update` returns before journaling a status that repeats a settled order exactly (`is_echo`:
+**Status: fixed (batch 2, #52).** `on_update` returns before journaling a status that repeats a settled order exactly (`is_echo`:
 Working, PartiallyFilled or final, no pending change, the same state, status, ids, fill count, message and details).
 `on_execution` does the same for an execution the order already holds unchanged; a later commission still counts. Everything
 else goes the whole way, as before. Test: "a reconcile adds nothing to the journal for orders and executions that haven't
@@ -337,7 +354,7 @@ inventing a key.
 
 ### PERF-03 Every order change rebuilds the Transactions table
 
-**Status: fixed (batch 2).** `OrderService::executions_changed` is emitted from `on_execution` and `load_journal` only, once
+**Status: fixed (batch 2, #52).** `OrderService::executions_changed` is emitted from `on_execution` and `load_journal` only, once
 per event-loop turn, and `main.cpp` wires it to the portfolio instead of `orders_changed`. Covered by the PERF-02 test (no
 signal for a reconcile; one for two executions in one turn).
 
@@ -349,6 +366,11 @@ order update (`order_service.cpp:891`). `PortfolioPanel::refresh_transactions` t
 
 ### PERF-04 Start-up reads a year of journal to keep 3 days
 
+**Status: fixed (batch 4, #54).** With DEF-03's decision nothing read is dropped. `OrderJournal::load` decides which orders
+to read once, in the op statement; the event statement reads those orders' events by ref (`json_each` over the kept refs,
+index `order_event_ref`) instead of computing the final set again. The journal-load test checks that each kept order's state
+comes from its events.
+
 `load(start_of_year)` reads every `order_op` and `order_event` row of the year and parses their JSON. It does this under the
 store lock on the GUI thread, after a blocking flush (`journal.cpp:284-398`). `load_journal` then drops each finished order
 older than 3 days (`order_service.cpp:1329-1331`). The `kept` filter decides "final" with a `MAX(id) … GROUP BY order_ref`
@@ -359,7 +381,7 @@ final set once. DEF-03 decides what the portfolio needs.
 
 ### PERF-05 The Orders panel recounts everything on each change
 
-**Status: fixed (batch 2).** `OrdersModel::counts` counts the four tabs in one pass with the day computed once
+**Status: fixed (batch 2, #52).** `OrdersModel::counts` counts the four tabs in one pass with the day computed once
 (`OrdersModel::Day`), and the panel recounts once per event-loop turn; the Unknown banner still follows at once. Test: "the
 Orders panel's tab counts follow the orders" (`[trading][ui]`).
 
