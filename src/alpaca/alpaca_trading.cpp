@@ -539,6 +539,10 @@ market::OrderUpdate update_from(const TradeOrder& o, market::OrderState state, c
     u.state = state;
     u.filled = or_zero(o.filled_qty);
     u.avg_fill = or_zero(o.filled_avg_price);
+    // What is left to fill, for diagnosis only: Alpaca's order has no such field, so it is the quantity less the fills.
+    // Only an order record from Alpaca has a quantity; an update the router makes itself (a refusal, a cancel sent) and a
+    // notional order (no qty) carry none.
+    if (o.qty > 0) u.remaining = o.qty - o.filled_qty;
     u.broker_status = o.status;
     u.message = message;
     u.account = account;

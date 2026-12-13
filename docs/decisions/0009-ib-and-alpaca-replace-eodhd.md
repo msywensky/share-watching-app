@@ -538,7 +538,8 @@ outgoing hook (so the rate limit stays out of the protocol layer) and `raise_nex
   `order_event.perm_ref`. `order_op.client_id` records the API client the op is sent as (IB), and the order service refuses
   an amend or cancel of an order placed as another client, because an IB order id names an order only for its client.
   `order_event.op_id` is the last op recorded for the order when the event was written, not the op the event answers
-  (`docs/RUNTIME_MODEL.md` §4.2). `order_event.remaining` keeps IB's figure for diagnosis; the app never reads it.
+  (`docs/RUNTIME_MODEL.md` §4.2). `order_event.remaining` keeps what the broker reports is left to fill (IB's figure; for
+  Alpaca, whose order has no such field, `qty` less `filled_qty`) for diagnosis; the app never reads it.
 - **OrderService**: the only validator, for places and amends, re-run at submit against the current state. A
   confirmation is bound to the payload hash, the connection generation, the account and its `PaperFlag`, and expires
   after 30 s. No acknowledgement within 10 s makes the order Unknown; a reconciliation runs once per connection
