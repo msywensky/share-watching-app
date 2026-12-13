@@ -13,8 +13,8 @@
       "market": 2,
       "user": 2
     },
-    "checked_against_commit": "f939e8d",
-    "checked_against": "fix/restore-instrument-by-code at 623df85 (main at b12624c; schema unchanged since 8bca147): the migrations match the live databases on the developer machine (PRAGMA user_version = 2 for both). The journal read path now takes an order_ref filter, and OrderJournal::current folds the events (fold_state) instead of reading the order_current view; see observations. Re-checked on fix/order-entry-correctness (main at f939e8d): no schema change; on_execution now journals the state the executions move an order to as a local event (Source), and local events of an outside order carry raw_json.outside. Batch 2 (perf/order-echo-and-ui-refresh): no schema change; repeated statuses and executions are no longer appended (OrderEvent). Batch 3 (fix/replace-and-outside-orders): no schema change; an app order reported but not in memory is read back by order_ref (OrderJournal::load with order_ref) instead of becoming an outside order. Batch 4 (docs/journey-docs-and-schema-sync): no schema change; OrderJournal::load decides which orders to read once (the op statement) and reads their events by ref (json_each over the kept refs), and a restart keeps every order of the current year (DEF-03, PERF-04)."
+    "checked_against_commit": "43f12e1",
+    "checked_against": "fix/restore-instrument-by-code at 623df85 (main at b12624c; schema unchanged since 8bca147): the migrations match the live databases on the developer machine (PRAGMA user_version = 2 for both). The journal read path now takes an order_ref filter, and OrderJournal::current folds the events (fold_state) instead of reading the order_current view; see observations. Re-checked on fix/order-entry-correctness (main at f939e8d): no schema change; on_execution now journals the state the executions move an order to as a local event (Source), and local events of an outside order carry raw_json.outside. Batch 2 (perf/order-echo-and-ui-refresh): no schema change; repeated statuses and executions are no longer appended (OrderEvent). Batch 3 (fix/replace-and-outside-orders): no schema change; an app order reported but not in memory is read back by order_ref (OrderJournal::load with order_ref) instead of becoming an outside order. Batch 4 (docs/journey-docs-and-schema-sync): no schema change; OrderJournal::load decides which orders to read once (the op statement) and reads their events by ref (json_each over the kept refs), and a restart keeps every order of the current year (DEF-03, PERF-04). Re-checked at 43f12e1 (the batch 4 code) for the journey findings' DOC items: Source lists lookup, the never-written columns, what payload_hash covers, the outside marker on executions, the unstored draft and previewed states, and when replaces_ref is written."
   },
   "maintenance": "Keep this file in step with the schema, see CLAUDE.md, 'Data model'.",
   "entities": [
@@ -309,13 +309,13 @@
       "name": "OrderState",
       "sql_type": "TEXT",
       "where": "order_event.state",
-      "note": "The 12 values of OrderState, stored as lowercase keys: draft, previewed, submitting, working, partially_filled, pending_replace, replaced, pending_cancel, filled, cancelled, rejected, unknown (market::order_state_key)."
+      "note": "The 12 values of OrderState, stored as lowercase keys: draft, previewed, submitting, working, partially_filled, pending_replace, replaced, pending_cancel, filled, cancelled, rejected, unknown (market::order_state_key). draft and previewed are never stored: no TrackedOrder or order_event takes them (Draft is only the member initializer; a preview writes order_preview)."
     },
     {
       "name": "Source",
       "sql_type": "TEXT",
       "where": "order_event.source",
-      "note": "order_status, open_order, completed_order, execution, commission, error, local. local is a state the app decided: submitting at the send, rejected for a refused dispatch, unknown at a timeout or a resolution, a state restored after a refused change, and the partially_filled or filled that an order's executions moved it to (OrderService::on_execution through journal_local), so the replay reaches the state the app held."
+      "note": "order_status, open_order, completed_order, execution, commission, error, local, lookup. lookup is Alpaca's answer that a replacement doesn't exist (a lookup by client order id found none after an unclear amend reply): its rejected is final, like a broker status (fold_state lets later evidence outrank only a rejected that an error reported). local is a state the app decided: submitting at the send, rejected for a refused dispatch, unknown at a timeout or a resolution, a state restored after a refused change, and the partially_filled or filled that an order's executions moved it to (OrderService::on_execution through journal_local), so the replay reaches the state the app held."
     },
     {
       "name": "ExecId",
@@ -619,7 +619,7 @@
       "uniqueness": "keyed by OpId",
       "mandatory": "Kind, CreatedAt",
       "storage": "order_op.op_id PRIMARY KEY; kind NOT NULL (place | amend | cancel); created_at NOT NULL; dispatched_at nullable",
-      "note": "Written by OrderJournal::record_op before transmit."
+      "note": "Written by OrderJournal::record_op before transmit. ClientId and PermId are never written (observation 4). PayloadHash is the SHA-256 of {kind, request, broker_order_id} as the user confirmed it (a place's request has no order_ref yet), checked again at submit; it pins the confirmation, not PayloadJson, which adds the new order_ref and replaces_ref."
     },
     {
       "id": "F30",
@@ -629,7 +629,7 @@
       "uniqueness": "optional",
       "mandatory": "no",
       "storage": "order_op.replaces_ref (no REFERENCES clause)",
-      "note": "Written for amends."
+      "note": "Written for an amend on a broker that replaces (modify_keeps_id = false: Alpaca), naming the order the replacement replaces. NULL for an IB amend (it modifies the order in place), a place and a cancel."
     },
     {
       "id": "F31",
@@ -639,7 +639,7 @@
       "uniqueness": "none",
       "mandatory": "OrderEvent",
       "storage": "order_event.order_ref, index order_event_ref (order_ref, id)",
-      "note": "Logical link. Events exist for outside orders too (raw_json.outside)."
+      "note": "Logical link. Events exist for outside orders too. Their status and local events carry raw_json.outside; their execution and commission rows don't, and are known by the ext: prefix of order_ref."
     },
     {
       "id": "F32",
@@ -659,7 +659,7 @@
       "uniqueness": "UNIQUE (source, exec_id)",
       "mandatory": "Source, At",
       "storage": "order_event columns; source NOT NULL",
-      "note": "source: order_status | open_order | completed_order | execution | commission | error | local."
+      "note": "source: order_status | open_order | completed_order | execution | commission | error | local | lookup. Remaining is never written (observation 4)."
     },
     {
       "id": "F34",
@@ -750,12 +750,12 @@
       "detail": "order_op.replaces_ref, order_event.order_ref, order_event.op_id and order_event.corrects have no REFERENCES clause. A row can point at a missing order or operation."
     },
     {
-      "title": "order_event.op_id is never written.",
-      "detail": "No INSERT into order_event names op_id (journal.cpp). The column exists only in the schema, so the link from an event to its operation is missing. Either write it or drop it."
+      "title": "Declared journal columns are never written.",
+      "detail": "No INSERT names order_event.op_id, order_event.remaining, order_op.client_id or order_op.perm_id (OrderJournal::record_op and append_update, journal.cpp). The columns exist only in the schema: the link from an event to its operation is missing, and the broker's ids are on order_event (broker_order_id, perm_ref) instead. Either write them or drop them in a migration."
     },
     {
       "title": "Outside orders are runtime-only, by design.",
-      "detail": "The journal records their events (raw_json.outside = true, journal.cpp, around line 209) but never reads them back: load() reads events only for orders that have an order_op row. They live in memory and return from broker reconciliation at start. This is by design: an order_op row is a commit made before this app transmits, and an outside order was never transmitted by it. Open: whether outside working orders count against available_to_close (RUNTIME_MODEL.md 4.1)."
+      "detail": "The journal records their events (raw_json.outside = true, journal.cpp, around line 209) but never reads them back: load() reads events only for orders that have an order_op row. They live in memory and return from broker reconciliation at start. This is by design: an order_op row is a commit made before this app transmits, and an outside order was never transmitted by it. They count against available_to_close like the app's own (tested; RUNTIME_MODEL.md 4.1)."
     },
     {
       "title": "bar and coverage depend on code for cascades.",
