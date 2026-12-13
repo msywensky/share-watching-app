@@ -84,6 +84,12 @@ std::optional<double> TrackedOrder::commission() const {
 
 bool TrackedOrder::working() const { return pending_or_working(state); }
 
+bool TrackedOrder::cancellable() const {
+    if (!app_owned || broker_order_id.isEmpty()) return false;
+    return state == OrderState::Working || state == OrderState::PartiallyFilled || state == OrderState::PendingReplace ||
+           (state == OrderState::Submitting && dispatched);
+}
+
 // ================================================================ OrderService
 OrderService::OrderService(hub::DataHub& hub, OrderJournal& journal, store::UserStore* user, QObject* parent)
     : QObject(parent), hub_(hub), journal_(journal), user_(user) {
@@ -115,14 +121,21 @@ void OrderService::set_env(Env env) {
     }
 }
 
-void OrderService::set_limits(const Limits& l) {
+void OrderService::set_limits(const Limits& in) {
+    Limits l = in;
+    l.market_quote_max_age_s = std::clamp(in.market_quote_max_age_s, 1, 15);
+    const Limits was = limits_;
+    const bool contracts = l.max_contracts != was.max_contracts, shares = l.max_shares != was.max_shares;
+    const bool notional = l.max_notional != was.max_notional, quote_age = l.market_quote_max_age_s != was.market_quote_max_age_s;
+    if (!contracts && !shares && !notional && !quote_age) return;  // Settings saved with nothing changed: nothing to redo
     limits_ = l;
-    limits_.market_quote_max_age_s = std::clamp(l.market_quote_max_age_s, 1, 15);
+    // Every check reads the limits: an op confirmed under the old ones is refused at the router's last look.
+    bump_epoch();
     if (!user_) return;
-    user_->set_setting("trading_max_contracts", l.max_contracts);
-    user_->set_setting("trading_max_shares", l.max_shares);
-    user_->set_setting("trading_max_notional", l.max_notional);
-    user_->set_setting("trading_market_quote_max_age_s", limits_.market_quote_max_age_s);
+    if (contracts) user_->set_setting("trading_max_contracts", l.max_contracts);
+    if (shares) user_->set_setting("trading_max_shares", l.max_shares);
+    if (notional) user_->set_setting("trading_max_notional", l.max_notional);
+    if (quote_age) user_->set_setting("trading_market_quote_max_age_s", l.market_quote_max_age_s);
 }
 
 namespace {
@@ -385,6 +398,11 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
             add(Issue::Refusal, "order.done", tr("The order is %1 and can't be changed.").arg(market::order_state_name(target->state)));
             return out;
         }
+        if (d.kind == market::OrderOp::Cancel && !target->cancellable()) {
+            add(Issue::Refusal, "order.notyet",
+                tr("The broker hasn't identified this order yet, so it can't be cancelled by its id. Cancel it once it shows Working."));
+            return out;
+        }
         if (d.kind == market::OrderOp::Amend && target->pending_amend) {
             add(Issue::Refusal, "order.amend.pending",
                 tr("An earlier change to this order isn't confirmed by the broker yet, and may still take effect. Check again, "
@@ -611,7 +629,13 @@ SubmitResult OrderService::cancel(const QString& order_ref) {
     d.target_ref = order_ref;
     res.issues = validate_order(d, {});
     if (blocks(res.issues, {})) {
-        res.message = tr("The order can't be cancelled now. Nothing was transmitted.");
+        QString why;
+        for (const auto& i : res.issues)
+            if (i.level == Issue::Refusal) {
+                why = i.text;
+                break;
+            }
+        res.message = tr("Not cancelled: %1 Nothing was transmitted.").arg(why.isEmpty() ? tr("the order can't be cancelled now.") : why);
         return res;
     }
     const auto* target = order(order_ref);
@@ -624,10 +648,7 @@ SubmitResult OrderService::cancel(const QString& order_ref) {
 QStringList OrderService::cancel_all_working(const QString& broker_id, const QString& account) {
     QStringList refs;
     for (const auto& o : orders_)
-        if (o.app_owned && o.broker == broker_id && o.account == account &&
-            (o.state == OrderState::Working || o.state == OrderState::PartiallyFilled || o.state == OrderState::PendingReplace ||
-             (o.state == OrderState::Submitting && o.dispatched)))
-            refs << o.order_ref;
+        if (o.broker == broker_id && o.account == account && o.cancellable()) refs << o.order_ref;
     QStringList sent;
     for (const auto& r : refs)
         if (cancel(r).sent) sent << r;
@@ -717,13 +738,7 @@ SubmitResult OrderService::send(const Draft& d, const QJsonObject& acks, const Q
             target->amend_waiting = true;
             set_state(*target, OrderState::PendingReplace);
         }
-        market::OrderUpdate u;
-        u.handle = {broker_id, o.order_ref, {}};
-        u.state = OrderState::Submitting;
-        u.source = "local";
-        u.account = o.account;
-        u.time = t;
-        journal_.append_update(o.order_ref, u);
+        journal_local(o, OrderState::Submitting, {});
         changed(orders_.back());
     } else if (d.kind == market::OrderOp::Amend) {
         if (!pending_state(target->state)) target->before_change = target->state;
@@ -759,7 +774,11 @@ SubmitResult OrderService::send(const Draft& d, const QJsonObject& acks, const Q
     arm_ack_timer(watched);
     op.still_valid = transmit_check(d, paper);
     QPointer<OrderService> self(this);
-    b->router->dispatch(op, [self, ref, op_id, kind, target_ref, replace, watched](market::DispatchResult r) {
+    // A router may refuse inside dispatch() itself (a gate it can check at once). That refusal is this call's result too:
+    // the caller must not report as sent an op that never left. A refusal that comes later is only dispatch_failed.
+    auto in_call = std::make_shared<bool>(true);
+    auto refused_now = std::make_shared<QString>();
+    b->router->dispatch(op, [self, ref, op_id, kind, target_ref, replace, watched, in_call, refused_now](market::DispatchResult r) {
         if (!self) return;
         if (self->crash_ && self->crash_(CrashPoint::AfterTransmit)) return;
         if (r.sent) {
@@ -795,8 +814,14 @@ SubmitResult OrderService::send(const Draft& d, const QJsonObject& acks, const Q
                 self->restore_pending(*t, msg);
             }
         }
-        Q_EMIT self->dispatch_failed(kind == market::OrderOp::Place ? ref : target_ref, msg);
+        if (*in_call) *refused_now = msg;
+        Q_EMIT self->dispatch_failed(ref, msg);
     });
+    *in_call = false;
+    if (!refused_now->isEmpty()) {
+        res.message = *refused_now;
+        return res;
+    }
     res.sent = true;
     return res;
 }
@@ -897,17 +922,21 @@ void OrderService::set_state(TrackedOrder& o, OrderState s, const QString& messa
     if (!message.isEmpty()) o.message = message;
     o.updated = now();
     if (s != OrderState::Unknown) o.resolved = false;
-    if (journal) {
-        market::OrderUpdate u;
-        u.handle = {o.broker, o.order_ref, o.broker_order_id};
-        u.state = s;
-        u.message = message;
-        u.account = o.account;
-        u.source = "local";
-        u.time = o.updated;
-        journal_.append_update(o.order_ref, u);
-    }
+    if (journal) journal_local(o, s, message);
     changed(o);
+}
+
+void OrderService::journal_local(const TrackedOrder& o, OrderState s, const QString& message, const QString& broker_status) {
+    market::OrderUpdate u;
+    u.handle = {o.broker, o.order_ref, o.broker_order_id};
+    u.state = s;
+    u.broker_status = broker_status;
+    u.message = message;
+    u.account = o.account;
+    u.source = "local";
+    u.app_owned = o.app_owned;  // an outside order's events are marked as such (raw_json.outside)
+    u.time = now();
+    journal_.append_update(o.order_ref, u);
 }
 
 void OrderService::arm_ack_timer(const QString& ref) {
@@ -1220,6 +1249,7 @@ void OrderService::on_execution(const QString& broker_id, const market::Executio
     if (!o->app_owned) o->request.quantity = std::max({o->request.quantity, x.cum_qty, o->filled()});
     journal_.append_execution(o->order_ref, e);
     // Fill evidence moves an order forward (never back from a final state; a Rejected that only an error said gives way).
+    const OrderState before = o->state;
     const double filled = o->filled();
     if (o->state == OrderState::Rejected && o->final_from_error && filled > 0 &&
         outranks_error_rejection(OrderState::PartiallyFilled, false)) {  // an execution is broker evidence
@@ -1238,6 +1268,9 @@ void OrderService::on_execution(const QString& broker_id, const market::Executio
         o->resolved = false;
         if (terminal(o->state)) clear_pending_amend(*o);
     }
+    // The state the fills moved the order to is journaled: the replay folds state events, and an order filled by its
+    // executions alone (the Filled status lost with the connection) must reload as filled, not as it was before.
+    if (o->state != before) journal_local(*o, o->state, {});
     o->updated = std::max(o->updated, x.time);
     changed(*o);
 }
@@ -1273,15 +1306,7 @@ void OrderService::mark_resolved(const QString& order_ref) {
     if (!o || o->state != OrderState::Unknown) return;
     o->resolved = true;
     o->message = tr("Marked resolved by you");
-    market::OrderUpdate u;
-    u.handle = {o->broker, o->order_ref, o->broker_order_id};
-    u.state = OrderState::Unknown;
-    u.broker_status = "resolved";
-    u.message = o->message;
-    u.account = o->account;
-    u.source = "local";
-    u.time = now();
-    journal_.append_update(o->order_ref, u);
+    journal_local(*o, OrderState::Unknown, o->message, "resolved");
     changed(*o);
 }
 

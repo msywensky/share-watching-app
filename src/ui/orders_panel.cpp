@@ -39,16 +39,12 @@ QString price(double v) {
 }
 QString key_of(const orders::TrackedOrder& o) { return o.broker + "/" + o.account; }
 
-// What "Cancel all working" will act on: this app's own orders the service can cancel in that account.
-// Orders placed outside the app (read-only here) are not counted.
+// What "Cancel all working" will act on: this app's own orders the service can cancel in that account
+// (TrackedOrder::cancellable, the service's own rule). Orders placed outside the app (read-only here) are not counted.
 int cancellable_count(const orders::OrderService* svc, const QString& account_key) {
     if (!svc || account_key.isEmpty()) return 0;
     int n = 0;
-    for (const auto& o : svc->orders()) {
-        if (!o.app_owned || key_of(o) != account_key) continue;
-        n += o.state == OrderState::Working || o.state == OrderState::PartiallyFilled || o.state == OrderState::PendingReplace ||
-             (o.state == OrderState::Submitting && o.dispatched);
-    }
+    for (const auto& o : svc->orders()) n += key_of(o) == account_key && o.cancellable();
     return n;
 }
 
@@ -368,7 +364,7 @@ void OrdersPanel::update_actions() {
     const auto* o = svc_ ? svc_->order(selected_ref()) : nullptr;
     const bool own_working = o && o->app_owned && o->working() && o->state != OrderState::Unknown;
     amend_->setEnabled(own_working && !o->pending_amend && ctx_.open_ticket);
-    cancel_->setEnabled(own_working && o->state != OrderState::PendingCancel);
+    cancel_->setEnabled(o && o->cancellable());
     const bool unknown_tab = tabs_->currentIndex() == OrdersModel::Unknown;
     check_->setVisible(unknown_tab);
     resolve_->setVisible(unknown_tab);
@@ -392,7 +388,8 @@ void OrdersPanel::cancel_selected() {
     const QString ref = selected_ref();
     if (ref.isEmpty()) return;
     const auto res = svc_->cancel(ref);
-    message_->setText(res.sent ? "Cancel sent." : "Not cancelled: " + res.message);
+    // A refusal the router gave at once is in res.message (and was already shown through dispatch_failed): keep it.
+    message_->setText(res.sent ? QString("Cancel sent.") : res.message.isEmpty() ? QString("Not cancelled.") : res.message);
 }
 
 void OrdersPanel::cancel_all() {

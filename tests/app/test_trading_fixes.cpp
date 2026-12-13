@@ -258,12 +258,13 @@ TEST_CASE("a cancel refused while an amend is pending leaves the amend pending, 
 
 TEST_CASE("an order put back to Submitting keeps waiting, and the journal agrees with the live state", "[trading][errors][journal]") {
     TradeRig rig;
-    demo::DemoBroker::Faults hold;
-    hold.hold_dispatch = true;  // the place hasn't been answered either
-    rig.broker->set_faults(hold);
+    demo::DemoBroker::Faults quiet;
+    quiet.drop_acks = true;  // the place is written (the broker has its id) but never acknowledged
+    rig.broker->set_faults(quiet);
     const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
     REQUIRE(r.sent);
     REQUIRE(rig.order(r.order_ref).state == OrderState::Submitting);
+    REQUIRE(rig.order(r.order_ref).cancellable());
     REQUIRE(rig.svc->cancel(r.order_ref).sent);
     REQUIRE(rig.order(r.order_ref).state == OrderState::PendingCancel);
     publish(rig, update_for(rig, r.order_ref, OrderState::Rejected, "error"));  // an error while the cancel is pending
