@@ -593,11 +593,17 @@ TEST_CASE("the journal's restart read skips a final order from before the year; 
     };
     CHECK(refs(journal.load(year_start)) == QSet<QString>{"old-open", "new-final"});
     CHECK(refs(journal.load()) == QSet<QString>{"old-final", "old-open", "new-final"});
+    // The events come with the orders kept (read by their refs, PERF-04): each order's state is its events' fold.
+    for (const auto& o : journal.load(year_start)) CHECK(o.state == (o.order_ref == "new-final" ? OrderState::Cancelled : OrderState::Working));
+    for (const auto& o : journal.load()) CHECK(o.state == (o.order_ref == "old-open" ? OrderState::Working : OrderState::Cancelled));
+    REQUIRE(journal.load(0, "old-final").size() == 1);
+    CHECK(journal.load(0, "old-final").front().state == OrderState::Cancelled);
 }
 
 TEST_CASE("a restart leaves a finished order from an earlier year in the journal; show_earlier reads it in", "[trading][journal]") {
     TradeRig rig;
-    const Millis last_year = QDateTime(QDate(2026, 6, 1), QTime(12, 0)).toMSecsSinceEpoch();
+    // By the wall clock, which the restart's read runs on (the service reads the journal before the rig sets its clock).
+    const Millis last_year = QDateTime(QDate(QDate::currentDate().year() - 1, 6, 1), QTime(12, 0)).toMSecsSinceEpoch();
     write_order(*rig.journal, "old-final", last_year, OrderState::Cancelled);
     rig.journal->flush();
     rig.restart();
@@ -607,6 +613,27 @@ TEST_CASE("a restart leaves a finished order from an earlier year in the journal
     CHECK(rig.svc->order("old-final")->state == OrderState::Cancelled);
     rig.svc->show_earlier();  // a second call changes nothing
     CHECK(rig.svc->orders().size() == 1);
+}
+
+TEST_CASE("a restart reads every order finished this year, with its executions", "[trading][journal]") {
+    TradeRig rig;
+    // Decision A of the cleanup plan, and RUNTIME_MODEL.md D2: this year's orders, not only the last few days' (DEF-03).
+    const Millis jan = QDateTime(QDate(QDate::currentDate().year(), 1, 1), QTime(1, 0)).toMSecsSinceEpoch();
+    write_order(*rig.journal, "jan-final", jan, OrderState::Filled);
+    market::Execution x;
+    x.order_ref = "jan-final";
+    x.exec_id = "jan-x1";
+    x.account = "DEMO1";
+    x.symbol = "S1";
+    x.qty = 10;
+    x.price = 10.0;
+    x.time = jan;
+    rig.journal->append_execution("jan-final", x);
+    rig.journal->flush();
+    rig.restart();
+    REQUIRE(rig.svc->order("jan-final"));
+    CHECK(rig.svc->order("jan-final")->state == OrderState::Filled);
+    CHECK(rig.svc->executions_of("demo").size() == 1);  // the portfolio's transactions include it
 }
 
 TEST_CASE("the Filled and Closed tabs list earlier days only with Show earlier orders on", "[trading][ui]") {
