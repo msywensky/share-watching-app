@@ -23,12 +23,12 @@ to what the journal writes updates `docs/data-model/orm.json`. A change to runti
 | DEF-01 | P2 | A refusal that comes back synchronously never reaches the ticket, which reports "Order sent" | `order_ticket.cpp:276-281`, `:752-762`; `order_service.cpp:762-800` | Fixed (batch 1) |
 | DEF-02 | P2 | The journal replay ignores fills shown only by executions, so `current()` and a restart disagree with the app | `order_service.cpp:1229-1237`; `journal.cpp:388-392` | Fixed (batch 1) |
 | DEF-03 | P3 | A restart keeps finished orders (and their executions) for 3 days, not for the year as documented | `order_service.cpp:29`, `:1329-1331` | Batch 4 |
-| DEF-04 | P3 | On a replacing broker, the old order's PendingReplace has no acknowledgement timer | `order_service.cpp:756-759` | Batch 3 |
+| DEF-04 | P3 | On a replacing broker, the old order's PendingReplace has no acknowledgement timer | `order_service.cpp:756-759` | Fixed (batch 3) |
 | DEF-05 | P3 | Any order update, even an unchanged echo, bumps the epoch and refuses every op still waiting to be written | `order_service.cpp:887-893`, `:1184` | Fixed (batch 2) |
 | DEF-06 | P3 | Cancel is offered for an order the broker can't identify yet; the op is journaled, then refused | `orders_panel.cpp:369-371`; `order_service.cpp:383-387` | Fixed (batch 1) |
-| DEF-07 | P3 | Alpaca reconcile fills carry no `order_ref` and can create a phantom outside order | `alpaca_trading.cpp:1165-1176` | Batch 3 |
-| DEF-08 | P3 | An app-owned update for an order not in memory is shown as "outside the app" | `order_service.cpp:1052-1053` | Batch 3 |
-| DEF-09 | P3 | The Unknown banner counts orders placed outside the app, and they can be "resolved" | `order_service.cpp:854-859` | Batch 3 |
+| DEF-07 | P3 | Alpaca reconcile fills carry no `order_ref` and can create a phantom outside order | `alpaca_trading.cpp:1165-1176` | Fixed (batch 3) |
+| DEF-08 | P3 | An app-owned update for an order not in memory is shown as "outside the app" | `order_service.cpp:1052-1053` | Fixed (batch 3) |
+| DEF-09 | P3 | The Unknown banner counts orders placed outside the app, and they can be "resolved" | `order_service.cpp:854-859` | Fixed (batch 3) |
 | DEF-10 | P3 | Changing the limits doesn't refuse an op confirmed under the old limits | `order_service.cpp:118-126` | Fixed (batch 1) |
 | DOC-01 | P3 | Alpaca writes `order_event.source = 'lookup'`, a value the model doesn't list | `alpaca_trading.cpp:1052` | Batch 4 |
 | DOC-02 | P3 | `order_op.client_id`, `order_op.perm_id` and `order_event.remaining` are never written | `stores.cpp:70-78`; `journal.cpp:178-190`, `:222-235` | Batch 4 |
@@ -126,6 +126,10 @@ rows. See PERF-04 for the read cost.
 
 ### DEF-04 (P3) The replaced order waits with no timer of its own
 
+**Status: fixed (batch 3).** When a replacement's wait ends and the order it replaces still shows PendingReplace,
+`ack_timeout` reconciles the broker, which reports where both stand. Test: "an unanswered replace doesn't leave the replaced
+order pending: the app asks the broker" (`[trading][amend]`).
+
 **What.** For an amend on a broker that replaces (Alpaca), the ack timer watches the new order (`watched = ref`,
 `order_service.cpp:756-759`). The old order is set PendingReplace with `amend_waiting` (`:714-719`) and has no timer.
 `ack_timeout` on the new order makes the new order Unknown. It doesn't reconcile unless that order was PendingCancel
@@ -179,6 +183,11 @@ restoring local event. With DEF-01, the panel then shows "Cancel sent.".
 
 ### DEF-07 (P3) A phantom outside order from Alpaca's reconcile fills
 
+**Status: fixed (batch 3).** `reconcile_reads` holds the fills until both order reads have answered (or failed), then gives
+each fill the app's order ref from those records (Alpaca order id to client id). Test: "reconcile publishes the fills after
+the order records, under the app's order ref" (`[alpaca][trading][orders]`), with the order reads answering after the fills
+read (`FakeHttp::Shared::delay`).
+
 **What.** The fills read from `/v2/account/activities/FILL` carry no `order_ref` (`alpaca_trading.cpp:1165-1176`). `match()`
 then falls back to `perm_ref` and `broker_order_id` (`order_service.cpp:866-883`). An order that never received an Alpaca
 record has neither, for example after a crash between the POST and its reply. The three reconcile reads answer in any order
@@ -192,6 +201,11 @@ the order is the app's.
 
 ### DEF-08 (P3) An app-owned update for an order not in memory is shown as outside
 
+**Status: fixed (batch 3).** `on_update` (for an app-owned report) and `on_execution` (for one that names an order ref) call
+`OrderService::restore`. It reads the order back from the journal through `from_journal`, the same build `load_journal` now
+uses, before the report is applied. Test: "a report of the app's own order that isn't in memory reads the order from the
+journal" (`[trading][journal]`).
+
 **What.** When `match()` finds nothing, `on_update` creates the order with the update's own ref if the update is app-owned,
 but always with `app_owned = false` (`order_service.cpp:1052-1053`). IB's completed orders (`ib_orders.cpp:660`) can report
 an app order finished more than 3 days ago, which the restart skipped (DEF-03). It appears with the app's UUID as "outside the
@@ -202,6 +216,12 @@ journal executions never load.
 applying the update.
 
 ### DEF-09 (P3) The Unknown banner counts outside orders
+
+**Status: fixed (batch 3).** `track_unknown` counts the app's own orders only, `mark_resolved` refuses an outside order, and
+the Orders panel offers Mark resolved for the app's own orders only. An outside Unknown order is still listed, labelled
+"outside the app". Tests: "an Unknown order from outside the app isn't counted as the app's, and can't be marked resolved"
+(`[trading][outside]`) and "the Orders panel lists an outside Unknown order without the banner or Mark resolved"
+(`[trading][ui][outside]`).
 
 **What.** `track_unknown` has no `app_owned` filter (`order_service.cpp:854-859`). An IB `Inactive` order placed in TWS
 (`ib_orders.cpp:164-166`) raises the banner "Nothing is resent automatically" (`orders_panel.cpp:349-352`) for an order the

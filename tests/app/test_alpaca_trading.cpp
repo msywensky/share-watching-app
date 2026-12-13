@@ -1173,6 +1173,41 @@ TEST_CASE("reconcile reads open and closed orders and the fills, publishing each
     CHECK(act == 1);  // not published again
 }
 
+TEST_CASE("reconcile publishes the fills after the order records, under the app's order ref", "[alpaca][trading][orders]") {
+    OrderRig rig;
+    rig.open();
+    swa_test::conformance::Recorder rec(rig.hub, alpaca::kId);
+    const auto op = place_op(rig, 2, 150.25);
+    REQUIRE(dispatch_now(rig, op).sent);
+    REQUIRE(swa_test::conformance::wait([&] { return rec.state(op.request.order_ref) == market::OrderState::Working; }));
+    const QString id = rec.broker_id_of(op.request.order_ref);  // Alpaca's id for the order, from its record
+    REQUIRE_FALSE(id.isEmpty());
+    rig.book.activities.append(QJsonObject{{"id", "act-7"}, {"activity_type", "FILL"}, {"order_id", id}, {"symbol", "AAPL"},
+                                           {"side", "buy"}, {"qty", "1"}, {"price", "150.25"}, {"transaction_time", kOrderTs}});
+    // The order reads answer after the fills read: the fills must still wait for them (DEF-07).
+    auto orders_late = [](const market::HttpRequest& r) { return r.url.path() == "/v2/orders" ? 60 : 0; };
+    rig.rest_shared->delay = orders_late;
+    rig.lane_shared->delay = orders_late;
+    // Whether the order's record had been published when its fill was.
+    QObject ctx;
+    bool record_seen = false;
+    std::optional<bool> record_before_fill;
+    auto s1 = rig.hub.subscribe(market::OrdersTopic{alpaca::kId}, &ctx, [&](const market::OrderUpdate& u) {
+        if (u.handle.broker_order_id == id) record_seen = true;
+    }, hub::Throttle::ordered());
+    auto s2 = rig.hub.subscribe(market::ExecutionsTopic{alpaca::kId}, &ctx, [&](const market::Execution& x) {
+        if (x.exec_id == "act-7") record_before_fill = record_seen;
+    }, hub::Throttle::ordered());
+    std::optional<market::ReconcileResult> r;
+    rig.router->reconcile([&](market::ReconcileResult res) { r = res; });
+    REQUIRE(swa_test::conformance::wait([&] { return r.has_value() && record_before_fill.has_value(); }));
+    CHECK(r->ok);
+    CHECK(*record_before_fill);
+    const auto* x = rec.exec_for({}, id);
+    REQUIRE(x);
+    CHECK(x->order_ref == op.request.order_ref);  // matched to the app's order, not made an outside one
+}
+
 TEST_CASE("the Alpaca router passes the broker conformance suite over its fake", "[alpaca][trading][conformance]") {
     OrderRig rig;
     rig.open();

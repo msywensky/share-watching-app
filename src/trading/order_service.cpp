@@ -930,7 +930,9 @@ TrackedOrder& OrderService::add_order(TrackedOrder o) {
 void OrderService::track_unknown(const TrackedOrder& o) {
     // An order Alpaca ended for the day is Unknown only in the neutral state: it is shown as ended, not as a problem (A3 item 5).
     const bool ended_for_day = o.broker_status == "done_for_day";
-    if (o.state == OrderState::Unknown && !o.resolved && !ended_for_day) unknown_refs_.insert(o.order_ref);
+    // Only the app's own orders: one placed outside it (an Inactive order in TWS) is the broker's to explain, not a send the
+    // app can't prove (DEF-09). It is still listed, read-only, under its own state.
+    if (o.app_owned && o.state == OrderState::Unknown && !o.resolved && !ended_for_day) unknown_refs_.insert(o.order_ref);
     else unknown_refs_.remove(o.order_ref);
 }
 
@@ -1031,6 +1033,10 @@ void OrderService::ack_timeout(const QString& ref) {
         qWarning().noquote() << "Order" << ref << "not acknowledged within 10 s: Unknown";
         // A cancel TWS never confirmed may have reached it: ask the broker where the order stands now, not at the next check.
         const bool cancel_unconfirmed = o->state == OrderState::PendingCancel;
+        // A replacement (a broker that replaces on amend: Alpaca) whose order still waits on it: that order has no timer of its
+        // own and would stay PendingReplace, not amendable, until the next reconcile. Ask now where both stand (DEF-04).
+        const TrackedOrder* replaced = o->replaces.isEmpty() ? nullptr : find(o->replaces);
+        const bool replace_unconfirmed = replaced && replaced->state == OrderState::PendingReplace;
         const QString broker = o->broker;
         // The wait is over; what was asked is not forgotten: an amend that may still land keeps counting (pending_amend).
         o->amend_waiting = false;
@@ -1038,8 +1044,11 @@ void OrderService::ack_timeout(const QString& ref) {
         set_state(*o, OrderState::Unknown,
                   cancel_unconfirmed
                       ? tr("The cancel wasn't confirmed within 10 s. Asking the broker where the order stands; it may still be working.")
+                      : replace_unconfirmed
+                      ? tr("The replacement wasn't acknowledged within 10 s. Not resent: asking the broker where it and the order it "
+                           "replaces stand.")
                       : tr("No acknowledgement from the broker within 10 s. Not resent: check again or resolve it."));
-        if (cancel_unconfirmed) reconcile(broker);
+        if (cancel_unconfirmed || replace_unconfirmed) reconcile(broker);
     }
 }
 
@@ -1142,6 +1151,7 @@ void OrderService::on_warning(TrackedOrder& o, const market::OrderUpdate& u) {
 
 void OrderService::on_update(const QString& broker_id, const market::OrderUpdate& u) {
     TrackedOrder* o = match(broker_id, u.handle.order_ref, u.handle.broker_order_id, u.perm_ref, u.account);
+    if (!o && u.app_owned) o = restore(broker_id, u.handle.order_ref);
     if (!o) {
         // An order this app doesn't know: from outside the app (TWS, another client), shown read-only.
         TrackedOrder n;
@@ -1286,6 +1296,7 @@ void OrderService::on_update(const QString& broker_id, const market::OrderUpdate
 void OrderService::on_execution(const QString& broker_id, const market::Execution& x) {
     if (x.exec_id.isEmpty()) return;
     TrackedOrder* o = match(broker_id, x.order_ref, x.broker_order_id, x.perm_ref, x.account);
+    if (!o) o = restore(broker_id, x.order_ref);
     if (!o) {
         TrackedOrder n;
         const QString id = !x.perm_ref.isEmpty() ? x.perm_ref : x.broker_order_id;
@@ -1382,7 +1393,8 @@ Millis OrderService::last_reconcile(const QString& broker_id) const {
 
 void OrderService::mark_resolved(const QString& order_ref) {
     auto* o = find(order_ref);
-    if (!o || o->state != OrderState::Unknown) return;
+    // Only the app's own orders: the journal reads back no event for an order placed outside the app (DEF-09).
+    if (!o || !o->app_owned || o->state != OrderState::Unknown) return;
     o->resolved = true;
     o->message = tr("Marked resolved by you");
     journal_local(*o, OrderState::Unknown, o->message, "resolved");
@@ -1413,43 +1425,62 @@ void OrderService::load_journal(bool startup) {
     for (const auto& o : orders_) in_memory.insert(o.order_ref);
     for (const auto& j : journal_.load(since)) {
         if (in_memory.contains(j.order_ref)) continue;
-        TrackedOrder o;
-        o.order_ref = j.order_ref;
-        o.broker = j.broker;
-        o.account = j.account;
-        o.paper = j.paper;
-        o.request = current_request(j.request);
-        o.broker_order_id = j.broker_order_id;
-        o.perm_ref = j.perm_ref;
-        o.broker_status = j.broker_status;
-        o.message = j.message;
-        o.replaces = j.replaces_ref;
-        o.created = j.created_at;
-        o.updated = j.updated_at;
-        o.dispatched = j.last_op_dispatched;
-        o.final_from_error = j.state_from_error;
-        for (const auto& x : j.executions) o.executions[x.exec_id] = x;
-        const auto st = j.state.value_or(OrderState::Submitting);
-        if (terminal(st)) {
-            if (startup && t - j.updated_at > kKeepFinishedMs) continue;
-            o.state = st;
-        } else {
-            // Not proven filled, cancelled or rejected: Unknown until the broker's reconciliation says otherwise.
-            o.state = OrderState::Unknown;
-            o.resolved = st == OrderState::Unknown && j.broker_status == "resolved";
-            o.maybe_sent = !j.last_op_dispatched;
-            if (o.message.isEmpty() || !o.resolved)
-                o.message = o.maybe_sent ? tr("Recorded, but the app stopped before the broker confirmed it was sent. Not resent.")
-                                         : tr("Sent before the app stopped; waiting for the broker to confirm its state.");
-            // The last amend may or may not have reached the broker: the larger of what was placed and what was asked
-            // counts in the netting until the broker's details say (the order shows the amend, as it was last sent).
-            if (j.last_op_kind == "amend") o.pending_amend = o.request;
-            if (j.max_quantity > j.request.quantity) o.net_floor = j.max_quantity;
-        }
-        const TrackedOrder& added = add_order(o);
+        if (startup && terminal(j.state.value_or(OrderState::Submitting)) && t - j.updated_at > kKeepFinishedMs) continue;
+        const TrackedOrder& added = add_order(from_journal(j));
         order_keys_.insert(added.order_ref, order_key(added));  // as read: its first echo from the broker is no change
     }
     schedule_executions_changed();  // the portfolio's transactions include what was read
+}
+
+TrackedOrder* OrderService::restore(const QString& broker_id, const QString& order_ref) {
+    // An app order the broker reports that isn't in memory: one finished before the days a restart reads (IB's completed
+    // orders go back further). Read back from the journal, it is the app's own order with its executions, not one "from
+    // outside the app" (DEF-08). Once per order: if the journal doesn't have it, the outside order made from the report
+    // carries the ref from then on.
+    if (order_ref.isEmpty() || order_ref.startsWith("ext:") || find(order_ref)) return nullptr;
+    const auto found = journal_.load(0, order_ref);
+    if (found.isEmpty() || found.front().broker != broker_id) return nullptr;
+    TrackedOrder& added = add_order(from_journal(found.front()));
+    qInfo().noquote() << "Order" << order_ref << "read back from the journal: the broker reported it";
+    changed(added);
+    schedule_executions_changed();
+    return &added;
+}
+
+TrackedOrder OrderService::from_journal(const JournalOrder& j) const {
+    TrackedOrder o;
+    o.order_ref = j.order_ref;
+    o.broker = j.broker;
+    o.account = j.account;
+    o.paper = j.paper;
+    o.request = current_request(j.request);
+    o.broker_order_id = j.broker_order_id;
+    o.perm_ref = j.perm_ref;
+    o.broker_status = j.broker_status;
+    o.message = j.message;
+    o.replaces = j.replaces_ref;
+    o.created = j.created_at;
+    o.updated = j.updated_at;
+    o.dispatched = j.last_op_dispatched;
+    o.final_from_error = j.state_from_error;
+    for (const auto& x : j.executions) o.executions[x.exec_id] = x;
+    const auto st = j.state.value_or(OrderState::Submitting);
+    if (terminal(st)) {
+        o.state = st;
+    } else {
+        // Not proven filled, cancelled or rejected: Unknown until the broker's reconciliation says otherwise.
+        o.state = OrderState::Unknown;
+        o.resolved = st == OrderState::Unknown && j.broker_status == "resolved";
+        o.maybe_sent = !j.last_op_dispatched;
+        if (o.message.isEmpty() || !o.resolved)
+            o.message = o.maybe_sent ? tr("Recorded, but the app stopped before the broker confirmed it was sent. Not resent.")
+                                     : tr("Sent before the app stopped; waiting for the broker to confirm its state.");
+        // The last amend may or may not have reached the broker: the larger of what was placed and what was asked
+        // counts in the netting until the broker's details say (the order shows the amend, as it was last sent).
+        if (j.last_op_kind == "amend") o.pending_amend = o.request;
+        if (j.max_quantity > j.request.quantity) o.net_floor = j.max_quantity;
+    }
+    return o;
 }
 
 }  // namespace swa::orders
