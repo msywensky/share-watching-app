@@ -64,7 +64,10 @@ struct Confirmation {
 };
 
 struct SubmitResult {
-    bool sent{false};         // handed to the router after the journal commit (the transmit itself is reported later)
+    // Handed to the router after the journal commit, and not refused while it was handed over. The transmit itself is
+    // reported later; a refusal that comes later is dispatch_failed. A refusal the router gives at once leaves this false,
+    // with its reason in `message` and `order_ref` naming the order it was about.
+    bool sent{false};
     QString order_ref;
     QString message;          // why nothing was transmitted
     QVector<Issue> issues;
@@ -103,6 +106,10 @@ struct TrackedOrder {
     QStringList checked;       // sources the last reconciliation checked
     Millis created{0}, updated{0};
     bool working() const;
+    // A cancel can be sent for it: the app's own order, in a state a cancel applies to, that the broker can name. A cancel
+    // goes by the broker's id, so an order the broker hasn't identified yet (not written, or its place not answered) can't
+    // be cancelled. The one rule for the Cancel button, Cancel all working and the cancel check.
+    bool cancellable() const;
 };
 
 class OrderService : public QObject {
@@ -208,6 +215,8 @@ Q_SIGNALS:
     void order_changed(const QString& order_ref);
     void accounts_changed();
     void unknown_changed(int count);
+    // A router refused an op before transmitting it. `order_ref` is the op's own order: the new order for a place or a
+    // replace, else the order being amended or cancelled (what SubmitResult::order_ref named).
     void dispatch_failed(const QString& order_ref, const QString& message);
 
 private:
@@ -236,9 +245,12 @@ private:
     void on_update(const QString& broker, const market::OrderUpdate& u);
     void on_execution(const QString& broker, const market::Execution& x);
     void set_state(TrackedOrder& o, market::OrderState s, const QString& message = {}, bool journal = true);
+    // A state the app decided (a timeout, a refusal, a resolution, the fills' total) as a local event, so the journal's
+    // replay reaches the state the app holds.
+    void journal_local(const TrackedOrder& o, market::OrderState s, const QString& message, const QString& broker_status = {});
     void changed(const TrackedOrder& o);
-    // Every change that an order's validity can depend on (an order, a position, an account's switch, the live sign-off)
-    // bumps the epoch. A router checks it at its last look, on its own thread, so it is shared and atomic.
+    // Every change that an order's validity can depend on (an order, a position, an account's switch, a trading limit,
+    // the live sign-off) bumps the epoch. A router checks it at its last look, on its own thread, so it is shared and atomic.
     void bump_epoch() { ++*epoch_; }
     // The router's last look at an order (OrderOp::still_valid): refuses it if anything changed since this call, or a market
     // order's quote is no longer fresh. Nothing for a cancel.

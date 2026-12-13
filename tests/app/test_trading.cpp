@@ -371,13 +371,108 @@ TEST_CASE("duplicate, late and corrected executions merge without losing or doub
 
 TEST_CASE("a router that refuses before the transmit leaves nothing working", "[trading][gate]") {
     TradeRig rig;
+    QStringList failed;
+    QObject::connect(rig.svc.get(), &swa::orders::OrderService::dispatch_failed, rig.svc.get(),
+                     [&](const QString& ref, const QString&) { failed << ref; });
     demo::DemoBroker::Faults f;
     f.refuse_dispatch = true;
-    rig.broker->set_faults(f);
+    SECTION("a place the router refuses at once is not reported as sent") {
+        rig.broker->set_faults(f);
+        const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+        CHECK_FALSE(r.sent);  // refused inside dispatch(): the caller (the ticket) is told, not only the Orders panel
+        CHECK(r.message.contains("Not transmitted"));
+        REQUIRE_FALSE(r.order_ref.isEmpty());
+        CHECK(rig.order(r.order_ref).state == OrderState::Rejected);
+        CHECK(rig.order(r.order_ref).message.contains("Not transmitted"));
+        CHECK(rig.journal->op_count(r.order_ref) == 1);  // recorded before it was handed over
+        CHECK(failed == QStringList{r.order_ref});
+        CHECK(rig.broker->dispatched() == 0);
+    }
+    SECTION("a cancel the router refuses at once is not reported as sent, and the order is as it was") {
+        const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+        REQUIRE(r.sent);
+        REQUIRE(rig.order(r.order_ref).state == OrderState::Working);
+        rig.broker->set_faults(f);
+        const auto c = rig.svc->cancel(r.order_ref);
+        CHECK_FALSE(c.sent);
+        CHECK(c.message.contains("Not transmitted"));
+        CHECK(rig.order(r.order_ref).state == OrderState::Working);
+        CHECK(failed == QStringList{r.order_ref});
+    }
+}
+
+TEST_CASE("a cancel waits until the broker has identified the order", "[trading][cancel]") {
+    TradeRig rig;
+    demo::DemoBroker::Faults hold;
+    hold.hold_dispatch = true;  // handed to the router, never written: the broker has no id for it
+    rig.broker->set_faults(hold);
     const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
-    REQUIRE(r.sent);  // handed over; the router refused it
-    CHECK(rig.order(r.order_ref).state == OrderState::Rejected);
-    CHECK(rig.order(r.order_ref).message.contains("Not transmitted"));
+    REQUIRE(r.sent);
+    REQUIRE(rig.order(r.order_ref).state == OrderState::Submitting);
+    CHECK(rig.order(r.order_ref).broker_order_id.isEmpty());
+    CHECK_FALSE(rig.order(r.order_ref).cancellable());
+    swa::orders::Draft d;
+    d.kind = market::OrderOp::Cancel;
+    d.target_ref = r.order_ref;
+    CHECK(has(rig.issues(d), "order.notyet", Issue::Refusal));
+    const auto c = rig.svc->cancel(r.order_ref);
+    CHECK_FALSE(c.sent);
+    CHECK(c.message.contains("hasn't identified"));
+    CHECK(rig.journal->op_count(r.order_ref) == 1);  // nothing recorded for a cancel that couldn't be sent
+    CHECK(rig.svc->cancel_all_working("demo", "DEMO001").isEmpty());
+    CHECK(rig.order(r.order_ref).state == OrderState::Submitting);
+}
+
+TEST_CASE("an order filled by its executions alone reloads as filled", "[trading][journal]") {
+    TradeRig rig;
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));  // below the ask: it works
+    REQUIRE(r.sent);
+    REQUIRE(rig.order(r.order_ref).state == OrderState::Working);
+    const QString id = rig.order(r.order_ref).broker_order_id;
+    auto fill = [&](const QString& exec_id, double qty) {
+        auto x = exec_for(exec_id, id, {}, qty);
+        x.order_ref = r.order_ref;
+        rig.hub.publish(market::ExecutionsTopic{"demo"}, x);  // no Filled status follows (the connection dropped)
+        spin(30);
+    };
+    fill("e1", 4);
+    REQUIRE(rig.order(r.order_ref).state == OrderState::PartiallyFilled);
+    auto cur = rig.journal->current(r.order_ref);
+    REQUIRE(cur);
+    CHECK(cur->state == "partially_filled");
+    fill("e2", 6);
+    REQUIRE(rig.order(r.order_ref).state == OrderState::Filled);
+    cur = rig.journal->current(r.order_ref);
+    REQUIRE(cur);
+    CHECK(cur->state == "filled");  // the replay reaches the state the app holds
+    CHECK(cur->filled == 10);
+    rig.restart();
+    CHECK(rig.order(r.order_ref).state == OrderState::Filled);  // not Unknown until the broker answers
+    CHECK(rig.order(r.order_ref).filled() == 10);
+}
+
+TEST_CASE("changing a trading limit refuses an op confirmed under the old limits", "[trading][gate]") {
+    TradeRig rig;
+    rig.svc->set_ack_timeout_ms(2000);
+    demo::DemoBroker::Faults slow;
+    slow.delay_dispatch_ms = 300;  // the router waits before it writes (a contract lookup)
+    rig.broker->set_faults(slow);
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(r.sent);
+    REQUIRE(rig.order(r.order_ref).state == OrderState::Submitting);
+    auto l = rig.svc->limits();
+    SECTION("a limit changed while the op waited: refused at the router's last look") {
+        l.max_shares = 5;
+        rig.svc->set_limits(l);
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Rejected; }, 1500));
+        CHECK(rig.order(r.order_ref).message.contains("changed while it waited"));
+        CHECK(rig.broker->dispatched() == 0);
+    }
+    SECTION("the same limits saved again change nothing: the op is written") {
+        rig.svc->set_limits(l);  // Settings → Trading saved with no limit changed
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Working; }, 1500));
+        CHECK(rig.broker->dispatched() == 1);
+    }
 }
 
 TEST_CASE("crash gate: no duplicate transmit, no lost fill, nothing silently disappears", "[trading][crash]") {

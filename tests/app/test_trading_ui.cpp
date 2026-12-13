@@ -333,6 +333,64 @@ TEST_CASE("a demo order goes from the ticket through preview and confirmation to
     }
 }
 
+TEST_CASE("the ticket shows the router's refusal instead of 'sent'", "[trading][ui]") {
+    SECTION("refused while it was handed over") {
+        TradeUi u;
+        demo::DemoBroker::Faults f;
+        f.refuse_dispatch = true;
+        u.broker->set_faults(f);
+        u.open(ui::TicketRequest::Side::Buy, 3);
+        u.submit(true);
+        REQUIRE(u.only_order());
+        CHECK(u.only_order()->state == market::OrderState::Rejected);
+        CHECK(u.ticket->status_label()->text().contains("Not transmitted"));
+        CHECK_FALSE(u.ticket->status_label()->text().contains("Order sent"));
+    }
+    SECTION("an amend on a broker that replaces, refused after it was handed over") {
+        demo::DemoBroker::Options o;
+        o.replace_mode = true;
+        TradeUi u(o);
+        u.svc->set_ack_timeout_ms(500);  // the op's deadline is 400 ms after the hand-over
+        u.open(ui::TicketRequest::Side::Buy, 2, 9.50);
+        u.submit(true);
+        REQUIRE(wait_for([&] { return u.only_order() && u.only_order()->state == market::OrderState::Working; }));
+        const QString old_ref = u.only_order()->order_ref;
+        demo::DemoBroker::Faults slow;
+        slow.delay_dispatch_ms = 450;  // the router reaches the write after the deadline: refused, later
+        u.broker->set_faults(slow);
+        ui::TicketRequest r;
+        r.amend_ref = old_ref;
+        u.ctx.open_ticket(r);
+        REQUIRE(u.ticket->amending());
+        u.ticket->limit_box()->setValue(9.60);
+        spin(20);
+        u.submit(true);
+        CHECK(u.ticket->status_label()->text().contains("Amendment sent"));
+        CHECK(u.ticket->last_order_ref() != old_ref);  // the replacement order
+        // The refusal names the replacement, which the ticket follows: it reaches the ticket, not only the Orders panel.
+        REQUIRE(wait_for([&] { return u.ticket->status_label()->text().contains("Not transmitted"); }));
+        CHECK(u.svc->order(old_ref)->state == market::OrderState::Working);
+    }
+}
+
+TEST_CASE("the Orders panel offers Cancel only once the broker has identified the order", "[trading][ui]") {
+    TradeUi u;
+    ui::OrdersPanel p(u.ctx);
+    p.resize(900, 400);
+    p.show();
+    p.account_combo()->setCurrentIndex(p.account_combo()->findData("demo/DEMO001"));
+    demo::DemoBroker::Faults hold;
+    hold.hold_dispatch = true;  // handed over, never written: no broker id yet
+    u.broker->set_faults(hold);
+    u.open(ui::TicketRequest::Side::Buy, 2, 9.50);
+    u.submit(true);
+    REQUIRE(wait_for([&] { return u.only_order() && u.only_order()->state == market::OrderState::Submitting; }));
+    REQUIRE(wait_for([&] { return p.model()->rowCount() == 1; }));
+    p.select_row(0);
+    CHECK_FALSE(p.cancel_button()->isEnabled());
+    CHECK_FALSE(p.cancel_all_button()->isEnabled());
+}
+
 TEST_CASE("the ticket acknowledges warnings and links refusals to Settings → Trading", "[trading][ui]") {
     TradeUi u;
     QString opened;
