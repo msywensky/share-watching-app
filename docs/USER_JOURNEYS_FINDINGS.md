@@ -47,7 +47,7 @@ to what the journal writes updates `docs/data-model/orm.json`. A change to runti
 | PERF-03 | P3 | Every order change rebuilds the Portfolio Transactions table from scratch | `main.cpp:316-317`; `portfolio_panel.cpp:395-416` | Fixed (batch 2, #52) |
 | PERF-04 | P3 | Start-up reads and parses the whole year's journal, then drops most of it | `journal.cpp:284-398`; `order_service.cpp:1307`, `:1329-1331` | Fixed (batch 4, #54) |
 | PERF-05 | P3 | The Orders panel recounts all four tabs over every order on each change | `orders_panel.cpp:82-88`, `:340-346` | Fixed (batch 2, #52) |
-| PERF-06 | P3 | The confirmation hash serialises the request again at each step | `journal.cpp:155-161` | Not scheduled |
+| PERF-06 | P3 | The confirmation hash serialises the request again at each step | `journal.cpp:155-161` | Closed, no change (owner) |
 
 ---
 
@@ -392,6 +392,12 @@ costs on the order of N² `QDateTime` conversions. Coalesce the refresh, or keep
 
 ### PERF-06 The confirmation hash serialises the request again at each step
 
+**Status: closed, no change (owner's decision, 2026-12-13).** The hash at `submit` is the check that the order sent is the
+order the owner confirmed, so it has to be computed again from the draft as it stands then; caching it would remove the
+check. `record_op`'s serialisation is a different document (`payload_json` adds the new `order_ref` and `replaces_ref`;
+DOC-03). Each costs a JSON document and a SHA-256 over a few hundred bytes per click, which is small next to the network
+round trip that follows.
+
 `payload_hash` builds the request's JSON and a SHA-256 at `confirm` (`order_service.cpp:561`). It does so again at `submit`
 (`:598`) and for each cancel (`:620`, also per order in `cancel_all_working`). `record_op` serialises the request once more
 (`journal.cpp:171-175`). Small on its own; worth folding into the DOC-03 change.
@@ -420,14 +426,35 @@ costs on the order of N² `QDateTime` conversions. Coalesce the refresh, or keep
 - **Q-1.** If Alpaca accepts a PATCH (200) and later sends `order_replace_rejected`, does it also send an event for the
   replacement? If not, the replacement stays Submitting until its ack timer makes it Unknown. `on_warning`'s reconcile
   (`order_service.cpp:1039-1043`) may then find it in neither list. Check on paper.
+  **Read again after #53: a defect on the app's side, whatever Alpaca sends.** The 200 reply publishes the replacement as an
+  order (`alpaca_trading.cpp:1017`). `order_replace_rejected` names the old order, and `undo_pending`
+  (`order_service.cpp:1104`) restores it and clears `replaced_by`, but leaves the replacement as it is. Once the reply has
+  made it Working, its ack timer is gone; if Alpaca reports it in neither list, no reconcile changes it, and the Working tab
+  shows an order that doesn't exist. First in the order below.
 - **Q-2.** The app never calls `reqAutoOpenOrders`, so an order entered in TWS shows only after a reconcile, and its row is
   a snapshot until the next one (`USER_JOURNEYS.md` §4.2). Is that the intended v1 behaviour? A stale Working outside close
   counts in the netting and lowers what can be closed (the safe direction).
+  **Decided (owner, 2026-12-13): intended for v1.** An order entered in TWS appears at the next reconcile and is a snapshot
+  until the one after. `reqAutoOpenOrders` works only on client id 0 and binds new TWS orders to that client, and a stale
+  Working outside close only lowers what can be closed.
 
-## Suggested order
+## Remaining work
 
-1. DEF-01 and DEF-02: owner-visible, small, testable.
-2. DEF-05 and PERF-02 together, since both come from treating an echo as a change.
-3. DEF-06 with DRY-02, and DEF-04.
-4. The DOC items, in one change to `RUNTIME_MODEL.md` and `orm.json`, with `source` updated to the commit checked.
-5. PERF-01, PERF-03 and PERF-05 (UI cost), then PERF-04 with DEF-03.
+Batches 1 to 4 (#51 to #54) fixed every finding they scheduled. In order, the rest:
+
+1. **Q-1**: on a refused Alpaca replace, settle the replacement as well (Rejected unless it has fills). Test: a fake that
+   answers 200, then sends `order_replace_rejected` for the old order.
+2. **A test for the order fingerprint** (#52). A waiting op is refused only when a field in `order_key`
+   (`order_service.cpp:59`) changes. One section per field that validation reads, and a comment on `TrackedOrder`, so a new
+   field can't be left out. Before step 4 rewrites the state checks.
+3. **DRY-03**: the confirmation dialog shows the service's `expires_at`, on the service's clock; `kConfirmMs` goes.
+4. **DRY-09 with DRY-04 and DRY-10**: state predicates in `broker.hpp` beside `order_state_terminal`, used by the order
+   service, the Orders panel and the demo; the journal's SQL list of final states built from `order_state_key`.
+5. **DRY-06 and DRY-01**: `schedule_reconcile(broker)` and `recent_key(...)` in `order_service.cpp`.
+6. **DRY-05**: `side_key`/`type_key` shared by the journal and the Orders panel. Not `ib_orders.cpp`: IB's wire values only
+   happen to match the journal's.
+7. **DRY-08**: one `publish_for(...)` for the Alpaca router's eleven update builders. Independent of the rest.
+8. **DRY-11**: delete the dead `return` in the `ExecDetails` handler, with the next IB change.
+
+Waiting on the owner: the four journal columns that are never written (`orm.json` observation 4): write them, or drop them
+in a migration. Closed without a change: PERF-06 and Q-2.
