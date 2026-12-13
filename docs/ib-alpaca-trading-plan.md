@@ -15,9 +15,10 @@ the provider-neutral layer from Phase 1 against real data before the clean-room 
 gives a working app (charts, watchlist, option chain) early, and an Alpaca baseline for the IB
 measurements in Phases 5–6.
 
-> **Open decision for the owner:** Linux on Alpaca alone means Alpaca can't be cancelled. The
-> alternative is for the Linux app to reach TWS or Gateway on the Windows machine, or to run IB's
-> Linux x64 build of TWS or Gateway locally. The IB API connection is unencrypted plain TCP, and a TWS
+> **Open decision for the owner:** Alpaca trading is now built (the Alpaca plan, phases A0 to A3, pending the
+> owner's paper checks), so Linux can place, amend and cancel through Alpaca. The question is narrower: whether
+> IB order routing is still needed on Linux. The alternatives are for the Linux app to reach TWS or Gateway on the
+> Windows machine, or to run IB's Linux x64 build of TWS or Gateway locally. The IB API connection is unencrypted plain TCP, and a TWS
 > trusted-IP entry is not encryption, so a remote connection needs a protected transport (e.g. an SSH
 > tunnel to loopback) and is **data-only by default** (see Phase 4). The compare report (Phase 9) and
 > this choice together decide whether Alpaca account and orders become a real phase.
@@ -41,7 +42,7 @@ New capabilities wanted:
 | EODHD                | Remove entirely (code, UI, docs, affiliate links)                                                                                                                                   |
 | Markets              | US stocks/ETFs and US equity options only. No forex, crypto or non-US markets                                                                                                       |
 | IB connection        | **Our own clean-room client** over `QTcpSocket`, written from IB's public protocol documentation. No IB SDK code in the repo (CONTRIBUTING: clean-room, permissive dependencies)    |
-| Alpaca, this plan    | Stock history, live stocks and option-chain snapshots, plus an IB-vs-Alpaca comparison tool. **Built before IB** (Phases 2–3). **Alpaca orders and positions are a future phase; keep the interfaces ready for them** |
+| Alpaca, this plan    | Stock history, live stocks and option-chain snapshots, plus an IB-vs-Alpaca comparison tool. **Built before IB** (Phases 2–3). Alpaca account and positions (A1), contract lookups (A2) and stock orders on paper (A3) are built; see `docs/alpaca-trading-plan.md`. The interfaces were kept ready, and the shared changes this needed are listed under "Future phases" |
 | Platforms            | Windows, Linux and macOS (the owner's Apple Silicon M4 Mac mini). Windows and the Mac use IB on loopback from Phase 4; Linux uses Alpaca data (or IB over a protected connection). Every phase from 2 on builds and tests on Linux and macOS, and is run on both desktops |
 | Existing data        | **Start fresh.** New database files, no migration. User indicator scripts (`%APPDATA%/ShareWatchingApp/scripts`) are untouched                                                      |
 | Portfolio            | **Broker only** (IB now, Alpaca later). Remove manual transactions, CSV and the cost-basis engine                                                                                   |
@@ -156,7 +157,7 @@ struct OrderUpdate { OrderHandle handle; OrderState state; double filled, avg_fi
     std::optional<OrderHandle> replaced_by;   // set when a modify created a new broker order
     QString broker_status, message; };        // raw broker status kept for display and the audit log
 
-class IBrokerAccount {       // IB now; Alpaca in a future phase
+class IBrokerAccount {       // IB and Alpaca (A1); the virtual defaults for account_number() and set_trading_enabled() were added with Alpaca
     virtual QString broker_id() const = 0;   // "ib" | "alpaca" | "demo"
     virtual void start() = 0;                // Position, account summary, P&L and Execution published on the hub;
     virtual void stop() = 0; };              // BrokerStatusTopic carries a PaperFlag per account
@@ -177,7 +178,7 @@ class IOrderRouter {
 // Order traffic never goes through RequestScheduler's retry or de-duplication and is never replayed on reconnect.
 ```
 
-Each feature (stock history, live stocks, option chain) picks its provider by a setting, IB or Alpaca. **Default: IB when an IB connection is configured, otherwise Alpaca** (so Linux, and every build before Phase 5, defaults to Alpaca). Account and orders use IB only in this plan.
+Each feature (stock history, live stocks, option chain) picks its provider by a setting, IB or Alpaca. **Default: IB when an IB connection is configured, otherwise Alpaca** (so Linux, and every build before Phase 5, defaults to Alpaca). Account and orders go to the broker that owns the account (IB, or Alpaca once its account and order phases are built; see `docs/alpaca-trading-plan.md`).
 
 - **Changing the stock-history provider takes effect on restart.** Each history provider has its own market database, and `InstrumentId` values only mean something inside one file. Leaving demo mode already works this way.
 - Live-stock and option-chain providers can switch while running. They resolve instruments through the active master by ticker or OCC symbol. **A switch bumps the generation**: in-flight requests and replayed hub values from the previous provider are rejected, and per-field values are cleared until the new provider delivers (see "Provider switches and stale data").
@@ -185,8 +186,8 @@ Each feature (stock history, live stocks, option chain) picks its provider by a 
 
 ### Adding a broker later
 
-The plan builds two data providers (Alpaca, IB) and two order routers (demo, IB). The rules below
-keep a third broker (Alpaca orders, or another broker entirely) to a new module plus one registry entry.
+The plan builds two data providers (Alpaca, IB) and two order routers (demo, IB); Alpaca's order router was added
+later, in `docs/alpaca-trading-plan.md`. The rules below keep any further broker to a new module plus one registry entry.
 
 - **`BrokerRegistry`** (`swa_market`, Phase 2). Each entry gives:
   - an id and display name;
@@ -214,7 +215,7 @@ keep a third broker (Alpaca orders, or another broker entirely) to a new module 
   - a corrected execution replaces the one it corrects (for brokers that send corrections).
 
   It runs against `DemoBroker` and IB over `FakeIbServer`, and every later broker.
-- **Adding a broker then means**: a `swa_<id>` module implementing the interfaces it supports, one registry entry, a scripted fake server for its tests, and passing the conformance suite. No changes to `swa_ui`, `swa_trading`, `swa_portfolio` or the schema.
+- **Adding a broker then means**: a `swa_<id>` module implementing the interfaces it supports, one registry entry, a scripted fake server for its tests, and passing the conformance suite. No broker-specific code in `swa_ui`, `swa_trading`, `swa_portfolio` or the schema. **Deviation (Alpaca, A0 to A3):** Alpaca's orders needed neutral changes in `swa_trading` (a router's status gate as a hook, the fill dedupe by cumulative quantity, the replacement-rejected unwind) and a UI column in `swa_portfolio` (the A1 "Available" column). They are neutral, not Alpaca branches, and are listed in 0013 "Review fixes". A later broker should need none of them; if one does, that is an interface gap to record here first.
 
 ### Shared components (written once, used by every provider)
 
@@ -307,7 +308,7 @@ Snapshots and polling only: (1) refresh overflow beyond capacity (`SnapshotRotat
 - **Add**:
   - `OptionTickTopic{instrument}`: `OptionTick{bid, ask, last, volume, open_interest, iv, delta, gamma, theta, vega, model_price, und_price, previous_close, snapshot}`, each field with its own time and origin (stream, snapshot, broker model, local model). `previous_close` (added in Phase 3) feeds the chain's and watchlist's Change columns
   - `OptionModelTopic`: the risk-free rate for local IV and greeks (Settings → Charts, Phase 3)
-  - `BrokerStatusTopic{broker}`: `{state, accounts, paper flag per account, server_version, lines_used, lines_capacity, message}`. **Every** broker or data provider publishes it (Alpaca with no accounts until its account phase); one status-bar widget renders all of them, with account numbers masked to the last 3 characters. It also shows which provider serves Live / Chain / History, an amber "N orders Unknown" segment (from Phase 8) that opens the Orders dock's Unknown tab, and a details popup per broker on click (lines breakdown, snapshot budget, last reconcile, Reconnect).
+  - `BrokerStatusTopic{broker}`: `{state, accounts, paper flag per account, server_version, lines_used, lines_capacity, message}`. **Every** broker or data provider publishes it (Alpaca's is the market-data stream's state, and its accounts come from the account read, A1; trading on Alpaca is gated by its own checks, see `IOrderRouter::status_gates_trading()` below); one status-bar widget renders all of them, with account numbers masked to the last 3 characters. It also shows which provider serves Live / Chain / History, an amber "N orders Unknown" segment (from Phase 8) that opens the Orders dock's Unknown tab, and a details popup per broker on click (lines breakdown, snapshot budget, last reconcile, Reconnect).
   - `PositionsTopic{broker}`
   - `AccountSummaryTopic{broker, account}`: net liquidation, cash, buying power, maintenance margin, day/unrealised/realised P&L
   - `OrdersTopic{broker}`
@@ -366,7 +367,7 @@ order_op (op_id TEXT PK,                       -- UUID, committed BEFORE the op 
   replaces_ref TEXT,                           -- brokers whose amend creates a new order
   profile TEXT, broker TEXT, account TEXT, paper TEXT,   -- connection profile and account the op is bound to
   client_id INTEGER, broker_order_id TEXT, perm_id TEXT, -- the broker's ids when known (TEXT: Alpaca UUIDs fit). v1 names; read as
-                                               -- client id (IB only), order id, and the permanent order reference (IB permId; Alpaca: the order id)
+                                               -- client id (IB; Alpaca: the app's `swa-` prefixed client order id), order id, and the permanent order reference (IB permId; Alpaca: the order id)
   connection_generation INTEGER, payload_json TEXT, payload_hash TEXT, acks_json TEXT,
   created_at INTEGER, dispatched_at INTEGER)   -- dispatched_at stays NULL if the process died before the socket write
 order_event (id INTEGER PK, op_id TEXT, order_ref TEXT, source TEXT,   -- 'open_order' | 'order_status' | 'completed_order' | 'execution' | 'commission' | 'local'
@@ -839,7 +840,7 @@ As built: decision 0009, "Phase 7 as built".
 
 On Windows and the Mac mini, the app connects to TWS or Gateway on loopback. On Linux, the panel stays
 "Connect a broker" unless TWS or Gateway runs on that machine (IB's Linux build, on loopback) or the app
-reaches one through a protected connection (Alpaca positions are a future phase).
+reaches one through a protected connection (Alpaca positions are read in the Alpaca plan, A1).
 
 1. **`IbAccount : IBrokerAccount`**
    - Sources (chosen to respect IB's subscription limits):
@@ -895,10 +896,11 @@ the crash and dispatch gates below and the owner's explicit sign-off.
 
 1. **`OrderRequest`**: broker, account, instrument (with its exact `BrokerContract`), side (BUY/SELL), quantity, type (LMT/MKT), limit price, TIF (**DAY only** in this phase), `order_ref` (a UUID, the app's own id for the order; sent to IB as `orderRef`, and to brokers with a client order id field as that).
    - **Neutral contract additions** (in `swa_market` / `swa_hub`, so `OrderService` stays broker-neutral):
-     - `Execution` gains `broker_order_id` and `perm_ref` (strings: the broker's permanent order reference, IB's permId, Alpaca's order id), so fills of orders without the app's `order_ref` (entered in TWS) can be matched; `cum_qty`; and `corrects`, the exec id a correction replaces, which the broker module works out from its own id scheme (IB: same id up to the last period).
+     - `Execution` gains `broker_order_id` and `perm_ref` (strings: the broker's permanent order reference, IB's permId, Alpaca's order id), so fills of orders without the app's `order_ref` (entered in TWS) can be matched; `cum_qty` (the order's cumulative filled quantity at this execution: IB's `cumQty`, Alpaca's `filled_qty`; `OrderService` uses it to recognise one fill reported under two ids, and it has to be cumulative for that); and `corrects`, the exec id a correction replaces, which the broker module works out from its own id scheme (IB: same id up to the last period).
      - The positions payload says whether it is **complete**: loaded for the current connection (IB: after `positionEnd`), with that connection's generation and the time. An empty list is otherwise ambiguous ("no position" or "not loaded yet": `IbAccount` clears everything on a disconnect and publishes nothing until the reload finishes).
      - Quote payloads (`QuoteEvent`, `OptionTick`, `QuoteSnapshot`) carry a **delayed** flag, set by the provider from the market data type (IB 3/4). A delayed snapshot can't otherwise be told from a real-time one; today only streaming lines report "delayed" (`FeedStatusTopic`).
      - `IOrderRouter::trading_blocked()` reports why trading is unavailable on its connection, if it is (IB: a remote host, `IbClient::trading_allowed()`; TWS's Read-Only API, error 321; TWS not connected to IB, error 1100).
+     - `IOrderRouter::status_gates_trading()` (default true): whether the broker's `BrokerStatusTopic` state is the connection orders depend on. IB's is, so `OrderService` refuses orders while it isn't `connected`. Alpaca's status is the market-data stream's, so its router returns false and is gated by its own account read and trade-updates stream.
      - `BrokerInstance::router()` (next to Phase 7's `account()`); `OrderService` routes each order by its broker id (see "Adding a broker later").
 2. **`OrderJournal`** (`swa_trading`; tables `order_op`, `order_event`, `order_current`, `order_preview`, created in `user2.db` v1 in Phase 1; this phase changes them through a migration)
    - **Intent before transmit.** Every place, amend or cancel becomes an `OrderOp` with a new `op_id`, committed to `order_op` before it's queued for dispatch, with `StoreWriter::run()` (it waits for the commit: milliseconds, the one deliberate wait on the GUI thread); everything else in the journal is posted. If the commit fails, nothing is sent. `dispatched_at` is written after the socket write; an op without it after a crash is "maybe sent".
@@ -928,7 +930,7 @@ the crash and dispatch gates below and the owner's explicit sign-off.
 4. **`OrderService`** (`swa_trading`)
    - **State machine** on the neutral `OrderState` only: Draft → Previewed → Submitting → Working → PartiallyFilled → Filled | Cancelled | Rejected | **Unknown**, plus PendingCancel, and PendingReplace → Replaced for amends.
      - Brokers that keep the id on amend (IB) go Working → PendingReplace → Working.
-     - Brokers that replace (`modify_keeps_id` false) mark the old order Replaced and follow `replaced_by` to a new order, linked by `order_op.replaces_ref`. Built now and tested through `DemoBroker` in replace mode, so Alpaca orders don't need state-machine changes.
+     - Brokers that replace (`modify_keeps_id` false) mark the old order Replaced and follow `replaced_by` to a new order, linked by `order_op.replaces_ref`. Built now and tested through `DemoBroker` in replace mode. Alpaca uses this path, and two shared rules were added for it (0013, "Review fixes"): a replacement the broker never took is Rejected and undoes the change on the order it replaced, and a replaced event without a ref keeps the link set at send time. IB keeps its id on modify (`modify_keeps_id` true), so neither rule runs for IB.
      - `OrderService` never reads broker statuses or branches on the broker id.
    - No acknowledgement within 10 s means _Unknown_ (see item 2).
    - **Confirmation is bound, expiring and re-checked at dispatch.** The confirmation and every acknowledged warning are bound to the exact payload hash, the connection generation, the account and its `PaperFlag`. They expire after 30 s. Immediately before `dispatch()`, `validate()` runs again against current quotes, positions, working orders, account and generation; any change in the binding, an expired confirmation or a new refusal stops the op, and the ticket asks again. This applies to **amends as well as new orders**.
@@ -1039,12 +1041,12 @@ the comparison tool.
 
 ## Future phases (not in this plan, but kept possible)
 
-- **Alpaca parity**: `AlpacaAccount : IBrokerAccount` and `AlpacaOrderRouter : IOrderRouter`. Following "Adding a broker later": extend the Alpaca registry entry to provide account and orders, report capabilities (no preview, fractional shares, `modify_keeps_id` false, no commission), map Alpaca statuses, and pass the conformance suite. No changes to `swa_ui`, `swa_trading`, `swa_portfolio` or the schema.
+- **Alpaca parity** (built: see `docs/alpaca-trading-plan.md`, phases A0 to A3; A4 options and A5 live gates are there too). The plan's original wording was `AlpacaAccount : IBrokerAccount` and `AlpacaOrderRouter : IOrderRouter`. Following "Adding a broker later": extend the Alpaca registry entry to provide account and orders, report capabilities (no preview, fractional shares, `modify_keeps_id` false, no commission), map Alpaca statuses, and pass the conformance suite. Deviation: the shared changes listed under "Adding a broker later" were needed (see there and 0013).
 - **Other brokers**: the same recipe, in a new `swa_<id>` module.
 - Stop, stop-limit and bracket orders; GTC and outside-RTH; multi-leg (IB BAG / Alpaca mleg).
 - Several chain windows; IV and greeks exposed to NTF indicator scripts.
 - **Option contract charts** (deferred by the owner after the UI review): Alpaca option bars (from February 2024), IB TRADES/MIDPOINT with the automatic MIDPOINT fallback, a "Chart contract" chain action. The series namespace already has `price_basis` for it.
-- Alpaca account and orders over Alpaca's `trade_updates` stream (no polling), as part of Alpaca parity.
+- Alpaca account and orders over Alpaca's `trade_updates` stream (no polling): built in the Alpaca plan.
 
 ## Verification (overall)
 
