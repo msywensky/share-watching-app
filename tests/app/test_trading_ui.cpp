@@ -738,3 +738,22 @@ TEST_CASE("the main window has an Orders window and an Unknown segment when trad
     QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     CHECK_FALSE(u.ctx.open_ticket);
 }
+
+TEST_CASE("the Orders panel's tab counts follow the orders", "[trading][ui]") {
+    TradeUi u;
+    ui::OrdersPanel p(u.ctx);
+    p.resize(900, 400);
+    p.show();
+    u.open(ui::TicketRequest::Side::Buy, 2, 9.50);
+    u.submit(true);
+    const QString first = u.ticket->last_order_ref();
+    u.bid = 20;  // a different order: no duplicate warning
+    u.ask = 20.05;
+    u.open(ui::TicketRequest::Side::Buy, 1, 19.00);
+    u.submit(true);
+    REQUIRE(wait_for([&] { return p.tabs()->tabText(ui::OrdersModel::Working) == "Working (2)"; }));
+    CHECK(p.tabs()->tabText(ui::OrdersModel::Closed) == "Cancelled/Rejected");
+    REQUIRE(u.svc->cancel(first).sent);
+    REQUIRE(wait_for([&] { return p.tabs()->tabText(ui::OrdersModel::Working) == "Working (1)"; }));
+    CHECK(p.tabs()->tabText(ui::OrdersModel::Closed) == "Cancelled/Rejected (1)");
+}

@@ -24,7 +24,7 @@ to what the journal writes updates `docs/data-model/orm.json`. A change to runti
 | DEF-02 | P2 | The journal replay ignores fills shown only by executions, so `current()` and a restart disagree with the app | `order_service.cpp:1229-1237`; `journal.cpp:388-392` | Fixed (batch 1) |
 | DEF-03 | P3 | A restart keeps finished orders (and their executions) for 3 days, not for the year as documented | `order_service.cpp:29`, `:1329-1331` | Batch 4 |
 | DEF-04 | P3 | On a replacing broker, the old order's PendingReplace has no acknowledgement timer | `order_service.cpp:756-759` | Batch 3 |
-| DEF-05 | P3 | Any order update, even an unchanged echo, bumps the epoch and refuses every op still waiting to be written | `order_service.cpp:887-893`, `:1184` | Batch 2 |
+| DEF-05 | P3 | Any order update, even an unchanged echo, bumps the epoch and refuses every op still waiting to be written | `order_service.cpp:887-893`, `:1184` | Fixed (batch 2) |
 | DEF-06 | P3 | Cancel is offered for an order the broker can't identify yet; the op is journaled, then refused | `orders_panel.cpp:369-371`; `order_service.cpp:383-387` | Fixed (batch 1) |
 | DEF-07 | P3 | Alpaca reconcile fills carry no `order_ref` and can create a phantom outside order | `alpaca_trading.cpp:1165-1176` | Batch 3 |
 | DEF-08 | P3 | An app-owned update for an order not in memory is shown as "outside the app" | `order_service.cpp:1052-1053` | Batch 3 |
@@ -41,11 +41,11 @@ to what the journal writes updates `docs/data-model/orm.json`. A change to runti
 | DOC-09 | P3 | `orm.json` F30 says `replaces_ref` is written for amends; only for amends that replace | `order_service.cpp:683-690` | Batch 4 |
 | DOC-10 | P3 | `RUNTIME_MODEL.md` §4.1 Open item: settled by reading, still untested | `order_service.cpp:286-297` | Batch 4 |
 | DRY-01 … DRY-11 | P3 | Duplicated predicates, constants, keys and builders | see [Duplication](#duplication) | DRY-02, DRY-07: fixed (batch 1); the rest not scheduled |
-| PERF-01 | P3 | `OrderService::order()` scans the deque; the Orders table calls it per cell | `order_service.cpp:840-844` | Batch 2 |
-| PERF-02 | P3 | Every reconcile appends one `order_event` per reported order, changed or not | `order_service.cpp:1069` | Batch 2 |
-| PERF-03 | P3 | Every order change rebuilds the Portfolio Transactions table from scratch | `main.cpp:316-317`; `portfolio_panel.cpp:395-416` | Batch 2 |
+| PERF-01 | P3 | `OrderService::order()` scans the deque; the Orders table calls it per cell | `order_service.cpp:840-844` | Fixed (batch 2) |
+| PERF-02 | P3 | Every reconcile appends one `order_event` per reported order, changed or not | `order_service.cpp:1069` | Fixed (batch 2) |
+| PERF-03 | P3 | Every order change rebuilds the Portfolio Transactions table from scratch | `main.cpp:316-317`; `portfolio_panel.cpp:395-416` | Fixed (batch 2) |
 | PERF-04 | P3 | Start-up reads and parses the whole year's journal, then drops most of it | `journal.cpp:284-398`; `order_service.cpp:1307`, `:1329-1331` | Batch 4 |
-| PERF-05 | P3 | The Orders panel recounts all four tabs over every order on each change | `orders_panel.cpp:82-88`, `:340-346` | Batch 2 |
+| PERF-05 | P3 | The Orders panel recounts all four tabs over every order on each change | `orders_panel.cpp:82-88`, `:340-346` | Fixed (batch 2) |
 | PERF-06 | P3 | The confirmation hash serialises the request again at each step | `journal.cpp:155-161` | Not scheduled |
 
 ---
@@ -139,6 +139,11 @@ cancelled. **Needs a test.**
 **Fix.** Arm a timer on the old ref too. Or, when the replacement times out, reconcile the broker.
 
 ### DEF-05 (P3) Unchanged order echoes refuse ops in flight
+
+**Status: fixed (batch 2).** `changed()` keeps a fingerprint per order of every field validation, the cancel rule and the
+netting read (`order_key`), and bumps the epoch only when it moves. A message, a reconcile's sources or an echo no longer
+refuses an op waiting at a router. Test: "an unchanged report doesn't refuse an op waiting at the router; a changed order
+does" (`[trading][gate]`).
 
 **What.** `transmit_check` refuses an op if the epoch moved after its confirmation (`order_service.cpp:637-660`). `changed()`
 bumps the epoch (`:887-888`). `on_update` calls `changed()` on every path, even when nothing changed (`:1082`, `:1115`,
@@ -281,12 +286,20 @@ deadline, about 8 s (`:682`). `TradingPage::save` also rewrites all four setting
 
 ### PERF-01 `OrderService::order()` is a linear scan, called per table cell
 
+**Status: fixed (batch 2).** `order()` reads `by_ref_`.
+
 `order()` walks the deque (`order_service.cpp:840-844`). `find()` uses the `by_ref_` index (`:861-864`), and both return the
 first order with the ref, so `order()` can use the index with no change in behaviour. `OrdersModel::data` calls `order(row)`
 → `svc_->order(ref)` for each cell and role: display (`orders_panel.cpp:133`), tooltip (`:163`) and foreground (`:191`). A
 repaint costs rows × columns × roles × N. With "Show earlier orders" on, N is the whole journal.
 
 ### PERF-02 The journal grows on every reconcile
+
+**Status: fixed (batch 2).** `on_update` returns before journaling a status that repeats a settled order exactly (`is_echo`:
+Working, PartiallyFilled or final, no pending change, the same state, status, ids, fill count, message and details).
+`on_execution` does the same for an execution the order already holds unchanged; a later commission still counts. Everything
+else goes the whole way, as before. Test: "a reconcile adds nothing to the journal for orders and executions that haven't
+changed" (`[trading][journal]`).
 
 `on_update` appends every `OrderUpdate` before it checks whether anything changed (`order_service.cpp:1069`). A reconcile
 republishes every open and completed order (IB `ib_orders.cpp:659-660`; Alpaca `alpaca_trading.cpp:1135-1154`; demo
@@ -303,6 +316,10 @@ echo matches the in-memory order: same state, `broker_status`, filled and detail
 inventing a key.
 
 ### PERF-03 Every order change rebuilds the Transactions table
+
+**Status: fixed (batch 2).** `OrderService::executions_changed` is emitted from `on_execution` and `load_journal` only, once
+per event-loop turn, and `main.cpp` wires it to the portfolio instead of `orders_changed`. Covered by the PERF-02 test (no
+signal for a reconcile; one for two executions in one turn).
 
 `orders_changed` is wired to `BrokerPortfolioService::executions_changed` (`main.cpp:316-317`). `changed()` emits it on every
 order update (`order_service.cpp:891`). `PortfolioPanel::refresh_transactions` then copies every execution through
@@ -321,6 +338,10 @@ state event is final, the fold is final too. Put the 3-day rule into the SQL `si
 final set once. DEF-03 decides what the portfolio needs.
 
 ### PERF-05 The Orders panel recounts everything on each change
+
+**Status: fixed (batch 2).** `OrdersModel::counts` counts the four tabs in one pass with the day computed once
+(`OrdersModel::Day`), and the panel recounts once per event-loop turn; the Unknown banner still follows at once. Test: "the
+Orders panel's tab counts follow the orders" (`[trading][ui]`).
 
 On every `orders_changed` and `unknown_changed`, `refresh_counts` recounts all four tabs over every order
 (`orders_panel.cpp:295-301`, `:340-346`, `:82-88`). Each count runs `in_tab`, with two `QDateTime` conversions per order in

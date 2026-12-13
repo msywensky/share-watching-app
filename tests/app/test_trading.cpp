@@ -1249,3 +1249,70 @@ TEST_CASE("the journal reports an order's state as the app holds it, also after 
     rig.restart();
     CHECK(rig.order(r.order_ref).state == OrderState::Filled);
 }
+
+// ================================================================ journey findings, batch 2: echoes
+namespace {
+
+int event_rows(TradeRig& rig, const QString& ref) {
+    rig.journal->flush();
+    std::lock_guard lock(rig.user->mutex());
+    auto s = rig.user->db().prepare("SELECT count(*) FROM order_event WHERE order_ref = ?1");
+    s.bind(1, ref);
+    return s.step() ? int(s.i64(0)) : 0;
+}
+
+}  // namespace
+
+TEST_CASE("an unchanged report doesn't refuse an op waiting at the router; a changed order does", "[trading][gate]") {
+    TradeRig rig;
+    rig.svc->set_ack_timeout_ms(2000);
+    const auto a = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(rig.order(a.order_ref).state == OrderState::Working);
+    demo::DemoBroker::Faults slow;
+    slow.delay_dispatch_ms = 300;  // the next op waits at the router (a contract lookup)
+    rig.broker->set_faults(slow);
+    const auto b = rig.send(rig.place(TradeRig::stock(), Side::Buy, 5, 8.00));
+    REQUIRE(b.sent);
+    REQUIRE(rig.order(b.order_ref).state == OrderState::Submitting);
+    SECTION("a reconcile republishes the working order unchanged: the op is written") {
+        rig.svc->reconcile("demo");  // what opening the Orders panel does
+        REQUIRE(rig.spin_until([&] { return rig.order(b.order_ref).state == OrderState::Working; }, 1500));
+        CHECK(rig.broker->dispatched() == 2);
+    }
+    SECTION("the working order part-fills meanwhile: the op is refused") {
+        auto x = exec_for("e1", rig.order(a.order_ref).broker_order_id, {}, 4);
+        x.order_ref = a.order_ref;
+        rig.hub.publish(market::ExecutionsTopic{"demo"}, x);
+        REQUIRE(rig.spin_until([&] { return rig.order(b.order_ref).state == OrderState::Rejected; }, 1500));
+        CHECK(rig.order(b.order_ref).message.contains("changed while it waited"));
+        CHECK(rig.broker->dispatched() == 1);
+    }
+}
+
+TEST_CASE("a reconcile adds nothing to the journal for orders and executions that haven't changed", "[trading][journal]") {
+    TradeRig rig;
+    const auto a = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(rig.order(a.order_ref).state == OrderState::Working);
+    const QString id = rig.order(a.order_ref).broker_order_id;
+    rig.broker->fill(id, 4, 9.00);
+    REQUIRE(rig.spin_until([&] { return rig.order(a.order_ref).state == OrderState::PartiallyFilled && rig.order(a.order_ref).filled() == 4; }));
+    spin(30);
+    int executions_changed = 0;
+    QObject::connect(rig.svc.get(), &swa::orders::OrderService::executions_changed, rig.svc.get(), [&] { ++executions_changed; });
+    const int rows = event_rows(rig, a.order_ref);
+    rig.svc->reconcile("demo");
+    spin(50);
+    CHECK(event_rows(rig, a.order_ref) == rows);  // the same status and the same execution again: nothing appended
+    CHECK(executions_changed == 0);              // nor does the portfolio rebuild its transactions
+    CHECK(rig.order(a.order_ref).state == OrderState::PartiallyFilled);
+    // Something new is still journaled and signalled: two executions in one turn, one signal.
+    auto x1 = exec_for("x1", id, {}, 1);
+    auto x2 = exec_for("x2", id, {}, 1);
+    x1.order_ref = x2.order_ref = a.order_ref;
+    rig.hub.publish(market::ExecutionsTopic{"demo"}, x1);
+    rig.hub.publish(market::ExecutionsTopic{"demo"}, x2);
+    spin(30);
+    CHECK(rig.order(a.order_ref).filled() == 6);
+    CHECK(event_rows(rig, a.order_ref) > rows);
+    CHECK(executions_changed == 1);
+}

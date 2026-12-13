@@ -13,6 +13,7 @@
 #include <QPushButton>
 #include <QTabBar>
 #include <QTableView>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -29,9 +30,6 @@ using market::OrderState;
 namespace {
 
 Millis wall_now() { return QDateTime::currentMSecsSinceEpoch(); }
-bool same_day(Millis a, Millis b) {
-    return QDateTime::fromMSecsSinceEpoch(a).date() == QDateTime::fromMSecsSinceEpoch(b).date();
-}
 QString num(double v) { return std::isfinite(v) ? QLocale().toString(v, 'g', 10) : QString(); }
 QString price(double v) {
     if (!std::isfinite(v) || v == 0) return {};
@@ -61,25 +59,34 @@ OrdersModel::OrdersModel(orders::OrderService* svc, QObject* parent) : LiveTable
 int OrdersModel::rowCount(const QModelIndex& parent) const { return parent.isValid() ? 0 : int(refs_.size()); }
 int OrdersModel::columnCount(const QModelIndex& parent) const { return parent.isValid() ? 0 : int(columns().size()); }
 
-bool OrdersModel::in_tab(const orders::TrackedOrder& o, Tab tab, Millis now, bool earlier) {
+OrdersModel::Day OrdersModel::Day::of(Millis t) {
+    // Local midnight to the next local midnight (23 or 25 hours across a clock change).
+    const QDate d = QDateTime::fromMSecsSinceEpoch(t).date();
+    return {QDateTime(d, QTime(0, 0)).toMSecsSinceEpoch(), QDateTime(d.addDays(1), QTime(0, 0)).toMSecsSinceEpoch()};
+}
+
+bool OrdersModel::in_tab(const orders::TrackedOrder& o, Tab tab, const Day& today, bool earlier) {
     const Millis when = std::max(o.updated, o.created);
     switch (tab) {
     case Working: return o.working() && o.state != OrderState::Unknown;
-    case Filled: return o.state == OrderState::Filled && (earlier || same_day(when, now));
+    case Filled: return o.state == OrderState::Filled && (earlier || today.contains(when));
     case Closed:
         return (o.state == OrderState::Cancelled || o.state == OrderState::Rejected || o.state == OrderState::Replaced ||
                 (o.state == OrderState::Unknown && o.resolved)) &&
-               (earlier || same_day(when, now));
+               (earlier || today.contains(when));
     case Unknown: return o.state == OrderState::Unknown && !o.resolved;
     }
     return false;
 }
 
-int OrdersModel::count(Tab tab, const QString& account_key) const {
-    if (!svc_) return 0;
-    const Millis now = wall_now();
-    int n = 0;
-    for (const auto& o : svc_->orders()) n += (account_key.isEmpty() || key_of(o) == account_key) && in_tab(o, tab, now, earlier_);
+std::array<int, 4> OrdersModel::counts(const QString& account_key) const {
+    std::array<int, 4> n{0, 0, 0, 0};
+    if (!svc_) return n;
+    const Day today = Day::of(wall_now());
+    for (const auto& o : svc_->orders()) {
+        if (!account_key.isEmpty() && key_of(o) != account_key) continue;
+        for (int t = 0; t < 4; ++t) n[t] += in_tab(o, Tab(t), today, earlier_);
+    }
     return n;
 }
 
@@ -99,10 +106,10 @@ void OrdersModel::rebuild() {
     beginResetModel();
     refs_.clear();
     if (svc_) {
-        const Millis now = wall_now();
+        const Day today = Day::of(wall_now());
         std::vector<const orders::TrackedOrder*> list;
         for (const auto& o : svc_->orders())
-            if ((account_.isEmpty() || key_of(o) == account_) && in_tab(o, tab_, now, earlier_)) list.push_back(&o);
+            if ((account_.isEmpty() || key_of(o) == account_) && in_tab(o, tab_, today, earlier_)) list.push_back(&o);
         std::sort(list.begin(), list.end(), [](auto* a, auto* b) { return a->created > b->created; });  // newest first
         for (auto* o : list) refs_.push_back(o->order_ref);
     }
@@ -112,7 +119,7 @@ void OrdersModel::rebuild() {
 void OrdersModel::on_order_changed(const QString& ref) {
     const auto it = std::find(refs_.begin(), refs_.end(), ref);
     const auto* o = svc_ ? svc_->order(ref) : nullptr;
-    const bool belongs = o && (account_.isEmpty() || key_of(*o) == account_) && in_tab(*o, tab_, wall_now(), earlier_);
+    const bool belongs = o && (account_.isEmpty() || key_of(*o) == account_) && in_tab(*o, tab_, Day::of(wall_now()), earlier_);
     if (it == refs_.end() || !belongs) {
         if ((it == refs_.end()) != !belongs) rebuild();  // joined or left this tab
         return;
@@ -130,8 +137,9 @@ QString OrdersModel::cell_text(int row, const QString& col) const {
     if (!o) return {};
     const auto& r = o->request;
     if (col == "Time") {
-        const auto t = QDateTime::fromMSecsSinceEpoch(o->created ? o->created : o->updated);
-        return same_day(t.toMSecsSinceEpoch(), wall_now()) ? t.toString("HH:mm:ss") : t.toString("d MMM HH:mm");
+        const Millis when = o->created ? o->created : o->updated;
+        const auto t = QDateTime::fromMSecsSinceEpoch(when);
+        return Day::of(wall_now()).contains(when) ? t.toString("HH:mm:ss") : t.toString("d MMM HH:mm");
     }
     if (col == "Account") return base::mask_account(o->account);
     if (col == "Symbol") return r.instrument.code.isEmpty() ? r.instrument.display_name() : r.instrument.display_name();
@@ -289,12 +297,15 @@ OrdersPanel::OrdersPanel(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
     connect(model_, &QAbstractItemModel::modelReset, this, &OrdersPanel::update_actions);
     if (svc_) {
         connect(svc_, &orders::OrderService::orders_changed, this, [this] {
-            refresh_counts();
+            schedule_counts();
             update_actions();
         });
         connect(svc_, &orders::OrderService::order_changed, model_, &OrdersModel::on_order_changed);
         connect(svc_, &orders::OrderService::accounts_changed, this, &OrdersPanel::refresh_accounts);
-        connect(svc_, &orders::OrderService::unknown_changed, this, [this] { refresh_counts(); });
+        connect(svc_, &orders::OrderService::unknown_changed, this, [this] {
+            refresh_banner();
+            schedule_counts();
+        });
         connect(svc_, &orders::OrderService::dispatch_failed, this, [this](const QString&, const QString& msg) { message_->setText(msg); });
     }
     refresh_accounts();
@@ -333,13 +344,24 @@ void OrdersPanel::apply_view() {
     update_actions();
 }
 
+void OrdersPanel::schedule_counts() {
+    if (counts_pending_) return;
+    counts_pending_ = true;
+    QTimer::singleShot(0, this, [this] {
+        counts_pending_ = false;
+        refresh_counts();
+    });
+}
+
 void OrdersPanel::refresh_counts() {
     const QString key = accounts_->currentData().toString();
     static const char* names[] = {"Working", "Filled", "Cancelled/Rejected", "Unknown"};
-    for (int t = 0; t < 4; ++t) {
-        const int n = model_->count(OrdersModel::Tab(t), key);
-        tabs_->setTabText(t, n > 0 ? QString("%1 (%2)").arg(names[t]).arg(n) : QString(names[t]));
-    }
+    const auto n = model_->counts(key);
+    for (int t = 0; t < 4; ++t) tabs_->setTabText(t, n[t] > 0 ? QString("%1 (%2)").arg(names[t]).arg(n[t]) : QString(names[t]));
+    refresh_banner();
+}
+
+void OrdersPanel::refresh_banner() {
     const int unknown = svc_ ? svc_->unknown_count() : 0;
     banner_->setVisible(unknown > 0);
     if (unknown > 0)

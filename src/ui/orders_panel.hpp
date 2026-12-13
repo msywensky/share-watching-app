@@ -11,6 +11,7 @@
 #include <QStringList>
 #include <QWidget>
 
+#include <array>
 #include <functional>
 #include <vector>
 
@@ -45,8 +46,18 @@ public:
     void set_show_earlier(bool on);  // Filled and Closed show every day, not only today
     void rebuild();
     void on_order_changed(const QString& ref);
-    static bool in_tab(const orders::TrackedOrder& o, Tab tab, Millis now, bool earlier = false);
-    int count(Tab tab, const QString& account_key) const;
+    // The local calendar day a time falls in, as [start, end): "today" without a date conversion per order.
+    struct Day {
+        Millis start{0}, end{0};
+        static Day of(Millis t);
+        bool contains(Millis t) const { return t >= start && t < end; }
+    };
+    static bool in_tab(const orders::TrackedOrder& o, Tab tab, const Day& today, bool earlier = false);
+    static bool in_tab(const orders::TrackedOrder& o, Tab tab, Millis now, bool earlier = false) {
+        return in_tab(o, tab, Day::of(now), earlier);
+    }
+    // Each tab's row count in one pass over the orders ("" = all accounts), indexed by Tab.
+    std::array<int, 4> counts(const QString& account_key) const;
     const orders::TrackedOrder* order(int row) const;
     QString cell_text(int row, const QString& column) const;
     QString tool_tip(int row, const QString& column) const;
@@ -97,6 +108,10 @@ protected:
 private:
     void refresh_accounts();
     void refresh_counts();
+    void refresh_banner();
+    // The tab counts follow order changes once per event-loop turn: a reconcile reports every order in one burst.
+    void schedule_counts();
+    bool counts_pending_{false};
     void apply_view();
     void update_actions();
     void context_menu(const QPoint& p);
