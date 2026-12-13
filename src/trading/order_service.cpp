@@ -46,6 +46,57 @@ bool pending_or_working(OrderState s) {
            s == OrderState::PendingReplace || s == OrderState::PendingCancel;
 }
 
+bool same_price(double a, double b) { return (std::isnan(a) && std::isnan(b)) || std::abs(a - b) < kEps; }
+
+void key_request(QByteArray& k, const market::OrderRequest& r) {
+    k += r.instrument.code.toUtf8() + '\x1f' + QByteArray::number(qlonglong(r.instrument.id)) + '\x1f' +
+         QByteArray::number(int(r.side)) + '\x1f' + QByteArray::number(r.quantity, 'g', 17) + '\x1f' +
+         QByteArray::number(r.limit_price, 'g', 17) + '\x1f' + QByteArray::number(int(r.type)) + '\x1f' +
+         QByteArray::number(int(r.tif)) + '\x1e';
+}
+
+// What validation, the cancel rule and the netting read of an order, as bytes: two orders with the same key are the same
+// for every check. Messages, warnings, the reconcile's sources and the times are left out (they change no check).
+QByteArray order_key(const TrackedOrder& o) {
+    QByteArray k;
+    k += QByteArray::number(int(o.state)) + '\x1f' + o.broker.toUtf8() + '\x1f' + o.account.toUtf8() + '\x1f' +
+         o.broker_order_id.toUtf8() + '\x1f' + o.perm_ref.toUtf8() + '\x1f' + o.broker_status.toUtf8() + '\x1f' +
+         o.replaced_by.toUtf8() + '\x1f' + o.replaces.toUtf8() + '\x1f';
+    const bool flags[] = {o.app_owned, o.final_from_error, o.amend_waiting, o.pending_cancel, o.resolved, o.dispatched, o.maybe_sent};
+    for (bool f : flags) k += f ? '1' : '0';
+    k += '\x1f' + QByteArray::number(o.status_filled, 'g', 17) + '\x1f' + QByteArray::number(o.net_floor, 'g', 17) + '\x1e';
+    key_request(k, o.request);
+    if (o.pending_amend) key_request(k, *o.pending_amend);
+    for (const auto& [id, x] : o.executions)
+        k += id.toUtf8() + '\x1f' + QByteArray::number(x.qty, 'g', 17) + '\x1f' + QByteArray::number(qlonglong(x.received)) + '\x1e';
+    return k;
+}
+
+// A status that says nothing new about an order the app holds in a settled state: the same state, status, ids, fill
+// count, message and details. A reconcile republishes every order the broker has; these are neither journaled nor applied.
+// Only settled states (no pending change, no acknowledgement awaited, nothing Unknown) and broker reports qualify: every
+// other update goes the whole way through on_update.
+bool is_echo(const TrackedOrder& o, const market::OrderUpdate& u) {
+    if (u.warning_only || u.change_refused || u.source == "error" || u.source == "local") return false;
+    if (u.state != o.state || o.final_from_error || o.pending_amend || o.amend_waiting || o.pending_cancel) return false;
+    if (!(o.state == OrderState::Working || o.state == OrderState::PartiallyFilled || market::order_state_terminal(o.state))) return false;
+    if (!u.broker_status.isEmpty() && u.broker_status != o.broker_status) return false;
+    if (!u.handle.broker_order_id.isEmpty() && u.handle.broker_order_id != o.broker_order_id) return false;
+    if (!u.perm_ref.isEmpty() && u.perm_ref != o.perm_ref) return false;
+    if (!u.account.isEmpty() && u.account != o.account) return false;
+    if (u.filled > o.status_filled + kEps) return false;
+    if (!u.message.isEmpty() && u.message != o.message) return false;
+    if (u.replaced_by && u.replaced_by->order_ref != o.replaced_by) return false;
+    if (u.details) {
+        const auto& d = *u.details;
+        const auto& r = o.request;
+        if (d.side != r.side || d.type != r.type || d.tif != r.tif || std::abs(d.quantity - r.quantity) > kEps) return false;
+        if (d.type == market::OrderType::Limit && !same_price(d.limit_price, r.limit_price)) return false;
+        if (!o.app_owned && d.symbol != r.instrument.code) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 bool blocks(const QVector<Issue>& issues, const QSet<QString>& acks) {
@@ -863,9 +914,9 @@ std::optional<Draft> OrderService::amend_draft(const QString& order_ref, double 
 
 // ================================================================ orders
 const TrackedOrder* OrderService::order(const QString& order_ref) const {
-    for (const auto& o : orders_)
-        if (o.order_ref == order_ref) return &o;
-    return nullptr;
+    // The index, not a scan: the Orders table asks for every cell and role. Same answer: the first order with the ref.
+    const auto it = by_ref_.constFind(order_ref);
+    return it == by_ref_.constEnd() ? nullptr : it.value();
 }
 
 TrackedOrder& OrderService::add_order(TrackedOrder o) {
@@ -910,11 +961,28 @@ TrackedOrder* OrderService::match(const QString& broker_id, const QString& order
 int OrderService::unknown_count() const { return int(unknown_refs_.size()); }
 
 void OrderService::changed(const TrackedOrder& o) {
-    bump_epoch();
+    QByteArray key = order_key(o);
+    auto it = order_keys_.find(o.order_ref);
+    if (it == order_keys_.end()) {
+        order_keys_.insert(o.order_ref, std::move(key));
+        bump_epoch();  // a new order (or one read from the journal, changing for the first time)
+    } else if (*it != key) {
+        *it = std::move(key);
+        bump_epoch();
+    }
     track_unknown(o);
     Q_EMIT order_changed(o.order_ref);
     Q_EMIT orders_changed();
     Q_EMIT unknown_changed(unknown_count());
+}
+
+void OrderService::schedule_executions_changed() {
+    if (executions_pending_) return;
+    executions_pending_ = true;
+    QTimer::singleShot(0, this, [this] {
+        executions_pending_ = false;
+        Q_EMIT executions_changed();
+    });
 }
 
 void OrderService::set_state(TrackedOrder& o, OrderState s, const QString& message, bool journal) {
@@ -1089,6 +1157,8 @@ void OrderService::on_update(const QString& broker_id, const market::OrderUpdate
         n.request.broker = broker_id;
         n.request.account = u.account;
         o = &add_order(n);
+    } else if (is_echo(*o, u)) {
+        return;  // a repeat of what the order already shows (a reconcile's republish): nothing to journal or apply
     }
     if (!u.handle.broker_order_id.isEmpty()) o->broker_order_id = u.handle.broker_order_id;
     if (!u.perm_ref.isEmpty()) o->perm_ref = u.perm_ref;
@@ -1233,6 +1303,14 @@ void OrderService::on_execution(const QString& broker_id, const market::Executio
         n.state = OrderState::Filled;
         n.created = n.updated = x.time;
         o = &add_order(n);
+    } else if (x.corrects.isEmpty()) {
+        // An execution the order already holds, unchanged (a reconcile reads them all again): nothing to journal or apply.
+        // A commission arriving for it later is a change.
+        if (auto it = o->executions.find(x.exec_id); it != o->executions.end()) {
+            const auto& held = it->second;
+            const bool same_commission = !x.commission || (held.commission && std::abs(*held.commission - *x.commission) < kEps);
+            if (std::abs(held.qty - x.qty) < kEps && std::abs(held.price - x.price) < kEps && same_commission) return;
+        }
     }
     // A fill the order already holds under another id is the same fill (plan A3; review B1). The stream's execution id and the
     // FILL activity's id are not known to match, and a restart forgets the router's watermark, so the total decides: an
@@ -1273,6 +1351,7 @@ void OrderService::on_execution(const QString& broker_id, const market::Executio
     if (o->state != before) journal_local(*o, o->state, {});
     o->updated = std::max(o->updated, x.time);
     changed(*o);
+    schedule_executions_changed();
 }
 
 void OrderService::reconcile(const QString& broker_id) {
@@ -1367,8 +1446,10 @@ void OrderService::load_journal(bool startup) {
             if (j.last_op_kind == "amend") o.pending_amend = o.request;
             if (j.max_quantity > j.request.quantity) o.net_floor = j.max_quantity;
         }
-        add_order(o);
+        const TrackedOrder& added = add_order(o);
+        order_keys_.insert(added.order_ref, order_key(added));  // as read: its first echo from the broker is no change
     }
+    schedule_executions_changed();  // the portfolio's transactions include what was read
 }
 
 }  // namespace swa::orders

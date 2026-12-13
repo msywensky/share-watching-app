@@ -14,7 +14,7 @@
       "user": 2
     },
     "checked_against_commit": "f939e8d",
-    "checked_against": "fix/restore-instrument-by-code at 623df85 (main at b12624c; schema unchanged since 8bca147): the migrations match the live databases on the developer machine (PRAGMA user_version = 2 for both). The journal read path now takes an order_ref filter, and OrderJournal::current folds the events (fold_state) instead of reading the order_current view; see observations. Re-checked on fix/order-entry-correctness (main at f939e8d): no schema change; on_execution now journals the state the executions move an order to as a local event (Source), and local events of an outside order carry raw_json.outside."
+    "checked_against": "fix/restore-instrument-by-code at 623df85 (main at b12624c; schema unchanged since 8bca147): the migrations match the live databases on the developer machine (PRAGMA user_version = 2 for both). The journal read path now takes an order_ref filter, and OrderJournal::current folds the events (fold_state) instead of reading the order_current view; see observations. Re-checked on fix/order-entry-correctness (main at f939e8d): no schema change; on_execution now journals the state the executions move an order to as a local event (Source), and local events of an outside order carry raw_json.outside. Batch 2 (perf/order-echo-and-ui-refresh): no schema change; repeated statuses and executions are no longer appended (OrderEvent)."
   },
   "maintenance": "Keep this file in step with the schema, see CLAUDE.md, 'Data model'.",
   "entities": [
@@ -222,7 +222,7 @@
         "Id"
       ],
       "table": "order_event",
-      "note": "One broker status, execution, commission or local event."
+      "note": "One broker status, execution, commission or local event. Not every report becomes a row: a status that repeats a settled order exactly (same state, status, ids, fill count, message and details) and an execution the order already holds unchanged are not appended (OrderService::on_update, is_echo; on_execution). A reconcile republishes every order, so the journal grows with changes, not with reconciles. Nothing the replay folds is lost: a repeated status folds to the same state."
     },
     {
       "store": "user",

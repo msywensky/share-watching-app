@@ -215,6 +215,9 @@ Q_SIGNALS:
     void order_changed(const QString& order_ref);
     void accounts_changed();
     void unknown_changed(int count);
+    // The executions the orders hold changed (a new or corrected execution, a commission, earlier orders read in): what
+    // executions_of returns. Coalesced: one emission per event-loop turn, however many executions arrived in it.
+    void executions_changed();
     // A router refused an op before transmitting it. `order_ref` is the op's own order: the new order for a place or a
     // replace, else the order being amended or cancelled (what SubmitResult::order_ref named).
     void dispatch_failed(const QString& order_ref, const QString& message);
@@ -248,7 +251,10 @@ private:
     // A state the app decided (a timeout, a refusal, a resolution, the fills' total) as a local event, so the journal's
     // replay reaches the state the app holds.
     void journal_local(const TrackedOrder& o, market::OrderState s, const QString& message, const QString& broker_status = {});
+    // Tells the views an order changed. The epoch moves only if something validation reads changed (order_keys_): a
+    // message, a check's sources or an unchanged echo must not refuse the ops waiting at a router.
     void changed(const TrackedOrder& o);
+    void schedule_executions_changed();
     // Every change that an order's validity can depend on (an order, a position, an account's switch, a trading limit,
     // the live sign-off) bumps the epoch. A router checks it at its last look, on its own thread, so it is shared and atomic.
     void bump_epoch() { ++*epoch_; }
@@ -285,6 +291,9 @@ private:
     // ref; unknown_refs_ holds the refs of the unknown orders that the Orders dock counts.
     QHash<QString, TrackedOrder*> by_ref_;
     QSet<QString> unknown_refs_;
+    // Per order: a fingerprint of the fields validation reads, as of the last epoch bump for it (see changed()).
+    QHash<QString, QByteArray> order_keys_;
+    bool executions_pending_{false};  // an executions_changed is scheduled for the next event-loop turn
     TrackedOrder& add_order(TrackedOrder o);
     void track_unknown(const TrackedOrder& o);
     Env env_;
