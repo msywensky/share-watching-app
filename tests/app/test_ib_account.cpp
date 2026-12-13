@@ -610,12 +610,14 @@ TEST_CASE("IB order ids in executions carry their client, the same way the order
     auto mine = ib::IbAccount::execution_from(e, 17);
     REQUIRE(mine);
     CHECK(mine->broker_order_id == "12");  // this app's client: a bare id
+    CHECK(mine->client_id == "17");
     e.client_id = 92;
     auto other = ib::IbAccount::execution_from(e, 17);
     REQUIRE(other);
     CHECK(other->broker_order_id == "c92:12");  // another client's order 12 is not ours
     CHECK(other->broker_order_id == ib::order_id_text(12, 92, 17));
     CHECK(other->perm_ref == "5551234");
+    CHECK(other->client_id == "92");
 }
 
 TEST_CASE("the position list carries the order router's generation and is as of its publish time when no fill waits", "[ib][account]") {

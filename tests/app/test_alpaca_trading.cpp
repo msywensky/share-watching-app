@@ -1274,6 +1274,27 @@ TEST_CASE("the trade events map to the neutral states, with the executions from 
     CHECK(cancel_refused.update->message == "too late");
 }
 
+TEST_CASE("an order's remaining is its quantity less its fills; an update without a quantity carries none", "[alpaca][trading][parse]") {
+    const auto event = [](const QString& name, QJsonObject order) {
+        order.insert("id", "o1");
+        order.insert("client_order_id", "swa-1f6f0d5c-0000-4000-8000-000000000001");
+        return alp_trading::map_trade_event(QJsonObject{{"event", name}, {"order", order}}, "PA1", now_ms());
+    };
+    const auto partial = event("partial_fill", QJsonObject{{"qty", "5"}, {"filled_qty", "2"}});
+    REQUIRE(partial.update.has_value());
+    REQUIRE(partial.update->remaining.has_value());
+    CHECK(*partial.update->remaining == Catch::Approx(3));
+    const auto working = event("new", QJsonObject{{"qty", "5"}});  // no filled_qty: nothing filled yet
+    REQUIRE(working.update->remaining.has_value());
+    CHECK(*working.update->remaining == Catch::Approx(5));
+    const auto filled = event("fill", QJsonObject{{"qty", "5"}, {"filled_qty", "5"}});
+    REQUIRE(filled.update->remaining.has_value());
+    CHECK(*filled.update->remaining == Catch::Approx(0));
+    // A notional order has no quantity, and a frame without the order's quantity says nothing about what remains.
+    CHECK_FALSE(event("new", QJsonObject{{"notional", "500"}}).update->remaining.has_value());
+    CHECK_FALSE(event("order_cancel_rejected", QJsonObject{}).update->remaining.has_value());
+}
+
 TEST_CASE("an app order ref is a UUID; the order bodies carry the fields Alpaca takes", "[alpaca][trading][parse]") {
     CHECK(alp_trading::is_app_order_ref("swa-" + QUuid::createUuid().toString(QUuid::WithoutBraces)));
     // A UUID without the app's prefix is a client id from Alpaca's own app: outside the app, not ours.

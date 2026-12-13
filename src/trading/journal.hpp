@@ -62,7 +62,11 @@ struct JournalOrder {
     double commission{0};
     bool has_commission{false};
     QString broker_order_id, perm_ref;
+    QString client_id;                     // the API client its first op recorded (IB's client id); empty where none
     QString last_op_kind;
+    // The op its events are written under from now on: its own last op, or a later replace of it (recorded under the
+    // replacement's ref).
+    QString last_op_id;
     bool last_op_dispatched{false};        // false: the process may have died before or during the transmit
     Millis created_at{0}, updated_at{0};
     QVector<market::Execution> executions;  // nothing a correction replaced
@@ -76,10 +80,11 @@ public:
     bool record_op(const market::OrderOp& op, Millis now, const QJsonObject& acks = {});
     // After the transmit (the socket write): the op is no longer "maybe sent".
     void mark_dispatched(const QString& op_id, Millis at, const QString& broker_order_id);
-    // Broker statuses (and local events: timeouts, refusals, manual resolutions).
-    void append_update(const QString& order_ref, const market::OrderUpdate& u);
-    // Executions merge idempotently by exec id; a commission arriving later is its own event.
-    void append_execution(const QString& order_ref, const market::Execution& x);
+    // Broker statuses (and local events: timeouts, refusals, manual resolutions). `op_id`: the last op the app recorded for
+    // the order when the event arrived (order_event.op_id); empty for an order from outside the app.
+    void append_update(const QString& order_ref, const market::OrderUpdate& u, const QString& op_id = {});
+    // Executions merge idempotently by exec id; a commission arriving later is its own event. `op_id` as for append_update.
+    void append_execution(const QString& order_ref, const market::Execution& x, const QString& op_id = {});
     void record_preview(const market::OrderRequest& r, const market::OrderPreview& p, Millis now);
 
     // The orders to read: every order that is not yet final, and every order placed since `since`. A final order placed

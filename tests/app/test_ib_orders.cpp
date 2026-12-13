@@ -310,6 +310,10 @@ TEST_CASE("IB orders resolve, place, amend and cancel against TWS", "[ib][orders
     CHECK(rig.last_update("ref-a")->filled == Catch::Approx(4));
     CHECK(rig.last_update("ref-a")->perm_ref == "5551234");
     CHECK(rig.last_update("ref-a")->handle.broker_order_id == r.broker_order_id);
+    CHECK(rig.last_update("ref-a")->client_id == QString::number(rig.client_id));  // the client IB says placed it
+    CHECK(rig.router->client_id() == QString::number(rig.client_id));  // what the order service records with each op
+    REQUIRE(rig.last_update("ref-a")->remaining);
+    CHECK(*rig.last_update("ref-a")->remaining == Catch::Approx(6));  // IB's own figure, journaled for diagnosis
 
     SECTION("an amend re-sends the whole order under the same id") {
         auto op = rig.place_op(bc, "ref-a");

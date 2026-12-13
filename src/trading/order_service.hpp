@@ -82,6 +82,12 @@ struct TrackedOrder {
     market::OrderState state{market::OrderState::Draft};
     QString broker_status, message, warning;
     QString broker_order_id, perm_ref;
+    // The API client that placed it, where the broker scopes order ids by client (IB's client id; empty otherwise): from
+    // the op that placed it, then from the broker's reports. A broker order id names this order only together with it.
+    QString client_id;
+    // The last op the app recorded for it (a place, amend or cancel; for an order being replaced, the replace): every event
+    // written for it carries it (order_event.op_id), until the next. Empty for an order from outside the app.
+    QString last_op;
     bool app_owned{true};
     bool final_from_error{false};  // state is a Rejected that only an error report said; the broker's evidence overrides it
     double status_filled{0};  // what the broker's status says (counts only while no execution has arrived)
@@ -240,7 +246,7 @@ private:
     Millis now() const;
     TrackedOrder* find(const QString& ref);
     TrackedOrder* match(const QString& broker, const QString& order_ref, const QString& broker_order_id, const QString& perm_ref,
-                        const QString& account);
+                        const QString& account, const QString& client_id);
     void load_journal(bool startup);
     // The order as its journal events fold to it, as a restart reads it in.
     TrackedOrder from_journal(const JournalOrder& j) const;

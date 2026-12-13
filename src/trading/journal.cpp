@@ -177,8 +177,8 @@ bool OrderJournal::record_op(const market::OrderOp& op, Millis now, const QJsonO
     const bool committed = user_.writer().run([&](store::Db& db) {
         auto s = db.prepare(
             "INSERT INTO order_op (op_id, kind, order_ref, replaces_ref, profile, broker, account, paper, broker_order_id, "
-            "connection_generation, payload_json, payload_hash, acks_json, created_at) "
-            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)");
+            "connection_generation, payload_json, payload_hash, acks_json, created_at, client_id) "
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)");
         s.bind(1, op.op_id).bind(2, op_kind_name(op.kind)).bind(3, op.request.order_ref);
         if (op.replaces_ref.isEmpty()) s.bind_null(4);
         else s.bind(4, op.replaces_ref);
@@ -187,6 +187,9 @@ bool OrderJournal::record_op(const market::OrderOp& op, Millis now, const QJsonO
         else s.bind(9, op.broker_order_id);
         s.bind(10, qint64(op.connection_generation)).bind(11, text_of(payload)).bind(12, QString::fromLatin1(op.payload_hash));
         s.bind(13, text_of(acks)).bind(14, now);
+        // An integer column: IB's client id is a number, and SQLite stores the text as one.
+        if (op.client_id.isEmpty()) s.bind_null(15);
+        else s.bind(15, op.client_id);
         inserted = s.run();
     });
     return inserted && committed;
@@ -202,7 +205,7 @@ void OrderJournal::mark_dispatched(const QString& op_id, Millis at, const QStrin
     });
 }
 
-void OrderJournal::append_update(const QString& order_ref, const market::OrderUpdate& u) {
+void OrderJournal::append_update(const QString& order_ref, const market::OrderUpdate& u, const QString& op_id) {
     QJsonObject raw;
     if (!u.message.isEmpty()) raw["message"] = u.message;
     if (u.warning_only) raw["warning"] = true;
@@ -221,7 +224,7 @@ void OrderJournal::append_update(const QString& order_ref, const market::OrderUp
     user_.writer().post([=](store::Db& db) {
         auto s = db.prepare(
             "INSERT INTO order_event (order_ref, source, state, broker_status, filled, avg_fill, at, raw_json, account, "
-            "broker_order_id, perm_ref) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)");
+            "broker_order_id, perm_ref, op_id, remaining) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)");
         s.bind(1, order_ref).bind(2, source);
         if (state.isEmpty()) s.bind_null(3);
         else s.bind(3, state);
@@ -232,15 +235,19 @@ void OrderJournal::append_update(const QString& order_ref, const market::OrderUp
         else s.bind(10, u.handle.broker_order_id);
         if (u.perm_ref.isEmpty()) s.bind_null(11);
         else s.bind(11, u.perm_ref);
+        if (op_id.isEmpty()) s.bind_null(12);
+        else s.bind(12, op_id);
+        if (u.remaining && std::isfinite(*u.remaining)) s.bind(13, *u.remaining);
+        else s.bind_null(13);
         s.run();
     });
 }
 
-void OrderJournal::append_execution(const QString& order_ref, const market::Execution& x) {
+void OrderJournal::append_execution(const QString& order_ref, const market::Execution& x, const QString& op_id) {
     user_.writer().post([=](store::Db& db) {
         auto s = db.prepare(
             "INSERT OR IGNORE INTO order_event (order_ref, source, exec_id, qty, price, at, account, broker_order_id, perm_ref, "
-            "corrects, raw_json) VALUES (?1, 'execution', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)");
+            "corrects, raw_json, op_id) VALUES (?1, 'execution', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)");
         QJsonObject raw;
         raw["symbol"] = x.symbol;
         raw["side"] = x.side == market::Side::Buy ? "BUY" : "SELL";
@@ -252,12 +259,18 @@ void OrderJournal::append_execution(const QString& order_ref, const market::Exec
         else s.bind(8, x.perm_ref);
         if (x.corrects.isEmpty()) s.bind_null(9);
         else s.bind(9, x.corrects);
-        s.bind(10, text_of(raw)).run();
+        s.bind(10, text_of(raw));
+        if (op_id.isEmpty()) s.bind_null(11);
+        else s.bind(11, op_id);
+        s.run();
         if (x.commission) {
             auto c = db.prepare(
-                "INSERT OR IGNORE INTO order_event (order_ref, source, exec_id, commission, at, account) "
-                "VALUES (?1, 'commission', ?2, ?3, ?4, ?5)");
-            c.bind(1, order_ref).bind(2, x.exec_id).bind(3, *x.commission).bind(4, x.time).bind(5, x.account).run();
+                "INSERT OR IGNORE INTO order_event (order_ref, source, exec_id, commission, at, account, op_id) "
+                "VALUES (?1, 'commission', ?2, ?3, ?4, ?5, ?6)");
+            c.bind(1, order_ref).bind(2, x.exec_id).bind(3, *x.commission).bind(4, x.time).bind(5, x.account);
+            if (op_id.isEmpty()) c.bind_null(6);
+            else c.bind(6, op_id);
+            c.run();
         }
     });
 }
@@ -297,8 +310,8 @@ QVector<JournalOrder> OrderJournal::load(Millis since, const QString& order_ref)
     QVector<QString> order;  // first-seen order
     {
         auto s = db.prepare(
-            "SELECT order_ref, kind, replaces_ref, broker, account, paper, broker_order_id, payload_json, created_at, dispatched_at "
-            "FROM order_op WHERE " + kept + " AND (?2 = '' OR order_ref = ?2) ORDER BY created_at, rowid");
+            "SELECT order_ref, kind, replaces_ref, broker, account, paper, broker_order_id, payload_json, created_at, dispatched_at, "
+            "op_id, client_id FROM order_op WHERE " + kept + " AND (?2 = '' OR order_ref = ?2) ORDER BY created_at, rowid");
         s.bind(1, since).bind(2, order_ref);
         while (s.step()) {
             const QString ref = s.text(0);
@@ -319,9 +332,15 @@ QVector<JournalOrder> OrderJournal::load(Millis since, const QString& order_ref)
                 o.request = request_from_json(obj_of(s.text(7))["request"].toObject());
                 o.max_quantity = std::max(o.max_quantity, o.request.quantity);
             }
+            if (o.client_id.isEmpty() && !s.is_null(11)) o.client_id = s.text(11);
             o.last_op_kind = kind;
             o.last_op_dispatched = !s.is_null(9);
+            o.last_op_id = s.text(10);
             o.updated_at = std::max(o.updated_at, s.i64(8));
+            // A replace is recorded under the replacement's ref; the order it replaces writes its events under it from then
+            // on, as the running app does (OrderService::send).
+            if (!s.is_null(2))
+                if (auto r = orders.find(s.text(2)); r != orders.end() && r->first != ref) r->second.last_op_id = s.text(10);
         }
     }
     {

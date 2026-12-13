@@ -402,7 +402,10 @@ std::optional<market::Execution> IbAccount::execution_from(const ibproto::Execut
     x.qty = e.shares;
     x.price = e.price;
     x.cum_qty = e.cum_qty;
-    if (e.order_id > 0) x.broker_order_id = order_id_text(e.order_id, e.client_id, own_client_id);
+    if (e.order_id > 0) {
+        x.broker_order_id = order_id_text(e.order_id, e.client_id, own_client_id);
+        x.client_id = QString::number(e.client_id);
+    }
     if (e.perm_id > 0) x.perm_ref = QString::number(e.perm_id);
     x.time = execution_time(e.time);
     if (x.time == 0) x.time = now_ms();  // IB's time has no zone we know: when it arrived (display only)
