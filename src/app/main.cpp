@@ -331,7 +331,22 @@ int main(int argc, char** argv) {
         qInfo().noquote() << "Order routers:" << (orders.has_router() ? "yes" : "none") << "· live trading"
                           << (orders.live_signed_off() ? "signed off" : "not signed off");
     }
-    qInfo().noquote() << "Broker accounts:" << (account_ids.isEmpty() ? QString("none") : QStringList(account_ids.begin(), account_ids.end()).join(", "));
+    // Settings → Trading switches reach the accounts: an account's refresh runs only while its trading is on. An account's
+    // number is known after its first read, and every read publishes its positions, so the switches are applied on each
+    // publish as well as when they change.
+    auto apply_trading_switches = [&orders, &instances] {
+        for (auto& [id, inst] : instances)
+            if (auto* a = inst->account()) a->set_trading_enabled(orders.account_enabled(id, a->account_number()));
+    };
+    QObject::connect(&orders, &orders::OrderService::accounts_changed, apply_trading_switches);
+    std::vector<hub::Subscription> switch_subs;
+    for (auto& [id, inst] : instances)
+        if (inst->account())
+            switch_subs.push_back(hub.subscribe_direct(market::PositionsTopic{id}, [apply_trading_switches](const market::PositionList&) {
+                apply_trading_switches();
+            }));
+    apply_trading_switches();
+    qInfo().noquote() << "Broker accounts:"<< (account_ids.isEmpty() ? QString("none") : QStringList(account_ids.begin(), account_ids.end()).join(", "));
     // Symbols switched off in the Live symbols panel are remembered between sessions.
     hub.publish(hub::LiveMutedTopic{}, user->setting("live_muted", QStringList()).toStringList());
     auto muted_saver = hub.subscribe(hub::LiveMutedTopic{}, &app, [&user](const QStringList& names) {

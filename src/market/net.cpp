@@ -53,6 +53,34 @@ void QtHttpTransport::get(const HttpRequest& request, std::function<void(HttpRes
     });
 }
 
+void HttpTransport::send(const HttpRequest& request, std::function<void(HttpResponse)> done) {
+    (void)request;
+    HttpResponse r;
+    r.error = "this transport cannot send requests";
+    done(std::move(r));  // status 0 and nothing written
+}
+
+void QtHttpTransport::send(const HttpRequest& request, std::function<void(HttpResponse)> done) {
+    QNetworkRequest req(request.url);
+    req.setRawHeader("Accept", "application/json");
+    req.setRawHeader("Content-Type", "application/json");
+    req.setHeader(QNetworkRequest::UserAgentHeader, user_agent_);
+    for (const auto& [k, v] : request.headers) req.setRawHeader(k, v);
+    req.setTransferTimeout(request.timeout_ms);
+    QNetworkReply* reply = nam_->sendCustomRequest(req, request.method, request.body);
+    QObject::connect(reply, &QNetworkReply::finished, reply, [reply, done = std::move(done)] {
+        HttpResponse r;
+        r.status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        r.body = reply->readAll();
+        if (reply->error() != QNetworkReply::NoError && r.status == 0) r.error = reply->errorString();
+        if (reply->hasRawHeader("Retry-After")) r.retry_after_s = reply->rawHeader("Retry-After").toInt();
+        if (reply->hasRawHeader("X-RateLimit-Reset")) r.rate_limit_reset_s = reply->rawHeader("X-RateLimit-Reset").toLongLong();
+        for (const auto& [k, v] : reply->rawHeaderPairs()) r.headers.push_back({k.toLower(), v});
+        reply->deleteLater();
+        done(std::move(r));
+    });
+}
+
 // ================================================================ scheduler
 RequestScheduler::RequestScheduler(std::unique_ptr<HttpTransport> transport, SchedulerRules rules,
                                    std::function<qint64()> clock, QObject* parent)

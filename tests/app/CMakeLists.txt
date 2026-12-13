@@ -10,6 +10,7 @@ add_executable(swa_tests
   test_scripting.cpp
   test_ui.cpp
   test_alpaca.cpp
+  test_alpaca_trading.cpp
   test_options.cpp
   test_ibproto.cpp
   test_ib.cpp

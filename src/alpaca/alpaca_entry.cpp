@@ -10,6 +10,7 @@
 #include <QWebSocket>
 
 #include "alpaca/alpaca_providers.hpp"
+#include "alpaca/alpaca_trading.hpp"
 #include "base/base.hpp"
 #include "market/registry.hpp"
 
@@ -18,15 +19,25 @@ namespace {
 
 class AlpacaInstance final : public market::BrokerInstance {
 public:
-    AlpacaInstance(const Config& cfg, const market::BrokerContext& ctx, std::unique_ptr<market::HttpTransport> transport)
+    AlpacaInstance(const Config& cfg, const market::BrokerContext& ctx, std::unique_ptr<market::HttpTransport> transport,
+                   std::unique_ptr<market::HttpTransport> order_transport)
         : rest_(cfg, std::move(transport)),  // members: no QObject parent (the instance owns them)
           history_(rest_, *ctx.calendar),
           live_(rest_, *ctx.hub, *ctx.calendar),
           chain_(rest_, *ctx.calendar, ctx.user),
           hub_(*ctx.hub),
-          user_(ctx.user) {
+          user_(ctx.user),
+          account_(rest_, *ctx.hub),
+          router_(account_, rest_, *ctx.hub, user_, std::move(order_transport)) {
         base::add_secret(cfg.key_id);
         base::add_secret(cfg.secret);
+        // The account's paper flag, from the trading host, goes to BrokerStatusTopic through the live provider (the one
+        // publisher of that topic), so OrderService can tell paper from live.
+        account_.set_on_account([this](const trading::AccountInfo& info) {
+            const hub::BrokerAccountStatus status{info.account_number, trading::paper_of_host(rest_.config().trading_host())};
+            live_.set_accounts(QVector<hub::BrokerAccountStatus>{status});
+        });
+        account_.set_generation_source([this] { return router_.connection_generation(); });
         QObject::connect(&rest_, &AlpacaRest::entitlement_changed, &rest_, [this](const QString& feed, const QString& message) {
             hub::BrokerStatus st;
             st.broker = kId;
@@ -40,6 +51,8 @@ public:
     market::IHistoryProvider* history() override { return &history_; }
     market::ILiveProvider* live() override { return &live_; }
     market::IOptionChainProvider* chain() override { return &chain_; }
+    market::IBrokerAccount* account() override { return &account_; }
+    market::IOrderRouter* router() override { return &router_; }
     void start() override {
         qInfo().noquote() << "Alpaca:" << (rest_.config().paper() ? "paper" : "live") << "keys, plan" << rest_.config().plan << "feed"
                           << rest_.config().effective_feed() << "rate" << rest_.config().rate_per_minute << "/min";
@@ -90,6 +103,8 @@ private:
     AlpacaOptionChainProvider chain_;
     hub::DataHub& hub_;
     store::UserStore* user_;
+    trading::AlpacaAccount account_;     // A1: read-only
+    trading::AlpacaOrderRouter router_;  // the order router (A0 foundations; stock orders from A3)
 };
 
 // One cheap authenticated REST call (a SIP/IEX snapshot of SPY, which also checks the feed is
@@ -159,7 +174,7 @@ market::BrokerEntry registry_entry(TransportFactory transport_factory) {
     market::BrokerEntry e;
     e.id = kId;
     e.name = "Alpaca";
-    e.features = market::History | market::Live | market::OptionChain;
+    e.features = market::History | market::Live | market::OptionChain | market::Account | market::Orders;
     e.default_rank = 1;  // IB (rank 0) wins when configured
     e.market_db_file = store::kAlpacaMarketDbFile;
     e.fields = {
@@ -179,8 +194,10 @@ market::BrokerEntry registry_entry(TransportFactory transport_factory) {
     e.configured = [](const market::BrokerSettings& s) { return !s.text("key_id").isEmpty() && !s.text("secret").isEmpty(); };
     e.create = [transport_factory](const market::BrokerSettings& s, const market::BrokerContext& ctx) -> std::unique_ptr<market::BrokerInstance> {
         auto transport = transport_factory ? transport_factory(ctx.parent) : std::make_unique<market::QtHttpTransport>(ctx.parent);
+        // The order lane gets its own transport, so its writes never share the REST scheduler's requests.
+        auto order_transport = transport_factory ? transport_factory(ctx.parent) : std::make_unique<market::QtHttpTransport>(ctx.parent);
         // QtHttpTransport parents its network manager to `owner`; ctx.parent outlives the instance.
-        return std::make_unique<AlpacaInstance>(config_from(s.values), ctx, std::move(transport));
+        return std::make_unique<AlpacaInstance>(config_from(s.values), ctx, std::move(transport), std::move(order_transport));
     };
     e.test = test_connection;
     return e;

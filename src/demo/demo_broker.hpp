@@ -41,6 +41,7 @@ public:
         bool refuse_dispatch{false}; // the router refuses before transmitting
         bool hold_dispatch{false};   // the router never answers a dispatch (a router waiting on the broker; nothing is sent)
         int delay_dispatch_ms{0};    // the router waits this long before it writes (a contract lookup); past the op's deadline it refuses
+        bool status_separate{false}; // trading gated by the router's own checks, not its status (as Alpaca's router is)
     };
     // bid, ask for an instrument now; nullopt = no market (orders don't fill).
     using QuoteFn = std::function<std::optional<std::pair<double, double>>(const Instrument&)>;
@@ -63,6 +64,7 @@ public:
     void preview(const market::OrderRequest& req, std::function<void(market::OrderPreview)> done) override;
     quint64 connection_generation() const override { return generation_; }
     QString trading_blocked() const override;
+    bool status_gates_trading() const override { return !faults_.status_separate; }
     void dispatch(const market::OrderOp& op, std::function<void(market::DispatchResult)> done) override;
     void reconcile(std::function<void(market::ReconcileResult)> done) override;
 

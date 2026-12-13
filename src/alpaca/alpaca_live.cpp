@@ -711,9 +711,18 @@ void AlpacaLiveProvider::publish_status() {
         st.state = state_;
         st.message = message_;
         st.lines_used = int(subs_.size());
+        st.accounts = accounts_;
     }
     st.lines_capacity = capacity();
     hub_.publish(hub::BrokerStatusTopic{kId}, st);
+}
+
+void AlpacaLiveProvider::set_accounts(QVector<hub::BrokerAccountStatus> accounts) {
+    {
+        std::lock_guard l(m_);
+        accounts_ = std::move(accounts);
+    }
+    publish_status();
 }
 
 }  // namespace swa::alpaca

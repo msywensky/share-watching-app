@@ -627,7 +627,7 @@ namespace {
 
 int recount_unknown(const orders::OrderService& svc) {
     int n = 0;
-    for (const auto& o : svc.orders()) n += o.state == OrderState::Unknown && !o.resolved;
+    for (const auto& o : svc.orders()) n += o.state == OrderState::Unknown && !o.resolved && o.broker_status != "done_for_day";
     return n;
 }
 
@@ -650,6 +650,111 @@ TEST_CASE("the unknown count equals the unknown orders through an unacknowledged
     rig.svc->mark_resolved(ref);
     CHECK(rig.svc->unknown_count() == 0);
     CHECK(rig.svc->unknown_count() == recount_unknown(*rig.svc));
+}
+
+TEST_CASE("an order Alpaca ended for the day is Unknown but not counted as unresolved", "[trading][counts]") {
+    TradeRig rig;
+    demo::DemoBroker::Faults hold;
+    hold.hold_dispatch = true;
+    rig.broker->set_faults(hold);
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(r.sent);
+    const QString ref = r.order_ref;
+    REQUIRE(rig.spin_until([&] { return rig.order(ref).state == OrderState::Unknown; }, 3000));
+    CHECK(rig.svc->unknown_count() == 1);
+    // The broker's own word for it: the day has ended. The state stays Unknown (no guess), but it is not a problem to resolve.
+    market::OrderUpdate u;
+    u.handle = {"demo", ref, "9001"};
+    u.state = OrderState::Unknown;
+    u.broker_status = "done_for_day";
+    u.account = rig.order(ref).account;
+    u.source = "order_status";
+    u.message = "Ended for the day by Alpaca.";
+    u.time = QDateTime::currentMSecsSinceEpoch();
+    rig.hub.publish(market::OrdersTopic{"demo"}, u);
+    REQUIRE(rig.spin_until([&] { return rig.order(ref).broker_status == "done_for_day"; }, 3000));
+    CHECK(rig.order(ref).state == OrderState::Unknown);
+    CHECK(rig.svc->unknown_count() == 0);
+    CHECK(rig.svc->unknown_count() == recount_unknown(*rig.svc));
+}
+
+// ================================================================ A3 review: fills, gates and unwinds (B1, B2, B3)
+TEST_CASE("a fill the order already holds under another id is not counted again", "[trading][counts]") {
+    TradeRig rig;
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 2, 9.00));  // rests; the demo doesn't fill it
+    REQUIRE(r.sent);
+    const QString ref = r.order_ref;
+    REQUIRE(rig.spin_until([&] { return rig.order(ref).state == OrderState::Working; }, 3000));
+    auto fill = [&](const QString& exec_id, double qty, double cum) {
+        market::Execution x;
+        x.account = rig.order(ref).account;
+        x.order_ref = ref;
+        x.exec_id = exec_id;
+        x.symbol = "DEMO1";
+        x.side = Side::Buy;
+        x.qty = qty;
+        x.cum_qty = cum;
+        x.time = QDateTime::currentMSecsSinceEpoch();
+        x.received = x.time;
+        rig.hub.publish(market::ExecutionsTopic{"demo"}, x);
+    };
+    fill("stream-1", 1, 1);      // the stream's execution
+    fill("activity-1", 1, 1);    // the same share from the FILL activity, under its own id (a reconcile after a restart)
+    REQUIRE(rig.spin_until([&] { return rig.order(ref).executions.size() >= 1; }, 3000));
+    spin(50);
+    CHECK(rig.order(ref).filled() == Catch::Approx(1));
+    fill("activity-2", 1, 2);    // the second share is new
+    REQUIRE(rig.spin_until([&] { return rig.order(ref).filled() > 1.5; }, 3000));
+    CHECK(rig.order(ref).filled() == Catch::Approx(2));
+}
+
+TEST_CASE("a router whose trading is gated by its own checks is not refused by its status topic", "[trading][gates]") {
+    TradeRig rig;
+    demo::DemoBroker::Faults f;
+    f.status_separate = true;  // as the Alpaca router: its status is another connection
+    rig.broker->set_faults(f);
+    auto st = *rig.hub.last(hub::BrokerStatusTopic{"demo"});
+    st.state = "disconnected";
+    rig.hub.publish(hub::BrokerStatusTopic{"demo"}, st);
+    spin(50);
+    CHECK_FALSE(has(rig.issues(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00)), "account.missing", Issue::Refusal));
+    // The same status refuses a router whose trading depends on its status (IB's connection).
+    rig.broker->set_faults({});
+    rig.hub.publish(hub::BrokerStatusTopic{"demo"}, st);
+    spin(50);
+    CHECK(has(rig.issues(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00)), "account.missing", Issue::Refusal));
+}
+
+TEST_CASE("a replacement the broker never took undoes the pending change on the order it replaced", "[trading][counts]") {
+    demo::DemoBroker::Options replace_mode;
+    replace_mode.replace_mode = true;  // Alpaca's way: a change is a new order that replaces the old (the demo amends in place otherwise)
+    TradeRig rig(replace_mode);
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(r.sent);
+    const QString ref = r.order_ref;
+    REQUIRE(rig.spin_until([&] { return rig.order(ref).state == OrderState::Working; }, 3000));
+    demo::DemoBroker::Faults hold;
+    hold.drop_acks = true;  // the change is sent and never acknowledged: the replacement stays Submitting
+    rig.broker->set_faults(hold);
+    const auto amend = rig.svc->amend_draft(ref, 12, 9.10);
+    REQUIRE(amend);
+    REQUIRE(rig.send(*amend).sent);
+    REQUIRE(rig.spin_until([&] { return rig.order(ref).state == OrderState::PendingReplace; }, 3000));
+    const QString new_ref = rig.order(ref).replaced_by;
+    REQUIRE_FALSE(new_ref.isEmpty());
+    // Alpaca has no such replacement (the router's lookup found nothing): the change never took effect.
+    market::OrderUpdate u;
+    u.handle.broker = "demo";
+    u.handle.order_ref = new_ref;
+    u.state = OrderState::Rejected;
+    u.account = rig.order(ref).account;
+    u.source = "lookup";
+    u.message = "Alpaca has no order for this change; it did not take effect.";
+    u.time = QDateTime::currentMSecsSinceEpoch();
+    rig.hub.publish(market::OrdersTopic{"demo"}, u);
+    REQUIRE(rig.spin_until([&] { return rig.order(ref).state == OrderState::Working; }, 3000));
+    CHECK_FALSE(rig.order(ref).pending_amend.has_value());
+    CHECK(rig.order(ref).request.quantity == Catch::Approx(10));  // the change is not shown as made
 }
 
 // ================================================================ C5: a cancel the broker doesn't confirm

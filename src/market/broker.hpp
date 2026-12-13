@@ -70,6 +70,9 @@ struct Position {
     std::optional<InstrumentKind> kind;
     QString description;     // the broker's description where the symbol says nothing (other kinds); may be empty
     double qty{0};           // signed: shorts are negative
+    // The quantity the broker says is free to sell (Alpaca qty_available: not held for an open order). Empty when the broker
+    // doesn't say.
+    std::optional<double> available;
     double avg_cost{0};      // per unit of price: per share, or per option premium point (not x multiplier)
     double multiplier{1};
     QString currency;
@@ -288,6 +291,11 @@ public:
     // The account the user is looking at ("" = all). Brokers that stream per-position values for one account at a
     // time (IB's reqAccountUpdates) switch to it; others ignore it.
     virtual void set_detail_account(const QString& account) { (void)account; }
+    // The account's number as the broker reports it; "" until known. OrderService's trading switches are keyed by it.
+    virtual QString account_number() const { return {}; }
+    // Settings → Trading: trading is on or off for this account. Only Alpaca reacts (its refresh runs while trading is on,
+    // plan A1 item 3); the others ignore it.
+    virtual void set_trading_enabled(bool on) { (void)on; }
 };
 
 // Routers publish OrdersTopic{broker} (OrderUpdate, already mapped to the neutral OrderState). Executions come
@@ -303,6 +311,10 @@ public:
     // Why no order can be sent on this connection now ("" = it can): not connected, a remote host, a read-only
     // session, the broker's own link down. OrderService refuses every order while it says so.
     virtual QString trading_blocked() const = 0;
+    // True (the default) when the status topic is the connection trading depends on. A router that gates trading by its own
+    // checks (its account read and its own order stream) returns false: its status topic is another connection (Alpaca's is
+    // the market-data stream), and that connection's state must not refuse orders or hide positions.
+    virtual bool status_gates_trading() const { return true; }
     // place / amend / cancel; called only by OrderService after the journal commit. Never retried,
     // de-duplicated or replayed: order traffic doesn't go through RequestScheduler. An op whose
     // connection_generation is no longer current, or whose deadline has passed, is refused, not sent. `done` reports the

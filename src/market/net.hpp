@@ -33,6 +33,8 @@ struct HttpRequest {
     QUrl url;
     QList<QPair<QByteArray, QByteArray>> headers;
     int timeout_ms{60000};  // the whole transfer; a longer one fails with status 0 (a network error)
+    QByteArray method{"GET"};  // order traffic only: POST, PATCH, DELETE (send())
+    QByteArray body;           // JSON for POST and PATCH
     QByteArray header(const QByteArray& name) const;  // case-insensitive; empty if absent
 };
 
@@ -52,12 +54,16 @@ public:
     virtual ~HttpTransport() = default;
     // Called on the scheduler's thread; `done` must be invoked on the same thread.
     virtual void get(const HttpRequest& request, std::function<void(HttpResponse)> done) = 0;
+    // An order request (request.method and body). Order traffic never goes through the scheduler. A transport that
+    // can't send answers with status 0 and writes nothing.
+    virtual void send(const HttpRequest& request, std::function<void(HttpResponse)> done);
 };
 
 class QtHttpTransport final : public HttpTransport {
 public:
     explicit QtHttpTransport(QObject* owner, QByteArray user_agent = "ShareWatchingApp/0.1 (open-source desktop client)");
     void get(const HttpRequest& request, std::function<void(HttpResponse)> done) override;
+    void send(const HttpRequest& request, std::function<void(HttpResponse)> done) override;
 
 private:
     QNetworkAccessManager* nam_;

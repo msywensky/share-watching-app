@@ -51,6 +51,12 @@ struct Recorder {
         b = hub.subscribe(swa::market::ExecutionsTopic{broker}, &ctx, [this](const swa::market::Execution& x) { execs.push_back(x); },
                           swa::hub::Throttle::ordered());
     }
+    // The broker's id for an order, from the first update that names it (for a broker that names the order in its reply).
+    QString broker_id_of(const QString& ref) const {
+        for (const auto& u : updates)
+            if (u.handle.order_ref == ref && !u.handle.broker_order_id.isEmpty()) return u.handle.broker_order_id;
+        return {};
+    }
     std::optional<swa::market::OrderState> state(const QString& ref) const {
         for (auto it = updates.rbegin(); it != updates.rend(); ++it)
             if (it->handle.order_ref == ref && !it->warning_only && it->state != swa::market::OrderState::Unknown) return it->state;
@@ -152,8 +158,13 @@ inline void broker_conformance(BrokerTarget& t) {
     const auto bc = cf::resolve(t);
     const auto op = cf::place_op(t, bc, 2, t.working_price);
     const QString ref = op.request.order_ref;
-    const auto placed = cf::dispatch(t, op);
+    auto placed = cf::dispatch(t, op);
     REQUIRE(placed.sent);
+    if (placed.broker_order_id.isEmpty()) {
+        // A broker that names the order in its reply (not at dispatch, as Alpaca does) says so in its first update.
+        REQUIRE(cf::wait([&] { return !rec.broker_id_of(ref).isEmpty(); }));
+        placed.broker_order_id = rec.broker_id_of(ref);
+    }
     REQUIRE_FALSE(placed.broker_order_id.isEmpty());
     REQUIRE(cf::wait([&] { return rec.state(ref) == OrderState::Working; }));
 

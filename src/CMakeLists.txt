@@ -81,7 +81,8 @@ swa_module(swa_ib SOURCES ib/ib_orders.hpp ib/ib_orders.cpp ib/ib.hpp ib/ib_clie
   ib/ib_options.hpp ib/ib_options.cpp ib/ib_account.hpp ib/ib_account.cpp DEPS swa_market swa_ibproto Qt6::Network)
 # L3.5: Alpaca market data (REST + WebSocket stream)
 swa_module(swa_alpaca SOURCES alpaca/alpaca.hpp alpaca/alpaca_providers.hpp alpaca/alpaca_rest.cpp alpaca/alpaca_history.cpp
-  alpaca/alpaca_live.cpp alpaca/alpaca_options.cpp alpaca/alpaca_entry.cpp DEPS swa_market Qt6::WebSockets Qt6::Concurrent)
+  alpaca/alpaca_live.cpp alpaca/alpaca_options.cpp alpaca/alpaca_entry.cpp alpaca/alpaca_trading.hpp alpaca/alpaca_trading.cpp
+  DEPS swa_market Qt6::WebSockets Qt6::Concurrent)
 # L3.5: IB protocol core (decision 0010). Qt only: it links neither swa_base nor swa_market, so it can
 # be moved to its own repository later. The check below keeps it that way.
 swa_module(swa_ibproto SOURCES ibproto/ib_wire.cpp ibproto/ib_wire.hpp ibproto/ib_messages.cpp ibproto/ib_messages.hpp

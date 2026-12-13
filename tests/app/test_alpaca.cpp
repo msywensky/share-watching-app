@@ -738,7 +738,7 @@ TEST_CASE("the broker registry picks configured providers by rank and remembers 
     REQUIRE(e);
     CHECK(e->provides(market::History));
     CHECK(e->provides(market::Live));
-    CHECK_FALSE(e->provides(market::Orders));
+    CHECK(e->provides(market::Orders));  // from phase A0 (the router); the ticket's contract lookups use it from A2
     CHECK(reg.providing(market::Live).size() == 2);
     // Without keys Alpaca isn't configured: the demo is used.
     base::SecretStore::remove(reg.setting_name("alpaca", "key_id"));

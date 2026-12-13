@@ -111,6 +111,52 @@ void AlpacaRest::assets(std::function<void(QVector<Asset>, FetchError)> done) {
                });
 }
 
+// One record by symbol. Interactive: an order ticket is waiting for it. Not paged, not cached here (the router caches).
+void AlpacaRest::asset(const QString& symbol, std::function<void(std::optional<Asset>, FetchError)> done) {
+    const QString path = "/v2/assets/" + symbol;
+    market::RequestScheduler::Request r;
+    r.dedupe = "alpaca-asset:" + path;
+    r.priority = market::Interactive;
+    r.label = path;
+    AlpacaRest* rest = this;
+    r.build = [rest, path](const market::RequestScheduler::Request&) {
+        market::HttpRequest h;
+        h.url = QUrl(rest->config().trading_host() + path);
+        h.headers = rest->config().auth_headers();
+        return h;
+    };
+    scheduler_.submit(std::move(r), [done](const market::HttpResponse& resp) {
+        if (resp.status == 404) return done(std::nullopt, FetchError::UnknownSymbol);
+        if (resp.status != 200) return done(std::nullopt, map_http(resp.status, resp.body));
+        Asset a;
+        if (!parse_asset(resp.body, a)) return done(std::nullopt, FetchError::Other);
+        done(a, FetchError::None);
+    });
+}
+
+void AlpacaRest::option_contract(const QString& symbol, std::function<void(std::optional<OptionContractInfo>, FetchError)> done) {
+    const QString path = "/v2/options/contracts/" + symbol;
+    market::RequestScheduler::Request r;
+    r.dedupe = "alpaca-contract:" + path;
+    r.priority = market::Interactive;
+    r.label = path;
+    AlpacaRest* rest = this;
+    r.build = [rest, path](const market::RequestScheduler::Request&) {
+        market::HttpRequest h;
+        h.url = QUrl(rest->config().trading_host() + path);
+        h.headers = rest->config().auth_headers();
+        return h;
+    };
+    scheduler_.submit(std::move(r), [done](const market::HttpResponse& resp) {
+        if (resp.status == 404) return done(std::nullopt, FetchError::UnknownSymbol);
+        if (resp.status != 200) return done(std::nullopt, map_http(resp.status, resp.body));
+        bool ok = false;
+        const OptionContractInfo c = parse_option_contract(resp.body, &ok);
+        if (!ok) return done(std::nullopt, FetchError::Other);
+        done(c, FetchError::None);
+    });
+}
+
 // ================================================================ history
 AlpacaHistoryProvider::AlpacaHistoryProvider(AlpacaRest& rest, market::MarketCalendar& cal, QObject* parent)
     : QObject(parent), rest_(rest), cal_(cal) {

@@ -316,21 +316,18 @@ QVector<Snapshot> parse_snapshots(const QByteArray& body) {
     return out;
 }
 
-bool OptionContractInfo::standard() const {
+bool OptionContractInfo::adjusted() const {
     const auto& in = contract.instrument;
-    const bool digit = !in.option_root.isEmpty() && in.option_root.back().isDigit();
-    return !digit && std::abs(in.multiplier - 100) < 1e-9 && (!std::isfinite(size) || std::abs(size - 100) < 1e-9);
+    return !in.option_root.isEmpty() && in.option_root.back().isDigit();
 }
 
-OptionContractsPage parse_option_contracts(const QByteArray& body) {
-    OptionContractsPage p;
-    const auto doc = QJsonDocument::fromJson(body);
-    if (!doc.isObject()) return p;
-    const auto o = doc.object();
-    p.ok = o.value("option_contracts").isArray();
-    for (const auto& v : o.value("option_contracts").toArray()) {
-        const auto c = v.toObject();
-        OptionContractInfo x;
+bool OptionContractInfo::standard() const {
+    const auto& in = contract.instrument;
+    return !adjusted() && std::abs(in.multiplier - 100) < 1e-9 && (!std::isfinite(size) || std::abs(size - 100) < 1e-9);
+}
+
+// One contract record, from the list or from the single-contract endpoint, which return the same fields.
+static bool option_from_json(const QJsonObject& c, OptionContractInfo& x) {
         auto& in = x.contract.instrument;
         in.code = c.value("symbol").toString().trimmed().toUpper();
         in.kind = InstrumentKind::Option;
@@ -347,15 +344,35 @@ OptionContractsPage parse_option_contracts(const QByteArray& body) {
         x.asset_id = c.value("id").toString();
         x.underlying = c.value("underlying_symbol").toString();
         x.tradable = c.value("tradable").toBool();
+        x.status = c.value("status").toString();
+        x.penny = c.value("ppind").toBool();
         if (in.option_root.isEmpty())  // the root is the OCC symbol before its 15-character tail
             in.option_root = in.code.size() > 15 ? in.code.left(in.code.size() - 15) : QString();
         x.contract.open_interest = num(c.value("open_interest"));
         x.contract.oi_date = QDate::fromString(c.value("open_interest_date").toString(), Qt::ISODate);
-        if (in.code.isEmpty() || !in.expiry.isValid() || !std::isfinite(in.strike) || in.right.isNull()) continue;
-        p.contracts.push_back(x);
+        return !(in.code.isEmpty() || !in.expiry.isValid() || !std::isfinite(in.strike) || in.right.isNull());
+}
+
+OptionContractsPage parse_option_contracts(const QByteArray& body) {
+    OptionContractsPage p;
+    const auto doc = QJsonDocument::fromJson(body);
+    if (!doc.isObject()) return p;
+    const auto o = doc.object();
+    p.ok = o.value("option_contracts").isArray();
+    for (const auto& v : o.value("option_contracts").toArray()) {
+        OptionContractInfo x;
+        if (option_from_json(v.toObject(), x)) p.contracts.push_back(x);
     }
     p.next_page = o.value("next_page_token").toString();
     return p;
+}
+
+OptionContractInfo parse_option_contract(const QByteArray& body, bool* ok) {
+    OptionContractInfo x;
+    const auto doc = QJsonDocument::fromJson(body);
+    const bool good = doc.isObject() && option_from_json(doc.object(), x);
+    if (ok) *ok = good;
+    return x;
 }
 
 OptionSnapshotsPage parse_option_snapshots(const QByteArray& body) {
@@ -434,9 +451,26 @@ QVector<Asset> parse_assets(const QByteArray& body) {
         a.name = o.value("name").toString();
         a.exchange = o.value("exchange").toString();
         a.tradable = o.value("tradable").toBool();
+        a.asset_class = o.value("class").toString();
+        a.status = o.value("status").toString();
         if (!a.symbol.isEmpty() && !a.symbol.contains('/')) out.push_back(a);
     }
     return out;
+}
+
+bool parse_asset(const QByteArray& body, Asset& out) {
+    const auto doc = QJsonDocument::fromJson(body);
+    if (!doc.isObject()) return false;
+    const auto o = doc.object();
+    out = Asset{};
+    out.id = o.value("id").toString();
+    out.symbol = o.value("symbol").toString();
+    out.name = o.value("name").toString();
+    out.exchange = o.value("exchange").toString();
+    out.asset_class = o.value("class").toString();
+    out.status = o.value("status").toString();
+    out.tradable = o.value("tradable").toBool();
+    return !out.id.isEmpty() && !out.symbol.isEmpty();
 }
 
 SplitsPage parse_splits(const QByteArray& body, const QString& symbol) {
