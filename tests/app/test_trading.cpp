@@ -1316,3 +1316,104 @@ TEST_CASE("a reconcile adds nothing to the journal for orders and executions tha
     CHECK(event_rows(rig, a.order_ref) > rows);
     CHECK(executions_changed == 1);
 }
+
+// ================================================================ journey findings, batch 3: replaces and outside orders
+TEST_CASE("an unanswered replace doesn't leave the replaced order pending: the app asks the broker", "[trading][amend]") {
+    demo::DemoBroker::Options o;
+    o.replace_mode = true;  // an amend is a new order, as on Alpaca
+    TradeRig rig(o);
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(rig.order(r.order_ref).state == OrderState::Working);
+    demo::DemoBroker::Faults quiet;
+    quiet.drop_acks = true;  // the broker replaces the order but reports nothing
+    rig.broker->set_faults(quiet);
+    const auto a = rig.send(*rig.svc->amend_draft(r.order_ref, 10, 9.10));
+    REQUIRE(a.sent);
+    REQUIRE(a.order_ref != r.order_ref);
+    REQUIRE(rig.order(r.order_ref).state == OrderState::PendingReplace);
+    // Both waits end (200 ms in the rig). The replaced order is not left pending: the reconcile its timeout starts finds it
+    // replaced, and the replacement working.
+    REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Replaced; }, 2000));
+    CHECK(rig.spin_until([&] { return rig.order(a.order_ref).state == OrderState::Working; }, 1000));
+}
+
+TEST_CASE("a report of the app's own order that isn't in memory reads the order from the journal", "[trading][journal]") {
+    TradeRig rig;
+    // An order the app placed and saw filled ten days ago (wall clock: a restart's cut-off runs on it): journaled as the
+    // running app would have, and not read back at the next start.
+    const Millis then = QDateTime::currentMSecsSinceEpoch() - 10 * 86400000LL;
+    const QString ref = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    market::OrderOp op;
+    op.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    op.kind = market::OrderOp::Place;
+    op.account = rig.account;
+    op.request.broker = rig.broker_id;
+    op.request.account = rig.account;
+    op.request.instrument = TradeRig::stock();
+    op.request.side = Side::Buy;
+    op.request.quantity = 10;
+    op.request.type = market::OrderType::Limit;
+    op.request.limit_price = 9.00;
+    op.request.order_ref = ref;
+    REQUIRE(rig.journal->record_op(op, then));
+    rig.journal->mark_dispatched(op.op_id, then, "D77");
+    auto x = exec_for("old-1", "D77", "pD77", 10, then);
+    x.order_ref = ref;
+    rig.journal->append_execution(ref, x);
+    market::OrderUpdate filled;
+    filled.handle = {"demo", ref, "D77"};
+    filled.state = OrderState::Filled;
+    filled.filled = 10;
+    filled.account = rig.account;
+    filled.perm_ref = "pD77";
+    filled.source = "order_status";
+    filled.app_owned = true;
+    filled.time = then;
+    rig.journal->append_update(ref, filled);
+    rig.restart();
+    REQUIRE(rig.svc->order(ref) == nullptr);
+    // The broker reports it among its completed orders (IB's go back further than the days a restart reads).
+    auto report = filled;
+    report.source = "completed_order";
+    report.time = QDateTime::currentMSecsSinceEpoch();
+    report.details = details_of(10, 9.00);
+    publish(rig, report);
+    const auto* o = rig.svc->order(ref);
+    REQUIRE(o);
+    CHECK(o->app_owned);  // the app's own order, not one "from outside the app"
+    CHECK(o->state == OrderState::Filled);
+    CHECK(o->filled() == 10);  // its executions came back from the journal
+    CHECK(o->request.instrument.code == "DEMO1");
+    rig.svc->show_earlier();  // and reading the earlier orders doesn't add it again
+    CHECK(std::count_if(rig.svc->orders().begin(), rig.svc->orders().end(), [&](const auto& y) { return y.order_ref == ref; }) == 1);
+    // An execution of it read the same way: matched, nothing added.
+    rig.hub.publish(market::ExecutionsTopic{"demo"}, x);
+    spin(30);
+    CHECK(rig.svc->order(ref)->filled() == 10);
+}
+
+TEST_CASE("an Unknown order from outside the app isn't counted as the app's, and can't be marked resolved", "[trading][outside]") {
+    TradeRig rig;
+    market::OrderUpdate u;  // TWS isn't working an order entered there (Inactive): Unknown in the neutral state
+    u.handle = {"demo", {}, "901"};
+    u.state = OrderState::Unknown;
+    u.broker_status = "Inactive";
+    u.account = "DEMO001";
+    u.perm_ref = "p901";
+    u.app_owned = false;
+    u.details = market::OrderDetails{"DEMO1", Side::Buy, 3, market::OrderType::Limit, 8.0, market::Tif::Day};
+    publish(rig, u);
+    const auto* o = rig.svc->order("ext:demo:p901");
+    REQUIRE(o);
+    CHECK(o->state == OrderState::Unknown);
+    CHECK(rig.svc->unknown_count() == 0);  // no "the app can't prove" banner for an order it never sent
+    rig.svc->mark_resolved("ext:demo:p901");
+    CHECK_FALSE(o->resolved);
+    // The app's own Unknown order still counts.
+    demo::DemoBroker::Faults quiet;
+    quiet.drop_acks = true;
+    rig.broker->set_faults(quiet);
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 5, 8.50));
+    REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Unknown; }, 2000));
+    CHECK(rig.svc->unknown_count() == 1);
+}

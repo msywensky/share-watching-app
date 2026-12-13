@@ -757,3 +757,26 @@ TEST_CASE("the Orders panel's tab counts follow the orders", "[trading][ui]") {
     REQUIRE(wait_for([&] { return p.tabs()->tabText(ui::OrdersModel::Working) == "Working (1)"; }));
     CHECK(p.tabs()->tabText(ui::OrdersModel::Closed) == "Cancelled/Rejected (1)");
 }
+
+TEST_CASE("the Orders panel lists an outside Unknown order without the banner or Mark resolved", "[trading][ui][outside]") {
+    TradeUi u;
+    ui::OrdersPanel p(u.ctx);
+    p.resize(900, 400);
+    p.show();
+    market::OrderUpdate o;  // an order entered in TWS that TWS isn't working (Inactive)
+    o.handle = {"demo", {}, "902"};
+    o.state = market::OrderState::Unknown;
+    o.broker_status = "Inactive";
+    o.account = "DEMO001";
+    o.perm_ref = "p902";
+    o.app_owned = false;
+    o.details = market::OrderDetails{"DEMO1", market::Side::Buy, 3, market::OrderType::Limit, 8.0, market::Tif::Day};
+    u.hub.publish(market::OrdersTopic{"demo"}, o);
+    REQUIRE(wait_for([&] { return u.svc->order("ext:demo:p902") != nullptr; }));
+    p.show_tab(ui::OrdersModel::Unknown);
+    REQUIRE(wait_for([&] { return p.model()->rowCount() == 1; }));
+    CHECK(p.model()->cell_text(0, "Source") == "outside the app");
+    CHECK_FALSE(p.banner()->isVisible());
+    p.select_row(0);
+    CHECK_FALSE(p.resolve_button()->isEnabled());
+}

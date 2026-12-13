@@ -390,7 +390,8 @@ void OrdersPanel::update_actions() {
     const bool unknown_tab = tabs_->currentIndex() == OrdersModel::Unknown;
     check_->setVisible(unknown_tab);
     resolve_->setVisible(unknown_tab);
-    resolve_->setEnabled(o && o->state == OrderState::Unknown && !o->resolved);
+    // The app's own orders only: one placed outside the app is the broker's to settle (DEF-09).
+    resolve_->setEnabled(o && o->app_owned && o->state == OrderState::Unknown && !o->resolved);
     check_->setEnabled(svc_ && svc_->has_router());
     cancel_all_->setEnabled(cancellable_count(svc_, accounts_->currentData().toString()) > 0);
     cancel_all_->setToolTip(accounts_->currentData().toString().isEmpty() ? "Choose an account first"

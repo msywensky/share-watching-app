@@ -242,6 +242,11 @@ private:
     TrackedOrder* match(const QString& broker, const QString& order_ref, const QString& broker_order_id, const QString& perm_ref,
                         const QString& account);
     void load_journal(bool startup);
+    // The order as its journal events fold to it, as a restart reads it in.
+    TrackedOrder from_journal(const JournalOrder& j) const;
+    // An app order a broker reports that isn't in memory, read back from the journal and added; nullptr if the journal
+    // doesn't hold it (DEF-08).
+    TrackedOrder* restore(const QString& broker_id, const QString& order_ref);
     // A journal request with its instrument resolved against the current store (see Env::current_instrument).
     market::OrderRequest current_request(market::OrderRequest r) const;
     void on_status(const QString& broker, const hub::BrokerStatus& s);

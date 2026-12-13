@@ -628,7 +628,8 @@ namespace {
 
 int recount_unknown(const orders::OrderService& svc) {
     int n = 0;
-    for (const auto& o : svc.orders()) n += o.state == OrderState::Unknown && !o.resolved && o.broker_status != "done_for_day";
+    for (const auto& o : svc.orders())
+        n += o.app_owned && o.state == OrderState::Unknown && !o.resolved && o.broker_status != "done_for_day";
     return n;
 }
 

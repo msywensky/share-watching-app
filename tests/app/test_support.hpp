@@ -257,6 +257,8 @@ struct FakeHttp final : market::HttpTransport {
         std::mutex m;
         QVector<market::HttpRequest> requests;
         std::function<market::HttpResponse(const market::HttpRequest&)> handler;
+        // Optional: how long to hold a request's reply, in ms (default: answered on the next event-loop turn, in order).
+        std::function<int(const market::HttpRequest&)> delay;
         int count() {
             std::lock_guard l(m);
             return int(requests.size());
@@ -275,15 +277,17 @@ struct FakeHttp final : market::HttpTransport {
     std::shared_ptr<Shared> shared = std::make_shared<Shared>();
     void get(const market::HttpRequest& req, std::function<void(market::HttpResponse)> done) override {
         std::function<market::HttpResponse(const market::HttpRequest&)> h;
+        std::function<int(const market::HttpRequest&)> d;
         {
             std::lock_guard l(shared->m);
             shared->requests.push_back(req);
             h = shared->handler;
+            d = shared->delay;
         }
         market::HttpResponse r;
         if (h) r = h(req);
         else r.status = 404;
-        QTimer::singleShot(0, qApp, [done, r] { done(r); });
+        QTimer::singleShot(d ? d(req) : 0, qApp, [done, r] { done(r); });
     }
     // Order traffic (POST, PATCH, DELETE) is recorded and answered the same way; the request keeps its method and body.
     void send(const market::HttpRequest& req, std::function<void(market::HttpResponse)> done) override { get(req, std::move(done)); }
