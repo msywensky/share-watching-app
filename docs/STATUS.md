@@ -16,8 +16,8 @@ checked against a live broker, unless the row says so.
 | 1 | Remove EODHD, the gap filler, FX and non-US code; new schema; US-only demo | Done | #3, 2026-12-07 | none recorded |
 | 2 | Alpaca stock data (history, live, symbols, calendar) | Done | #5, 2026-12-08 | none recorded |
 | 3 | Options: instruments, chain service, Option Chain window (demo and Alpaca) | Built | #11, 2026-12-08 | Alpaca exit criteria with real keys on Windows and Linux (owner). On macOS, 2026-12-12: the chain loads for SPY (20 strikes, streaming); the expiry and strike changes are not yet checked |
-| 4 | Clean-room IB client (`src/ib/`) | Built; Step 0 passed on Windows. On a MacBook Pro (M1 Pro), 2026-12-12, against paper Gateway: handshake, account requests, what-if preview and contract resolution pass | #15, 2026-12-09 | Reference data, history and market data on a clean paper session (not passed on 2026-12-12; see Last checked). The `--ib` app check. The Mac mini row of the version matrix in 0009 (owner). TWS itself was not tested: the owner uses IBKR Desktop |
-| 5 | IB stock data (history, live, symbols, calendar) | Built against the fake server | #19, 2026-12-10 | Measurements (plan item 7) and exit criteria on paper TWS or Gateway, Windows and the Mac mini (owner) |
+| 4 | Clean-room IB client (`src/ib/`) | Built; Step 0 passed on Windows. On a MacBook Pro (M1 Pro), 2026-12-12, against paper Gateway: handshake, account requests, what-if preview and contract resolution pass | #15, 2026-12-09 | Reference data, history and market data on a clean paper session (not passed on 2026-12-12; see Last checked). The `--ib` app check: connects and streams delayed quotes; chart history not confirmed (see Last checked). The Mac mini row of the version matrix in 0009 (owner). TWS itself was not tested: the owner uses IBKR Desktop |
+| 5 | IB stock data (history, live, symbols, calendar) | Built against the fake server | #19, 2026-12-10 | Measurements (plan item 7): a provisional run on 2026-12-12 (see Last checked); the real-time questions need a subscribed account or a trading day. Exit criteria on paper TWS or Gateway, Windows and the Mac mini (owner) |
 | 6 | IB option chain | Built against the fake server | #26, 2026-12-10 | Exit criteria on TWS paper, Windows and the Mac mini (owner) |
 | 7 | Broker portfolio (IB) | Built against the fake server | #29, 2026-12-10 | The message check and the exit criteria on TWS paper, Windows and the Mac mini (owner). The read-only check is `SWA_IB_LIVE_PORT=7497 … "a real paper TWS reports the portfolio messages"`; it passed on the MacBook against paper Gateway on 2026-12-12 |
 | 8 | Single-leg trading (limit and market) | Built against the demo broker and the fake server | #31, 2026-12-11 | Paper exit criteria on TWS, Windows and the Mac mini (owner). Live enablement (plan item 9) is a separate step that needs the owner's sign-off |
@@ -40,9 +40,30 @@ PR numbers are for `msywensky/share-watching-app`. Dates are the merge dates on 
 
 ## Last checked
 
-Checked against `main` at `7c90276` (2026-12-12). The phase rows come from the merged history and the plan. The
+Checked against `main` at `33ba89e` (2026-12-12). The phase rows come from the merged history and the plan. The
 "still to do" items are as the plan recorded them on 2026-12-11, except where a row says otherwise.
 
+- **2026-12-12 (Saturday, closed session), IB measurements (plan item 7, 0009), MacBook Pro, paper Gateway 4002, server
+  178, app closed:** `[.ib-measure]` passed (3 assertions). Provisional until a trading day, because the account has no
+  API real-time market-data subscription and the market was closed. The results:
+  - Real-time stock data through the API is refused (10089; delayed data is available). Tick-by-tick is refused too
+    (10189). So the real-time questions are unmeasured: `reqMarketDataType(3)`, the tick-by-tick layout, tick 8 volume.
+  - Lines: IB refused the 101st line after 100 were held. A snapshot and keepUpToDate were answered while all lines were
+    in use.
+  - History accepted (TRADES, extended hours), up to the last step tried: 1 min 30 D, 5 min 180 D, 1 hour 2 Y, 1 day
+    30 Y. Daily bar time with formatDate 2 is `yyyyMMdd`. IB omits 1-minute bars with no trades (AAPL: 60 minutes missing
+    in one 2-day window).
+  - Daily volume equals the sum of its 1-minute bars (ratio 1.000 over 390 bars). Shares or round lots is not settled
+    yet: compare with a public source for 2026-12-11.
+  - NVDA close on 2024-06-07 in the TRADES history is split-adjusted (120.89; split 10:1 on 2024-06-10).
+  - Options: AAPL on SMART has 25 expiries and 149 strikes. Streaming options with generic ticks 100, 101, 106 returned
+    price and size ticks only, no greeks or open interest (delayed, 10091). The option snapshot returned price ticks only.
+  - An earlier run of the same test (22:20 New York) was made with the app open; its figures are superseded by this run.
+- **2026-12-12, `--ib` app smoke check (MacBook Pro, paper Gateway 4002, app closed beforehand):** the app connects
+  (client id 17, account DU•••468), the data farms report OK, the trading calendar comes from IB, the watchlist streams
+  SPY, TSLA and QQQ (delayed, 3 lines), and the portfolio shows net liquidation and no positions. The charts still show
+  "Loading..." 45 seconds after start, so history in the app is not confirmed. The option chain was not exercised (no
+  underlying chosen). The run was not repeated.
 - **2026-12-12, Phase 4, macOS (MacBook Pro, M1 Pro, macOS 26.6.2, IB Gateway 10.50, paper, server 178):**
   - Pass (read-only tests, `[.ib-live]`): the handshake, account requests, the what-if preview and order queries, and
     contract resolution (stock and option). The portfolio message check (Phase 7) also passes after a test fix that
