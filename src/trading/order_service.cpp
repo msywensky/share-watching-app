@@ -260,7 +260,8 @@ bool OrderService::positions_complete(const QString& broker_id) const {
     const auto list = positions_of(broker_id);
     if (!list.complete) return false;
     // A list from an earlier connection is not this one's: it must carry the router's current generation.
-    return b->status.state == "connected" && list.generation == b->router->connection_generation();
+    return (!b->router->status_gates_trading() || b->status.state == "connected") &&
+           list.generation == b->router->connection_generation();
 }
 
 std::optional<double> OrderService::position(const QString& broker_id, const QString& account, const QString& symbol) const {
@@ -335,7 +336,7 @@ std::optional<Issue> OrderService::account_refusal(const QString& broker_id, con
     if (const QString why = b->router->trading_blocked(); !why.isEmpty()) return refuse("broker.blocked", why);
     bool on_login = false;
     for (const auto& a : b->status.accounts) on_login = on_login || a.account == account;
-    if (!on_login || b->status.state != "connected")
+    if (!on_login || (b->router->status_gates_trading() && b->status.state != "connected"))
         return refuse("account.missing", tr("Account %1 is not on the broker's current login.").arg(base::mask_account(account)));
     const auto paper = paper_of(broker_id, account);
     // Unknown stops everything, a cancel too (the plan's rule): the app can't tell which account kind it would touch.
@@ -851,7 +852,9 @@ TrackedOrder& OrderService::add_order(TrackedOrder o) {
 }
 
 void OrderService::track_unknown(const TrackedOrder& o) {
-    if (o.state == OrderState::Unknown && !o.resolved) unknown_refs_.insert(o.order_ref);
+    // An order Alpaca ended for the day is Unknown only in the neutral state: it is shown as ended, not as a problem (A3 item 5).
+    const bool ended_for_day = o.broker_status == "done_for_day";
+    if (o.state == OrderState::Unknown && !o.resolved && !ended_for_day) unknown_refs_.insert(o.order_ref);
     else unknown_refs_.remove(o.order_ref);
 }
 
@@ -1147,11 +1150,17 @@ void OrderService::on_update(const QString& broker_id, const market::OrderUpdate
             }
         }
     }
-    if (next == OrderState::Replaced && u.replaced_by) {
+    // The link is set when the replacement is sent; a replaced event that names no ref (the stream's) keeps it (review M3).
+    if (next == OrderState::Replaced && u.replaced_by && !u.replaced_by->order_ref.isEmpty()) {
         o->replaced_by = u.replaced_by->order_ref;
         if (auto* n = find(u.replaced_by->order_ref)) n->replaces = o->order_ref;
     }
     if (next == OrderState::Submitting && o->dispatched) next = cur == OrderState::Unknown ? OrderState::Working : cur;
+    // A replacement the broker never took leaves the order it was to replace as it was: the change is undone (plan A3;
+    // review B3). In replace mode (Alpaca) the old order is PendingReplace with no pending_amend, so the test is the state.
+    if (next == OrderState::Rejected && !o->replaces.isEmpty()) {
+        if (auto* old = find(o->replaces); old && old->state == OrderState::PendingReplace) undo_pending(*old, u.message, Change::Amend);
+    }
     o->message = u.message.isEmpty() ? o->message : u.message;
     o->state = next;
     if (next == OrderState::PendingCancel) o->pending_cancel = true;
@@ -1195,6 +1204,14 @@ void OrderService::on_execution(const QString& broker_id, const market::Executio
         n.state = OrderState::Filled;
         n.created = n.updated = x.time;
         o = &add_order(n);
+    }
+    // A fill the order already holds under another id is the same fill (plan A3; review B1). The stream's execution id and the
+    // FILL activity's id are not known to match, and a restart forgets the router's watermark, so the total decides: an
+    // execution whose cumulative quantity the held total already covers adds nothing.
+    if (x.corrects.isEmpty() && x.cum_qty > 0 && o->executions.count(x.exec_id) == 0) {
+        double held = 0;
+        for (const auto& [id, held_x] : o->executions) held += held_x.qty;
+        if (x.cum_qty <= held + kEps) return;
     }
     if (!x.corrects.isEmpty()) o->executions.erase(x.corrects);
     market::Execution e = x;

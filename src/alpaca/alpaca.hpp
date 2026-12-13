@@ -143,9 +143,12 @@ QVector<store::CalendarDay> parse_calendar(const QByteArray& body, const QDate& 
 
 struct Asset {
     QString id, symbol, name, exchange;
+    QString asset_class, status;  // us_equity; active | inactive
     bool tradable{false};
 };
 QVector<Asset> parse_assets(const QByteArray& body);
+// /v2/assets/{symbol}: one asset record. False when the body is not an asset.
+bool parse_asset(const QByteArray& body, Asset& out);
 
 // /v2/options/contracts: each contract as a chain contract (OCC symbol, expiry, strike, right,
 // multiplier, root, previous day's open interest), plus what the chain spec and the broker contract
@@ -155,7 +158,10 @@ struct OptionContractInfo {
     QString asset_id, underlying;
     double size{kNaN};  // shares delivered; 100 for a standard contract
     bool tradable{false};
-    bool standard() const;  // multiplier and size 100, and the root has no adjustment digit
+    QString status;      // active | inactive
+    bool penny{false};   // ppind: in the penny program (cheaper tick below $3)
+    bool adjusted() const;  // the root has an adjustment digit (a non-standard deliverable)
+    bool standard() const;  // multiplier and size 100, and not adjusted
 };
 struct OptionContractsPage {
     QVector<OptionContractInfo> contracts;
@@ -163,6 +169,8 @@ struct OptionContractsPage {
     bool ok{false};
 };
 OptionContractsPage parse_option_contracts(const QByteArray& body);
+// /v2/options/contracts/{symbol}: one contract record. `ok` is false when the body is not a contract.
+OptionContractInfo parse_option_contract(const QByteArray& body, bool* ok);
 
 // /v1beta1/options/snapshots: latest quote and trade, the day's volume, and Alpaca's own IV and
 // greeks (used only for the cross-check).

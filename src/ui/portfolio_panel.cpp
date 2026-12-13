@@ -91,7 +91,7 @@ public:
 
 // ================================================================ PositionsModel
 const QStringList& PositionsModel::all_columns() {
-    static const QStringList c = {"Account", "Symbol", "Description", "Type", "Expiry", "Strike", "Qty", "Avg cost", "Last",
+    static const QStringList c = {"Account", "Symbol", "Description", "Type", "Expiry", "Strike", "Qty", "Available", "Avg cost", "Last",
                                   "Mkt value", "Unrealised", "Unrealised %", "Day P&L", "Realised", "% of net liq"};
     return c;
 }
@@ -148,6 +148,7 @@ QString PositionsModel::cell_text(int r, const QString& col) const {
     if (col == "Expiry") return option && in && in->expiry.isValid() ? in->expiry.toString("yyyy-MM-dd") : QString();
     if (col == "Strike") return option && in ? price(in->strike) : QString();
     if (col == "Qty") return quantity(p.qty);
+    if (col == "Available") return p.available ? quantity(*p.available) : kDash;
     if (col == "Avg cost") return price(p.avg_cost);
     if (col == "Last") return price(row->last());
     if (col == "Mkt value") return money(row->market_value());

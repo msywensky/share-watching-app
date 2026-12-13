@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: Apache-2.0
+// swa_alpaca: trading on Alpaca, phases A0 to A3 of docs/alpaca-trading-plan.md. Decisions: docs/decisions/0013-alpaca-trading.md.
+//
+// A0 (foundations): the order lane for POST, PATCH and DELETE, the trade_updates connection, the paper flag from the trading host.
+// A1 (read-only): the account and its positions, read through the REST scheduler.
+// A2: contract lookups for the ticket (stock and standard option), with refusals and tick ladders.
+// A3: stock orders on paper (place, amend as a replace, cancel), the trade-updates stream, reconcile, outside orders. The
+//   router sends an order only while the account gates pass, the trade-updates stream is up and no reconcile is still being
+//   read, and only on the connection generation the op was prepared for.
+//
+// Threads: REST replies and the account arrive on the GUI thread. The trade_updates connection runs on a
+// market::FeedThread; its callbacks run there and the owner marshals them to the GUI thread.
+#pragma once
+
+#include <QByteArray>
+#include <QJsonObject>
+#include <QObject>
+#include <QString>
+#include <QTimer>
+#include <QVector>
+
+#include <QHash>
+#include <QSet>
+
+#include <deque>
+#include <functional>
+#include <memory>
+#include <optional>
+
+#include "alpaca/alpaca.hpp"
+#include "alpaca/alpaca_providers.hpp"
+#include "base/inflight.hpp"
+#include "hub/hub.hpp"
+#include "market/broker.hpp"
+#include "market/live_alloc.hpp"
+#include "market/net.hpp"
+#include "market/reconnect.hpp"
+#include "market/registry.hpp"
+
+class QWebSocket;
+
+namespace swa::alpaca::trading {
+
+// =============================================================== pure parsing and mapping
+// GET /v2/account: the fields the app shows and the checks read.
+struct AccountInfo {
+    bool valid{false};
+    QString account_number, status, currency, options_approved_level, options_trading_level;
+    bool trading_blocked{false}, account_blocked{false}, pattern_day_trader{false};
+    double buying_power{kNaN}, cash{kNaN}, equity{kNaN}, options_buying_power{kNaN};
+};
+AccountInfo parse_account(const QByteArray& json);
+
+// GET /v2/positions. Shorts are negative (Alpaca reports the side). Options: avg_entry_price is per share of premium,
+// multiplier 100 (the docs' example: 2 contracts, average 6.05, cost basis 1210 = 2 x 6.05 x 100).
+QVector<market::Position> parse_positions(const QByteArray& json, const QString& account, Millis time);
+
+// An error reply: the HTTP status, Alpaca's numeric code and the message. Decisions use the code; the message is for the
+// owner and can change without notice (decision 8).
+struct ApiError {
+    int status{0};
+    int code{0};
+    QString message;
+    // A refusal Alpaca gave: a 4xx with a body. Anything else (no answer, 5xx, 429) is not a refusal (decision 3).
+    bool definite() const { return status >= 400 && status < 500 && status != 429 && code != 0; }
+};
+ApiError parse_error(int status, const QByteArray& body);
+
+// The paper flag from the trading host (decision 6): paper-api is paper, api is live, anything else is unknown, and an
+// unknown host refuses trading.
+hub::BrokerPaper paper_of_host(const QString& trading_host);
+
+// One frame of the trade_updates stream as a JSON object: JSON text, or MessagePack (the paper stream sends binary
+// frames). An unreadable frame gives an empty object.
+QJsonObject frame_json(const QByteArray& frame);
+
+// =============================================================== transport pieces
+// Sends POST, PATCH and DELETE on its own transport and token bucket. Nothing is retried and nothing is de-duplicated.
+// A request whose deadline has passed, or whose check fails at the write, is not sent. Reads (account, positions,
+// lookups) do not use this lane; they go through the REST scheduler (decision 5).
+class AlpacaOrderLane final : public QObject {
+    Q_OBJECT
+public:
+    // `check` runs just before the write and returns "" to go ahead, or the reason not to send. `written` runs once:
+    // sent = true when the request has gone to the transport, sent = false (with the reason) when it was refused.
+    // `reply` runs when the answer arrives. Status 0 means no answer: the request may still have reached Alpaca.
+    using Check = std::function<QString()>;
+    using Written = std::function<void(bool sent, QString message)>;
+    using Reply = std::function<void(const market::HttpResponse&)>;
+    // `per_minute` is the bucket's refill rate. Until the trading limit is measured (plan, Still open 2), it is 60.
+    explicit AlpacaOrderLane(std::unique_ptr<market::HttpTransport> transport, int per_minute = 60, QObject* parent = nullptr);
+    ~AlpacaOrderLane() override;
+    void send(market::HttpRequest request, Millis deadline, Check check, Written written, Reply reply);
+    int queued() const { return int(queue_.size()); }
+
+private:
+    struct Pending {
+        market::HttpRequest request;
+        Millis deadline{0};
+        Check check;
+        Written written;
+        Reply reply;
+    };
+    void pump();
+    void refill();
+    std::unique_ptr<market::HttpTransport> transport_;
+    int per_minute_;
+    double tokens_;
+    Millis last_refill_{0};
+    std::deque<Pending> queue_;
+    QTimer timer_;
+};
+
+// The trade_updates connection: wss://{trading host}/stream, authenticated, then listening to trade_updates. It
+// reconnects through ReconnectPolicy. Frames (as JSON objects) go to Callbacks::frame on the feed thread.
+class AlpacaTradeStream final : public QObject {
+    Q_OBJECT
+public:
+    enum class State : std::uint8_t { Off, Connecting, Listening, Refused, Lost };
+    struct Callbacks {
+        std::function<void(const QJsonObject& frame)> frame;  // feed thread: trade_updates frames only
+        std::function<void(State, QString message)> state;     // feed thread
+    };
+    AlpacaTradeStream(Config cfg, Callbacks cb, QObject* parent = nullptr);
+    ~AlpacaTradeStream() override;
+    void start();
+    void stop();
+    // "https://host" becomes "wss://host/stream"; "http://127.0.0.1:port" (tests) becomes "ws://127.0.0.1:port/stream".
+    static QString url_for(const QString& trading_host);
+
+private:
+    void connect_socket();
+    void on_text(const QByteArray& frame);
+    void set_state(State s, const QString& message);
+    void schedule_reconnect();
+    Config cfg_;
+    Callbacks cb_;
+    market::FeedThread feed_;
+    QWebSocket* ws_{nullptr};                             // feed thread
+    QTimer* reconnect_timer_{nullptr};                    // feed thread
+    std::unique_ptr<market::ReconnectPolicy> reconnect_;  // feed thread
+    bool running_{false};                                 // GUI thread
+};
+
+// =============================================================== broker pieces
+// The account (A1): GET /v2/account and GET /v2/positions through the REST scheduler, interactive priority. Publishes
+// PositionsTopic{alpaca}, complete only after both reads succeed, and AccountSummaryTopic. Reloaded when the broker
+// account starts (the portfolio calls start()), and on request.
+class AlpacaAccount final : public QObject, public market::IBrokerAccount {
+    Q_OBJECT
+public:
+    AlpacaAccount(AlpacaRest& rest, hub::DataHub& hub, QObject* parent = nullptr);
+    QString broker_id() const override { return kId; }
+    // Reads once now. Then, while trading is on for the account, every 30 s until stop() (plan A1, item 3): the portfolio
+    // always shows the positions, and the refresh only runs when the account can trade.
+    void start() override;
+    void stop() override;
+    void set_trading_enabled(bool on) override;
+    // The number from the last successful account read: a failed read must not make the switch read it as unknown.
+    QString account_number() const override { return number_; }
+    void reload();
+    // The timer's interval and state; tests check them.
+    int refresh_interval_ms() const { return refresh_.interval(); }
+    bool refresh_running() const { return refresh_.isActive(); }
+
+    // Told the account once it has been read, so the instance can pass the number and paper flag on.
+    void set_on_account(std::function<void(const AccountInfo&)> f) { on_account_ = std::move(f); }
+    // The router's generation: the list says which connection it was read under. Defaults to 0.
+    void set_generation_source(std::function<quint64()> f) { generation_ = std::move(f); }
+
+    std::optional<AccountInfo> info() const { return info_; }
+    // The last complete list; nullopt until a complete read has succeeded.
+    std::optional<QVector<market::Position>> complete_positions() const { return positions_; }
+    // Signed quantity held of a symbol in the complete list (0 when absent); nullopt when the list is not complete.
+    std::optional<double> held(const QString& symbol) const;
+
+private:
+    void publish();
+    AlpacaRest& rest_;
+    hub::DataHub& hub_;
+    QTimer refresh_;  // GUI thread
+    bool started_{false};       // GUI thread: start() called and not stop()ped
+    bool trading_on_{false};    // GUI thread: Settings → Trading for this account
+    std::function<quint64()> generation_;
+    std::function<void(const AccountInfo&)> on_account_;
+    std::optional<AccountInfo> info_;
+    QString number_;  // GUI thread: the account number of the last successful account read; kept across failed reads
+    std::optional<QVector<market::Position>> positions_;
+    bool reading_{false};
+    bool again_{false};
+};
+
+// ---------------------------------------------------------------- orders (phase A3)
+// One order as Alpaca's order object describes it. REST replies and trade_updates events carry the same fields.
+struct TradeOrder {
+    QString id, client_order_id, symbol, side, type, status, replaced_by, replaces, asset_class, time_in_force;
+    double qty{0}, filled_qty{0}, filled_avg_price{kNaN}, limit_price{kNaN};
+    Millis time{0};  // updated_at (or submitted_at, created_at), local ms
+};
+TradeOrder parse_trade_order(const QJsonObject& o);
+// The neutral state for an order status or a trade_updates event name. Anything not in the table is Unknown and visible,
+// never guessed (plan A3, item 5). `accepted` is Working, not Submitting: OrderService turns a Submitting order that gets
+// no change into Unknown after 10 s, and an order Alpaca holds (an off-hours DAY order) is acknowledged.
+market::OrderState state_for_status(const QString& status);
+// Whether a client_order_id is one the app generated (a UUID, the order ref). Other orders are outside orders (plan A3, item 7).
+bool is_app_order_ref(const QString& client_order_id);  // the app's prefix and a UUID after it
+QString wire_client_id(const QString& ref);             // the client_order_id Alpaca receives: the app's prefix and the ref
+QString ref_from_client_id(const QString& client_order_id);  // the ref for an app order; an outside order keeps its client id
+// The bodies for POST /v2/orders and for PATCH /v2/orders/{id} (qty and limit price, with the new client_order_id).
+QJsonObject place_body(const market::OrderRequest& r);
+QJsonObject amend_body(const market::OrderRequest& r);
+// One trade_updates frame, mapped to what the router publishes. `update` is empty for a frame that carries no order.
+struct TradeEvent {
+    std::optional<market::OrderUpdate> update;
+    std::optional<market::Execution> exec;  // fill and partial_fill only
+};
+TradeEvent map_trade_event(const QJsonObject& frame, const QString& account, Millis now);
+
+// The order router. Phase A3: place (POST), amend (PATCH, a replace with a new id) and cancel (DELETE) on the order lane,
+// which never retries. The state comes from the trade_updates stream, which the router owns, and from reconcile (open
+// and closed orders, fills). An answer that is unclear (no answer, 5xx, an unreadable reply) leaves the order Unknown and
+// is looked up by client_order_id; nothing is resent. The blocked reason applies the account gates (A1, item 2).
+class AlpacaOrderRouter final : public QObject, public market::IOrderRouter {
+    Q_OBJECT
+public:
+    // `user` is the store whose broker_contract table caches the contracts; null means no cache (tests). The order lane
+    // sends over `order_transport`, which must not be the REST scheduler's (its requests are never retried).
+    AlpacaOrderRouter(AlpacaAccount& account, AlpacaRest& rest, hub::DataHub& hub, store::UserStore* user,
+                      std::unique_ptr<market::HttpTransport> order_transport, QObject* parent = nullptr);
+    ~AlpacaOrderRouter() override;
+    QString broker_id() const override { return kId; }
+    market::BrokerCapabilities capabilities() const override;
+    void resolve(const Instrument& in, std::function<void(market::BrokerContract)> done) override;
+    void preview(const market::OrderRequest& req, std::function<void(market::OrderPreview)> done) override;
+    // Changes on every change of the trade-updates connection (up or down): an op from an earlier one is refused.
+    quint64 connection_generation() const override { return generation_; }
+    QString trading_blocked() const override;
+    // The status topic is the market-data stream's: trading is gated by the account read and the trade-updates stream here.
+    bool status_gates_trading() const override { return false; }
+    void dispatch(const market::OrderOp& op, std::function<void(market::DispatchResult)> done) override;
+    void reconcile(std::function<void(market::ReconcileResult)> done) override;
+    // The trade-updates connection. Reconcile starts it too; it's idempotent.
+    void start_stream();
+    bool listening() const { return listening_; }
+
+private:
+    void place(const market::OrderOp& op, std::function<void(market::DispatchResult)> done);
+    void amend(const market::OrderOp& op, std::function<void(market::DispatchResult)> done);
+    void cancel(const market::OrderOp& op, std::function<void(market::DispatchResult)> done);
+    // GET /v2/orders:by_client_order_id for an order whose answer was unclear. found = true when Alpaca has it (published).
+    void lookup(const QString& ref, std::function<void(bool found, int status)> done);  // by client order id; status: HTTP
+    // A GET through the REST scheduler (reads are retried there; order writes are not).
+    void read(const QString& path_and_query, market::RequestPriority priority, std::function<void(const market::HttpResponse&)> done);
+    void publish_record(const TradeOrder& o, market::OrderState state, const QString& source, const QString& message = {});
+    void publish_update(market::OrderUpdate u);
+    void publish_execution(market::Execution x);
+    void on_frame(const QJsonObject& frame);
+    bool new_fill(const market::Execution& x);  // true once per fill: by cumulative quantity, across stream and reconcile
+    QString write_gate();                        // why an order write must wait: account gates, then the trade-updates stream
+    void on_stream_state(AlpacaTradeStream::State s, const QString& message);
+    void reconcile_reads(std::function<void(market::ReconcileResult)> done);
+
+    AlpacaAccount& account_;
+    AlpacaRest& rest_;
+    hub::DataHub& hub_;
+    std::unique_ptr<market::BrokerContractCache> cache_;            // GUI thread; null without a store
+    base::InflightMerger<QString, market::BrokerContract> merger_;  // concurrent lookups of one symbol share one request
+    AlpacaOrderLane lane_;                                          // order writes: POST, PATCH, DELETE; never retried
+    std::unique_ptr<AlpacaTradeStream> stream_;                     // declared after lane_: destroyed first (joins its thread)
+    quint64 generation_{1};                                         // GUI thread
+    bool listening_{false};                                         // GUI thread
+    bool refused_{false};                                           // GUI thread: Alpaca refused the trade-updates connection
+    bool reconciling_{false};                                       // GUI thread: writes wait for a reconcile that succeeds
+    Millis last_reconcile_{0};                                      // GUI thread; 0 = never
+    QSet<QString> seen_execs_;                                      // execution ids already published from trade updates
+    QHash<QString, double> filled_hw_;                              // highest cumulative fill published per broker order id
+    // Liveness token: reply callbacks hold a weak_ptr and return once the router is gone (a reply can outlive it in the lane or scheduler).
+    std::shared_ptr<int> alive_{std::make_shared<int>(0)};
+};
+
+// Whether a market order may go out on an account with this feed: a live account needs the SIP feed, which is fresh and
+// not delayed (plan A2, item 4). Paper accepts any feed. The ticket's market orders check it (phase A3).
+bool market_order_feed_ok(const QString& feed, bool paper);
+
+}  // namespace swa::alpaca::trading

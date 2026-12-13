@@ -1,0 +1,1188 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "alpaca/alpaca_trading.hpp"
+
+#include "market/msgpack.hpp"
+
+#include <QCoreApplication>
+#include <QDate>
+#include <QDateTime>
+#include <QDebug>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonValue>
+#include <QMetaObject>
+#include <QPointer>
+#include <QUuid>
+#include <QTimeZone>
+#include <QUrl>
+#include <QWebSocket>
+
+#include <algorithm>
+#include <vector>
+#include <cmath>
+#include <limits>
+
+namespace swa::alpaca::trading {
+namespace {
+
+namespace mp = market::msgpack;
+
+QString str_of(const QJsonValue& v) {
+    if (v.isString()) return v.toString();
+    if (v.isDouble()) return QString::number(v.toDouble());
+    return {};
+}
+
+double num_of(const QJsonValue& v) {
+    if (v.isDouble()) return v.toDouble();
+    if (v.isString()) {
+        bool ok = false;
+        const double d = v.toString().toDouble(&ok);
+        if (ok) return d;
+    }
+    return kNaN;
+}
+
+bool bool_of(const QJsonValue& v) {
+    if (v.isBool()) return v.toBool();
+    return v.toString().compare("true", Qt::CaseInsensitive) == 0;
+}
+
+std::optional<double> opt_of(double v) {
+    if (std::isnan(v)) return std::nullopt;
+    return v;
+}
+
+// A MessagePack value as the JSON it stands for. Timestamps become RFC 3339 strings, as the JSON frames send them.
+QJsonValue from_msgpack(const mp::Value& v) {
+    switch (v.type) {
+    case mp::Value::Type::Bool: return v.b;
+    case mp::Value::Type::Int: return double(v.i);
+    case mp::Value::Type::UInt: return double(v.u);
+    case mp::Value::Type::Float: return v.f;
+    case mp::Value::Type::Str: return QString::fromUtf8(v.bytes);
+    case mp::Value::Type::Array: {
+        QJsonArray a;
+        for (const auto& e : v.array) a.append(from_msgpack(e));
+        return a;
+    }
+    case mp::Value::Type::Map: {
+        QJsonObject o;
+        for (std::size_t i = 0; i + 1 < v.map.size(); i += 2) o.insert(v.map[i].to_string(), from_msgpack(v.map[i + 1]));
+        return o;
+    }
+    case mp::Value::Type::Timestamp:
+        return QDateTime::fromMSecsSinceEpoch(v.to_millis(), QTimeZone::utc()).toString(Qt::ISODateWithMs);
+    default: return {};
+    }
+}
+
+}  // namespace
+
+// =============================================================== pure parsing and mapping
+AccountInfo parse_account(const QByteArray& json) {
+    const QJsonObject o = QJsonDocument::fromJson(json).object();
+    AccountInfo a;
+    a.account_number = str_of(o.value("account_number"));
+    a.valid = !a.account_number.isEmpty();
+    a.status = str_of(o.value("status"));
+    a.currency = str_of(o.value("currency"));
+    a.trading_blocked = bool_of(o.value("trading_blocked"));
+    a.account_blocked = bool_of(o.value("account_blocked"));
+    a.pattern_day_trader = bool_of(o.value("pattern_day_trader"));
+    a.buying_power = num_of(o.value("buying_power"));
+    a.cash = num_of(o.value("cash"));
+    a.equity = num_of(o.value("equity"));
+    a.options_buying_power = num_of(o.value("options_buying_power"));
+    a.options_approved_level = str_of(o.value("options_approved_level"));
+    a.options_trading_level = str_of(o.value("options_trading_level"));
+    return a;
+}
+
+QVector<market::Position> parse_positions(const QByteArray& json, const QString& account, Millis time) {
+    QVector<market::Position> out;
+    const QJsonArray list = QJsonDocument::fromJson(json).array();
+    for (const QJsonValue& v : list) {
+        const QJsonObject o = v.toObject();
+        const QString symbol = str_of(o.value("symbol"));
+        double qty = num_of(o.value("qty"));
+        if (symbol.isEmpty() || std::isnan(qty)) continue;
+        market::Position p;
+        p.account = account;
+        p.symbol = symbol;
+        p.currency = "USD";
+        p.time = time;
+        const QString cls = str_of(o.value("asset_class"));
+        if (cls == "us_option") {
+            p.kind = InstrumentKind::Option;
+            p.multiplier = 100;
+        } else if (cls == "us_equity") {
+            p.kind = InstrumentKind::Stock;
+        } else {
+            p.description = cls;  // shown with the broker's values only
+        }
+        if (str_of(o.value("side")) == "short" && qty > 0) qty = -qty;
+        p.qty = qty;
+        p.avg_cost = num_of(o.value("avg_entry_price"));
+        p.available = opt_of(num_of(o.value("qty_available")));
+        p.market_price = opt_of(num_of(o.value("current_price")));
+        p.market_value = opt_of(num_of(o.value("market_value")));
+        p.unrealised = opt_of(num_of(o.value("unrealized_pl")));
+        p.day_pnl = opt_of(num_of(o.value("unrealized_intraday_pl")));
+        out.push_back(p);
+    }
+    return out;
+}
+
+ApiError parse_error(int status, const QByteArray& body) {
+    ApiError e;
+    e.status = status;
+    const QJsonObject o = QJsonDocument::fromJson(body).object();
+    if (o.isEmpty()) {
+        e.message = QString::fromUtf8(body.left(200)).trimmed();
+    } else {
+        e.code = o.value("code").toInt();
+        e.message = str_of(o.value("message"));
+    }
+    return e;
+}
+
+hub::BrokerPaper paper_of_host(const QString& trading_host) {
+    const QString host = QUrl(trading_host).host();
+    if (host == "paper-api.alpaca.markets") return hub::BrokerPaper::Paper;
+    if (host == "api.alpaca.markets") return hub::BrokerPaper::Live;
+    return hub::BrokerPaper::Unknown;
+}
+
+QJsonObject frame_json(const QByteArray& frame) {
+    if (frame.trimmed().startsWith('{')) return QJsonDocument::fromJson(frame).object();
+    const auto r = mp::decode(frame);
+    if (!r.value || r.value->type != mp::Value::Type::Map) return {};
+    return from_msgpack(*r.value).toObject();
+}
+
+// =============================================================== order lane
+AlpacaOrderLane::AlpacaOrderLane(std::unique_ptr<market::HttpTransport> transport, int per_minute, QObject* parent)
+    : QObject(parent),
+      transport_(std::move(transport)),
+      per_minute_(std::max(1, per_minute)),
+      tokens_(per_minute_),
+      last_refill_(now_ms()) {
+    timer_.setSingleShot(true);
+    connect(&timer_, &QTimer::timeout, this, &AlpacaOrderLane::pump);
+}
+
+AlpacaOrderLane::~AlpacaOrderLane() {
+    // Every queued request is answered once, so the owner is never left waiting on a send that will not happen.
+    while (!queue_.empty()) {
+        Pending p = std::move(queue_.front());
+        queue_.pop_front();
+        if (p.written) p.written(false, tr("The app closed before the order was sent."));
+    }
+}
+
+void AlpacaOrderLane::send(market::HttpRequest request, Millis deadline, Check check, Written written, Reply reply) {
+    queue_.push_back(Pending{std::move(request), deadline, std::move(check), std::move(written), std::move(reply)});
+    pump();
+}
+
+void AlpacaOrderLane::refill() {
+    const Millis now = now_ms();
+    tokens_ = std::min<double>(per_minute_, tokens_ + double(now - last_refill_) * per_minute_ / 60000.0);
+    last_refill_ = now;
+}
+
+void AlpacaOrderLane::pump() {
+    refill();
+    while (!queue_.empty()) {
+        if (queue_.front().deadline > 0 && now_ms() > queue_.front().deadline) {
+            Pending p = std::move(queue_.front());
+            queue_.pop_front();
+            p.written(false, tr("The order waited too long and was not sent."));
+            continue;
+        }
+        if (tokens_ < 1.0) {
+            timer_.start(std::max(1, int(std::ceil((1.0 - tokens_) * 60000.0 / per_minute_))));
+            return;
+        }
+        // Taken off the queue before anything is called, so a callback may send again without disturbing this loop.
+        Pending p = std::move(queue_.front());
+        queue_.pop_front();
+        if (p.check) {
+            if (const QString why = p.check(); !why.isEmpty()) {
+                p.written(false, why);
+                continue;
+            }
+        }
+        tokens_ -= 1.0;
+        p.written(true, {});
+        transport_->send(p.request, [reply = std::move(p.reply)](market::HttpResponse r) {
+            if (reply) reply(r);
+        });
+    }
+}
+
+// =============================================================== trade_updates connection
+AlpacaTradeStream::AlpacaTradeStream(Config cfg, Callbacks cb, QObject* parent)
+    : QObject(parent), cfg_(std::move(cfg)), cb_(std::move(cb)), feed_("alpaca-trade-updates") {}
+
+AlpacaTradeStream::~AlpacaTradeStream() { stop(); }
+
+QString AlpacaTradeStream::url_for(const QString& host) {
+    QString h = host;
+    if (h.startsWith("https://")) h = "wss://" + h.mid(8);
+    else if (h.startsWith("http://")) h = "ws://" + h.mid(7);
+    return h + "/stream";
+}
+
+void AlpacaTradeStream::start() {
+    if (running_) return;
+    if (!cfg_.has_keys()) {
+        set_state(State::Off, "no Alpaca API key");
+        return;
+    }
+    running_ = true;
+    set_state(State::Connecting, "connecting");
+    feed_.start(
+        [this](QObject* ctx) {
+            reconnect_ = std::make_unique<market::ReconnectPolicy>();
+            ws_ = new QWebSocket(QString(), QWebSocketProtocol::VersionLatest, ctx);
+            reconnect_timer_ = new QTimer(ctx);
+            reconnect_timer_->setSingleShot(true);
+            QObject::connect(reconnect_timer_, &QTimer::timeout, ctx, [this] { connect_socket(); });
+            QObject::connect(ws_, &QWebSocket::connected, ctx, [this] {
+                const QJsonObject auth{{"action", "auth"}, {"key", cfg_.key_id}, {"secret", cfg_.secret}};
+                ws_->sendTextMessage(QString::fromUtf8(QJsonDocument(auth).toJson(QJsonDocument::Compact)));
+            });
+            QObject::connect(ws_, &QWebSocket::textMessageReceived, ctx, [this](const QString& t) { on_text(t.toUtf8()); });
+            QObject::connect(ws_, &QWebSocket::binaryMessageReceived, ctx, [this](const QByteArray& b) { on_text(b); });
+            QObject::connect(ws_, &QWebSocket::disconnected, ctx, [this] {
+                set_state(State::Lost, "the connection closed");
+                schedule_reconnect();
+            });
+            connect_socket();
+        },
+        [this] {
+            ws_ = nullptr;
+            reconnect_timer_ = nullptr;
+            reconnect_.reset();
+        });
+}
+
+void AlpacaTradeStream::stop() {
+    if (!running_) return;
+    running_ = false;
+    feed_.stop();
+    set_state(State::Off, "stopped");
+}
+
+void AlpacaTradeStream::connect_socket() {
+    if (!ws_) return;
+    set_state(State::Connecting, "connecting");
+    ws_->open(QUrl(url_for(cfg_.trading_host())));
+}
+
+void AlpacaTradeStream::on_text(const QByteArray& frame) {
+    const QJsonObject o = frame_json(frame);
+    const QString stream = str_of(o.value("stream"));
+    const QJsonObject data = o.value("data").toObject();
+    if (stream == "authorization") {
+        if (str_of(data.value("status")) != "authorized") {
+            set_state(State::Refused, "Alpaca did not authorize the keys");
+            if (reconnect_) reconnect_->on_refused();
+            if (ws_) ws_->close();
+            return;
+        }
+        const QJsonObject listen{{"action", "listen"}, {"data", QJsonObject{{"streams", QJsonArray{QString("trade_updates")}}}}};
+        ws_->sendTextMessage(QString::fromUtf8(QJsonDocument(listen).toJson(QJsonDocument::Compact)));
+        return;
+    }
+    if (stream == "listening") {
+        if (reconnect_) reconnect_->on_connected();
+        set_state(State::Listening, "listening for trade updates");
+        return;
+    }
+    if (stream == "trade_updates") {
+        if (cb_.frame) cb_.frame(o);
+        return;
+    }
+    if (stream == "error" || o.contains("code")) {
+        const QJsonObject e = data.isEmpty() ? o : data;
+        qWarning().noquote() << "Alpaca trade updates: error" << e.value("code").toInt() << str_of(e.value("msg"));
+    }
+}
+
+void AlpacaTradeStream::set_state(State s, const QString& message) {
+    if (cb_.state) cb_.state(s, message);
+}
+
+void AlpacaTradeStream::schedule_reconnect() {
+    if (!reconnect_ || !reconnect_timer_) return;
+    const int delay = reconnect_->next_delay_ms();
+    if (delay < 0) {
+        set_state(State::Refused, "not reconnecting until the settings change");
+        return;
+    }
+    set_state(State::Lost, "reconnecting");
+    reconnect_timer_->start(delay);
+}
+
+// =============================================================== account
+AlpacaAccount::AlpacaAccount(AlpacaRest& rest, hub::DataHub& hub, QObject* parent) : QObject(parent), rest_(rest), hub_(hub) {
+    refresh_.setInterval(30000);
+    connect(&refresh_, &QTimer::timeout, this, &AlpacaAccount::reload);
+}
+
+void AlpacaAccount::start() {
+    started_ = true;
+    reload();
+    if (trading_on_) refresh_.start();
+}
+
+void AlpacaAccount::stop() {
+    started_ = false;
+    refresh_.stop();
+}
+
+void AlpacaAccount::set_trading_enabled(bool on) {
+    trading_on_ = on;
+    if (started_ && on) refresh_.start();
+    else refresh_.stop();
+}
+
+std::optional<double> AlpacaAccount::held(const QString& symbol) const {
+    if (!positions_) return std::nullopt;
+    double q = 0;
+    for (const auto& p : *positions_)
+        if (p.symbol == symbol) q += p.qty;
+    return q;
+}
+
+void AlpacaAccount::reload() {
+    if (reading_) {
+        again_ = true;
+        return;
+    }
+    if (!rest_.config().has_keys()) return;
+    reading_ = true;
+    again_ = false;
+
+    struct Reads {
+        int left{2};
+        bool account_ok{false}, positions_ok{false};
+        QByteArray account, positions;
+    };
+    auto reads = std::make_shared<Reads>();
+    QPointer<AlpacaAccount> self(this);
+    auto finish = [self, reads] {
+        if (!self || --reads->left > 0) return;
+        self->reading_ = false;
+        // The account first: the positions' account number comes from it. A failed read means not known, never empty.
+        self->info_.reset();
+        if (reads->account_ok) {
+            const AccountInfo info = parse_account(reads->account);
+            if (info.valid) {
+                self->info_ = info;
+                self->number_ = info.account_number;
+                if (self->on_account_) self->on_account_(info);
+            }
+        }
+        self->positions_.reset();
+        if (reads->positions_ok) {
+            const QString account = self->info_ ? self->info_->account_number : QString();
+            self->positions_ = parse_positions(reads->positions, account, now_ms());
+        }
+        self->publish();
+        if (self->again_) self->reload();
+    };
+
+    auto get = [this, reads, finish](const QString& path, bool positions) {
+        market::RequestScheduler::Request r;
+        r.dedupe = "alpaca-trading-read:" + path;
+        r.priority = market::Interactive;
+        r.label = path;
+        AlpacaRest* rest = &rest_;
+        r.build = [rest, path](const market::RequestScheduler::Request&) {
+            market::HttpRequest h;
+            h.url = QUrl(rest->config().trading_host() + path);
+            h.headers = rest->config().auth_headers();
+            return h;
+        };
+        rest_.scheduler().submit(std::move(r), [reads, finish, positions](const market::HttpResponse& resp) {
+            const bool ok = resp.status == 200;
+            if (positions) {
+                reads->positions_ok = ok;
+                reads->positions = resp.body;
+            } else {
+                reads->account_ok = ok;
+                reads->account = resp.body;
+            }
+            // The status only: a body can hold account details.
+            if (!ok) qWarning().noquote() << "Alpaca" << (positions ? "positions" : "account") << "read failed with status" << resp.status;
+            finish();
+        });
+    };
+    get("/v2/account", false);
+    get("/v2/positions", true);
+}
+
+void AlpacaAccount::publish() {
+    market::PositionList list;
+    list.complete = positions_.has_value();
+    if (positions_) list.positions = *positions_;
+    list.generation = generation_ ? generation_() : 0;
+    list.time = now_ms();
+    hub_.publish(market::PositionsTopic{kId}, list);
+    if (info_) {
+        market::AccountSummary s;
+        s.broker = kId;
+        s.account = info_->account_number;
+        s.currency = info_->currency.isEmpty() ? QString("USD") : info_->currency;
+        s.cash = opt_of(info_->cash);
+        s.net_liquidation = opt_of(info_->equity);
+        s.buying_power = opt_of(info_->buying_power);
+        s.time = list.time;
+        hub_.publish(market::AccountSummaryTopic{kId, info_->account_number}, s);
+    }
+}
+
+// =============================================================== router (A0: refuses every order)
+namespace {
+
+// A stored contract is kept a day, like the asset list. Facts are stored raw; the refusals are worked out at each
+// lookup, so a contract that expires while the row is cached is still refused.
+constexpr qint64 kContractMaxAgeMs = 24LL * 3600000;
+
+// Default tick rules: stock $0.0001 below $1 and $0.01 from $1; option $0.05 below $3 and $0.10 from $3, and in the penny
+// program $0.01 below $3 and $0.05 from $3. The values are the exchange rules. They are confirmed on paper (plan Still
+// open, 7) before a live order depends on them.
+market::TickLadder stock_ladder() {
+    market::TickLadder l;
+    l.tiers = {{0.0, 0.0001}, {1.0, 0.01}};
+    return l;
+}
+
+market::TickLadder option_ladder(bool penny) {
+    market::TickLadder l;
+    l.tiers = penny ? QVector<QPair<double, double>>{{0.0, 0.01}, {3.0, 0.05}} : QVector<QPair<double, double>>{{0.0, 0.05}, {3.0, 0.10}};
+    return l;
+}
+
+// The contract the ticket sees, from a stored record. A refusal has tradable false and the reason in message.
+market::BrokerContract contract_from(const store::BrokerContractRow& row, bool option, QDate today) {
+    market::BrokerContract c;
+    c.ref = row.ref;
+    c.tradable = row.tradable;
+    const QJsonObject& d = row.detail;
+    const auto say = [](const char* text) { return QCoreApplication::translate("AlpacaOrderRouter", text); };
+    if (!option) {
+        c.multiplier = 1;
+        c.ladder = stock_ladder();
+        const QString status = d.value("status").toString();
+        if (!c.tradable) c.message = say("Alpaca does not allow trading %1.").arg(row.symbol);
+        else if (!status.isEmpty() && status != "active") c.message = say("Alpaca reports %1 as %2.").arg(row.symbol, status);
+        if (!c.message.isEmpty()) c.tradable = false;
+        return c;
+    }
+    c.multiplier = d.contains("multiplier") ? d.value("multiplier").toDouble(100) : 100;
+    c.ladder = option_ladder(d.value("penny").toBool());
+    const QString status = d.value("status").toString();
+    const QDate expiry = QDate::fromString(d.value("expiry").toString(), Qt::ISODate);
+    const double size = d.contains("size") ? d.value("size").toDouble() : std::numeric_limits<double>::quiet_NaN();
+    // A missing size is unknown, not standard: the app trades only a contract whose size it can read as 100 (review, minor 7).
+    c.standard = !d.value("adjusted").toBool() && std::abs(c.multiplier - 100) < 1e-9 && std::isfinite(size) && std::abs(size - 100) < 1e-9;
+    if (!c.tradable) c.message = say("Alpaca does not allow trading %1.").arg(row.symbol);
+    else if (!status.isEmpty() && status != "active") c.message = say("Alpaca reports %1 as %2.").arg(row.symbol, status);
+    else if (expiry.isValid() && expiry < today) c.message = say("%1 expired on %2.").arg(row.symbol, expiry.toString(Qt::ISODate));
+    else if (!c.standard)
+        c.message = say("%1 is not a standard contract (size %2, multiplier %3); the app does not trade it.")
+                        .arg(row.symbol, std::isfinite(size) ? QString::number(size) : QStringLiteral("unknown"), QString::number(c.multiplier));
+    if (!c.message.isEmpty()) c.tradable = false;
+    return c;
+}
+
+// A lookup that gave no record: "no such contract" for a 404, the request's own reason otherwise. Never stored.
+market::BrokerContract lookup_refusal(const QString& code, market::FetchError e) {
+    market::BrokerContract c;
+    if (e == market::FetchError::UnknownSymbol)
+        c.message = QCoreApplication::translate("AlpacaOrderRouter", "Alpaca has no contract or asset with the symbol %1.").arg(code);
+    else
+        c.message = QCoreApplication::translate("AlpacaOrderRouter", "Could not check %1 with Alpaca: %2 Try again.")
+                        .arg(code, market::fetch_error_text(e));
+    return c;
+}
+
+}  // namespace
+
+bool market_order_feed_ok(const QString& feed, bool paper) { return paper || feed.compare("sip", Qt::CaseInsensitive) == 0; }
+
+// ================================================================ orders (A3): the pure parts
+namespace {
+
+// A count or a quantity from a JSON field: a missing or unreadable one is zero (never NaN in a count).
+double or_zero(double v) { return std::isfinite(v) ? v : 0.0; }
+
+Millis time_of(const QJsonValue& v) {
+    const QDateTime t = QDateTime::fromString(str_of(v), Qt::ISODateWithMs);
+    return t.isValid() ? t.toMSecsSinceEpoch() : 0;
+}
+
+market::Side side_of(const QString& s) { return s.compare("sell", Qt::CaseInsensitive) == 0 ? market::Side::Sell : market::Side::Buy; }
+
+// The order as the neutral update. The ref is the client id without the app's prefix (an outside order keeps its client id).
+market::OrderUpdate update_from(const TradeOrder& o, market::OrderState state, const QString& account, const QString& source,
+                                const QString& message) {
+    market::OrderUpdate u;
+    u.handle.broker = kId;
+    u.handle.order_ref = ref_from_client_id(o.client_order_id);
+    u.handle.broker_order_id = o.id;
+    u.state = state;
+    u.filled = or_zero(o.filled_qty);
+    u.avg_fill = or_zero(o.filled_avg_price);
+    u.broker_status = o.status;
+    u.message = message;
+    u.account = account;
+    u.perm_ref = o.id;
+    u.app_owned = is_app_order_ref(o.client_order_id);
+    // Always carried: an order entered in Alpaca's own app can have a UUID client id that reads as app-owned, and the
+    // order service's netting needs the symbol, side and quantity for any order it doesn't own.
+    market::OrderDetails d;
+    d.symbol = o.symbol;
+    d.side = side_of(o.side);
+    d.quantity = or_zero(o.qty);
+    d.type = o.type == "market" ? market::OrderType::Market : market::OrderType::Limit;
+    d.limit_price = o.limit_price;
+    d.tif = market::Tif::Day;
+    u.details = d;
+    u.source = source;
+    u.time = o.time ? o.time : now_ms();
+    return u;
+}
+
+}  // namespace
+
+TradeOrder parse_trade_order(const QJsonObject& o) {
+    TradeOrder t;
+    t.id = str_of(o.value("id"));
+    t.client_order_id = str_of(o.value("client_order_id"));
+    t.symbol = str_of(o.value("symbol"));
+    t.side = str_of(o.value("side"));
+    t.type = str_of(o.value("type")).isEmpty() ? str_of(o.value("order_type")) : str_of(o.value("type"));
+    t.status = str_of(o.value("status"));
+    t.replaced_by = str_of(o.value("replaced_by"));
+    t.replaces = str_of(o.value("replaces"));
+    t.asset_class = str_of(o.value("asset_class"));
+    t.time_in_force = str_of(o.value("time_in_force"));
+    t.qty = or_zero(num_of(o.value("qty")));
+    t.filled_qty = or_zero(num_of(o.value("filled_qty")));
+    t.filled_avg_price = num_of(o.value("filled_avg_price"));
+    t.limit_price = num_of(o.value("limit_price"));
+    t.time = time_of(o.value("updated_at"));
+    if (!t.time) t.time = time_of(o.value("submitted_at"));
+    if (!t.time) t.time = time_of(o.value("created_at"));
+    return t;
+}
+
+market::OrderState state_for_status(const QString& s) {
+    using market::OrderState;
+    if (s == "new" || s == "accepted") return OrderState::Working;  // accepted: held by Alpaca, e.g. a DAY order off hours
+    if (s == "pending_new") return OrderState::Submitting;
+    if (s == "partially_filled" || s == "partial_fill") return OrderState::PartiallyFilled;
+    if (s == "filled" || s == "fill") return OrderState::Filled;
+    if (s == "canceled" || s == "expired") return OrderState::Cancelled;
+    if (s == "rejected") return OrderState::Rejected;
+    if (s == "replaced") return OrderState::Replaced;
+    if (s == "pending_replace") return OrderState::PendingReplace;
+    if (s == "pending_cancel") return OrderState::PendingCancel;
+    return OrderState::Unknown;  // done_for_day, held, stopped, suspended, pending_review, calculated, anything new
+}
+
+namespace {
+const QString kClientIdPrefix = QStringLiteral("swa-");
+}
+
+bool is_app_order_ref(const QString& client_order_id) {
+    return client_order_id.startsWith(kClientIdPrefix) && !QUuid::fromString(client_order_id.mid(kClientIdPrefix.size())).isNull();
+}
+
+QString wire_client_id(const QString& ref) { return kClientIdPrefix + ref; }
+
+QString ref_from_client_id(const QString& client_order_id) {
+    return is_app_order_ref(client_order_id) ? client_order_id.mid(kClientIdPrefix.size()) : client_order_id;
+}
+
+QJsonObject place_body(const market::OrderRequest& r) {
+    QJsonObject b{{"symbol", r.instrument.code},
+                  {"qty", QString::number(r.quantity, 'f', 0)},
+                  {"side", r.side == market::Side::Sell ? "sell" : "buy"},
+                  {"type", r.type == market::OrderType::Market ? "market" : "limit"},
+                  {"time_in_force", "day"},
+                  {"client_order_id", wire_client_id(r.order_ref)}};
+    if (r.type == market::OrderType::Limit) b.insert("limit_price", QString::number(r.limit_price, 'f', 4));
+    return b;
+}
+
+QJsonObject amend_body(const market::OrderRequest& r) {
+    QJsonObject b{{"qty", QString::number(r.quantity, 'f', 0)}, {"time_in_force", "day"}, {"client_order_id", wire_client_id(r.order_ref)}};
+    if (r.type == market::OrderType::Limit) b.insert("limit_price", QString::number(r.limit_price, 'f', 4));
+    return b;
+}
+
+TradeEvent map_trade_event(const QJsonObject& frame, const QString& account, Millis now) {
+    TradeEvent out;
+    // The stream hands over the whole frame; a bare data object is accepted too.
+    const QJsonObject d = frame.contains("data") ? frame.value("data").toObject() : frame;
+    const QString event = str_of(d.value("event"));
+    const TradeOrder o = parse_trade_order(d.value("order").toObject());
+    if (event.isEmpty() || (o.id.isEmpty() && o.client_order_id.isEmpty())) return out;
+
+    if (event == "order_replace_rejected" || event == "order_cancel_rejected") {
+        // The order stands as it was: a change is refused, not the order (plan A3, item 3 and 4).
+        const QString reason = str_of(d.value("reason"));
+        market::OrderUpdate u = update_from(o, market::OrderState::Unknown, account, "error",
+                                            reason.isEmpty() ? (event == "order_cancel_rejected" ? "Alpaca refused the cancel." : "Alpaca refused the change.") : reason);
+        u.warning_only = true;
+        u.change_refused = true;
+        u.refused = event == "order_cancel_rejected" ? market::OrderUpdate::Refused::Cancel : market::OrderUpdate::Refused::Unspecified;
+        out.update = u;
+        return out;
+    }
+    const market::OrderState state = state_for_status(event);
+    QString message;
+    if (event == "done_for_day") message = QObject::tr("Ended for the day by Alpaca. Not filled; not counted as unresolved.");
+    else if (state == market::OrderState::Unknown) message = QObject::tr("Alpaca reports %1; the app doesn't map it yet.").arg(event);
+    market::OrderUpdate u = update_from(o, state, account, "order_status", message);
+    u.broker_status = event;
+    u.time = now;
+    if (state == market::OrderState::Replaced && !o.replaced_by.isEmpty()) u.replaced_by = market::OrderHandle{kId, {}, o.replaced_by};
+    out.update = u;
+    if (event == "fill" || event == "partial_fill") {
+        market::Execution x;
+        x.account = account;
+        x.order_ref = ref_from_client_id(o.client_order_id);
+        x.exec_id = str_of(d.value("execution_id"));
+        x.symbol = o.symbol;
+        x.side = side_of(o.side);
+        x.qty = or_zero(num_of(d.value("qty")));
+        x.price = or_zero(num_of(d.value("price")));
+        x.time = time_of(d.value("timestamp"));
+        if (!x.time) x.time = now;
+        x.broker_order_id = o.id;
+        x.perm_ref = o.id;
+        x.cum_qty = or_zero(o.filled_qty);
+        x.received = now;  // live: this app received it now
+        if (!x.exec_id.isEmpty()) out.exec = x;
+    }
+    return out;
+}
+
+AlpacaOrderRouter::AlpacaOrderRouter(AlpacaAccount& account, AlpacaRest& rest, hub::DataHub& hub, store::UserStore* user,
+                                     std::unique_ptr<market::HttpTransport> order_transport, QObject* parent)
+    : QObject(parent),
+      account_(account),
+      rest_(rest),
+      hub_(hub),
+      cache_(user ? std::make_unique<market::BrokerContractCache>(*user) : nullptr),
+      lane_(std::move(order_transport)) {}
+
+AlpacaOrderRouter::~AlpacaOrderRouter() {
+    if (stream_) stream_->stop();
+}
+
+market::BrokerCapabilities AlpacaOrderRouter::capabilities() const {
+    market::BrokerCapabilities c;
+    c.order_types = {market::OrderType::Limit, market::OrderType::Market};
+    c.tifs = {market::Tif::Day};
+    c.preview = false;
+    c.fractional_shares = false;
+    c.outside_rth = false;
+    c.options = false;  // true from phase A4
+    c.multi_leg = false;
+    c.reports_commission = false;
+    c.modify_keeps_id = false;  // a replace is a new order with a new id (decision 1)
+    return c;
+}
+
+// The Alpaca contract for an instrument, by its symbol: an OCC symbol for an option (a mixed-case option seen on another
+// broker's chain resolves the same way), the ticker for a stock or ETF. A cached record is used when it is a day old or
+// newer; otherwise one request answers every caller of that symbol. Only a record or a 404 is answered and stored: a
+// failed request refuses this order and is not cached.
+void AlpacaOrderRouter::resolve(const Instrument& in, std::function<void(market::BrokerContract)> done) {
+    const bool option = in.kind == InstrumentKind::Option;
+    if (!option && in.kind != InstrumentKind::Stock && in.kind != InstrumentKind::Etf) {
+        market::BrokerContract c;
+        c.message = tr("Alpaca trades stocks, ETFs and single-leg options. %1 is none of those.").arg(in.code);
+        done(c);
+        return;
+    }
+    const QString code = in.code.trimmed().toUpper();
+    if (code.isEmpty()) {
+        market::BrokerContract c;
+        c.message = tr("This instrument has no symbol to look up at Alpaca.");
+        done(c);
+        return;
+    }
+    if (cache_)
+        if (auto row = cache_->get(kId, code, kContractMaxAgeMs)) {
+            done(contract_from(*row, option, QDate::currentDate()));
+            return;
+        }
+    QPointer<AlpacaOrderRouter> self(this);
+    merger_.request(code, std::move(done), [self, code, option](std::function<void(market::BrokerContract)> complete) {
+        // The record is stored (the cache is the router's own; a destroyed router stores nothing) and answered.
+        auto answer = [self, complete, option](store::BrokerContractRow row) {
+            if (self && self->cache_) self->cache_->put(row);
+            complete(contract_from(row, option, QDate::currentDate()));
+        };
+        if (!self) return complete(lookup_refusal(code, market::FetchError::Other));
+        if (option) {
+            self->rest_.option_contract(code, [complete, code, answer](std::optional<OptionContractInfo> o, market::FetchError e) {
+                if (!o) return complete(lookup_refusal(code, e));
+                store::BrokerContractRow row;
+                row.broker = kId;
+                row.symbol = code;
+                row.ref = o->asset_id;
+                row.tradable = o->tradable;
+                QJsonObject d{{"status", o->status},
+                              {"expiry", o->contract.instrument.expiry.toString(Qt::ISODate)},
+                              {"multiplier", o->contract.instrument.multiplier},
+                              {"penny", o->penny},
+                              {"adjusted", o->adjusted()},
+                              {"exchange", "USOPT"}};
+                if (std::isfinite(o->size)) d.insert("size", o->size);
+                row.detail = d;
+                answer(row);
+            });
+        } else {
+            self->rest_.asset(code, [complete, code, answer](std::optional<Asset> a, market::FetchError e) {
+                if (!a) return complete(lookup_refusal(code, e));
+                if (a->asset_class != "us_equity") {
+                    market::BrokerContract c;
+                    c.message = QCoreApplication::translate("AlpacaOrderRouter", "%1 is not a US stock or ETF at Alpaca.").arg(code);
+                    return complete(c);
+                }
+                store::BrokerContractRow row;
+                row.broker = kId;
+                row.symbol = code;
+                row.ref = a->id;
+                row.tradable = a->tradable;
+                row.detail = QJsonObject{{"status", a->status}, {"exchange", a->exchange}};
+                answer(row);
+            });
+        }
+    });
+}
+
+void AlpacaOrderRouter::preview(const market::OrderRequest& req, std::function<void(market::OrderPreview)> done) {
+    (void)req;
+    market::OrderPreview p;
+    p.ok = false;
+    p.message = tr("Alpaca does not preview orders.");
+    done(p);
+}
+
+QString AlpacaOrderRouter::write_gate() {
+    if (const QString why = trading_blocked(); !why.isEmpty()) return why;
+    // A refused connection is not retried (ReconnectPolicy is not cleared): say so, rather than "connecting".
+    if (refused_) return tr("Alpaca refused the trade-updates connection. Trading is blocked until the keys are fixed and the app is restarted. Not sent.");
+    // Order updates come back on the stream: without it a write would go out with no fill or status coming back.
+    // Starting it here means a refusal now is followed by the stream coming up.
+    if (!listening_) {
+        start_stream();
+        return tr("Order updates are not connected yet; the app is connecting to Alpaca's trade updates. Not sent.");
+    }
+    if (reconciling_) return tr("Alpaca's orders and fills are being read again; order writes wait until that read succeeds. Not sent.");
+    return {};
+}
+
+QString AlpacaOrderRouter::trading_blocked() const {
+    // The account gates first (A1, item 2): a status Alpaca doesn't call ACTIVE, or a block on trading or on the account.
+    const auto info = account_.info();
+    if (!info) return tr("The Alpaca account has not been read yet.");
+    if (info->status != "ACTIVE") return tr("Alpaca reports the account as %1.").arg(info->status.isEmpty() ? tr("not active") : info->status);
+    if (info->trading_blocked) return tr("Alpaca has blocked trading on this account.");
+    if (info->account_blocked) return tr("Alpaca has blocked this account.");
+    return {};
+}
+
+// ---------------------------------------------------------------- the trade-updates connection
+void AlpacaOrderRouter::start_stream() {
+    if (stream_) return;
+    AlpacaTradeStream::Callbacks cb;
+    // The stream's callbacks run on its feed thread: they are posted to this router, which runs on the GUI thread.
+    cb.frame = [this](const QJsonObject& frame) {
+        QMetaObject::invokeMethod(this, [this, frame] { on_frame(frame); }, Qt::QueuedConnection);
+    };
+    cb.state = [this](AlpacaTradeStream::State s, QString message) {
+        QMetaObject::invokeMethod(this, [this, s, message] { on_stream_state(s, message); }, Qt::QueuedConnection);
+    };
+    stream_ = std::make_unique<AlpacaTradeStream>(rest_.config(), std::move(cb), nullptr);
+    stream_->start();
+}
+
+void AlpacaOrderRouter::on_stream_state(AlpacaTradeStream::State s, const QString& message) {
+    if (s == AlpacaTradeStream::State::Listening) {
+        // Each connection is a new generation: an op prepared on the last one is refused, not sent. What happened while the
+        // stream was down is read back first: writes wait for that reconcile (review M5), and the positions are re-read
+        // (A1 items 3 and 8).
+        listening_ = true;
+        refused_ = false;
+        ++generation_;
+        reconciling_ = true;
+        qInfo().noquote() << "Alpaca trade updates: listening";
+        account_.reload();
+        reconcile_reads([](market::ReconcileResult) {});
+        return;
+    }
+    if (listening_) {
+        listening_ = false;
+        ++generation_;
+    }
+    if (s == AlpacaTradeStream::State::Refused) {
+        refused_ = true;
+        qWarning().noquote() << "Alpaca trade updates refused:" << message;
+    }
+}
+
+bool AlpacaOrderRouter::new_fill(const market::Execution& x) {
+    if (x.exec_id.isEmpty()) return false;
+    // A fill is new when the order's cumulative quantity passes what was already published. The stream's execution id
+    // and the activity id are not known to match (plan, Still open 3), so the id alone can't decide this.
+    if (x.cum_qty <= 0) {  // no cumulative quantity in the record: fall back to the id
+        if (seen_execs_.contains(x.exec_id)) return false;
+        seen_execs_.insert(x.exec_id);
+        return true;
+    }
+    const double published = filled_hw_.value(x.broker_order_id, 0.0);
+    if (x.cum_qty <= published + 1e-9) return false;
+    filled_hw_[x.broker_order_id] = x.cum_qty;
+    seen_execs_.insert(x.exec_id);
+    return true;
+}
+
+void AlpacaOrderRouter::on_frame(const QJsonObject& frame) {
+    const TradeEvent e = map_trade_event(frame, account_.account_number(), now_ms());
+    if (e.exec && new_fill(*e.exec)) {
+        publish_execution(*e.exec);
+        account_.reload();  // the position moved with the fill (A1 items 3 and 8)
+    }
+    if (e.update) publish_update(*e.update);
+}
+
+// ---------------------------------------------------------------- reads and publishing
+void AlpacaOrderRouter::read(const QString& path_and_query, market::RequestPriority priority,
+                             std::function<void(const market::HttpResponse&)> done) {
+    market::RequestScheduler::Request r;
+    r.dedupe = "alpaca-order-read:" + path_and_query;
+    r.priority = priority;
+    r.label = path_and_query.section('?', 0, 0);
+    AlpacaRest* rest = &rest_;
+    r.build = [rest, path_and_query](const market::RequestScheduler::Request&) {
+        market::HttpRequest h;
+        h.url = QUrl(rest->config().trading_host() + path_and_query);
+        h.headers = rest->config().auth_headers();
+        return h;
+    };
+    rest_.scheduler().submit(std::move(r), std::move(done));
+}
+
+void AlpacaOrderRouter::publish_update(market::OrderUpdate u) { hub_.publish(market::OrdersTopic{kId}, std::move(u)); }
+
+void AlpacaOrderRouter::publish_execution(market::Execution x) { hub_.publish(market::ExecutionsTopic{kId}, std::move(x)); }
+
+void AlpacaOrderRouter::publish_record(const TradeOrder& o, market::OrderState state, const QString& source, const QString& message) {
+    publish_update(update_from(o, state, account_.account_number(), source, message));
+}
+
+void AlpacaOrderRouter::lookup(const QString& ref, std::function<void(bool found, int status)> done) {
+    const QString wire = wire_client_id(ref);
+    read("/v2/orders:by_client_order_id?client_order_id=" + QUrl::toPercentEncoding(wire), market::Interactive,
+         [this, alive = std::weak_ptr<int>(alive_), ref, done = std::move(done)](const market::HttpResponse& resp) {
+             if (alive.expired()) return;  // the router closed while the reply was in flight
+             if (resp.status == 200) {
+                 const TradeOrder o = parse_trade_order(QJsonDocument::fromJson(resp.body).object());
+                 if (!o.id.isEmpty()) {
+                     publish_record(o, state_for_status(o.status), "order_status");
+                     return done(true, resp.status);
+                 }
+             }
+             // Not at Alpaca (404) or the look failed: Unknown, shown with the check made. Nothing is resent.
+             market::OrderUpdate u;
+             u.handle.broker = kId;
+             u.handle.order_ref = ref;
+             u.state = market::OrderState::Unknown;
+             u.account = account_.account_number();
+             u.app_owned = true;
+             u.source = "local";
+             u.time = now_ms();
+             u.message = resp.status == 404
+                             ? tr("Alpaca has no order with this client order id. Checked by client order id; not resent.")
+                             : tr("Checking the order with Alpaca failed (HTTP %1). Still unknown; not resent.").arg(resp.status);
+             publish_update(u);
+             done(false, resp.status);
+         });
+}
+
+// ---------------------------------------------------------------- dispatch
+void AlpacaOrderRouter::dispatch(const market::OrderOp& op, std::function<void(market::DispatchResult)> done) {
+    switch (op.kind) {
+    case market::OrderOp::Place: place(op, std::move(done)); return;
+    case market::OrderOp::Amend: amend(op, std::move(done)); return;
+    case market::OrderOp::Cancel: cancel(op, std::move(done)); return;
+    }
+}
+
+// The checks an op gets at its write: connection generation, the trading block (never for a cancel, decision 0011), its
+// deadline, then the order service's own view. "" = it may be written.
+static QString write_problem(const market::OrderOp& op, quint64 generation, const QString& blocked) {
+    return market::op_problem(op, generation, op.kind == market::OrderOp::Cancel ? QString() : blocked, now_ms(), op.deadline,
+                              QObject::tr("The order waited too long and was not sent."));
+}
+
+void AlpacaOrderRouter::place(const market::OrderOp& op, std::function<void(market::DispatchResult)> done) {
+    market::HttpRequest h;
+    h.method = "POST";
+    h.url = QUrl(rest_.config().trading_host() + "/v2/orders");
+    h.headers = rest_.config().auth_headers();
+    h.body = QJsonDocument(place_body(op.request)).toJson(QJsonDocument::Compact);
+    h.timeout_ms = 10000;  // an unclear answer is looked up after this, not after the 60 s default
+    const QString ref = op.request.order_ref;
+    lane_.send(
+        h, op.deadline,
+        [this, op]() -> QString {
+            // A live market order needs the SIP feed (plan A2, item 4): IEX and delayed feeds refuse it at the write.
+            if (op.request.type == market::OrderType::Market && op.paper == market::PaperFlag::Live &&
+                !market_order_feed_ok(rest_.config().effective_feed(), false))
+                return tr("A live market order needs the SIP feed; this account reads %1. Not sent.").arg(rest_.config().effective_feed());
+            return write_problem(op, generation_, write_gate());
+        },
+        [done](bool sent, QString message) { done({sent, {}, message}); },
+        [this, alive = std::weak_ptr<int>(alive_), ref](const market::HttpResponse& resp) {
+            if (alive.expired()) return;  // the router closed while the reply was in flight
+            if (resp.status == 200) {
+                TradeOrder o = parse_trade_order(QJsonDocument::fromJson(resp.body).object());
+                if (!o.id.isEmpty()) {
+                    if (o.client_order_id.isEmpty()) o.client_order_id = wire_client_id(ref);  // the reply should carry it; the ref is what we sent
+                    publish_record(o, state_for_status(o.status), "order_status");
+                    return;
+                }
+            }
+            const ApiError e = parse_error(resp.status, resp.body);
+            if (e.definite()) {
+                // Alpaca refused the order itself. Nothing is open at Alpaca, so this is final.
+                TradeOrder none;
+                none.client_order_id = wire_client_id(ref);
+                publish_update(update_from(none, market::OrderState::Rejected, account_.account_number(), "error",
+                                           e.message.isEmpty() ? tr("Alpaca rejected the order.") : e.message));
+                return;
+            }
+            // No answer, a 5xx, a 429 or an unreadable reply: the order may exist at Alpaca. Unknown, looked up, never resent.
+            TradeOrder none;
+            none.client_order_id = wire_client_id(ref);
+            publish_update(update_from(none, market::OrderState::Unknown, account_.account_number(), "local",
+                                       tr("Alpaca's answer to the order is unclear (HTTP %1). Checking it by client order id; not resent.")
+                                           .arg(resp.status)));
+            lookup(ref, [](bool, int) {});
+        });
+}
+
+void AlpacaOrderRouter::amend(const market::OrderOp& op, std::function<void(market::DispatchResult)> done) {
+    market::HttpRequest h;
+    h.method = "PATCH";
+    h.url = QUrl(rest_.config().trading_host() + "/v2/orders/" + op.broker_order_id);
+    h.headers = rest_.config().auth_headers();
+    h.body = QJsonDocument(amend_body(op.request)).toJson(QJsonDocument::Compact);
+    h.timeout_ms = 10000;
+    const QString old_ref = op.replaces_ref;
+    const QString old_id = op.broker_order_id;
+    const QString new_ref = op.request.order_ref;
+    lane_.send(
+        h, op.deadline,
+        [this, op]() -> QString {
+            // Alpaca names the order in its reply: until then an empty id would make the PATCH go to /v2/orders/.
+            if (op.broker_order_id.isEmpty()) return tr("Alpaca hasn't confirmed this order yet, so it can't be changed. Not sent.");
+            return write_problem(op, generation_, write_gate());
+        },
+        [done](bool sent, QString message) { done({sent, {}, message}); },
+        [this, alive = std::weak_ptr<int>(alive_), old_ref, old_id, new_ref](const market::HttpResponse& resp) {
+            if (alive.expired()) return;  // the router closed while the reply was in flight
+            if (resp.status == 200) {
+                TradeOrder n = parse_trade_order(QJsonDocument::fromJson(resp.body).object());
+                if (!n.id.isEmpty()) {
+                    if (n.client_order_id.isEmpty()) n.client_order_id = wire_client_id(new_ref);
+                    // A 200 is not a replacement: the old order is PendingReplace until Alpaca's replaced event (the stream)
+                    // or a reconcile read says so. Replaced is final in the journal, so it must not come from here.
+                    publish_update(update_from(TradeOrder{old_id, wire_client_id(old_ref)}, market::OrderState::PendingReplace, account_.account_number(),
+                                               "order_status", tr("Replace sent to Alpaca.")));
+                    publish_record(n, state_for_status(n.status), "order_status");
+                    return;
+                }
+            }
+            if (resp.status == 404) {
+                // Alpaca has no such order: it isn't Working, and a warning would undo the change to Working (review M2).
+                publish_update(update_from(TradeOrder{old_id, wire_client_id(old_ref)}, market::OrderState::Unknown, account_.account_number(),
+                                           "error", tr("Alpaca has no order with this id. The change is not made; checking.")));
+                TradeOrder none;
+                none.client_order_id = wire_client_id(new_ref);
+                publish_update(update_from(none, market::OrderState::Rejected, account_.account_number(), "error",
+                                           tr("Alpaca has no order to change, so the change did not take effect.")));
+                return;
+            }
+            const ApiError e = parse_error(resp.status, resp.body);
+            if (e.definite()) {
+                // The change is refused and the order stands as it was.
+                market::OrderUpdate u = update_from(TradeOrder{old_id, wire_client_id(old_ref)}, market::OrderState::Unknown, account_.account_number(),
+                                                    "error", e.message.isEmpty() ? tr("Alpaca refused the change.") : e.message);
+                u.warning_only = true;
+                u.change_refused = true;
+                publish_update(u);
+                // The replacement order was created for this change; Alpaca never took it, so it is rejected too.
+                TradeOrder none;
+                none.client_order_id = wire_client_id(new_ref);
+                publish_update(update_from(none, market::OrderState::Rejected, account_.account_number(), "error",
+                                           e.message.isEmpty() ? tr("Alpaca refused the change.") : e.message));
+                return;
+            }
+            // Unclear: the replacement may exist. Looked up by its client order id; nothing is resent. A replacement Alpaca
+            // doesn't have never took effect: it is Rejected, and that undoes the pending change on the order it replaces.
+            lookup(new_ref, [this, alive = std::weak_ptr<int>(alive_), new_ref](bool found, int status) {
+                if (found || status != 404 || alive.expired()) return;
+                TradeOrder none;
+                none.client_order_id = wire_client_id(new_ref);
+                publish_update(update_from(none, market::OrderState::Rejected, account_.account_number(), "lookup",
+                                           tr("Alpaca has no order for this change; it did not take effect.")));
+            });
+        });
+}
+
+void AlpacaOrderRouter::cancel(const market::OrderOp& op, std::function<void(market::DispatchResult)> done) {
+    market::HttpRequest h;
+    h.method = "DELETE";
+    h.timeout_ms = 10000;
+    h.url = QUrl(rest_.config().trading_host() + "/v2/orders/" + op.broker_order_id);
+    h.headers = rest_.config().auth_headers();
+    const QString ref = op.request.order_ref;
+    const QString id = op.broker_order_id;
+    lane_.send(
+        h, op.deadline,
+        [this, op]() -> QString {
+            if (op.broker_order_id.isEmpty()) return tr("Alpaca hasn't confirmed this order yet, so it can't be cancelled. Not sent.");
+            return write_problem(op, generation_, QString());
+        },
+        [done, id](bool sent, QString message) { done({sent, id, message}); },
+        [this, alive = std::weak_ptr<int>(alive_), ref, id](const market::HttpResponse& resp) {
+            if (alive.expired()) return;  // the router closed while the reply was in flight
+            if (resp.status == 200 || resp.status == 204) {
+                // The cancel is on its way; Cancelled comes from Alpaca's canceled event or a reconcile read.
+                market::OrderUpdate u = update_from(TradeOrder{id, wire_client_id(ref)}, market::OrderState::PendingCancel, account_.account_number(),
+                                                    "order_status", tr("Cancel sent to Alpaca."));
+                publish_update(u);
+                return;
+            }
+            if (resp.status == 404) {
+                // Alpaca has no such order: it isn't Working, so a warning (which restores Working) would be wrong (review M2).
+                publish_update(update_from(TradeOrder{id, wire_client_id(ref)}, market::OrderState::Unknown, account_.account_number(),
+                                           "error", tr("Alpaca has no order with this id. Not cancelled; checking by client order id.")));
+                lookup(ref, [](bool, int) {});
+                return;
+            }
+            const ApiError e = parse_error(resp.status, resp.body);
+            if (e.definite()) {
+                market::OrderUpdate u = update_from(TradeOrder{id, wire_client_id(ref)}, market::OrderState::Unknown, account_.account_number(), "error",
+                                                    e.message.isEmpty() ? tr("Alpaca refused the cancel.") : e.message);
+                u.warning_only = true;
+                u.change_refused = true;
+                u.refused = market::OrderUpdate::Refused::Cancel;
+                publish_update(u);
+            }
+            // Unclear: the order service's 10 s wait ends in Unknown and reconciles. Not resent.
+        });
+}
+
+// ---------------------------------------------------------------- reconcile
+void AlpacaOrderRouter::reconcile(std::function<void(market::ReconcileResult)> done) {
+    start_stream();
+    reconcile_reads(std::move(done));
+}
+
+void AlpacaOrderRouter::reconcile_reads(std::function<void(market::ReconcileResult)> done) {
+    // Since the last good reconcile (a minute of overlap), or three days back for the first one.
+    const Millis since = last_reconcile_ > 0 ? last_reconcile_ - 60000 : now_ms() - 3LL * 86400000LL;
+    const QString after = QDateTime::fromMSecsSinceEpoch(since, QTimeZone::utc()).toString(Qt::ISODate);
+    const Millis started = now_ms();
+    struct Pass {
+        int left{3};
+        bool ok{true};
+        QString message;
+        QStringList sources;
+    };
+    auto pass = std::make_shared<Pass>();
+    QPointer<AlpacaOrderRouter> self(this);
+    auto finish = [self, pass, started, done](const QString& source, bool ok, const QString& message) {
+        if (!ok) {
+            pass->ok = false;
+            pass->message = message;
+        } else {
+            pass->sources << source;
+        }
+        if (--pass->left > 0) return;
+        if (self) {
+            self->reconciling_ = !pass->ok;  // writes wait for a read that succeeds (review M5)
+            if (pass->ok) self->last_reconcile_ = started;
+        }
+        done({pass->ok, pass->sources, pass->message});
+    };
+    read("/v2/orders?status=open&limit=500&nested=false", market::Background,
+         [this, alive = std::weak_ptr<int>(alive_), finish](const market::HttpResponse& resp) {
+             if (alive.expired()) return;  // the router closed while the reply was in flight
+             if (resp.status != 200) return finish("open orders", false, tr("Open orders read failed (HTTP %1).").arg(resp.status));
+             for (const auto& v : QJsonDocument::fromJson(resp.body).array()) {
+                 const TradeOrder o = parse_trade_order(v.toObject());
+                 if (!o.id.isEmpty()) publish_record(o, state_for_status(o.status), "open_order");
+             }
+             finish("open orders", true, {});
+         });
+    read("/v2/orders?status=closed&limit=500&nested=false&after=" + QUrl::toPercentEncoding(after), market::Background,
+         [this, alive = std::weak_ptr<int>(alive_), finish](const market::HttpResponse& resp) {
+             if (alive.expired()) return;  // the router closed while the reply was in flight
+             if (resp.status != 200) return finish("completed orders", false, tr("Closed orders read failed (HTTP %1).").arg(resp.status));
+             for (const auto& v : QJsonDocument::fromJson(resp.body).array()) {
+                 const TradeOrder o = parse_trade_order(v.toObject());
+                 if (!o.id.isEmpty()) publish_record(o, state_for_status(o.status), "completed_order");
+             }
+             finish("completed orders", true, {});
+         });
+    // Fills from the activities. Executions the stream already published are skipped (seen_execs_, this session). The
+    // activity id is taken as the execution id: unmeasured (plan Still open 3), see 0013.
+    read("/v2/account/activities/FILL?page_size=100&after=" + QUrl::toPercentEncoding(after), market::Background,
+         [this, alive = std::weak_ptr<int>(alive_), finish](const market::HttpResponse& resp) {
+             if (alive.expired()) return;  // the router closed while the reply was in flight
+             if (resp.status != 200) return finish("executions", false, tr("Fills read failed (HTTP %1).").arg(resp.status));
+             const QString account = account_.account_number();
+             std::vector<market::Execution> fills;
+             for (const auto& v : QJsonDocument::fromJson(resp.body).array()) {
+                 const QJsonObject a = v.toObject();
+                 market::Execution x;
+                 x.account = account;
+                 x.exec_id = str_of(a.value("id"));
+                 x.symbol = str_of(a.value("symbol"));
+                 x.side = side_of(str_of(a.value("side")));
+                 x.qty = or_zero(num_of(a.value("qty")));
+                 x.price = or_zero(num_of(a.value("price")));
+                 x.time = time_of(a.value("transaction_time"));
+                 x.broker_order_id = str_of(a.value("order_id"));
+                 x.perm_ref = x.broker_order_id;
+                 x.cum_qty = or_zero(num_of(a.value("cum_qty")));
+                 fills.push_back(x);
+             }
+             // Oldest first within each order, so a partial fill is published before the fill after it.
+             std::stable_sort(fills.begin(), fills.end(), [](const market::Execution& a, const market::Execution& b) {
+                 return a.broker_order_id != b.broker_order_id ? a.broker_order_id < b.broker_order_id : a.cum_qty < b.cum_qty;
+             });
+             for (const auto& x : fills)
+                 if (new_fill(x)) publish_execution(x);
+             finish("executions", true, {});
+         });
+}
+
+}  // namespace swa::alpaca::trading

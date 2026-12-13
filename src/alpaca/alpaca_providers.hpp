@@ -44,6 +44,10 @@ public:
     // Option snapshots (/v1beta1/options/snapshots) in batches of kOptionSnapshotBatch, paged.
     void option_snapshots(const QStringList& symbols, int priority, std::function<void(QVector<OptionSnapshot>, market::FetchError)> done);
     void assets(std::function<void(QVector<Asset>, market::FetchError)> done);
+    // One asset (/v2/assets/{symbol}) and one option contract (/v2/options/contracts/{symbol}), for order entry (plan A2).
+    // A 404 is FetchError::UnknownSymbol with no record; any other failure carries the reason in its FetchError.
+    void asset(const QString& symbol, std::function<void(std::optional<Asset>, market::FetchError)> done);
+    void option_contract(const QString& symbol, std::function<void(std::optional<OptionContractInfo>, market::FetchError)> done);
     // Entitlement learned from REST 403 / stream 409: the feed is then shown as not entitled.
     void set_not_entitled(const QString& feed, const QString& message);
     bool not_entitled(const QString& feed) const { return not_entitled_.contains(feed); }
@@ -254,6 +258,8 @@ public:
 
     void start();  // connects; reconnects through ReconnectPolicy until stop()
     void stop();
+    // The accounts BrokerStatusTopic lists, with their paper flags. The trading account sets them (OrderService reads them).
+    void set_accounts(QVector<hub::BrokerAccountStatus> accounts);
     QString state() const;
     int capacity() const;
     bool refused() const;
@@ -312,6 +318,7 @@ private:
     QHash<QString, double> last_price_;  // the last price that counts (SIP rules), per symbol
     quint64 generation_{0};
     QString state_{"off"}, message_;
+    QVector<hub::BrokerAccountStatus> accounts_;  // guarded by m_
     bool refused_{false};
     int learned_capacity_{-2};         // -2: not learned (use the plan's)
     std::function<void()> pools_listener_;

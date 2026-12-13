@@ -285,6 +285,8 @@ struct FakeHttp final : market::HttpTransport {
         else r.status = 404;
         QTimer::singleShot(0, qApp, [done, r] { done(r); });
     }
+    // Order traffic (POST, PATCH, DELETE) is recorded and answered the same way; the request keeps its method and body.
+    void send(const market::HttpRequest& req, std::function<void(market::HttpResponse)> done) override { get(req, std::move(done)); }
 };
 
 inline market::msgpack::Value mp(const QByteArray& b) {

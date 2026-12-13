@@ -599,7 +599,7 @@
       "uniqueness": "keyed by (Broker, Symbol)",
       "mandatory": "Ref optional",
       "storage": "broker_contract PRIMARY KEY (broker, symbol COLLATE NOCASE)",
-      "note": ""
+      "note": "Alpaca detail_json (A2): options hold status, expiry, multiplier, penny (ppind), adjusted, exchange and size when given; a stock the router resolves holds status and exchange; the daily asset refresh (alpaca_entry.cpp) writes exchange only, with fetched_at set to the write time (the store replaces a 0). Written by AlpacaOrderRouter::resolve (one lookup per symbol, a 404 or a failed request is never stored) and by the entry's daily asset refresh (exchange only). The raw facts are stored; refusals are worked out at each lookup."
     },
     {
       "id": "F28",
