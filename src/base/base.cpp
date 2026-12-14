@@ -198,6 +198,10 @@ bool g_session_only = false;     // tests: never touch the OS keychain
 QString target(const QString& name) { return "ShareWatchingApp/" + name; }
 
 #ifdef SWA_HAVE_QTKEYCHAIN
+// Secrets read from or written to the keychain, so each item is asked for once per run: macOS may
+// prompt on every read. A change made to the keychain outside the app is seen after a restart.
+QHash<QString, QString> g_keychain_cache;
+
 // QtKeychain jobs are asynchronous; secrets are read rarely (start-up, settings), so each call
 // waits for its job in a local event loop, at most kKeychainWaitMs (a keychain that waits for an
 // approval nobody can give, e.g. on a headless machine, must not hang the app). The job deletes
@@ -292,9 +296,11 @@ bool SecretStore::write(const QString& name, const QString& secret) {
         job->setTextData(secret);
         if (run_job(job).error == QKeychain::NoError) {
             g_session_secrets.remove(name);
+            g_keychain_cache[name] = secret;
             return true;
         }
     }
+    g_keychain_cache.remove(name);  // the session value below is the current one
 #endif
     g_session_secrets[name] = secret;  // never written to a plain file
     return true;
@@ -314,11 +320,15 @@ QString SecretStore::read_stored(const QString& name) {
 #else
     if (g_session_secrets.contains(name)) return g_session_secrets.value(name);
 #ifdef SWA_HAVE_QTKEYCHAIN
+    if (const auto it = g_keychain_cache.constFind(name); it != g_keychain_cache.constEnd()) return *it;
     if (!g_keychain_failed) {
         auto* job = new QKeychain::ReadPasswordJob("ShareWatchingApp");
         job->setKey(name);
         const auto r = run_job(job);
-        if (r.error == QKeychain::NoError) return r.text;
+        if (r.error == QKeychain::NoError) {
+            g_keychain_cache[name] = r.text;
+            return r.text;
+        }
     }
 #endif
     return {};
@@ -352,6 +362,7 @@ bool SecretStore::remove(const QString& name) {
 #else
     bool removed = g_session_secrets.remove(name) > 0;
 #ifdef SWA_HAVE_QTKEYCHAIN
+    g_keychain_cache.remove(name);  // whatever the delete answers, the next read asks the keychain
     if (!g_keychain_failed) {
         auto* job = new QKeychain::DeletePasswordJob("ShareWatchingApp");
         job->setKey(name);
