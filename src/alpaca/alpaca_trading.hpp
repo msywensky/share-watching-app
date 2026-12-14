@@ -49,8 +49,16 @@ struct AccountInfo {
     QString account_number, status, currency, options_approved_level, options_trading_level;
     bool trading_blocked{false}, account_blocked{false}, pattern_day_trader{false};
     double buying_power{kNaN}, cash{kNaN}, equity{kNaN}, options_buying_power{kNaN};
+    double last_equity{kNaN};  // equity at the previous trading day's close
 };
 AccountInfo parse_account(const QByteArray& json);
+// The account summary's P&L from Alpaca's own figures (Alpaca reports no realised P&L, so that stays empty):
+// - day P&L: equity less last_equity (the previous close's), as Alpaca's dashboard shows the day's change; money moved in
+//   or out today is in it too;
+// - unrealised: the sum of the positions' unrealized_pl, only from a complete list where every position reports it (a
+//   partial sum would look complete). No positions: 0.
+std::optional<double> day_pnl_of(const AccountInfo& a);
+std::optional<double> unrealised_of(const std::optional<QVector<market::Position>>& positions);
 
 // GET /v2/positions. Shorts are negative (Alpaca reports the side). Options: avg_entry_price is per share of premium,
 // multiplier 100 (the docs' example: 2 contracts, average 6.05, cost basis 1210 = 2 x 6.05 x 100).

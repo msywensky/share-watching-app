@@ -338,3 +338,16 @@ Alpaca account. The plan's A4 section was brought up to date first (2026-12-14),
 - **Not done in A4.** The owner's paper exit (plan A4), after A3's paper exit. Still open 10 to 13 are measured then. The
   A3 safety review's item 2 (a cancel refused while the router is blocked) and M6 (a `done_for_day` order can't be
   cancelled from the ticket) still wait for the owner.
+
+## Account P&L in the portfolio summary (owner, 2026-12-14)
+
+The portfolio's summary showed no Day P&L, Unrealised or Realised for Alpaca: the account published only net
+liquidation, cash and buying power. Now `AlpacaAccount::publish` adds:
+
+- **Day P&L:** `equity` less `last_equity` (the previous close's), as Alpaca's own dashboard shows the day's change. Money
+  moved in or out today is in it too. No figure when either is missing.
+- **Unrealised:** the sum of the positions' `unrealized_pl`, only from a complete list where every position reports it
+  (a partial sum would look complete); 0 with no positions.
+- **Realised:** left empty. Alpaca reports none; working it out from the fills is the trade history plan's work.
+
+Tests: `[alpaca][trading][account]` ("the account summary carries the day's P&L and the positions' unrealised total").
