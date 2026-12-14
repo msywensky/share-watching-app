@@ -716,3 +716,100 @@ TEST_CASE("a position in another instrument is not a difference", "[trades][engi
     list.positions.push_back(opt);
     CHECK(trades::completeness(t.open, {{"ib", list}}, 0).differences.isEmpty());
 }
+
+TEST_CASE("a trade's FIFO matches pair each opening fill with the fills that closed it, and sum to its gross", "[trades][engine]") {
+    // 0016 (CV4): the chart lines follow these.
+    auto sum = [](const Trade& t) {
+        double g = 0;
+        for (const auto& m : t.matches) g += m.gross;
+        return g;
+    };
+    SECTION("a scaled trade (V1)") {
+        TradesRig r;
+        add_v1(r);
+        const auto t = r.build();
+        REQUIRE(t.closed.size() == 1);
+        const Trade& v1 = t.closed[0];
+        REQUIRE(v1.legs.size() == 4);
+        REQUIRE(v1.matches.size() == 3);
+        auto check = [&](int i, int open_leg, int close_leg, double qty, double gross) {
+            CHECK(v1.matches[i].open_leg == open_leg);
+            CHECK(v1.matches[i].close_leg == close_leg);
+            CHECK(v1.matches[i].qty == qty);
+            CHECK(v1.matches[i].gross == Catch::Approx(gross));
+        };
+        check(0, 0, 2, 4, 400.00);  // F1 -> F3
+        check(1, 0, 3, 1, 50.00);   // F1 -> F4
+        check(2, 1, 3, 5, 150.00);  // F2 -> F4
+        CHECK(v1.legs[0].fill_id == r.rows[0].id);
+        CHECK(sum(v1) == Catch::Approx(v1.gross));
+        CHECK(v1.gross == Catch::Approx(600.00));
+    }
+    SECTION("an open trade's matches are its closed part (V1 cut after F3)") {
+        TradesRig r;
+        add_v1(r, "DU1", 3);
+        r.now = r.ny(2026, 10, 15, 12, 0);  // before the expiry's close
+        const auto t = r.build();
+        REQUIRE(t.open.size() == 1);
+        const Trade& o = t.open[0];
+        REQUIRE(o.matches.size() == 1);
+        CHECK(o.matches[0].open_leg == 0);
+        CHECK(o.matches[0].close_leg == 2);
+        CHECK(o.matches[0].qty == 4);
+        CHECK(sum(o) == Catch::Approx(o.realised));
+    }
+    SECTION("a fill through zero (V3)") {
+        TradesRig r;
+        const QString sym = "TSLA261016C00250000";
+        r.buy(sym, 3, 4.00, r.ny(2026, 10, 15, 10, 0), 1.95);
+        r.sell(sym, 5, 4.50, r.ny(2026, 10, 15, 10, 5), 3.25);
+        r.buy(sym, 2, 4.20, r.ny(2026, 10, 15, 10, 9), 1.30);
+        const auto t = r.build();
+        REQUIRE(t.closed.size() == 2);
+        const Trade& t1 = t.closed[0];
+        const Trade& t2 = t.closed[1];
+        REQUIRE(t1.matches.size() == 1);
+        CHECK(t1.matches[0].qty == 3);
+        CHECK(t1.legs[t1.matches[0].close_leg].fill_id == t2.legs[t2.matches[0].open_leg].fill_id);  // the split fill
+        CHECK(sum(t1) == Catch::Approx(t1.gross));
+        REQUIRE(t2.matches.size() == 1);
+        CHECK(t2.matches[0].qty == 2);
+        CHECK(t2.matches[0].gross == Catch::Approx(60.00));
+        CHECK(sum(t2) == Catch::Approx(t2.gross));
+    }
+    SECTION("an expiry close is a leg without a fill (V6)") {
+        TradesRig r;
+        add_v6(r);
+        const auto t = r.build();
+        REQUIRE(t.closed.size() == 1);
+        const Trade& v6 = t.closed[0];
+        REQUIRE(v6.matches.size() == 1);
+        CHECK(v6.legs[v6.matches[0].close_leg].fill_id == 0);
+        CHECK(v6.matches[0].gross == Catch::Approx(-150.00));
+    }
+}
+
+TEST_CASE("an option whose root is a stock ending in a digit counts under that stock, and an adjusted class under its stock",
+          "[trades][engine]") {
+    TradesRig r;
+    r.master.insert("DEMO1", {InstrumentKind::Stock, 1, {}});
+    // DEMO1's option: the master knows the root as a stock, so it is its own underlying, and the order's multiplier stands.
+    r.exec("ib", "DU1", "DEMO1261016C00152000", market::Side::Buy, 1, 1.00, r.ny(2026, 10, 15, 10), 0.65,
+           market::PaperFlag::Paper, 100);
+    r.exec("ib", "DU1", "DEMO1261016C00152000", market::Side::Sell, 1, 1.20, r.ny(2026, 10, 15, 11), 0.65,
+           market::PaperFlag::Paper, 100);
+    // AAPL1 isn't a stock: an adjusted class, under AAPL, its multiplier assumed.
+    r.buy("AAPL1261016C00260000", 1, 1.00, r.ny(2026, 10, 15, 10));
+    r.sell("AAPL1261016C00260000", 1, 1.10, r.ny(2026, 10, 15, 11));
+    const auto t = r.build();
+    const Trade* demo = only(t.closed, "DEMO1261016C00152000");
+    REQUIRE(demo);
+    CHECK(demo->underlying == "DEMO1");
+    CHECK(demo->root == "DEMO1");
+    CHECK_FALSE(demo->multiplier_assumed);
+    CHECK(demo->gross == Catch::Approx(20.00));
+    const Trade* adj = only(t.closed, "AAPL1261016C00260000");
+    REQUIRE(adj);
+    CHECK(adj->underlying == "AAPL");
+    CHECK(adj->multiplier_assumed);
+}

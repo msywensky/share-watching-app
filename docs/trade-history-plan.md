@@ -236,10 +236,14 @@ All functions are pure, run on value copies, and are safe to call on a worker th
   nor a US stock or ETF in `env.instrument`, logs it once, and counts it (D15). It applies the **duplicate guard**: rows with the same (broker,
   account, order key, `cum_qty` > 0, qty, price) are one fill; it keeps the lowest id and logs the ids it dropped, once.
   Multiplier: from the op, else `env.instrument`, else 100 for an OCC option (flagged `multiplier_assumed`; roots ending
-  in a digit, which are adjusted classes, are flagged as well), else 1 for a stock.
+  in a digit, which are adjusted classes, are flagged as well), else 1 for a stock. (0016) A root ending in a digit that
+  `env.instrument` knows as a stock or ETF (the demo's DEMO1) is not an adjusted class: it is its own underlying and isn't
+  flagged.
 - `build_trades(fills, env) → {closed, open}`: episodes, splits at a crossing, FIFO lots, hold, 0DTE, D3 and D17 expiry
-  closes. (0016) Each trade also carries `matches`: the (opening fill, closing fill, quantity, gross) pairs from its FIFO
-  lots, for closed and open trades, whose gross sums to the trade's gross. The chart lines follow them.
+  closes. (0016) Each trade also carries `matches`: the (opening leg, closing leg, quantity, gross) pairs from its FIFO
+  lots, for closed and open trades, whose gross sums to the trade's gross (an open trade's realised gross). The chart lines
+  follow them. A match names its legs by their index in `Trade::legs`, which carry the fill ids: an expiry close has a
+  leg (fill id 0) but no fill, and a fill through zero is a leg in each of its two trades.
 - `summarise(trades, selection)` (with average and median trade, max drawdown, largest win and loss), `month_grid(trades,
   selection, year, month)`, `cumulative(...)`, `by_ticker(...)`, `calls_puts(...)`, `timeframes(today)`,
   `months(timeframe, today)`, `accounts(fills)`, `underlyings(trades, selection)`. A selection carries an optional month

@@ -74,7 +74,8 @@ line for a position still open, and a card with the details when the pointer is 
 - stock trades whose symbol is S;
 - option trades whose underlying is S. The underlying comes from H2's rule: the instrument master's underlying, else the
   OCC root, with the cash-settled roots mapped to their index (SPXW → SPX). An adjusted root (`AAPL1`) goes through the
-  master.
+  master, else counts under its stock (AAPL); a root that the master knows as a stock (the demo's `DEMO1`) is its own
+  underlying (owner, 2026-12-14). In code this is `Trade::underlying`, set by H2's `normalise`.
 
 **The Trades layer (O5).** Every window has exactly one. It is drawn in pane 0, in z-order with the other layers (new
 ones get z 110, above the Drawings layer's 100), at the layer's opacity. Its `config`:
@@ -243,9 +244,10 @@ synthetic bar. Renko and Kagi show nothing, and the menu greys the modes with "N
 ## Amendments to the trade history plan (made in C0, marked "(0016)" there)
 
 - **H1:** `FillRow` adds `underlying_px`, `underlying_basis` and `underlying_at` (optional), read from `raw_json.underlying`.
-- **H2:** `Trade` adds `matches`: (opening fill, closing fill, quantity, gross) from FIFO lots, for closed and open trades.
-  Their gross sums to the trade's gross; a test checks it. `for_underlying`'s underlying rule is H2's `Underlying`, shared,
-  not copied.
+- **H2:** `Trade` adds `matches`: (opening leg, closing leg, quantity, gross) from FIFO lots, for closed and open trades,
+  with the legs named by their index in `Trade::legs` (an expiry close is a leg without a fill). Their gross sums to the
+  trade's gross; a test checks it. `for_underlying` compares H2's `Trade::underlying`, shared, not copied. A root ending in
+  a digit that the master knows as a stock is its own underlying (for the demo's options on DEMO1).
 - **H3:** `set_active(bool)` becomes leases (or C2 changes it, if H3 has merged). The synthetic source for
   `--demo-trade-history` also makes today's fills on the demo symbols, so the chart smoke test shows markers.
 

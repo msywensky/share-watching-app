@@ -99,6 +99,7 @@ Normalised normalise(const QVector<orders::FillRow>& in_rows, const Env& env) {
         f.cum_qty = r.cum_qty;
         // D15: an OCC option, or a symbol the master knows as a US stock or ETF. Nothing else.
         std::optional<InstrumentInfo> info;
+        bool own_root = false;
         if (auto occ = market::symbology::parse_occ(r.symbol)) {
             f.option = true;
             f.symbol = market::symbology::occ_compact(*occ);
@@ -107,7 +108,13 @@ Normalised normalise(const QVector<orders::FillRow>& in_rows, const Env& env) {
             f.right = occ->right;
             f.strike = occ->strike;
             if (env.instrument) info = env.instrument(f.symbol);
-            f.underlying = info && !info->underlying.isEmpty() ? info->underlying : root_underlying(f.root);
+            // A root ending in a digit is an adjusted class (AAPL1 under AAPL), unless the master knows the root itself as a
+            // stock or ETF (DEMO1): then it is its own underlying.
+            if (!f.root.isEmpty() && f.root.back().isDigit() && env.instrument) {
+                const auto r = env.instrument(f.root);
+                own_root = r && (r->kind == InstrumentKind::Stock || r->kind == InstrumentKind::Etf);
+            }
+            f.underlying = info && !info->underlying.isEmpty() ? info->underlying : own_root ? f.root : root_underlying(f.root);
         } else {
             if (env.instrument) info = env.instrument(r.symbol);
             if (!info || info->kind == InstrumentKind::Option) {
@@ -161,7 +168,7 @@ Normalised normalise(const QVector<orders::FillRow>& in_rows, const Env& env) {
         } else {
             f.multiplier = 1;
         }
-        if (f.option && !from_op && !f.root.isEmpty() && f.root.back().isDigit()) f.multiplier_assumed = true;
+        if (f.option && !from_op && !own_root && !f.root.isEmpty() && f.root.back().isDigit()) f.multiplier_assumed = true;
         out.fills.push_back(std::move(f));
     }
     return out;
@@ -185,6 +192,7 @@ namespace {
 
 struct Lot {
     double qty{0}, price{0};
+    int leg{0};  // the opening leg's index in Trade::legs
 };
 
 // One contract's fills in time order, folded into trades.
@@ -290,7 +298,7 @@ private:
         Leg leg{f.id, f.time, f.side, part, f.price, 0, f.fee_state, true};
         add_fee(f, part, leg);
         t.legs.push_back(leg);
-        lots_.push_back({part, f.price});
+        lots_.push_back({part, f.price, int(t.legs.size()) - 1});
         opened_ += part;
         open_value_ += part * f.price;
         pos_ += t.is_long ? part : -part;
@@ -302,12 +310,15 @@ private:
         Leg leg{synthetic ? 0 : f.id, time, f.side, part, price, 0, f.fee_state, false};
         if (!synthetic) add_fee(f, part, leg);
         t.legs.push_back(leg);
+        const int close_leg = int(t.legs.size()) - 1;
         const double dir = t.is_long ? 1 : -1;
         double left = part;
         while (left > kQtyEps && !lots_.empty()) {
             Lot& lot = lots_.front();
             const double m = std::min(left, lot.qty);
-            realised_ += dir * (price - lot.price) * m * t.multiplier;
+            const double gross = dir * (price - lot.price) * m * t.multiplier;
+            realised_ += gross;
+            t.matches.push_back({lot.leg, close_leg, m, gross});
             lot.qty -= m;
             left -= m;
             if (lot.qty <= kQtyEps) lots_.pop_front();

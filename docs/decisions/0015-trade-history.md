@@ -114,7 +114,8 @@ The full tables are in the plan ("Definitions"); these are the rules the tests h
 
 - **Underlying.** An option's underlying is the instrument master's, else its OCC root with a trailing digit removed: an
   adjusted class (AAPL1) counts under its stock, as `InstrumentMaster::ensure` already treats it. Its multiplier is still
-  flagged as assumed unless the order recorded one.
+  flagged as assumed unless the order recorded one. A root ending in a digit that the master knows as a stock or ETF (the
+  demo's DEMO1) is its own underlying, and isn't flagged (owner, 2026-12-14, for 0016's demo fills).
 - **Cash-settled index.** The index a cash-settled root settles on is fixed per root (SPXW and SPX on SPX, NDXP on NDX,
   RUTW on RUT, VIXW on VIX, XSP and DJX on themselves); the history cache's close of that index is the settlement estimate.
 - **Paper flag.** A fill's paper flag is its order's op, else another op's for the same account, else the broker's current
@@ -128,8 +129,9 @@ The full tables are in the plan ("Definitions"); these are the rules the tests h
 The charts show the same trades, so three phases gain what they need:
 - **H1:** `FillRow` also carries the underlying's price recorded with an option fill (`raw_json.underlying`, written from
   0016's C1): `underlying_px`, `underlying_basis` and `underlying_at`, empty when not recorded.
-- **H2:** each `Trade` also carries `matches`, the (opening fill, closing fill, quantity, gross) pairs from FIFO lots, for
-  closed and open trades. Their gross sums to the trade's gross. The chart lines follow them.
+- **H2:** each `Trade` also carries `matches`, the (opening leg, closing leg, quantity, gross) pairs from FIFO lots, for
+  closed and open trades. Their gross sums to the trade's gross. The chart lines follow them. Legs, not fills: an expiry
+  close has a leg but no fill (as built).
 - **H3:** the service is shared with the charts.
   - Leases replace `set_active(bool)`. The service reads while one is held: by the page while it is shown, and by each
     chart whose Trades layer is shown.

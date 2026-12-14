@@ -117,6 +117,15 @@ struct Leg {
     bool opening{true};
 };
 
+// One FIFO match (0016): the part of an opening leg that a closing leg closed. Legs are named by their index in
+// Trade::legs, which carries the fill id, so an expiry close (fill id 0) has a leg like any fill. A trade's matches sum to
+// its gross (an open trade's to its realised gross).
+struct Match {
+    int open_leg{0}, close_leg{0};
+    double qty{0};
+    double gross{0};  // (close price - open price) x qty x multiplier, negated for a short
+};
+
 struct Trade {
     QString broker, account;
     market::PaperFlag paper{market::PaperFlag::Unknown};
@@ -148,6 +157,7 @@ struct Trade {
     enum class Check : std::uint8_t { None, MayBeExercised, CashValueUnknown };
     Check check{Check::None};
     QVector<Leg> legs;
+    QVector<Match> matches;  // in the order the closing legs filled (0016: the chart lines)
 
     Millis hold() const { return close_time - open_time; }
     bool win() const { return net > 0.005; }
