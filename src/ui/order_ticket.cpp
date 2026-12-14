@@ -622,7 +622,6 @@ void OrderTicket::build_ui() {
     qfl->setContentsMargins(6, 3, 6, 3);
     qfl->setSpacing(4);
     qty_ = new QDoubleSpinBox(qf);
-    qty_->setObjectName("bare");
     qty_->setDecimals(0);
     qty_->setRange(0, 1e7);
     qty_->setValue(1);
@@ -654,7 +653,6 @@ void OrderTicket::build_ui() {
     grid->addLayout(qcol, 3, 0, Qt::AlignTop);
 
     limit_ = new LadderSpinBox(this);
-    limit_->setObjectName("bare");
     limit_->setButtonSymbols(QAbstractSpinBox::NoButtons);
     limit_->setFrame(false);
     bid_btn_ = new QPushButton("Bid", this);
@@ -736,6 +734,8 @@ void OrderTicket::build_ui() {
     setTabOrder(account_, buy_);
 }
 
+// No rule may match the quantity and limit spin boxes: with NoButtons, a styled border or padding shrinks their text
+// box to 1 px on Qt 6.11, hiding the value. setFrame(false) already leaves them bare inside their framed field.
 // The stylesheet comes from the palette's roles (cards from Base, borders and muted text mixed from Window and
 // WindowText) plus the few semantic colours, so it follows a theme change; fonts follow the widget font.
 void OrderTicket::apply_style() {
@@ -760,7 +760,6 @@ QLabel#pill { background: %1; border: 1px solid %2; border-radius: 8px; padding:
 QComboBox { background: %1; border: 1px solid %2; border-radius: 6px; padding: 5px 8px; }
 QComboBox:disabled { color: %5; }
 QFrame#field:disabled { background: %4; }
-QAbstractSpinBox#bare { background: transparent; border: none; padding: 4px 4px; }
 QToolButton#arrow { background: transparent; border: none; padding: 0; }
 QToolButton#arrow:hover { background: %2; border-radius: 3px; }
 QPushButton { background: %6; border: 1px solid %2; border-radius: 6px; padding: 7px 18px; }
@@ -795,6 +794,12 @@ QPushButton#btn_preview:disabled { border-color: %4; }
     for (auto* w : {static_cast<QWidget*>(limit_), static_cast<QWidget*>(qty_), static_cast<QWidget*>(notional_)})
         w->setFont(with_tabular_figures(base));
     for (auto* b : {bid_btn_, mid_btn_, ask_btn_}) b->setFont(scaled(base, 0.92, true));
+    // A disabled box sits flat in its greyed field (a palette, not a stylesheet rule: see above).
+    for (auto* w : {static_cast<QWidget*>(limit_), static_cast<QWidget*>(qty_)}) {
+        QPalette bp = w->palette();
+        bp.setColor(QPalette::Disabled, QPalette::Base, dis_bg);
+        w->setPalette(bp);
+    }
     max_notional_lbl_->setFont(with_tabular_figures(base));
     // The pill must fit its longest wording on two lines.
     position_->setMinimumWidth(QFontMetrics(base).horizontalAdvance("(closes and reverses)") + 30);
