@@ -280,7 +280,8 @@ All functions are pure, run on value copies, and are safe to call on a worker th
 - **Fill source** is an interface: the journal in normal runs, or a deterministic synthetic generator for
   `--demo --demo-trade-history` (the screenshot smoke test and owner review). Synthetic fills are never written to
   `user2.db`. (0016) The synthetic source also makes today's fills on the demo symbols, so the chart smoke test shows
-  trades.
+  trades: the latest session with 15 minutes behind it gets a fixed set on DEMO1 and DEMO2 (closed and open, stock and
+  option), at `DemoMarket::price_at`'s prices.
 
 ### Runtime state (goes into `RUNTIME_MODEL.md`)
 

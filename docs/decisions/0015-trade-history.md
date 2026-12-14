@@ -103,7 +103,8 @@ The full tables are in the plan ("Definitions"); these are the rules the tests h
   SQL read goes into `swa_trading`, so the order path's review surface stays small and link dependencies keep the order
   path from ever reading the page's results.
 - **Live updates** come from `OrderService::executions_changed` (already coalesced per event-loop turn), read only new rows,
-  and wait while the page is hidden. The page loads on first show, not at start-up.
+  and wait while the page is hidden. The page loads on first show, not at start-up. (Amended by 0016: while no lease is
+  held, and the first read is at the first lease; see below.)
 - **No Qt Charts.** It is GPL-3 or commercial, not LGPL, which the dependency rule doesn't allow. The charts are `QPainter`
   widgets; the equity curve uses straight segments, not a spline.
 - **Colours** come from the app's palette (dark and light) and its up and down colours (`chart::Theme`), not the mockup's
@@ -150,6 +151,17 @@ The charts show the same trades, so three phases gain what they need:
   - "The page loads on first show" becomes "the first read happens when the first lease is taken". With the Trades layer
     on by default, that is at start-up, in the same chunks.
   - The synthetic source also makes today's fills on the demo symbols.
+
+As built in H3 (2026-12-14):
+- `TradeHistoryService::lease()` returns a move-only RAII `Lease`; the service is active while `leases()` > 0. A lease may
+  outlive the service (it holds a `QPointer`).
+- The latest session with 15 minutes behind it (today's, else the last one) holds a fixed set on the demo's symbols in
+  place of the random trades: a DEMO1 stock round trip, a 0DTE DEMO1 call sold in two fills, a short DEMO1 put bought back,
+  an open DEMO2 stock position and an open DEMO2 call. The stock prices come from `DemoMarket::price_at`, so the markers
+  sit on the demo's bars.
+- An option root ending in a digit loses one digit, not all of them (DEMO21 is DEMO2's adjusted class), unless the master
+  knows the root as a stock (H2's amendment). `InstrumentMaster::ensure` still drops every trailing digit when it makes an
+  option's underlying; that is outside this plan.
 
 ## To be measured (recorded here as each phase measures it)
 

@@ -406,7 +406,17 @@ int main(int argc, char** argv) {
     };
     history_env.now = [] { return now_ms(); };
     std::unique_ptr<trades::FillSource> fill_source;
-    if (cli.isSet(demo_history_opt)) fill_source = std::make_unique<trades::SyntheticFillSource>(history_env);
+    if (cli.isSet(demo_history_opt)) {
+        // The demo's own prices for the fixed fills on DEMO1 and DEMO2, so their chart markers sit on the bars (0016).
+        trades::SyntheticFillSource::PriceAt price;
+        if (auto* dm = dynamic_cast<demo::DemoMarket*>(history_inst ? history_inst->history() : nullptr))
+            price = [dm](const QString& symbol, Millis t) -> std::optional<double> {
+                const double p = dm->price_at(symbol, t);
+                if (!std::isfinite(p) || p <= 0) return std::nullopt;
+                return p;
+            };
+        fill_source = std::make_unique<trades::SyntheticFillSource>(history_env, 20261213, std::move(price));
+    }
     else fill_source = std::make_unique<trades::JournalFillSource>(order_journal);
     trades::TradeHistoryService trade_history(std::move(fill_source), history_env, &hub);
     trade_history.set_include_demo(demo);

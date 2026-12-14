@@ -8,10 +8,14 @@
 #include <QFuture>
 #include <QHash>
 #include <QObject>
+#include <QPointer>
 #include <QSet>
 #include <QTimer>
 
+#include <functional>
 #include <memory>
+#include <optional>
+#include <utility>
 #include <vector>
 
 #include "hub/hub.hpp"
@@ -44,15 +48,23 @@ private:
 
 // --demo --demo-trade-history: about three years of deterministic synthetic fills for the demo account (broker "demo",
 // account DEMO001, paper), up to env.now. Held in memory only: never written to user2.db.
+//
+// The latest session (today's, once 15 minutes of it have passed, else the last one) has a fixed set on the demo's own
+// symbols instead, for the chart smoke test (0016): a DEMO1 stock round trip, a DEMO1 call scaled out in two fills, a
+// short DEMO1 put, an open DEMO2 stock position and an open DEMO2 call. `price` (DemoMarket::price_at in main.cpp) puts
+// the stock fills at the demo's own prices; without it they use fixed ones.
 class SyntheticFillSource final : public FillSource {
 public:
-    explicit SyntheticFillSource(const Env& env, quint32 seed = 20261213);
+    using PriceAt = std::function<std::optional<double>(const QString& symbol, Millis t)>;
+    explicit SyntheticFillSource(const Env& env, quint32 seed = 20261213, PriceAt price = {});
+    QDate showcase_day() const { return showcase_; }  // the session with the fixed set; invalid when there is none
     QVector<orders::FillRow> read(qint64 after_id, int limit) override;
     bool synthetic() const override { return true; }
     int size() const { return rows_.size(); }
 
 private:
     QVector<orders::FillRow> rows_;
+    QDate showcase_;
 };
 
 class TradeHistoryService : public QObject {
@@ -71,10 +83,35 @@ public:
     void set_include_demo(bool on);  // the demo broker's accounts (Env::is_demo) are listed only in --demo (D2)
     bool synthetic() const { return source_->synthetic(); }
 
-    // The page calls it on show and hide. Nothing is read before the first show; while hidden, new executions only mark
-    // the history stale, and the next show reads them.
-    void set_active(bool on);
-    bool active() const { return active_; }
+    // A reader's hold on the service (decision 0016): the service is active while at least one lease is held. The page
+    // holds one while it is shown, and each chart window while its Trades layer is shown (C3). Nothing is read before the
+    // first lease; while none is held, new executions only mark the history stale, and the next lease reads them. A lease
+    // is released when it is destroyed or reset, and may outlive the service.
+    class Lease {
+    public:
+        Lease() = default;
+        Lease(Lease&& o) noexcept : svc_(std::exchange(o.svc_, nullptr)) {}
+        Lease& operator=(Lease&& o) noexcept {
+            if (this != &o) {
+                release();
+                svc_ = std::exchange(o.svc_, nullptr);
+            }
+            return *this;
+        }
+        Lease(const Lease&) = delete;
+        Lease& operator=(const Lease&) = delete;
+        ~Lease() { release(); }
+        void release();
+        bool held() const { return !svc_.isNull(); }
+
+    private:
+        friend class TradeHistoryService;
+        explicit Lease(TradeHistoryService* s) : svc_(s) {}
+        QPointer<TradeHistoryService> svc_;
+    };
+    [[nodiscard]] Lease lease();
+    int leases() const { return leases_; }
+    bool active() const { return leases_ > 0; }
     // OrderService::executions_changed (already one per event-loop turn): read the new rows on the next turn, if shown.
     void on_executions_changed();
     // The Refresh button: forget what was read and read every row again.
@@ -144,6 +181,7 @@ private:
     // rebuilds.
     Env rebuild_env();
     void apply(Built b);
+    void activate(bool on);  // the first lease taken, or the last released
     void schedule_read();
     void read_step();
     void rebuild();
@@ -166,7 +204,8 @@ private:
     quint64 generation_{0};
     mutable QHash<QString, Results> cache_;
     // loaded_: every row has been read once since the start or the last refresh; built_: a result has been applied.
-    bool active_{false}, dirty_{false}, loaded_{false}, built_{false}, reading_{false}, read_scheduled_{false}, stale_{false};
+    int leases_{0};
+    bool dirty_{false}, loaded_{false}, built_{false}, reading_{false}, read_scheduled_{false}, stale_{false};
     QSet<qint64> logged_;  // skipped and duplicate rows already logged
     // The master's answers by symbol, kept between rebuilds (cleared by refresh, set_env, the clock and a master update). A
     // worker fills it, so it is shared and locked.

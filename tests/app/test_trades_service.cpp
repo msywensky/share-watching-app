@@ -51,7 +51,7 @@ struct ServiceRig : TradesRig {
 
 TEST_CASE("a new execution is read on the next turn while the page is shown", "[trades][service]") {
     ServiceRig r;
-    r.svc->set_active(true);
+    const auto lease = r.svc->lease();
     REQUIRE(r.settle());
     CHECK(r.svc->row_count() == 0);
     r.fill("AAPL", market::Side::Buy, 100, 200, r.ny(2026, 10, 15, 10));
@@ -62,31 +62,67 @@ TEST_CASE("a new execution is read on the next turn while the page is shown", "[
     CHECK(r.svc->trades().open.size() == 1);
 }
 
-TEST_CASE("while the page is hidden nothing is read; showing it reads once", "[trades][service]") {
+TEST_CASE("while no lease is held nothing is read; the first lease reads once", "[trades][service]") {
     ServiceRig r;
     r.fill("AAPL", market::Side::Buy, 100, 200, r.ny(2026, 10, 15, 10));
     r.svc->on_executions_changed();
     spin(50);
     CHECK(r.svc->reads() == 0);
     CHECK_FALSE(r.svc->loaded());
-    r.svc->set_active(true);
+    CHECK_FALSE(r.svc->active());
+    auto page = r.svc->lease();
+    CHECK(page.held());
+    CHECK(r.svc->active());
     REQUIRE(r.settle());
     CHECK(r.svc->reads() == 1);
     CHECK(r.svc->row_count() == 2);
-    // Hidden again: a new execution only marks it; the next show reads the new rows.
-    r.svc->set_active(false);
+    // Released: a new execution only marks it; the next lease reads the new rows.
+    page.release();
+    CHECK_FALSE(page.held());
+    CHECK_FALSE(r.svc->active());
     r.fill("AAPL", market::Side::Sell, 100, 201, r.ny(2026, 10, 15, 11));
     r.svc->on_executions_changed();
     spin(50);
     CHECK(r.svc->reads() == 1);
-    r.svc->set_active(true);
+    page = r.svc->lease();
     REQUIRE(wait_until([&] { return r.svc->reads() == 2; }, 2000));
     CHECK(r.svc->trades().closed.size() == 1);
 }
 
+TEST_CASE("the service stays active while a chart holds a lease after the page is hidden", "[trades][service]") {
+    ServiceRig r;
+    std::optional<TradeHistoryService::Lease> page{r.svc->lease()};
+    auto chart = r.svc->lease();
+    CHECK(r.svc->leases() == 2);
+    REQUIRE(r.settle());
+    page.reset();  // the page is hidden
+    CHECK(r.svc->leases() == 1);
+    CHECK(r.svc->active());
+    const int before = r.svc->reads();
+    r.fill("AAPL", market::Side::Buy, 100, 200, r.ny(2026, 10, 15, 10));
+    r.svc->on_executions_changed();
+    REQUIRE(wait_until([&] { return r.svc->reads() == before + 1; }, 2000));
+    CHECK(r.svc->row_count() == 2);
+    // A moved lease is still one lease; the last one released stops the reads.
+    auto moved = std::move(chart);
+    CHECK_FALSE(chart.held());
+    CHECK(r.svc->leases() == 1);
+    moved.release();
+    CHECK(r.svc->leases() == 0);
+    CHECK_FALSE(r.svc->active());
+    r.fill("AAPL", market::Side::Sell, 100, 201, r.ny(2026, 10, 15, 11));
+    r.svc->on_executions_changed();
+    spin(50);
+    CHECK(r.svc->reads() == before + 1);
+    // A lease may outlive the service.
+    auto last = r.svc->lease();
+    r.svc.reset();
+    CHECK_FALSE(last.held());
+}
+
 TEST_CASE("a burst of executions gives one read", "[trades][service]") {
     ServiceRig r;
-    r.svc->set_active(true);
+    const auto lease = r.svc->lease();
     REQUIRE(r.settle());
     const int before = r.svc->reads();
     for (int i = 0; i < 10; ++i) {
@@ -104,7 +140,7 @@ TEST_CASE("the first read goes in chunks and covers every row once", "[trades][s
     r.svc->set_chunk(5);
     QVector<bool> states;
     QObject::connect(r.svc.get(), &TradeHistoryService::reading_changed, [&](bool on) { states.push_back(on); });
-    r.svc->set_active(true);
+    const auto lease = r.svc->lease();
     REQUIRE(r.settle());
     CHECK(r.svc->row_count() == 46);
     CHECK(r.svc->reads() == 10);  // 46 rows in chunks of 5: nine full, one short
@@ -113,7 +149,7 @@ TEST_CASE("the first read goes in chunks and covers every row once", "[trades][s
 
 TEST_CASE("a commission arriving later updates the trade's fees", "[trades][service]") {
     ServiceRig r;
-    r.svc->set_active(true);
+    const auto lease = r.svc->lease();
     REQUIRE(r.settle());
     r.fill("AAPL", market::Side::Buy, 100, 200, r.ny(2026, 10, 15, 10), 1.00, "ext:ib:o1", "b1");
     r.fill("AAPL", market::Side::Sell, 100, 201, r.ny(2026, 10, 15, 11), std::nullopt, "ext:ib:o2", "s1");
@@ -131,7 +167,7 @@ TEST_CASE("a commission arriving later updates the trade's fees", "[trades][serv
 TEST_CASE("Refresh reads everything again", "[trades][service]") {
     ServiceRig r;
     r.fill("AAPL", market::Side::Buy, 100, 200, r.ny(2026, 10, 15, 10));
-    r.svc->set_active(true);
+    const auto lease = r.svc->lease();
     REQUIRE(r.settle());
     const auto gen = r.svc->generation();
     const int reads = r.svc->reads();
@@ -146,7 +182,7 @@ TEST_CASE("the day rollover moves YTD and closes expired options", "[trades][ser
     r.now = r.ny(2026, 12, 31, 15, 0);
     r.make();
     r.fill("SPY261231C00600000", market::Side::Buy, 2, 1.00, r.ny(2026, 12, 31, 14, 0), 1.30);
-    r.svc->set_active(true);
+    const auto lease = r.svc->lease();
     REQUIRE(r.settle());
     CHECK(r.svc->trades().open.size() == 1);
     CHECK(r.svc->timeframes()[0].year == 2026);
@@ -190,14 +226,14 @@ TEST_CASE("the synthetic source writes nothing to the user store", "[trades][ser
     CHECK(trades::SyntheticFillSource(r.env()).size() == rows);
     TradeHistoryService svc(std::move(source), r.env());
     svc.set_include_demo(true);
-    svc.set_active(true);
+    const auto lease = svc.lease();
     REQUIRE(wait_until([&] { return svc.loaded(); }, 5000));
     CHECK(svc.synthetic());
     CHECK(svc.row_count() == rows);
     CHECK(svc.trades().closed.size() > 300);
     CHECK(svc.skipped() == 0);
     const auto sel = TradesRig::selection(QDate(2024, 1, 1), QDate(2026, 12, 31), "DEMO001", "demo");
-    const auto& sum = svc.results(sel).summary;
+    const auto sum = svc.results(sel).summary;
     CHECK(sum.trades == svc.trades().closed.size());
     CHECK(sum.wins > 0);
     CHECK(sum.losses > 0);
@@ -211,6 +247,56 @@ TEST_CASE("the synthetic source writes nothing to the user store", "[trades][ser
     svc.set_include_demo(false);
     CHECK(wait_until([&] { return !svc.rebuilding(); }, 5000));
     CHECK(svc.accounts().isEmpty());
+}
+
+TEST_CASE("the synthetic source makes the latest session's fills on the demo symbols, at the demo's prices", "[trades][service]") {
+    // 0016: the chart smoke test (--demo --demo-trade-history --symbol DEMO1) shows markers.
+    TradesRig r;
+    r.master.insert("DEMO1", {InstrumentKind::Stock, 1, {}});
+    r.master.insert("DEMO2", {InstrumentKind::Stock, 1, {}});
+    r.master.insert("DEMOETF", {InstrumentKind::Etf, 1, {}});
+    const trades::SyntheticFillSource::PriceAt price = [](const QString& s, Millis) -> std::optional<double> {
+        if (s == "DEMO1") return 100.0;
+        if (s == "DEMO2") return 400.0;
+        return std::nullopt;
+    };
+    SECTION("during the session: today's") {
+        r.now = r.ny(2026, 12, 14, 12, 0);  // Monday
+        trades::SyntheticFillSource src(r.env(), 20261213, price);
+        CHECK(src.showcase_day() == QDate(2026, 12, 14));
+        TradeHistoryService svc(std::make_unique<trades::SyntheticFillSource>(r.env(), 20261213, price), r.env());
+        svc.set_include_demo(true);
+        const auto lease = svc.lease();
+        REQUIRE(wait_until([&] { return svc.loaded() && !svc.rebuilding(); }, 5000));
+        QStringList closed, open;
+        for (const auto& t : svc.trades().closed) {
+            if (t.close_date != QDate(2026, 12, 14)) continue;
+            closed << t.symbol;
+            CHECK(t.close_time < r.now);
+            CHECK(t.underlying.startsWith("DEMO"));
+            if (t.symbol == "DEMO1") CHECK(t.entry == 100.0);
+            if (t.option) {
+                CHECK(t.underlying == "DEMO1");
+                CHECK_FALSE(t.multiplier_assumed);
+            }
+            if (t.option && t.right == 'C') CHECK(t.matches.size() == 2);  // one buy, sold in two fills
+        }
+        for (const auto& t : svc.trades().open) open << t.symbol;
+        closed.sort();
+        CHECK(closed == QStringList{"DEMO1", "DEMO1261214C00100000", "DEMO1261218P00095000"});
+        CHECK(open.contains("DEMO2"));
+        CHECK(open.contains("DEMO2261218C00400000"));
+        for (const auto& t : svc.trades().open)
+            if (t.symbol.startsWith("DEMO2")) CHECK(t.underlying == "DEMO2");
+    }
+    SECTION("before the open: the last session's") {
+        r.now = r.ny(2026, 12, 14, 9, 0);
+        CHECK(trades::SyntheticFillSource(r.env(), 20261213, price).showcase_day() == QDate(2026, 12, 11));
+    }
+    SECTION("on a Saturday: Friday's") {
+        r.now = r.ny(2026, 12, 19, 12, 0);
+        CHECK(trades::SyntheticFillSource(r.env(), 20261213, price).showcase_day() == QDate(2026, 12, 18));
+    }
 }
 
 TEST_CASE("changing a fee rate re-prices that broker's trades", "[trades][service]") {
@@ -231,7 +317,7 @@ TEST_CASE("changing a fee rate re-prices that broker's trades", "[trades][servic
     r.journal.append_execution("ext:alpaca:o2", x);
     r.fill("AAPL", market::Side::Buy, 100, 200, r.ny(2026, 10, 15, 10), 1.00);  // IB: reported, unchanged by any rate
     r.fill("AAPL", market::Side::Sell, 100, 201, r.ny(2026, 10, 15, 11), 1.00);
-    r.svc->set_active(true);
+    const auto lease = r.svc->lease();
     REQUIRE(r.settle());
     auto alpaca = [&]() -> const trades::Trade& {
         for (const auto& t : r.svc->trades().closed)
@@ -257,7 +343,7 @@ TEST_CASE("a large history rebuilds on a worker and shows the previous result un
     r.fill("AAPL", market::Side::Sell, 100, 201, r.ny(2026, 10, 15, 11));
     int changes = 0;
     QObject::connect(r.svc.get(), &TradeHistoryService::changed, [&] { ++changes; });
-    r.svc->set_active(true);
+    const auto lease = r.svc->lease();
     REQUIRE(wait_until([&] { return r.svc->loaded() && !r.svc->rebuilding(); }, 2000));
     CHECK(changes == 1);
     REQUIRE(r.svc->trades().closed.size() == 1);
@@ -286,7 +372,7 @@ TEST_CASE("a symbol the master learns later becomes a trade", "[trades][service]
     ServiceRig r;
     r.fill("ORCL", market::Side::Buy, 10, 100, r.ny(2026, 10, 15, 10));
     r.fill("ORCL", market::Side::Sell, 10, 101, r.ny(2026, 10, 15, 11));
-    r.svc->set_active(true);
+    const auto lease = r.svc->lease();
     REQUIRE(r.settle());
     CHECK(r.svc->trades().closed.isEmpty());
     CHECK(r.svc->skipped() == 2);  // not yet a US stock the master knows (D15)
@@ -302,7 +388,7 @@ TEST_CASE("a fill on a Sunday evening counts in YTD at once, on the Monday it la
     r.make();
     r.fill("AAPL", market::Side::Buy, 100, 200, r.ny(2026, 5, 29, 15, 0));
     r.fill("AAPL", market::Side::Sell, 100, 201, r.ny(2026, 5, 31, 21, 0));
-    r.svc->set_active(true);
+    const auto lease = r.svc->lease();
     REQUIRE(r.settle());
     REQUIRE(r.svc->trades().closed.size() == 1);
     CHECK(r.svc->trades().closed[0].close_date == QDate(2026, 6, 1));
@@ -348,7 +434,7 @@ TEST_CASE("the trade history's read and rebuild over 50,000 fill rows (measureme
     r.journal.flush();
     QElapsedTimer total;
     total.start();
-    r.svc->set_active(true);
+    const auto lease = r.svc->lease();
     REQUIRE(wait_until([&] { return r.svc->loaded(); }, 120000));
     const qint64 first_show = total.elapsed();
     const qint64 first_build = r.svc->last_rebuild_ms();

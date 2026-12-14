@@ -25,7 +25,7 @@ constexpr int kRegularClose = 16 * 60;
 // the root, without the digit an adjusted class ends in (AAPL1 under AAPL).
 QString root_underlying(QString root) {
     if (auto cs = cash_settled(root)) return cs->index;
-    while (!root.isEmpty() && root.back().isDigit()) root.chop(1);
+    if (!root.isEmpty() && root.back().isDigit()) root.chop(1);  // one adjustment digit: DEMO21 is DEMO2's class
     return root;
 }
 

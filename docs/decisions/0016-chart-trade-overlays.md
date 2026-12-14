@@ -59,8 +59,9 @@ The full rules are in the plan ("Definitions"). These are the ones the tests hol
 
 - **Which trades:** the chosen account's trades whose stock symbol is the chart's symbol, or whose option underlying is
   (H2's rule: the instrument master's underlying, else the OCC root, SPXW → SPX).
-- **Today:** trades with a fill on the current trading date (0015's date, D16), plus every open trade. **All:** every
-  trade; only what falls inside the loaded bars is drawn.
+- **Today:** trades with a fill dated from the last trading date through the date a fill made now lands on (0015's
+  dates, D16), plus every open trade: on a weekend, fills since Friday's close (dated Monday) count too (owner,
+  2026-12-14). **All:** every trade; only what falls inside the loaded bars is drawn.
 - **Marks:**
   - One per fill. A triangle for a stock, a diamond for an option.
   - Filled when opening, hollow when closing.

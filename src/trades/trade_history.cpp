@@ -20,7 +20,7 @@ namespace swa::trades {
 // ================================================================ sources
 QVector<orders::FillRow> JournalFillSource::read(qint64 after_id, int limit) { return journal_.read_fills(after_id, limit); }
 
-SyntheticFillSource::SyntheticFillSource(const Env& env, quint32 seed) {
+SyntheticFillSource::SyntheticFillSource(const Env& env, quint32 seed, PriceAt price) {
     // mt19937's raw outputs are fixed by the standard, unlike its distributions, so every platform gets the same fills.
     std::mt19937 rng(seed);
     auto u = [&rng] { return double(rng() >> 8) / double(1u << 24); };  // [0, 1)
@@ -77,8 +77,17 @@ SyntheticFillSource::SyntheticFillSource(const Env& env, quint32 seed) {
     static const Stock stocks[] = {{"DEMO1", 152.40}, {"DEMO2", 418.00}, {"DEMOETF", 265.00}};
     const auto opp = [](market::Side s) { return s == market::Side::Buy ? market::Side::Sell : market::Side::Buy; };
 
+    // The latest session with at least 15 minutes behind it holds the fixed set (0016's chart smoke test).
+    const auto trading = [&env](const QDate& d) { return d.dayOfWeek() <= 5 && !(env.holiday && env.holiday(d)); };
+    const auto close_of = [&env](const QDate& d) { return env.early_close ? env.early_close(d).value_or(16 * 60) : 16 * 60; };
+    for (QDate d = today, stop = today.addDays(-10); d > stop; d = d.addDays(-1))
+        if (trading(d) && at(d, 9 * 60 + 45) <= now) {
+            showcase_ = d;
+            break;
+        }
+
     for (QDate day(today.year() - 2, 1, 1); day <= today; day = day.addDays(1)) {
-        if (day.dayOfWeek() > 5 || (env.holiday && env.holiday(day))) continue;
+        if (!trading(day) || day == showcase_) continue;
         const double r = u();
         const int count = r < 0.15 ? 0 : r < 0.40 ? 1 : r < 0.70 ? 2 : r < 0.90 ? 3 : 4;
         int cursor = 9 * 60 + 35 + pick(20);
@@ -141,6 +150,42 @@ SyntheticFillSource::SyntheticFillSource(const Env& env, quint32 seed) {
             cursor = close_at + 5 + pick(55);
         }
     }
+
+    // The fixed set, spread over the part of the session that has passed (0016: markers on DEMO1's and DEMO2's charts).
+    if (!showcase_.isValid()) return;
+    const QDate d = showcase_;
+    const Millis open = at(d, 9 * 60 + 30);
+    const Millis end = std::min(at(d, close_of(d)), now - 60000);
+    auto when = [&](double f) { return open + Millis(double(end - open) * f) / 1000 * 1000; };
+    auto stock_px = [&](const QString& sym, Millis t, double fallback) {
+        const auto p = price ? price(sym, t) : std::nullopt;
+        return std::round((p && std::isfinite(*p) && *p > 0 ? *p : fallback) * 100) / 100;
+    };
+    auto friday_after = [](QDate x) {
+        x = x.addDays(1);
+        while (x.dayOfWeek() != 5) x = x.addDays(1);
+        return x;
+    };
+    auto option = [](const QString& root, const QDate& expiry, QChar right, double strike) {
+        return market::symbology::occ_compact({root, expiry, right, strike});
+    };
+    // DEMO1: a stock round trip.
+    const double d1 = stock_px("DEMO1", open, 152.40);
+    add("DEMO1", market::Side::Buy, 100, stock_px("DEMO1", when(0.10), d1), when(0.10), 1.0, 1);
+    add("DEMO1", market::Side::Sell, 100, stock_px("DEMO1", when(0.30), d1), when(0.30), 1.0, 1);
+    // DEMO1: a 0DTE call bought in one fill and sold in two (the chart's fan of lines).
+    const QString call = option("DEMO1", d, 'C', std::round(d1));
+    add(call, market::Side::Buy, 4, 1.20, when(0.20), 0.65 * 4, 100);
+    add(call, market::Side::Sell, 2, 1.65, when(0.45), 0.65 * 2, 100);
+    add(call, market::Side::Sell, 2, 0.95, when(0.60), 0.65 * 2, 100);
+    // DEMO1: a short put (bullish: below the bars), bought back.
+    const QString put = option("DEMO1", friday_after(d), 'P', std::round(d1) - 5);
+    add(put, market::Side::Sell, 2, 0.80, when(0.50), 0.65 * 2, 100);
+    add(put, market::Side::Buy, 2, 0.45, when(0.80), 0.65 * 2, 100);
+    // DEMO2: an open stock position and an open call.
+    const double d2 = stock_px("DEMO2", open, 418.00);
+    add("DEMO2", market::Side::Buy, 50, stock_px("DEMO2", when(0.40), d2), when(0.40), 1.0, 1);
+    add(option("DEMO2", friday_after(d), 'C', std::round(d2 / 5) * 5), market::Side::Buy, 3, 2.10, when(0.70), 0.65 * 3, 100);
 }
 
 QVector<orders::FillRow> SyntheticFillSource::read(qint64 after_id, int limit) {
@@ -200,13 +245,23 @@ QVector<Timeframe> TradeHistoryService::timeframes() const {
 void TradeHistoryService::on_instruments_changed() {
     instruments_ = std::make_shared<InstrumentCache>();
     if (!loaded_) return;
-    if (active_) rebuild();
+    if (active()) rebuild();
     else stale_ = true;
 }
 
-void TradeHistoryService::set_active(bool on) {
-    if (active_ == on) return;
-    active_ = on;
+TradeHistoryService::Lease TradeHistoryService::lease() {
+    if (++leases_ == 1) activate(true);
+    return Lease(this);
+}
+
+void TradeHistoryService::Lease::release() {
+    if (auto* s = svc_.data()) {
+        svc_ = nullptr;
+        if (--s->leases_ == 0) s->activate(false);
+    }
+}
+
+void TradeHistoryService::activate(bool on) {
     if (!on) {
         position_subs_.clear();
         watched_brokers_.clear();
@@ -219,7 +274,7 @@ void TradeHistoryService::set_active(bool on) {
 
 void TradeHistoryService::on_executions_changed() {
     dirty_ = true;
-    if (active_) schedule_read();
+    if (active()) schedule_read();
 }
 
 void TradeHistoryService::refresh() {
@@ -228,12 +283,12 @@ void TradeHistoryService::refresh() {
     watermark_ = 0;
     loaded_ = false;
     dirty_ = true;
-    if (active_) schedule_read();
+    if (active()) schedule_read();
 }
 
 void TradeHistoryService::reload_settings() {
     if (!loaded_) return;
-    if (active_) rebuild();
+    if (active()) rebuild();
     else stale_ = true;
 }
 
@@ -273,7 +328,7 @@ void TradeHistoryService::read_step() {
     Q_EMIT reading_changed(false);
     rebuild();
     // An execution signalled while this read ran, and not covered by it, asks again.
-    if (dirty_ && active_) schedule_read();
+    if (dirty_ && active()) schedule_read();
 }
 
 TradeHistoryService::Built TradeHistoryService::compute(const QVector<orders::FillRow>& rows, const Env& env, bool include_demo,
@@ -358,7 +413,7 @@ void TradeHistoryService::apply(Built b) {
     last_rebuild_ms_ = b.ms;
     cache_.clear();
     log_new_skips();
-    if (active_) watch_positions();
+    if (active()) watch_positions();
     arm_clock();
     Q_EMIT changed();
 }
@@ -409,7 +464,7 @@ void TradeHistoryService::arm_clock() {
 void TradeHistoryService::on_clock() {
     instruments_ = std::make_shared<InstrumentCache>();  // the master refreshes daily
     if (loaded_) {
-        if (active_) rebuild();
+        if (active()) rebuild();
         else stale_ = true;
     }
     arm_clock();

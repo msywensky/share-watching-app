@@ -85,8 +85,10 @@ ones get z 110, above the Drawings layer's 100), at the layer's opacity. Its `co
 ```
 
 - **Off** is the layer's eye (hidden). The menu's Off hides the layer.
-- **Today:** trades with a fill on the current trading date, plus every open trade. The date is the H2 date (D16). On a
-  weekend or holiday, "today" means the last trading date.
+- **Today:** trades with a fill dated from the last trading date through the date a fill made now lands on
+  (`TradeHistoryService::through()`), plus every open trade. Dates are H2's (D16). On a trading day both are today. On a
+  weekend or holiday, Today starts on the last trading date, and also holds fills made since its close, which D16 dates
+  on the next trading day (IB's Sunday-evening session) (owner, 2026-12-14).
 - **All** (the default): every trade. Only the parts inside the loaded bars are drawn, so scrolling back (and backfill)
   shows older trades.
 - **Switches:** Stock trades; Option trades (on the underlying); Lines.
@@ -184,7 +186,7 @@ synthetic bar. Renko and Kagi show nothing, and the menu greys the modes with "N
 
 ### Data flow
 
-1. H3's `TradeHistoryService` holds the fills and trades. C2 replaces its `set_active(bool)` with **leases**: the service
+1. H3's `TradeHistoryService` holds the fills and trades. Its **leases** (built in H3, in place of `set_active(bool)`): the service
    reads while any lease is held. The page holds one while it is shown. Each chart window holds one while its Trades layer
    is shown and the window is visible by the live-demand rule (`isVisibleTo` the workspace after H4, else `isVisible()`).
    With the layer on by default (O5), the first read happens at start-up. It goes in H3's chunks across event-loop turns.
@@ -249,7 +251,8 @@ synthetic bar. Renko and Kagi show nothing, and the menu greys the modes with "N
   trade's gross; a test checks it. `for_underlying` compares H2's `Trade::underlying`, shared, not copied. A root ending in
   a digit that the master knows as a stock is its own underlying (for the demo's options on DEMO1).
 - **H3:** `set_active(bool)` becomes leases (or C2 changes it, if H3 has merged). The synthetic source for
-  `--demo-trade-history` also makes today's fills on the demo symbols, so the chart smoke test shows markers.
+  `--demo-trade-history` also makes today's fills on the demo symbols, so the chart smoke test shows markers. (Both built
+  in H3.)
 
 ## Phases
 
@@ -295,7 +298,8 @@ Agent: infra-dev. Needs H3.
 1. `trades::ChartTrades for_underlying(const Result&, const QString& symbol, const AccountKey&, Mode, QDate today)`: the
    trades (closed, open, expired) of the account on that symbol, each with its fills (role, split parts, recorded
    underlying), its FIFO matches, net, gross, fees state, hold and notes.
-2. Leases on `TradeHistoryService` (`Lease lease()`, RAII). The service reads while one is held.
+2. Leases on `TradeHistoryService` (`Lease lease()`, RAII). The service reads while one is held. (Built in H3, before it
+   merged: C2 uses them.)
 3. Tests (`tests/app/test_trades.cpp`, `[trades][chart]`):
    - "an underlying's chart gets its stock trades and the option trades on it, and not another underlying's" (CV3)
    - "an OCC root maps to its underlying" (`SPY261015C00582000` → SPY; SPXW → SPX; an adjusted root through the master)
@@ -447,4 +451,6 @@ old: records `{px 581.12, basis "mid"}`. These record nothing, and the fill is j
 - a trade opened on 2026-12-11 and closed on 2026-12-14;
 - a trade opened on 2026-12-11 and still open.
 
-The first is in All only. The second and third are in Today and All. On Saturday 2026-12-19, Today means 2026-12-18.
+The first is in All only. The second and third are in Today and All. On Saturday 2026-12-19, Today starts on 2026-12-18.
+On Sunday 2026-12-20 at 21:00, a trade opened and closed at 20:30 that evening (dated Monday 2026-12-21, D16) is in Today
+too.
