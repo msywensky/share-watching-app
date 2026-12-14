@@ -1,0 +1,107 @@
+# 0016: Trade entry and exit overlays on charts
+
+Status: accepted (owner's answers O1 to O10, 2026-12-14, the last six after a review of the mockup). The plan, its phases
+C0 to C4 and the test vectors are in [`docs/chart-trade-overlays-plan.md`](../chart-trade-overlays-plan.md). The mockup is
+[`docs/mockups/chart-trade-overlays.html`](../mockups/chart-trade-overlays.html).
+
+## Context
+
+The trade history page (0015) turns the journal's fills into round trips. This decision puts the same trades on the
+charts:
+- a marker for each fill;
+- a line from each opening fill to the fills that closed it;
+- the trade's net P&L and hold time;
+- a line or a ring for a position still open;
+- a card with the details under the pointer.
+
+It is read-only, except for one value that C1 adds to the journal's option fills: the underlying's price at the fill.
+
+The plan started from a prompt written by another model. Where it disagreed with the code, the code won.
+- Charts don't open option contracts (deferred), so option fills are shown on their underlying's chart only.
+- Charts don't query the journal. They share the trade history's one read.
+- The pairing reuses the trade history engine in `swa_trades` rather than a matcher in the order path.
+- No extra timer is needed: `OrderService::executions_changed` is already merged per event-loop turn.
+- Colours come from the theme, not fixed hex values.
+
+## Decisions (owner, 2026-12-14)
+
+- **O1, when.** The overlays (C2 to C4) follow trade history H1 to H3, and can run beside H4 to H7. C1 depends on
+  neither and is best landed early, so that more fills carry the underlying's price.
+- **O2, option contract charts stay deferred.** Option fills are drawn on the underlying's chart. A bullish trade (long
+  call, short put) goes below the bars, a bearish one (long put, short call) above.
+- **O3, one account, shared by every chart.** The Trades menu lists each account with its PAPER or LIVE badge. The choice
+  is the `Setting` `chart_trades_account` (`<broker>:<account>`). It starts on the last account chosen, else the first live
+  account, else the first paper one. Demo accounts are listed only in `--demo`.
+- **O4, the underlying's price is recorded at fill time** (C1). Fills recorded before C1, or without a fresh quote, show
+  "—" with the reason.
+- **O5, a Trades layer, on by default.**
+  - One per window, fixed like the Chart and Volume layers: it can be hidden, renamed, moved and faded, but not
+    duplicated or deleted.
+  - It is shown by default, showing All, with every switch on and the text always shown.
+  - Its settings are the layer's `config`, saved wherever the layers are: the workspace, the symbol's setup and the
+    default setup. Each change is an undo point.
+  - The eye is Off.
+  - A **Text** setting chooses Always, or Only on mouseover for the labels and P&L badges.
+- **O6, colours.** The colour shows the side: buy blue, sell magenta. Green and red (the chart's up and down colours) mean
+  P&L, and are used on the lines and badges only. Amber means open. The theme sets the exact values.
+- **O7, the badge** sits just outside the marks of the trade's last closing fill.
+- **O8, no pill for an open trade.** The hover card gives its figures. An open stock trade draws an amber line at its
+  average price, with a tag on the price axis. An open option trade gets an amber ring on its opening marker, and no
+  line, since its price isn't on the chart's scale.
+- **O9, a fill outside the chart's bars** (an extended-hours fill on an RTH chart, a fill in a data gap) goes on the
+  nearest bar, and the card says so.
+- **O10, hover.** Within 8 px of a marker or 5 px of a line, the whole trade is drawn on top with a halo and solid lines,
+  and the card opens. Other trades aren't dimmed, so hovering needs no full redraw.
+
+## Definitions
+
+The full rules are in the plan ("Definitions"). These are the ones the tests hold to.
+
+- **Which trades:** the chosen account's trades whose stock symbol is the chart's symbol, or whose option underlying is
+  (H2's rule: the instrument master's underlying, else the OCC root, SPXW → SPX).
+- **Today:** trades with a fill on the current trading date (0015's date, D16), plus every open trade. **All:** every
+  trade; only what falls inside the loaded bars is drawn.
+- **Marks:**
+  - One per fill. A triangle for a stock, a diamond for an option.
+  - Filled when opening, hollow when closing.
+  - A fill through zero is two marks; an expiry close (D3, D17) is a dashed hollow mark.
+- **Bar:** the display bar with `t ≤ time < t_end`, else the nearest (O9).
+- **Placement:**
+  - A stock fill gets a tick at its price, with its triangle outside the wick.
+  - Marks on one side of a bar stack 4 px apart, outward in time order, with "+N" past three.
+  - The marker's half-size is `clamp(spacing × 0.5, 4, 8)` px.
+- **Lines** follow the trade's FIFO matches (H2's `Trade::matches`).
+- **The badge** shows the trade's net after fees and its hold: the trade history's figures.
+- **Markers never change the price scale.** Renko and Kagi charts show no trades.
+
+## Design decisions
+
+- **Layering.** `swa_chart` doesn't link trading code, so `ChartView` gets a plain `chart::TradeOverlay`, built in
+  `swa_ui` from `trades::ChartTrades`. It gets colour roles, not colours, so a theme change needs no rebuild. The selection
+  (`trades::for_underlying`) lives in `swa_trades`.
+- **The service is shared.** `TradeHistoryService` reads while a lease is held: by the page while it is shown, and by each
+  chart window while its Trades layer is shown and the window is visible.
+- **Rendering.** The Trades layer draws in the cached pass, at its place in z-order, in pane 0. The highlight, the hovered
+  trade's text (with Text on mouseover) and the card draw in the overlay pass. The hit geometry is recorded while
+  painting, as the legend's is.
+- **Recording the underlying (C1).**
+  - `OrderService::on_execution` takes `Env::underlying_mark` for a live option fill (`Execution::received` set). It uses a
+    quote that is fresh (within 5 s of `received`), not stale, and not delayed: the mid, else the last price.
+  - `append_execution` writes it as `raw_json.underlying = {px, basis, at}`. No column; `user_version` stays 3.
+  - The recording never blocks or fails the journal write, and changes no other field.
+  - The trading-safety reviewer reviews C1.
+
+## Amendments to 0015 and the trade history plan
+
+- **H1:** `FillRow` carries the recorded underlying (`underlying_px`, `underlying_basis`, `underlying_at`).
+- **H2:** `Trade` carries `matches`, the (opening fill, closing fill, quantity, gross) pairs from FIFO lots, for closed and
+  open trades. They sum to the trade's gross.
+- **H3:**
+  - Leases replace `set_active(bool)`.
+  - The first read happens when the first lease is taken. With the Trades layer on by default, that is at start-up.
+  - The synthetic source also makes today's fills on the demo symbols, for the chart smoke test.
+
+## To be measured (recorded here as each phase measures it)
+
+- C4: the time to paint 2,000 marks in view (a hidden `[perf][chart]` test), and the `[perf]` run with eight charts
+  showing trades.

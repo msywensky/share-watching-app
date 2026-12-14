@@ -2,7 +2,9 @@
 
 Status: **H0 done; H1 to H8 not started.** Written 2026-12-13 and checked against `main` at `60c7a96`. On 2026-12-13 the owner
 answered D1 to D9 and set the year buttons. On 2026-12-14 the plan was reviewed against the mockup and re-checked against
-`main` at `9d9e726` (code references updated), and the owner answered D10 to D17. It is based on the owner's
+`main` at `9d9e726` (code references updated), and the owner answered D10 to D17. The same day the chart trade overlays
+(0016, [`chart-trade-overlays-plan.md`](chart-trade-overlays-plan.md)) amended H1, H2 and H3, marked "(0016)" below. It
+is based on the owner's
 mockup (a dark dashboard with filters, five KPI cards, a Monday-to-Friday P&L calendar with a day's trades below it, and
 three charts) and on a prompt written by another model. That prompt is **not** the spec: where it disagrees with the code,
 this plan follows the code (see "Corrections to the earlier prompt"). Phases are numbered **H0 to H8** so they don't collide
@@ -236,7 +238,8 @@ All functions are pure, run on value copies, and are safe to call on a worker th
   Multiplier: from the op, else `env.instrument`, else 100 for an OCC option (flagged `multiplier_assumed`; roots ending
   in a digit, which are adjusted classes, are flagged as well), else 1 for a stock.
 - `build_trades(fills, env) → {closed, open}`: episodes, splits at a crossing, FIFO lots, hold, 0DTE, D3 and D17 expiry
-  closes.
+  closes. (0016) Each trade also carries `matches`: the (opening fill, closing fill, quantity, gross) pairs from its FIFO
+  lots, for closed and open trades, whose gross sums to the trade's gross. The chart lines follow them.
 - `summarise(trades, selection)` (with average and median trade, max drawdown, largest win and loss), `month_grid(trades,
   selection, year, month)`, `cumulative(...)`, `by_ticker(...)`, `calls_puts(...)`, `timeframes(today)`,
   `months(timeframe, today)`, `accounts(fills)`, `underlyings(trades, selection)`. A selection carries an optional month
@@ -252,9 +255,11 @@ All functions are pure, run on value copies, and are safe to call on a worker th
 
 `trades::TradeHistoryService` (QObject, GUI thread):
 - State: `rows_` (all `FillRow`s read), `watermark_` (the highest event id read), `fills_` and `trades_` (derived),
-  `generation_`, `active_` (the page is visible), `dirty_`, and a per-selection results cache cleared on every rebuild.
-- `set_active(bool)`: the page calls it on show and hide. Nothing is read before the first show: the page loads lazily,
-  not at start-up.
+  `generation_`, `leases_` (how many readers hold the service), `dirty_`, and a per-selection results cache cleared on
+  every rebuild.
+- (0016) `lease()` returns an RAII lease; the service is active while one is held. The page holds one while it is shown,
+  and each chart window holds one while its Trades layer is shown and the window is visible. Nothing is read before the
+  first lease. With the charts' Trades layer on by default, the first read is at start-up, in the same chunks.
 - `on_executions_changed()` (connected in `main.cpp`): sets `dirty_`. If active, it schedules one incremental read on
   the next event-loop turn. A burst gives one read, because the signal is already coalesced and the service merges its
   own schedule too.
@@ -270,7 +275,8 @@ All functions are pure, run on value copies, and are safe to call on a worker th
 - `changed()` signal. Const accessors for the page.
 - **Fill source** is an interface: the journal in normal runs, or a deterministic synthetic generator for
   `--demo --demo-trade-history` (the screenshot smoke test and owner review). Synthetic fills are never written to
-  `user2.db`.
+  `user2.db`. (0016) The synthetic source also makes today's fills on the demo symbols, so the chart smoke test shows
+  trades.
 
 ### Runtime state (goes into `RUNTIME_MODEL.md`)
 
@@ -316,8 +322,8 @@ The owner wants to go back and forth between the charts and the P&L page, with t
   (`panels.cpp:509-522`, `option_chain.cpp:461-469`, `portfolio_panel.cpp:512-520`). They release their demand while the
   Trade history view is up and take it back on return, as they do in a background tab. Only charts are exempt, which
   also leaves the lines for the charts (IB allows 100).
-- **The service** is active only while the Trade history view is shown: the page calls `set_active` from its show and
-  hide events.
+- **The page holds a service lease** only while the Trade history view is shown: it takes it in its show event and drops it
+  in its hide event (0016: the charts hold their own).
 - **ADS checks (H4).** With a parent that isn't a `QMainWindow`, ADS 4.5.0 must still handle floating windows, the drop
   overlays while dragging, `saveState`/`restoreState`, focus highlighting, and the new-chart button added on
   `dockAreaCreated` (`main_window.cpp:86`).
@@ -408,6 +414,7 @@ Agent: infra-dev. Reviews: code-reviewer and trading-safety-reviewer.
 
 1. `struct FillRow` in `journal.hpp`: event id, source, order ref, exec id, qty, price, commission (optional), time,
    account, perm ref, broker order id, corrects, symbol, side, `cum_qty` (optional), broker, paper, multiplier (0 = none).
+   (0016) Also `underlying_px`, `underlying_basis` and `underlying_at` (optional), from `raw_json.underlying`.
 2. `OrderJournal::read_fills(after_id, limit)` as in "Read path".
 3. Tests (`tests/app/test_trades.cpp`, `[trades][journal]`, added to `tests/app/CMakeLists.txt`):
    - "the fill read returns the executions and commissions of app and outside orders, oldest first"
@@ -417,6 +424,7 @@ Agent: infra-dev. Reviews: code-reviewer and trading-safety-reviewer.
    - "the fill read sees an execution posted just before it" (the flush rule)
    - "the fill read finds earlier years' fills and leaves the order service's orders unchanged"
    - "a commission written after its execution arrives in a later read"
+   - "the fill read returns an option fill's recorded underlying price, and none for a fill without one" (0016)
 4. Documents: `orm.json` (add to the `OrderEvent` and `Execution` notes that they are read by `read_fills`. Amend the
    observation "Outside orders are runtime-only, by design": their execution and commission rows are now read, for the
    trade history only, never for order state. Update `source.checked_against_commit`). `RUNTIME_MODEL.md` §1 and §3.
@@ -437,6 +445,7 @@ Agent: infra-dev.
      and shows its realised part" (V1 cut after F3)
    - "a short put's P&L and 0DTE flag" (V2)
    - "a fill through zero closes one trade and opens the next, and splits its commission" (V3)
+   - "a trade's FIFO matches pair each opening fill with the fills that closed it, and sum to its gross" (V1, V3; 0016)
    - "a corrected execution counts once, at its corrected price" (V4)
    - "a broker that doesn't report commissions gets estimated fees from its rate, and none without a rate" (V11)
    - "the same fill under two execution ids counts once" (V7)
@@ -476,7 +485,8 @@ Agent: infra-dev.
    lock and the rebuild time. Record both in 0015, then decide whether the rebuild moves to a worker (~30 ms threshold).
 4. Tests (`[trades][service]`):
    - "a new execution is read on the next turn while the page is shown"
-   - "while the page is hidden nothing is read; showing it reads once"
+   - "while no lease is held nothing is read; the first lease reads once" (0016)
+   - "the service stays active while a chart holds a lease after the page is hidden" (0016)
    - "a burst of executions gives one read"
    - "a commission arriving later updates the trade's fees"
    - "Refresh reads everything again"
@@ -505,7 +515,7 @@ Agent: ui-dev. Review: code-reviewer. This phase changes how the main window hol
    - "switching views keeps the chart layout and doesn't reload a chart's series"
    - "the watchlist releases its demand while the Trade history view is shown and takes it back on return"
    - "the app starts on Charts, and on Trade history with --trade-history"
-   - "the trade history service is active only while its view is shown"
+   - "the page holds a service lease only while its view is shown"
    - "the page's state survives a save and restore"
 6. Owner check: switch back and forth while charts stream (IB or Alpaca). The charts should be current on return, and
    their alerts should have kept firing.

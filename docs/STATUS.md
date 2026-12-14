@@ -4,6 +4,8 @@ Where each phase of the IB and Alpaca rebuild stands, what is still open, and wh
 
 - **Scope** of each phase: [`ib-alpaca-trading-plan.md`](ib-alpaca-trading-plan.md). The plan says what a phase must do.
 - **Trade history** phases H0 to H8: [`trade-history-plan.md`](trade-history-plan.md) (decisions in 0015).
+- **Chart trade overlays** phases C0 to C4: [`chart-trade-overlays-plan.md`](chart-trade-overlays-plan.md) (decisions in
+  0016). C2 to C4 follow H1 to H3; C1 can land at any time.
 - **Decisions** and deviations: [`decisions/`](decisions/) (0009 records the phase outcomes "as built").
 - **State** of each phase: this file. Update the row in the same change that changes the state.
 
@@ -37,6 +39,11 @@ checked against a live broker, unless the row says so.
 | Trade history H6 | P&L calendar | Not started | — | — |
 | Trade history H7 | Charts (QPainter) | Not started | — | — |
 | Trade history H8 | Hardening, documents and the owner's paper check | Not started | — | — |
+| Chart trades C0 | Decisions and documents: the plan, decision 0016, the mockup, the amendments to H1 to H3 | Done | — | none |
+| Chart trades C1 | Record the underlying's price with each live option fill (`raw_json.underlying`); trading-safety review | Not started | — | — |
+| Chart trades C2 | `trades::for_underlying` and the service's leases (needs H3) | Not started | — | — |
+| Chart trades C3 | The Trades layer: markers, lines, badges, the hover card, the Trades menu | Not started | — | — |
+| Chart trades C4 | Hardening, documents and the owner's paper check | Not started | — | — |
 
 PR numbers are for `msywensky/share-watching-app`. Dates are the merge dates on `main`.
 
