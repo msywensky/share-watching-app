@@ -1,6 +1,7 @@
 # 0015: The trade history and performance page
 
-Status: accepted (owner's decisions of 2026-12-13). The plan, its phases H0 to H8 and the test vectors are in
+Status: accepted (owner's decisions D1 to D9 of 2026-12-13, and D10 to D17 of 2026-12-14, after a review of the plan
+against the mockup). The plan, its phases H0 to H8 and the test vectors are in
 [`docs/trade-history-plan.md`](../trade-history-plan.md). The owner's mockup is
 [`docs/mockups/trade-history.png`](../mockups/trade-history.png).
 
@@ -11,21 +12,23 @@ The app records every fill it sees in the order journal (`order_event` rows with
 the charts in the owner's mockup. This page does that, read-only: it changes nothing in the order path.
 
 The mockup sets the **layout**: the filter bar, the five KPI cards, the Monday-to-Friday calendar with weekly totals, the
-day's trades, and three charts. It does **not** set the colours (the app's palette and themes apply), and its figures are
+day's trades, and three charts, with the changes in D10 to D14 (the month box filters the page, the fourth card shows
+drawdown, a Fees column). It does **not** set the colours (the app's palette and themes apply), and its figures are
 illustrative: several of them don't reconcile (132 W / 61 L is 68.4%, not 88.4%; the four trades listed for 15 October sum
 to +$3,672, not +$3,680). Tests use hand-computed vectors, never the mockup's numbers.
 
 ## Decisions (owner, 2026-12-13)
 
 - **D1, stocks and options.** Both are included. The filter bar has Options / Stocks / All, defaulting to All. The Calls vs
-  Puts and Options volume cards count options only.
+  puts chart and the Options volume card count options only (D13).
 - **D2, one account at a time.** There is no "All accounts" view. The account box lists each account with its PAPER or LIVE
   badge, and every figure is that one account's. It starts on the account chosen last, else the first live account, else
   the first paper account. Demo accounts are listed only in `--demo`. (Paper, live and demo fills share `user2.db`.)
 - **D3, expired options.** An option with no closing fill after its expiry date's regular session closes is closed at 0 on
-  the expiry date (hold ends at 16:00 New York) and marked "Expired (estimated)". If the history cache shows the underlying
-  closed in the money that day, it is also marked "Check: may have been exercised or assigned". No broker adapter publishes
-  expirations, exercises or assignments.
+  the expiry date (hold ends at the regular close: 16:00 New York, or 13:00 on an early-close day) and marked "Expired
+  (estimated)". If the history cache shows the underlying closed in the money that day, it is also marked "Check: may have
+  been exercised or assigned". No broker adapter publishes expirations, exercises or assignments. Cash-settled index
+  options follow D17 instead.
 - **D4, the day a trade lands on.** Its close date, for the whole trade, so a calendar cell equals the sum of the trades
   listed under it.
 - **D5, fills the journal never saw.** The page shows what the journal holds and says so (empty state, tooltip), and shows
@@ -47,20 +50,44 @@ to +$3,672, not +$3,680). Tests use hand-computed vectors, never the mockup's nu
   2026, 2025 in 2027. A year with no trades shows the empty state. In 2028, decide whether older years need buttons. (The
   owner began trading with both brokers in 2026.)
 
+## Decisions (owner, 2026-12-14)
+
+- **D10, the month box filters the whole page.** It lists "Whole year" (the default) and the timeframe's months up to
+  today; a chosen month narrows every card, chart and the calendar. With Whole year, the calendar opens on the latest month
+  with trades and its Prev/Next move only the calendar; with a month chosen, Prev/Next change the box. Prev/Next never
+  cross the year, and changing the timeframe sets the box back to Whole year.
+- **D11, the curve over a month** covers that month only, from 0, with day ticks, so its last point is the month's Net.
+- **D12, the fourth card is Drawdown**: max drawdown (closed trades by day, the peak starting at 0), largest win and
+  largest loss. It replaces the Calls vs puts card, which repeated the Calls vs puts chart.
+- **D13, Trades and Fees follow every filter** and sit on the Net P&L card. The Options volume card and the Calls vs puts
+  chart count options only and show "No option trades" when the kind filter is Stocks.
+- **D14, a Fees column** in the day's trades, before Net P&L: "≈" estimated, "pending" for a missing IB commission, "—"
+  with no rate.
+- **D15, US stocks and ETFs and options only.** The owner doesn't need crypto. A fill carries no kind or multiplier, so
+  only an OCC option symbol or a symbol the instrument master knows as a US stock or ETF makes a fill. Other fills
+  (futures, FX, bonds, crypto) are skipped, logged once and counted in the completeness tooltip, and the completeness
+  check compares stocks and options only.
+- **D16, fills on a non-trading day.** A fill keeps its New York calendar date unless that date is a weekend or holiday;
+  then it moves to the next trading day. (IB's overnight session and Alpaca's 24/5 trading start Sunday 20:00 ET.)
+- **D17, cash-settled index options at expiry.** For a root on the engine's cash-settled list (PM: SPXW, XSP, NDXP, RUTW;
+  AM: SPX, NDX, RUT, VIX, VIXW, DJX; checked against Cboe's product pages in H2), the open part closes at intrinsic value
+  from the index's close in the history cache, marked "Expired (estimated)", and also "approximate: AM-settled" for an
+  AM root. With no close cached, it closes at 0 marked "Check: settled in cash, value unknown".
+
 ## Definitions
 
 The full tables are in the plan ("Definitions"); these are the rules the tests hold to.
 
-- **Fill:** an execution row that no other execution corrects, with its commission (reported, or estimated per D6). Rows
-  with the same broker, account, order, cumulative quantity, quantity and price are one fill (Alpaca's stream and its FILL
-  activities may name one fill with two ids).
+- **Fill:** an execution row that no other execution corrects, for an option or a known US stock or ETF (D15), with its
+  commission (reported, or estimated per D6). Rows with the same broker, account, order, cumulative quantity, quantity
+  and price are one fill (Alpaca's stream and its FILL activities may name one fill with two ids).
 - **Trade:** per (broker, account, symbol), the fills from the position leaving zero to its return to zero. A fill through
   zero splits, and its commission splits by quantity. Long if it opens with a buy, short if with a sell. With a trade
   defined this way its P&L doesn't depend on the lot method; FIFO lots are kept only for an open trade's realised part.
 - **Gross** = (Exit − Entry) × Qty × multiplier (negated for a short); **Net** = Gross − Fees. Win > +0.005, loss
   < −0.005, otherwise a scratch, which is left out of the win rate.
-- **Dates** are New York trading dates (`MarketCalendar::trading_date`). **0DTE**: the opening fill's date equals the
-  expiry.
+- **Dates** are New York calendar dates (`MarketCalendar::trading_date`), a weekend or holiday moved to the next trading
+  day (D16). **0DTE**: the opening fill's date equals the expiry.
 - **Calendar:** columns Monday to Friday plus a weekly total of that row's in-month days; 4 or 5 rows a month.
 
 ## Design decisions
