@@ -567,6 +567,10 @@ void MainWindow::add_new_chart_button(ads::CDockAreaWidget* area) {
     });
     connect(area, &ads::CDockAreaWidget::currentChanged, this, &MainWindow::update_new_chart_buttons);
     new_chart_buttons_.push_back({b, area});
+    // ADS creates the area empty and reports no change when its first dock widget is already
+    // current, so the last area a layout builds would keep its + hidden: look again once the
+    // dock widget is in.
+    QTimer::singleShot(0, this, &MainWindow::update_new_chart_buttons);
 }
 
 void MainWindow::update_new_chart_buttons() {
