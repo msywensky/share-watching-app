@@ -11,6 +11,7 @@
 #include <QHBoxLayout>
 #include <QHideEvent>
 #include <QLabel>
+#include <QLineEdit>
 #include <QLocale>
 #include <QPaintEvent>
 #include <QPainter>
@@ -171,6 +172,7 @@ LadderSpinBox::LadderSpinBox(QWidget* parent) : QDoubleSpinBox(parent) {
     setDecimals(2);
     setSingleStep(0.01);
     setKeyboardTracking(false);
+    connect(lineEdit(), &QLineEdit::textEdited, this, &LadderSpinBox::user_edited);
 }
 
 void LadderSpinBox::set_ladder(const market::TickLadder& l) {
@@ -183,6 +185,7 @@ void LadderSpinBox::set_ladder(const market::TickLadder& l) {
 }
 
 void LadderSpinBox::stepBy(int steps) {
+    Q_EMIT user_edited();
     if (ladder_.tiers.isEmpty()) {
         QDoubleSpinBox::stepBy(steps);
         return;
@@ -397,6 +400,7 @@ OrderTicket::OrderTicket(AppContext& ctx, QWidget* parent) : QWidget(parent, Qt:
     });
     connect(buy_, &QPushButton::toggled, this, [this] {  // fires once whenever the side changes (both buttons are exclusive)
         if (loading_) return;
+        follow_price();  // the mid rounds towards the order's passive side
         field_changed();
     });
     connect(qty_, &QDoubleSpinBox::valueChanged, this, [this] {
@@ -405,18 +409,30 @@ OrderTicket::OrderTicket(AppContext& ctx, QWidget* parent) : QWidget(parent, Qt:
     });
     connect(type_, &QComboBox::currentIndexChanged, this, [this] {
         limit_frame_->setEnabled(type_->currentData().toInt() == int(OrderType::Limit));
-        if (!loading_) field_changed();
+        if (loading_) return;
+        follow_price();
+        field_changed();
     });
     connect(tif_, &QComboBox::currentIndexChanged, this, [this] {
         if (!loading_) field_changed();
     });
     connect(limit_, &QDoubleSpinBox::valueChanged, this, [this] {
         update_enabled_arrows();
-        if (!loading_) field_changed();
+        if (loading_) return;
+        if (following_) {
+            clear_preview();  // the price moved; what the last send said stays
+            return;           // the caller revalidates
+        }
+        release_follow();
+        field_changed();
     });
-    connect(bid_btn_, &QPushButton::clicked, this, [this] { set_price(0); });
-    connect(mid_btn_, &QPushButton::clicked, this, [this] { set_price(1); });
-    connect(ask_btn_, &QPushButton::clicked, this, [this] { set_price(2); });
+    connect(limit_, &LadderSpinBox::user_edited, this, [this] { release_follow(); });
+    connect(bid_btn_, &QPushButton::clicked, this, [this] { toggle_follow(0); });
+    connect(mid_btn_, &QPushButton::clicked, this, [this] { toggle_follow(1); });
+    connect(ask_btn_, &QPushButton::clicked, this, [this] { toggle_follow(2); });
+    connect(position_, &QPushButton::clicked, this, [this] {
+        if (const double n = position_quantity(); n > 0) qty_->setValue(n);  // only sets the quantity, as the buttons do
+    });
     connect(qty_up_, &QToolButton::clicked, this, [this] { qty_->stepBy(1); });
     connect(qty_down_, &QToolButton::clicked, this, [this] { qty_->stepBy(-1); });
     connect(limit_up_, &QToolButton::clicked, this, [this] {
@@ -459,6 +475,7 @@ OrderTicket::OrderTicket(AppContext& ctx, QWidget* parent) : QWidget(parent, Qt:
     age_timer_.setInterval(1000);
     connect(&age_timer_, &QTimer::timeout, this, [this] {
         refresh_quote();
+        follow_price();
         revalidate();  // quotes age; the confirmation-free checks follow
     });
 }
@@ -575,9 +592,10 @@ void OrderTicket::build_ui() {
     group->addButton(buy_);
     group->addButton(sell_);
     buy_->setChecked(true);
-    position_ = new QLabel(this);
+    position_ = new QPushButton(this);
     position_->setObjectName("pill");
-    position_->setAlignment(Qt::AlignCenter);
+    position_->setAutoDefault(false);
+    position_->setEnabled(false);
     sr->addWidget(seg, 1);
     sr->addWidget(position_, 0);
     root->addLayout(sr);
@@ -669,8 +687,10 @@ void OrderTicket::build_ui() {
     limit_->setParent(limit_frame_);
     for (auto* b : {bid_btn_, mid_btn_, ask_btn_}) {
         b->setParent(limit_frame_);
+        b->setCheckable(true);
         b->setAutoDefault(false);
         b->setCursor(Qt::PointingHandCursor);
+        b->setToolTip("On: the limit price follows this price. Changing the price yourself turns it off.");
         lfl->addWidget(b);
     }
     lfl->addLayout(arrows(limit_frame_, limit_up_, limit_down_));
@@ -756,7 +776,6 @@ QFrame#divider { background: %2; border: none; max-width: 1px; min-width: 1px; }
 QLabel { background: transparent; border: none; }
 QLabel#cap { color: %3; }
 QLabel#ticket_badge { color: white; font-weight: bold; border-radius: 9px; padding: 1px 10px; }
-QLabel#pill { background: %1; border: 1px solid %2; border-radius: 8px; padding: 4px 10px; color: %3; }
 QComboBox { background: %1; border: 1px solid %2; border-radius: 6px; padding: 5px 8px; }
 QComboBox:disabled { color: %5; }
 QFrame#field:disabled { background: %4; }
@@ -767,11 +786,17 @@ QPushButton:hover { border-color: %3; }
 QPushButton:disabled { background: %4; color: %5; }
 QPushButton#qty { background: %6; border: 1px solid %2; padding: 5px 0; }
 QPushButton#qty:hover { background: %2; }
-QPushButton#px_bid, QPushButton#px_mid, QPushButton#px_ask { color: white; border: none; border-radius: 5px; padding: 2px 9px; font-weight: 600; }
-QPushButton#px_bid { background: %7; }
-QPushButton#px_mid { background: %8; }
-QPushButton#px_ask { background: %9; }
-QPushButton#px_bid:disabled, QPushButton#px_mid:disabled, QPushButton#px_ask:disabled { background: %4; color: %5; }
+QPushButton#pill { background: %1; border: 1px solid %3; border-radius: 8px; padding: 4px 10px; }
+QPushButton#pill:hover { background: %2; }
+QPushButton#pill:disabled { background: %1; border-color: %2; color: %3; }
+QPushButton#px_bid, QPushButton#px_mid, QPushButton#px_ask { background: transparent; border-radius: 5px; padding: 1px 8px; font-weight: 600; }
+QPushButton#px_bid { color: %7; border: 1px solid %7; }
+QPushButton#px_mid { color: %8; border: 1px solid %8; }
+QPushButton#px_ask { color: %9; border: 1px solid %9; }
+QPushButton#px_bid:checked { background: %7; color: white; }
+QPushButton#px_mid:checked { background: %8; color: white; }
+QPushButton#px_ask:checked { background: %9; color: white; }
+QPushButton#px_bid:disabled, QPushButton#px_mid:disabled, QPushButton#px_ask:disabled { background: %4; color: %5; border-color: %4; }
 QPushButton#side_buy, QPushButton#side_sell { background: transparent; border: none; border-radius: 6px; color: %3; font-weight: bold; padding: 9px 0; }
 QPushButton#side_buy:checked { background: %7; color: white; }
 QPushButton#side_sell:checked { background: %10; color: white; }
@@ -904,6 +929,7 @@ void OrderTicket::open(const TicketRequest& r) {
     if (!svc_) return;
     loading_ = true;
     target_ref_.clear();
+    release_follow();
     in_ = r.instrument;
     acks_.clear();
     last_ref_.clear();
@@ -948,6 +974,7 @@ void OrderTicket::open_amend(const QString& order_ref) {
     if (!o) return;
     loading_ = true;
     target_ref_ = order_ref;
+    release_follow();
     in_ = o->request.instrument;
     acks_.clear();
     last_ref_.clear();
@@ -1061,7 +1088,10 @@ void OrderTicket::resolve_contract() {
     r->resolve(in_, [self, seq](market::BrokerContract bc) {
         if (!self || seq != self->resolve_seq_) return;
         self->contract_ = bc;
+        self->following_ = true;  // a change of decimals is not the owner's edit
         self->limit_->set_ladder(bc.ladder);
+        self->following_ = false;
+        self->follow_price();  // the mid rounds to this ladder
         self->finding_ = false;
         if (!bc.tradable || !bc.standard)
             self->contract_msg_ = "This contract can't be traded here: " + (bc.message.isEmpty() ? QString("the broker refused it.") : bc.message);
@@ -1080,6 +1110,7 @@ void OrderTicket::watch_quote() {
     const int channels = hub::QuotesChannel | hub::TradesChannel;
     auto on_quote = [this] {
         refresh_quote();
+        follow_price();
         revalidate();
     };
     quote_sub_ = ctx_.hub->subscribe(hub::SnapshotTopic{in_.id}, this, [on_quote](const hub::QuoteSnapshot&) { on_quote(); },
@@ -1144,9 +1175,23 @@ void OrderTicket::refresh_quote() {
     if (age_->styleSheet() != css) age_->setStyleSheet(css);
 }
 
+double OrderTicket::position_quantity() const {
+    // Not in a Modify ticket: its quantity is the order's new total, not a quantity to close.
+    if (!svc_ || !have_account() || !target_ref_.isEmpty()) return 0;
+    const auto pos = svc_->position(selected_broker(), selected_account(), in_.code);
+    if (!pos) return 0;
+    // Rounded down to what the box takes: a fraction must never fill in more than is held.
+    const double scale = std::pow(10.0, qty_->decimals());
+    return std::floor(std::fabs(*pos) * scale + 1e-6) / scale;
+}
+
 void OrderTicket::refresh_position() {
+    const double fill = position_quantity();
+    position_->setEnabled(fill > 0);
+    position_->setCursor(fill > 0 ? Qt::PointingHandCursor : Qt::ArrowCursor);
+    position_->setToolTip(fill > 0 ? "Set Quantity to " + QString::number(fill, 'g', 10) : QString());
     if (!svc_ || !have_account()) {
-        position_->clear();
+        position_->setText({});
         return;
     }
     const auto pos = svc_->position(selected_broker(), selected_account(), in_.code);
@@ -1202,6 +1247,29 @@ void OrderTicket::refresh_badge() {
         border_ = nb;
         update();
     }
+}
+
+void OrderTicket::toggle_follow(int which) {
+    QPushButton* const buttons[] = {bid_btn_, mid_btn_, ask_btn_};
+    const bool on = buttons[which]->isChecked();
+    release_follow();
+    if (!on) return;
+    buttons[which]->setChecked(true);
+    follow_price();
+    field_changed();
+}
+
+void OrderTicket::release_follow() {
+    for (auto* b : {bid_btn_, mid_btn_, ask_btn_}) b->setChecked(false);
+}
+
+void OrderTicket::follow_price() {
+    if (loading_ || type_->currentData().toInt() != int(OrderType::Limit)) return;
+    const int which = bid_btn_->isChecked() ? 0 : mid_btn_->isChecked() ? 1 : ask_btn_->isChecked() ? 2 : -1;
+    if (which < 0) return;
+    following_ = true;
+    set_price(which);
+    following_ = false;
 }
 
 void OrderTicket::set_price(int which) {
@@ -1328,6 +1396,7 @@ void OrderTicket::revalidate() {
     }
     submit_->setToolTip(lines.isEmpty() ? QString() : "<div>" + lines.join("<br>") + "</div>");
 
+    refresh_position();  // a fill changes it with no field change
     refresh_notional();
     refresh_badge();
     update_enabled_arrows();

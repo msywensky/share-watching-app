@@ -89,3 +89,15 @@ for 30 s.
   be untrue there.
 - The account combo's drop-down entries keep the masked account, PAPER/LIVE and "(trading off)"; the broker's name is in
   each entry's tooltip.
+
+## Amendment (2026-12-14): following Bid/Mid/Ask, and filling Quantity from the position
+
+Owner's request.
+
+- **Bid, Mid and Ask are toggles**, at most one on. While one is on, the limit price follows that side of the quote (the
+  mid still rounds to the passive side). Typing in the price, its arrows, keys or wheel, or any other change of the
+  value turns it off; so does opening the ticket. A followed change clears the preview (it was for another price) but
+  keeps what the last send said. The confirmation still shows, and sends, the exact price it was opened with.
+- **The position pill is a button** when the position isn't zero: it sets Quantity to the size of the position, rounded
+  down to what the box takes. It changes neither side nor price. It is off in a Modify ticket, whose quantity is the
+  order's new total. The pill now also updates when a fill arrives.
