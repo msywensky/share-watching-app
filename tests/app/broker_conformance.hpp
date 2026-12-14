@@ -3,7 +3,9 @@
 // item 8). What every IOrderRouter must do for OrderService to work with it unchanged, checked through the neutral
 // types only: resolve, place, amend (keeping the id or replacing, as its capabilities say), cancel, fills as
 // executions (corrections naming what they correct), refusal of an op confirmed on an earlier connection, and
-// reconcile. A new broker adds a BrokerTarget over its own fake and calls broker_conformance() from a TEST_CASE.
+// reconcile; and for a router that takes options, a single-leg option order placed to open, amended and cancelled
+// (Alpaca plan A4, item 9). A new broker adds a BrokerTarget over its own fake and calls broker_conformance() from a
+// TEST_CASE.
 #pragma once
 
 #include <QObject>
@@ -26,6 +28,10 @@ struct BrokerTarget {
     QString account;
     swa::Instrument stock;    // a stock the router resolves
     double working_price{0};  // a limit buy price on the ladder that works without filling
+    // An option the router resolves, and a limit buy price for it that works without filling. Required when the router's
+    // capabilities take options.
+    swa::Instrument option;
+    double option_working_price{0};
     // Makes the broker report a fill of `qty` at `price` for an order it acknowledged.
     std::function<void(const QString& broker_order_id, const QString& order_ref, double qty, double price)> fill;
     // Makes the broker correct an execution it reported; empty when the broker never corrects executions.
@@ -69,12 +75,13 @@ struct Recorder {
     }
 };
 
-inline swa::market::BrokerContract resolve(BrokerTarget& t) {
+inline swa::market::BrokerContract resolve(BrokerTarget& t, const swa::Instrument& in) {
     std::optional<swa::market::BrokerContract> got;
-    t.router->resolve(t.stock, [&](swa::market::BrokerContract bc) { got = bc; });
+    t.router->resolve(in, [&](swa::market::BrokerContract bc) { got = bc; });
     REQUIRE(wait([&] { return got.has_value(); }));
     return *got;
 }
+inline swa::market::BrokerContract resolve(BrokerTarget& t) { return resolve(t, t.stock); }
 
 inline swa::market::OrderOp place_op(BrokerTarget& t, const swa::market::BrokerContract& bc, double qty, double price) {
     swa::market::OrderOp op;
@@ -143,6 +150,54 @@ inline void broker_conformance(BrokerTarget& t) {
         CHECK_FALSE(r.sent);
         spin(50);
         CHECK_FALSE(rec.state(op.request.order_ref).has_value());
+    }
+
+    if (caps.options) {
+        SECTION("an option order opens, is amended and is cancelled") {
+            REQUIRE_FALSE(t.option.code.isEmpty());
+            const auto obc = cf::resolve(t, t.option);
+            CHECK(obc.tradable);
+            CHECK(obc.standard);
+            CHECK(obc.multiplier == Catch::Approx(100));
+            REQUIRE(obc.ladder.on_ladder(t.option_working_price));
+            auto oop = cf::place_op(t, obc, 1, t.option_working_price);
+            oop.request.instrument = t.option;
+            oop.request.effect = PositionEffect::Open;  // as OrderService decides it at the confirmation
+            const QString oref = oop.request.order_ref;
+            auto sent = cf::dispatch(t, oop);
+            REQUIRE(sent.sent);
+            if (sent.broker_order_id.isEmpty()) {
+                REQUIRE(cf::wait([&] { return !rec.broker_id_of(oref).isEmpty(); }));
+                sent.broker_order_id = rec.broker_id_of(oref);
+            }
+            REQUIRE(cf::wait([&] { return rec.state(oref) == OrderState::Working; }));
+            OrderOp amend = oop;
+            amend.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            amend.kind = OrderOp::Amend;
+            amend.broker_order_id = sent.broker_order_id;
+            amend.request.limit_price = obc.ladder.step(t.option_working_price, 1);
+            QString live_ref = oref;
+            if (!caps.modify_keeps_id) {
+                amend.replaces_ref = oref;
+                amend.request.order_ref = live_ref = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            }
+            const auto amended = cf::dispatch(t, amend);
+            REQUIRE(amended.sent);
+            REQUIRE(cf::wait([&] { return cf::working(rec.state(live_ref)); }));
+            QString live_id = caps.modify_keeps_id ? sent.broker_order_id : amended.broker_order_id;
+            if (live_id.isEmpty()) {
+                REQUIRE(cf::wait([&] { return !rec.broker_id_of(live_ref).isEmpty(); }));
+                live_id = rec.broker_id_of(live_ref);
+            }
+            OrderOp cancel = amend;
+            cancel.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            cancel.kind = OrderOp::Cancel;
+            cancel.broker_order_id = live_id;
+            cancel.request.order_ref = live_ref;
+            cancel.replaces_ref.clear();
+            REQUIRE(cf::dispatch(t, cancel).sent);
+            REQUIRE(cf::wait([&] { return rec.state(live_ref) == OrderState::Cancelled; }));
+        }
     }
 
     SECTION("an op the order service no longer holds valid is refused untransmitted") {

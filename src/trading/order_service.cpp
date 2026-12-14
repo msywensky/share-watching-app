@@ -13,6 +13,7 @@
 #include <cmath>
 
 #include "base/base.hpp"
+#include "market/symbology.hpp"
 #include "store/stores.hpp"
 
 namespace swa::orders {
@@ -47,11 +48,37 @@ bool pending_or_working(OrderState s) {
 
 bool same_price(double a, double b) { return (std::isnan(a) && std::isnan(b)) || std::abs(a - b) < kEps; }
 
+// ---- decision 9's inputs (A4): what an option is, what an open order still uses, per contract
+using market::symbology::Occ;
+
+// An option's root, expiry, right and strike: from the instrument, or its OCC code when the instrument doesn't carry them
+// (an order from outside the app).
+std::optional<Occ> option_facts(const Instrument& in) {
+    if (!in.is_option()) return std::nullopt;
+    if (!in.option_root.isEmpty() && in.expiry.isValid() && std::isfinite(in.strike) && in.strike > 0 && !in.right.isNull())
+        return Occ{in.option_root, in.expiry, in.right.toUpper(), in.strike};
+    return market::symbology::parse_occ(in.code);
+}
+// Shares per contract: the contract's, else the instrument's, else 100.
+double order_multiplier(const market::OrderRequest& r) {
+    if (r.contract.multiplier > 1) return r.contract.multiplier;
+    return r.instrument.multiplier > 1 ? r.instrument.multiplier : 100.0;
+}
+double position_multiplier(const market::Position& p) { return p.multiplier > 1 ? p.multiplier : 100.0; }
+// An order that still uses cover or shares: working, pending, or Unknown and unresolved (as the covered-close netting).
+bool still_open(const TrackedOrder& o) { return pending_or_working(o.state) || (o.state == OrderState::Unknown && !o.resolved); }
+// What it can still fill: the larger of its quantity and an unconfirmed amend's, less what has filled.
+double open_qty(const TrackedOrder& o) {
+    double qty = std::max(o.request.quantity, o.net_floor);
+    if (o.pending_amend) qty = std::max(qty, o.pending_amend->quantity);
+    return std::max(0.0, qty - o.filled());
+}
+
 void key_request(QByteArray& k, const market::OrderRequest& r) {
     k += r.instrument.code.toUtf8() + '\x1f' + QByteArray::number(qlonglong(r.instrument.id)) + '\x1f' +
          QByteArray::number(int(r.side)) + '\x1f' + QByteArray::number(r.quantity, 'g', 17) + '\x1f' +
          QByteArray::number(r.limit_price, 'g', 17) + '\x1f' + QByteArray::number(int(r.type)) + '\x1f' +
-         QByteArray::number(int(r.tif)) + '\x1e';
+         QByteArray::number(int(r.tif)) + '\x1f' + QByteArray::number(int(r.effect)) + '\x1e';
 }
 
 // What validation, the cancel rule and the netting read of an order, as bytes: two orders with the same key are the same
@@ -369,6 +396,132 @@ double OrderService::available_to_close(const QString& broker_id, const QString&
     return std::max(0.0, std::abs(*pos) - held_back);
 }
 
+bool OrderService::CloseCheck::fits() const { return need <= available + kEps; }
+
+OrderService::CloseCheck OrderService::close_check(const QString& broker_id, const QString& account, const market::OrderRequest& r,
+                                                   const TrackedOrder* target) const {
+    CloseCheck c;
+    const auto pos = position(broker_id, account, r.instrument.code);
+    if (!pos || std::abs(*pos) < kEps || ((*pos > 0) == (r.side == Side::Buy))) return c;
+    c.against = true;
+    c.held = std::abs(*pos);
+    c.available = available_to_close(broker_id, account, r.instrument.code, target ? target->order_ref : QString());
+    // An amend names the order's new total: what has filled already left the position (or is held back above).
+    c.need = r.quantity - (target ? target->filled() : 0.0);
+    return c;
+}
+
+market::PositionEffect OrderService::position_effect(const Draft& d) const {
+    using market::PositionEffect;
+    if (d.kind == market::OrderOp::Cancel) return PositionEffect::Unset;
+    const TrackedOrder* target = d.kind == market::OrderOp::Place ? nullptr : order(d.target_ref);
+    // A replacement keeps its order's intent: Alpaca's PATCH takes none. An order from before A4 has none, and is decided now.
+    if (target && target->request.effect != PositionEffect::Unset) return target->request.effect;
+    const auto c = close_check(target ? target->broker : d.request.broker, target ? target->account : d.request.account, d.request, target);
+    return c.against && c.fits() ? PositionEffect::Close : PositionEffect::Open;
+}
+
+void OrderService::cover_issues(QVector<Issue>& out, const QString& broker_id, const QString& account, const market::OrderRequest& r,
+                                const TrackedOrder* target, market::PositionEffect effect) const {
+    if (r.side != Side::Sell) return;
+    auto warn = [&](const QString& code, const QString& text) { out.push_back(Issue{Issue::Warning, code, text, {}, false}); };
+    const auto option = option_facts(r.instrument);
+    const bool stock = !r.instrument.is_option();
+    if (!option && !stock) return;
+    if (option && effect == market::PositionEffect::Close) return;  // closes a long option: nothing to cover
+    const bool complete = positions_complete(broker_id);
+    if (!complete) {
+        // A stock sale gets the positions notice already; a short option can't be checked at all.
+        if (option)
+            warn("cover.unknown", tr("The broker's positions aren't loaded, so the app can't check that this short %1 is covered. "
+                                     "Acknowledge to send it anyway.")
+                                      .arg(option->right == 'P' ? tr("put") : tr("call")));
+        return;
+    }
+    const auto positions = positions_of(broker_id).positions;
+    const double need_qty = r.quantity - (target ? target->filled() : 0.0);
+    const QString root = option ? option->root : r.instrument.code;
+    auto same = [](const QString& a, const QString& b) { return a.compare(b, Qt::CaseInsensitive) == 0; };
+    // The open orders of this account, other than the one being amended.
+    auto each_open_order = [&](const std::function<void(const TrackedOrder&)>& f) {
+        for (const auto& o : orders_)
+            if (o.broker == broker_id && o.account == account && still_open(o) && (!target || o.order_ref != target->order_ref)) f(o);
+    };
+    // Shares already promised: 100 per short call held on the root, and per call being sold to open.
+    auto calls_needing_shares = [&] {
+        double shares = 0;
+        for (const auto& p : positions) {
+            if (p.account != account || p.kind != InstrumentKind::Option || p.qty > -kEps) continue;
+            const auto o = market::symbology::parse_occ(p.symbol);
+            if (o && o->right == 'C' && same(o->root, root)) shares += std::abs(p.qty) * position_multiplier(p);
+        }
+        each_open_order([&](const TrackedOrder& o) {
+            const auto f = option_facts(o.request.instrument);
+            if (f && f->right == 'C' && same(f->root, root) && o.request.side == Side::Sell && o.request.effect != market::PositionEffect::Close)
+                shares += open_qty(o) * order_multiplier(o.request);
+        });
+        return shares;
+    };
+    double shares_held = 0;
+    for (const auto& p : positions)
+        if (p.account == account && (p.kind == InstrumentKind::Stock || p.kind == InstrumentKind::Etf) && same(p.symbol, root))
+            shares_held += p.qty;
+    shares_held = std::max(0.0, shares_held);
+    double shares_in_sells = 0;
+    each_open_order([&](const TrackedOrder& o) {
+        if (!o.request.instrument.is_option() && o.request.side == Side::Sell && same(o.request.instrument.code, root))
+            shares_in_sells += open_qty(o);
+    });
+
+    if (stock) {
+        const double calls = calls_needing_shares();
+        if (calls < kEps) return;
+        const double left = shares_held - shares_in_sells - need_qty;
+        if (left + kEps < calls)
+            warn("cover.stock", tr("This sale would leave short calls on %1 uncovered: they need %2 shares, and %3 would be left "
+                                   "after it and the working sales. Acknowledge to send it anyway.")
+                                    .arg(root, qty_text(calls), qty_text(std::max(0.0, left))));
+        return;
+    }
+    const double mult = order_multiplier(r);
+    if (option->right == 'C') {
+        const double promised = calls_needing_shares() + shares_in_sells;
+        const double free_shares = std::max(0.0, shares_held - promised);
+        const double need = need_qty * mult;
+        if (need > free_shares + kEps)
+            warn("cover.call", tr("Uncovered short call: it needs %1 shares of %2, and %3 are free (%4 held, %5 already cover short "
+                                  "calls or are in working sales). Acknowledge to send it anyway.")
+                                   .arg(qty_text(need), root, qty_text(free_shares), qty_text(shares_held),
+                                        qty_text(std::min(shares_held, promised))));
+        return;
+    }
+    // A put: secured by cash, less what secures the short puts held and the puts being sold to open.
+    const auto summary = hub_.last(market::AccountSummaryTopic{broker_id, account});
+    if (!summary || !summary->cash) {
+        warn("cover.unknown", tr("The account's cash isn't read yet, so the app can't check that this short put is secured. "
+                                 "Acknowledge to send it anyway."));
+        return;
+    }
+    double secured = 0;
+    for (const auto& p : positions) {
+        if (p.account != account || p.kind != InstrumentKind::Option || p.qty > -kEps) continue;
+        const auto o = market::symbology::parse_occ(p.symbol);
+        if (o && o->right == 'P') secured += o->strike * std::abs(p.qty) * position_multiplier(p);
+    }
+    each_open_order([&](const TrackedOrder& o) {
+        const auto f = option_facts(o.request.instrument);
+        if (f && f->right == 'P' && o.request.side == Side::Sell && o.request.effect != market::PositionEffect::Close)
+            secured += f->strike * open_qty(o) * order_multiplier(o.request);
+    });
+    const double cash = *summary->cash;
+    const double free_cash = std::max(0.0, cash - secured);
+    const double need = option->strike * need_qty * mult;
+    if (need > free_cash + kEps)
+        warn("cover.put", tr("Short put not secured by cash: it needs $%1, and $%2 is free ($%3 cash, $%4 already secures short "
+                             "puts or working put sales). Acknowledge to send it anyway.")
+                              .arg(money(need), money(free_cash), money(cash), money(secured)));
+}
+
 std::optional<double> OrderService::estimate_price(const Instrument& in, market::Side side) const {
     const auto q = quote(in);
     if (!q) return std::nullopt;
@@ -563,20 +716,17 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
             price = market::price_for(*q, r.side, market::Strictness::Estimate, t, freshness_ms_).price;
         }
     }
-    // Covered close: against a complete position, net of every working, pending and Unknown closing order.
+    // Covered close: against a complete position, net of every working, pending and Unknown closing order. An order that
+    // would close more than is free is refused, so no order takes a position through zero (Alpaca decision 7).
     bool closing = false;
-    const auto pos = position(broker_id, account, r.instrument.code);
-    if (pos && std::abs(*pos) > kEps && ((*pos > 0) != (r.side == Side::Buy))) {
-        const double available = available_to_close(broker_id, account, r.instrument.code, target ? target->order_ref : QString());
-        // An amend names the order's new total: what has filled already left the position (or is held back above).
-        const double need = r.quantity - (target ? target->filled() : 0.0);
-        if (need <= available + kEps) {
+    if (const auto cc = close_check(broker_id, account, r, target); cc.against) {
+        if (cc.fits()) {
             closing = true;
             add(Issue::Pass, "close.covered", tr("Closes %1 of the %2 held; the size limits don't apply to a close")
-                                                  .arg(qty_text(need), qty_text(std::abs(*pos))));
+                                                  .arg(qty_text(cc.need), qty_text(cc.held)));
         } else {
             add(Issue::Refusal, "close.over", tr("More than can be closed: %1 held, %2 still free after the open closing orders.")
-                                                  .arg(qty_text(std::abs(*pos)), qty_text(available)));
+                                                  .arg(qty_text(cc.held), qty_text(cc.available)));
         }
     } else if (!positions_complete(broker_id)) {
         add(Issue::Notice, "positions.loading", tr("The broker's positions aren't loaded for this connection: the order counts as opening."));
@@ -604,6 +754,8 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
                 tr("An earlier %1 order for %2 is Unknown. Check again or resolve it in the Orders panel first.").arg(side_text(r.side), r.instrument.code));
             break;
         }
+    // Uncovered shorts (decision 9): warnings, sent only once acknowledged.
+    cover_issues(out, broker_id, account, r, target, position_effect(d));
     // Notices: never block.
     if (q && r.type == market::OrderType::Limit && std::isfinite(r.limit_price)) {
         const auto market_side = market::price_for(*q, r.side, market::Strictness::Estimate, t, freshness_ms_).price;
@@ -645,7 +797,9 @@ std::optional<Confirmation> OrderService::confirm(const Draft& d, const QSet<QSt
     if (!b) return std::nullopt;
     Confirmation c;
     c.draft = d;
-    c.hash = payload_hash(d.kind, d.request, target ? target->broker_order_id : QString());
+    // Open or close is decided here and pinned by the hash: submit refuses the order if it would be decided otherwise then.
+    c.draft.request.effect = position_effect(d);
+    c.hash = payload_hash(d.kind, c.draft.request, target ? target->broker_order_id : QString());
     c.generation = b->router->connection_generation();
     c.account = target ? target->account : d.request.account;
     c.paper = paper_of(broker_id, c.account);
@@ -684,6 +838,11 @@ SubmitResult OrderService::submit(const Confirmation& c) {
     }
     if (payload_hash(c.draft.kind, c.draft.request, target ? target->broker_order_id : QString()) != c.hash) {
         res.message = tr("The order changed since you confirmed.") + " " + nothing;
+        return res;
+    }
+    if (position_effect(c.draft) != c.draft.request.effect) {
+        res.message = tr("Whether the order opens or closes a position changed since you confirmed (a position or an order "
+                         "changed).") + " " + nothing;
         return res;
     }
     QJsonObject acks;
@@ -1402,6 +1561,11 @@ void OrderService::reconcile(const QString& broker_id) {
     for (const auto& b : brokers_) {
         if (!broker_id.isEmpty() && b->id != broker_id) continue;
         const QString id = b->id;
+        // The app's orders not yet ended here, so a router whose reads can miss one that ended meanwhile looks it up.
+        QStringList open_refs;
+        for (const auto& o : orders_)
+            if (o.broker == id && o.app_owned && still_open(o)) open_refs << o.order_ref;
+        b->router->watch_orders(open_refs);
         QPointer<OrderService> self(this);
         b->router->reconcile([self, id](market::ReconcileResult r) {
             if (!self) return;

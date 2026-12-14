@@ -514,7 +514,16 @@ market::BrokerContract lookup_refusal(const QString& code, market::FetchError e)
 
 }  // namespace
 
-bool market_order_feed_ok(const QString& feed, bool paper) { return paper || feed.compare("sip", Qt::CaseInsensitive) == 0; }
+bool market_order_feed_ok(const QString& feed, bool paper, bool option) {
+    return paper || feed.compare(option ? "opra" : "sip", Qt::CaseInsensitive) == 0;
+}
+
+QString position_intent(const market::OrderRequest& r) {
+    if (!r.instrument.is_option() || r.effect == market::PositionEffect::Unset) return {};
+    const bool buy = r.side == market::Side::Buy;
+    if (r.effect == market::PositionEffect::Close) return buy ? "buy_to_close" : "sell_to_close";
+    return buy ? "buy_to_open" : "sell_to_open";
+}
 
 // ================================================================ orders (A3): the pure parts
 namespace {
@@ -623,6 +632,8 @@ QJsonObject place_body(const market::OrderRequest& r) {
                   {"time_in_force", "day"},
                   {"client_order_id", wire_client_id(r.order_ref)}};
     if (r.type == market::OrderType::Limit) b.insert("limit_price", QString::number(r.limit_price, 'f', 4));
+    // An option always says whether it opens or closes (plan A4, item 2); Alpaca refuses a mismatch with its own view.
+    if (const QString intent = position_intent(r); !intent.isEmpty()) b.insert("position_intent", intent);
     return b;
 }
 
@@ -701,7 +712,7 @@ market::BrokerCapabilities AlpacaOrderRouter::capabilities() const {
     c.preview = false;
     c.fractional_shares = false;
     c.outside_rth = false;
-    c.options = false;  // true from phase A4
+    c.options = true;  // single-leg, from phase A4: every option order carries its position_intent
     c.multi_leg = false;
     c.reports_commission = false;
     c.modify_keeps_id = false;  // a replace is a new order with a new id (decision 1)
@@ -887,7 +898,19 @@ void AlpacaOrderRouter::read(const QString& path_and_query, market::RequestPrior
     rest_.scheduler().submit(std::move(r), std::move(done));
 }
 
-void AlpacaOrderRouter::publish_update(market::OrderUpdate u) { hub_.publish(market::OrdersTopic{kId}, std::move(u)); }
+void AlpacaOrderRouter::publish_update(market::OrderUpdate u) {
+    // The app's orders not yet ended, as last published: a reconcile looks up any that its reads don't return.
+    if (u.app_owned && !u.warning_only && !u.handle.order_ref.isEmpty()) {
+        if (market::order_state_terminal(u.state)) open_refs_.remove(u.handle.order_ref);
+        else open_refs_.insert(u.handle.order_ref);
+    }
+    hub_.publish(market::OrdersTopic{kId}, std::move(u));
+}
+
+void AlpacaOrderRouter::watch_orders(const QStringList& order_refs) {
+    open_refs_.clear();
+    for (const auto& r : order_refs) open_refs_.insert(r);
+}
 
 void AlpacaOrderRouter::publish_execution(market::Execution x) { hub_.publish(market::ExecutionsTopic{kId}, std::move(x)); }
 
@@ -951,10 +974,14 @@ void AlpacaOrderRouter::place(const market::OrderOp& op, std::function<void(mark
     lane_.send(
         h, op.deadline,
         [this, op]() -> QString {
-            // A live market order needs the SIP feed (plan A2, item 4): IEX and delayed feeds refuse it at the write.
-            if (op.request.type == market::OrderType::Market && op.paper == market::PaperFlag::Live &&
-                !market_order_feed_ok(rest_.config().effective_feed(), false))
-                return tr("A live market order needs the SIP feed; this account reads %1. Not sent.").arg(rest_.config().effective_feed());
+            const bool option = op.request.instrument.is_option();
+            // The app decides open or close for every option (plan A4, item 2); none would leave Alpaca to guess.
+            if (option && position_intent(op.request).isEmpty())
+                return tr("The order doesn't say whether it opens or closes a position. Not sent.");
+            // A live market order needs a real-time feed (plan A2, item 4; A4, item 3): SIP for a stock, OPRA for an option.
+            const QString feed = option ? rest_.config().option_feed() : rest_.config().effective_feed();
+            if (op.request.type == market::OrderType::Market && op.paper == market::PaperFlag::Live && !market_order_feed_ok(feed, false, option))
+                return tr("A live market order needs the %1 feed; this account reads %2. Not sent.").arg(option ? "OPRA" : "SIP", feed);
             return write_problem(op, generation_, write_gate());
         },
         [done](bool sent, QString message) { done({sent, {}, message}); },
@@ -1125,6 +1152,8 @@ void AlpacaOrderRouter::reconcile_reads(std::function<void(market::ReconcileResu
         bool fills_read{false};
         std::vector<market::Execution> fills;
         QHash<QString, QString> app_refs;  // Alpaca order id -> the app's order ref, from the order records
+        int lookups_left{0};
+        bool lookups_ok{true};
     };
     auto pass = std::make_shared<Pass>();
     QPointer<AlpacaOrderRouter> self(this);
@@ -1139,6 +1168,10 @@ void AlpacaOrderRouter::reconcile_reads(std::function<void(market::ReconcileResu
         }
         pass->fills.clear();
     };
+    // The app's orders not yet ended that neither order read returned: the closed read goes by submit time, so an order
+    // placed before the last reconcile and ended while the stream was down is in neither (A3 safety review, item 1; fixed
+    // in A4). Each is looked up by its client order id, within this pass. Run once, after both order reads succeed.
+    std::function<void()> lookup_missing;
     auto finish = [self, pass, started, done](const QString& source, bool ok, const QString& message) {
         if (!ok) {
             pass->ok = false;
@@ -1153,8 +1186,24 @@ void AlpacaOrderRouter::reconcile_reads(std::function<void(market::ReconcileResu
         }
         done({pass->ok, pass->sources, pass->message});
     };
+    lookup_missing = [this, pass, finish] {
+        if (pass->order_reads_left > 0 || !pass->ok) return;
+        QStringList missing;
+        const auto seen = pass->app_refs.values();
+        for (const auto& ref : open_refs_)
+            if (!seen.contains(ref)) missing << ref;
+        if (missing.isEmpty()) return;
+        ++pass->left;  // one more source: the lookups, finished when the last answers
+        pass->lookups_left = int(missing.size());
+        for (const auto& ref : missing)
+            lookup(ref, [pass, finish](bool found, int status) {
+                if (!found && status != 404) pass->lookups_ok = false;  // a 404 is an answer (Unknown, shown); a failure isn't
+                if (--pass->lookups_left > 0) return;
+                finish("order lookups", pass->lookups_ok, pass->lookups_ok ? QString() : tr("An order lookup failed."));
+            });
+    };
     read("/v2/orders?status=open&limit=500&nested=false", market::Background,
-         [this, alive = std::weak_ptr<int>(alive_), finish, pass, note_ref, flush_fills](const market::HttpResponse& resp) {
+         [this, alive = std::weak_ptr<int>(alive_), finish, pass, note_ref, flush_fills, lookup_missing](const market::HttpResponse& resp) {
              if (alive.expired()) return;  // the router closed while the reply was in flight
              --pass->order_reads_left;
              if (resp.status != 200) {
@@ -1168,10 +1217,11 @@ void AlpacaOrderRouter::reconcile_reads(std::function<void(market::ReconcileResu
                  publish_record(o, state_for_status(o.status), "open_order");
              }
              flush_fills();
+             lookup_missing();
              finish("open orders", true, {});
          });
     read("/v2/orders?status=closed&limit=500&nested=false&after=" + QUrl::toPercentEncoding(after), market::Background,
-         [this, alive = std::weak_ptr<int>(alive_), finish, pass, note_ref, flush_fills](const market::HttpResponse& resp) {
+         [this, alive = std::weak_ptr<int>(alive_), finish, pass, note_ref, flush_fills, lookup_missing](const market::HttpResponse& resp) {
              if (alive.expired()) return;  // the router closed while the reply was in flight
              --pass->order_reads_left;
              if (resp.status != 200) {
@@ -1185,17 +1235,38 @@ void AlpacaOrderRouter::reconcile_reads(std::function<void(market::ReconcileResu
                  publish_record(o, state_for_status(o.status), "completed_order");
              }
              flush_fills();
+             lookup_missing();
              finish("completed orders", true, {});
          });
-    // Fills from the activities. Executions the stream already published are skipped (seen_execs_, this session). The
-    // activity id is taken as the execution id: unmeasured (plan Still open 3), see 0013.
-    read("/v2/account/activities/FILL?page_size=100&after=" + QUrl::toPercentEncoding(after), market::Background,
-         [this, alive = std::weak_ptr<int>(alive_), finish, pass, flush_fills](const market::HttpResponse& resp) {
+    // Fills from the activities, every page (0013 minor 8, fixed in A4). Executions the stream already published are
+    // skipped (new_fill). The activity id is taken as the execution id: unmeasured (plan Still open 3), see 0013.
+    auto acc = std::make_shared<std::vector<market::Execution>>();
+    read_fills(after, {}, acc, 0, [pass, finish, flush_fills, acc](bool ok, const QString& message) {
+        if (!ok) return finish("executions", false, message);
+        // Oldest first within each order, so a partial fill is published before the fill after it.
+        std::stable_sort(acc->begin(), acc->end(), [](const market::Execution& a, const market::Execution& b) {
+            return a.broker_order_id != b.broker_order_id ? a.broker_order_id < b.broker_order_id : a.cum_qty < b.cum_qty;
+        });
+        pass->fills = std::move(*acc);
+        pass->fills_read = true;
+        flush_fills();  // now, or when the last order read arrives
+        finish("executions", true, {});
+    });
+}
+
+void AlpacaOrderRouter::read_fills(const QString& after, const QString& page_token, std::shared_ptr<std::vector<market::Execution>> acc,
+                                   int pages, std::function<void(bool ok, const QString& message)> done) {
+    QString path = "/v2/account/activities/FILL?direction=asc&page_size=" + QString::number(kFillsPageSize) +
+                   "&after=" + QUrl::toPercentEncoding(after);
+    if (!page_token.isEmpty()) path += "&page_token=" + QUrl::toPercentEncoding(page_token);
+    read(path, market::Background,
+         [this, alive = std::weak_ptr<int>(alive_), after, acc, pages, done = std::move(done)](const market::HttpResponse& resp) {
              if (alive.expired()) return;  // the router closed while the reply was in flight
-             if (resp.status != 200) return finish("executions", false, tr("Fills read failed (HTTP %1).").arg(resp.status));
+             if (resp.status != 200) return done(false, tr("Fills read failed (HTTP %1).").arg(resp.status));
              const QString account = account_.account_number();
-             std::vector<market::Execution> fills;
-             for (const auto& v : QJsonDocument::fromJson(resp.body).array()) {
+             const QJsonArray page = QJsonDocument::fromJson(resp.body).array();
+             QString last_id;
+             for (const auto& v : page) {
                  const QJsonObject a = v.toObject();
                  market::Execution x;
                  x.account = account;
@@ -1208,16 +1279,14 @@ void AlpacaOrderRouter::reconcile_reads(std::function<void(market::ReconcileResu
                  x.broker_order_id = str_of(a.value("order_id"));
                  x.perm_ref = x.broker_order_id;
                  x.cum_qty = or_zero(num_of(a.value("cum_qty")));
-                 fills.push_back(x);
+                 last_id = x.exec_id;
+                 acc->push_back(x);
              }
-             // Oldest first within each order, so a partial fill is published before the fill after it.
-             std::stable_sort(fills.begin(), fills.end(), [](const market::Execution& a, const market::Execution& b) {
-                 return a.broker_order_id != b.broker_order_id ? a.broker_order_id < b.broker_order_id : a.cum_qty < b.cum_qty;
-             });
-             pass->fills = std::move(fills);
-             pass->fills_read = true;
-             flush_fills();  // now, or when the last order read arrives
-             finish("executions", true, {});
+             // A full page may have more after it: the next starts after its last activity's id.
+             if (page.size() < kFillsPageSize || last_id.isEmpty()) return done(true, {});
+             if (pages + 1 >= kFillsMaxPages)
+                 return done(false, tr("More than %1 fills since the last check; read them in Alpaca's own app.").arg(kFillsPageSize * kFillsMaxPages));
+             read_fills(after, last_id, acc, pages + 1, done);
          });
 }
 

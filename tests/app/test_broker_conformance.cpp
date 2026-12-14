@@ -9,6 +9,7 @@
 #include "ib/ib_client.hpp"
 #include "ib/ib_contracts.hpp"
 #include "ib/ib_orders.hpp"
+#include "market/symbology.hpp"
 #include "store/stores.hpp"
 #include "test_ib_support.hpp"
 
@@ -32,6 +33,12 @@ void run_demo(bool replace_mode) {
     t.stock.code = "AAA";
     t.stock.id = 1;
     t.working_price = 9.50;
+    t.option.code = "AAA260116C00010000";
+    t.option.id = 2;
+    t.option.kind = InstrumentKind::Option;
+    t.option.exchange = "USOPT";
+    t.option.multiplier = 100;
+    t.option_working_price = 9.50;
     t.fill = [&broker](const QString& id, const QString&, double qty, double price) { broker.fill(id, qty, price); };
     t.correct = [&broker](const QString& exec_id, double qty) { broker.correct_execution(exec_id, qty); };
     swa_test::broker_conformance(t);
@@ -39,6 +46,17 @@ void run_demo(bool replace_mode) {
 }
 
 QByteArray num(qint64 v) { return QByteArray::number(v); }
+
+// A synthetic option's contract details, as TWS answers a request by its OCC local symbol (test_ib_orders.cpp).
+QList<QByteArray> option_details_frame(int req_id, const QByteArray& local, qint64 con_id) {
+    const auto occ = market::symbology::parse_occ(QString::fromLatin1(local));
+    if (!occ) return {};
+    const QByteArray root = occ->root.toLatin1();
+    return {"10", num(req_id), root, "OPT", occ->expiry.toString("yyyyMMdd").toLatin1(), QByteArray::number(occ->strike, 'g', 12),
+            QByteArray(1, occ->right.toLatin1()), "SMART", "USD", local, root, root, num(con_id), "0.01", "100", "LMT,MKT",
+            "SMART,CBOE", "1", "1000", "Synthetic Inc", "", occ->expiry.toString("yyyyMM").toLatin1(), "", "", "", "US/Eastern",
+            "tradinghours", "liquid", "", "0", "0", "0", root, "STK", "32,32", "", "", "1", "1", "1"};
+}
 
 QList<QByteArray> details_frame(int req_id) {
     return {"10", num(req_id), "TESTA", "STK", "", "0", "", "SMART", "USD", "TESTA", "MKT", "TESTA", "111", "0.01", "", "LMT,MKT",
@@ -72,7 +90,8 @@ struct IbTarget {
             const QByteArray id = f.value(0);
             if (id == "9") {
                 const int req = f.value(2).toInt();
-                server.send_frame(details_frame(req));
+                if (f.value(5) == "OPT") server.send_frame(option_details_frame(req, f.value(13), 7001));
+                else server.send_frame(details_frame(req));
                 server.send_frame({"52", "1", num(req)});
             } else if (id == "91") {
                 server.send_frame({"93", f.value(1), "2", "0", "0.0001", "1", "0.01"});
@@ -125,6 +144,17 @@ TEST_CASE("the IB router conforms over a scripted TWS", "[trading][conformance][
     t.stock.code = "TESTA";
     t.stock.primary_exchange = "NYSE";
     t.working_price = 1.5;
+    const QDate expiry(2027, 1, 15);
+    t.option.code = market::symbology::occ_compact({"TESTA", expiry, 'C', 100.0});
+    t.option.id = 41;
+    t.option.kind = InstrumentKind::Option;
+    t.option.exchange = "USOPT";
+    t.option.expiry = expiry;
+    t.option.strike = 100;
+    t.option.right = QChar('C');
+    t.option.multiplier = 100;
+    t.option.option_root = "TESTA";
+    t.option_working_price = 1.5;
     t.fill = [&ib](const QString& id, const QString& ref, double qty, double price) {
         const int oid = id.toInt();
         const QByteArray exec_id = QByteArray("0000e") + num(++ib.execs) + ".0001.01";

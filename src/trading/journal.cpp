@@ -111,6 +111,8 @@ QJsonObject request_to_json(const market::OrderRequest& r) {
     o["limit"] = num(r.limit_price);
     o["tif"] = "DAY";
     o["order_ref"] = r.order_ref;
+    // Written only when decided (A4), so a request without it hashes as it did before.
+    if (r.effect != market::PositionEffect::Unset) o["effect"] = r.effect == market::PositionEffect::Close ? "close" : "open";
     return o;
 }
 
@@ -149,6 +151,8 @@ market::OrderRequest request_from_json(const QJsonObject& o) {
     r.limit_price = num_from(o["limit"]);
     r.tif = market::Tif::Day;
     r.order_ref = o["order_ref"].toString();
+    const QString effect = o["effect"].toString();
+    r.effect = effect == "close" ? market::PositionEffect::Close : effect == "open" ? market::PositionEffect::Open : market::PositionEffect::Unset;
     return r;
 }
 

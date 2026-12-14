@@ -309,8 +309,8 @@ reuses them:
 
 1. **Contract**: the OCC symbol from the contract record. The multiplier and the size come from the contract (100 for
    standard), never from a constant. Positions are the exception: `parse_positions` still sets an option position's
-   multiplier to 100 (0013, minor 6). Non-standard contracts are refused, so this affects display only; A4 takes the
-   multiplier from the cached contract where there is one.
+   multiplier to 100 (0013, minor 6). Non-standard contracts are refused, so this affects display only, and it stays
+   open: the account has no access to the contract cache (A4 as built, 0013).
 2. **Position intent** is decided by `OrderService`, not the router, because only the order service nets the open
    orders. The rule is the covered-close rule `validate_order` already applies:
    - an order against a complete position on the other side that fits in `available_to_close` is a close
