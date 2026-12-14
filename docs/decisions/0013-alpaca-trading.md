@@ -350,4 +350,10 @@ liquidation, cash and buying power. Now `AlpacaAccount::publish` adds:
   (a partial sum would look complete); 0 with no positions.
 - **Realised:** left empty. Alpaca reports none; working it out from the fills is the trade history plan's work.
 
-Tests: `[alpaca][trading][account]` ("the account summary carries the day's P&L and the positions' unrealised total").
+Between the account's reads (every 30 s), the unrealised total follows the live marks as the position rows do
+(`BrokerPortfolioService::summary`, for every broker): the broker's total, plus each marked position's change from the
+broker's own unrealised for it. A position the broker gave no unrealised for leaves the total as reported. The
+portfolio signals `summary_changed` when a mark moves, so the panel's summary refreshes with the rows.
+
+Tests: `[alpaca][trading][account]` ("the account summary carries the day's P&L and the positions' unrealised total"),
+`[portfolio]` ("the summary's unrealised total follows the live marks between the broker's updates").

@@ -242,6 +242,11 @@ SummaryView BrokerPortfolioService::summary() const {
         }
         if (all) v.*to = sum;
     }
+    // Between the broker's updates the unrealised total follows the live marks, as the rows do.
+    if (v.unrealised)
+        for (const auto& r : rows_)
+            if (in_view(r) && r.live() && r.pos.unrealised)
+                if (const auto u = r.unrealised()) *v.unrealised += *u - *r.pos.unrealised;
     return v;
 }
 
@@ -283,11 +288,14 @@ void BrokerPortfolioService::set_live(bool on) {
         tick_.start();
     } else {
         tick_.stop();
+        bool any = false;
         for (int i = 0; i < int(rows_.size()); ++i)
             if (rows_[size_t(i)].mark) {
                 rows_[size_t(i)].mark.reset();
+                any = true;
                 Q_EMIT row_changed(i);
             }
+        if (any) Q_EMIT summary_changed();  // the unrealised total is the broker's again
     }
     update_feeds();
 }
@@ -330,6 +338,7 @@ void BrokerPortfolioService::on_inputs(InstrumentId id) {
     if (f == feeds_.end() || !live_) return;
     const MarkInputs in = inputs_of(f->second, id);
     const auto mark = mark_from(in, now_(), freshness_ms_);
+    bool changed = false;
     for (int i = 0; i < int(rows_.size()); ++i) {
         auto& r = rows_[size_t(i)];
         if (!r.instrument || r.instrument->id != id) continue;
@@ -338,8 +347,10 @@ void BrokerPortfolioService::on_inputs(InstrumentId id) {
         if (same) continue;
         r.mark = mark;
         r.delayed = in.delayed;
+        changed = true;
         Q_EMIT row_changed(i);
     }
+    if (changed) Q_EMIT summary_changed();  // the unrealised total follows the marks (summary())
 }
 
 MarkInputs BrokerPortfolioService::inputs_of(const Feed& f, InstrumentId id) const {

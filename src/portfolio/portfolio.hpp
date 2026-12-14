@@ -12,7 +12,9 @@
 // - fresh: from the stream (not a snapshot), within the freshness limit (default 15 s), and not from a delayed feed
 //   (FeedStatusTopic "delayed": delayed quotes arrive on time but are 15-20 minutes old);
 // - signed: value = qty x mark x multiplier, unrealised = (mark - avg cost) x qty x multiplier (shorts negative);
-// - a mark is used only while it is newer than the broker's own values, which replace it when they arrive.
+// - a mark is used only while it is newer than the broker's own values, which replace it when they arrive;
+// - the summary's unrealised total follows the marks too: the broker's total, plus each marked position's change from
+//   the broker's own unrealised for it (a position the broker gave no unrealised for leaves the total as reported).
 //
 // GUI thread only.
 #pragma once
