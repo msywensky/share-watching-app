@@ -458,7 +458,9 @@ QString fill_read_sql() {
     // chunk. The op lookup uses the order_op_ref index. The plan is recorded in decision 0015 and checked by a test.
     return "SELECT e.id, e.source, e.order_ref, e.exec_id, e.qty, e.price, e.commission, e.at, e.account, e.perm_ref, "
            "e.broker_order_id, e.corrects, json_extract(e.raw_json, '$.symbol'), json_extract(e.raw_json, '$.side'), "
-           "json_extract(e.raw_json, '$.cum_qty'), o.broker, o.paper, json_extract(o.payload_json, '$.request.instrument.multiplier') "
+           "json_extract(e.raw_json, '$.cum_qty'), o.broker, o.paper, json_extract(o.payload_json, '$.request.instrument.multiplier'), "
+           "json_extract(e.raw_json, '$.underlying.px'), json_extract(e.raw_json, '$.underlying.basis'), "
+           "json_extract(e.raw_json, '$.underlying.at') "
            "FROM order_event e LEFT JOIN order_op o ON o.rowid = (SELECT p.rowid FROM order_op p WHERE p.order_ref = e.order_ref "
            "AND p.kind <> 'cancel' ORDER BY p.rowid LIMIT 1) "
            "WHERE e.id > ?1 AND +e.source IN ('execution', 'commission') ORDER BY e.id LIMIT ?2";
@@ -497,6 +499,12 @@ QVector<FillRow> OrderJournal::read_fills(qint64 after_id, int limit) {
             if (!s.is_null(17) && std::isfinite(s.f64(17)) && s.f64(17) > 0) r.multiplier = s.f64(17);
         } else {
             r.broker = broker_of_outside_ref(r.order_ref);
+        }
+        // The recorded underlying (0016): a positive, finite price, else nothing.
+        if (r.source == "execution" && !s.is_null(18) && std::isfinite(s.f64(18)) && s.f64(18) > 0) {
+            r.underlying_px = s.f64(18);
+            if (!s.is_null(19)) r.underlying_basis = s.text(19);
+            if (!s.is_null(20)) r.underlying_at = s.i64(20);
         }
         out.push_back(std::move(r));
     }

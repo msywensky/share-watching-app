@@ -292,3 +292,39 @@ TEST_CASE("a commission written after its execution arrives in a later read", "[
     CHECK(*later[0].commission == 1.25);
     CHECK(later[0].broker == "ib");
 }
+
+TEST_CASE("the fill read returns an option fill's recorded underlying price, and none for a fill without one", "[trades][journal]") {
+    // 0016: C1 writes raw_json.underlying with a live option fill. Until then the test writes the value itself.
+    JournalRig rig;
+    const Millis t0 = utc(2026, 12, 14, 15);
+    const QString opt = rig.place("ib", "DU1", market::PaperFlag::Paper, "SPY261214C00582000", 100, t0);
+    rig.journal.append_execution(opt, JournalRig::exec("u1", "SPY261214C00582000", market::Side::Buy, 1, 3.10, t0, "DU1", 0.65));
+    rig.journal.append_execution(opt, JournalRig::exec("u2", "SPY261214C00582000", market::Side::Sell, 1, 3.40, t0 + 60000, "DU1"));
+    rig.journal.append_execution(opt, JournalRig::exec("u3", "SPY261214C00582000", market::Side::Buy, 1, 3.30, t0 + 120000, "DU1"));
+    rig.journal.flush();
+    {
+        std::lock_guard lock(rig.stores.user->mutex());
+        auto set = [&](const QString& exec_id, const QString& json) {
+            auto s = rig.stores.user->db().prepare(
+                "UPDATE order_event SET raw_json = json_set(raw_json, '$.underlying', json(?1)) WHERE exec_id = ?2 AND source = 'execution'");
+            s.bind(1, json).bind(2, exec_id).run();
+        };
+        set("u1", QString(R"({"px": 581.12, "basis": "mid", "at": %1})").arg(t0 - 1200));
+        set("u3", R"({"px": -1, "basis": "last", "at": 0})");  // not a price: read as none
+    }
+    const auto rows = rig.read_all();
+    const FillRow* u1 = find_exec(rows, "u1");
+    REQUIRE(u1);
+    REQUIRE(u1->underlying_px);
+    CHECK(*u1->underlying_px == Catch::Approx(581.12));
+    CHECK(u1->underlying_basis == "mid");
+    CHECK(u1->underlying_at == t0 - 1200);
+    CHECK(find_exec(rows, "u1", "commission")->underlying_px == std::nullopt);  // a commission row carries none
+    for (const char* id : {"u2", "u3"}) {
+        const FillRow* r = find_exec(rows, id);
+        REQUIRE(r);
+        CHECK_FALSE(r->underlying_px);
+        CHECK(r->underlying_basis.isEmpty());
+        CHECK(r->underlying_at == 0);
+    }
+}

@@ -424,7 +424,8 @@ Agent: infra-dev. Reviews: code-reviewer and trading-safety-reviewer.
    - "the fill read sees an execution posted just before it" (the flush rule)
    - "the fill read finds earlier years' fills and leaves the order service's orders unchanged"
    - "a commission written after its execution arrives in a later read"
-   - "the fill read returns an option fill's recorded underlying price, and none for a fill without one" (0016)
+   - "the fill read returns an option fill's recorded underlying price, and none for a fill without one" (0016; the test
+     writes `raw_json.underlying` itself in SQL, since nothing writes it before C1)
 4. Documents: `orm.json` (add to the `OrderEvent` and `Execution` notes that they are read by `read_fills`. Amend the
    observation "Outside orders are runtime-only, by design": their execution and commission rows are now read, for the
    trade history only, never for order state. Update `source.checked_against_commit`). `RUNTIME_MODEL.md` §1 and §3.

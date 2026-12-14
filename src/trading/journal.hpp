@@ -91,6 +91,11 @@ struct FillRow {
     QString broker;
     market::PaperFlag paper{market::PaperFlag::Unknown};
     double multiplier{0};              // the op's request.instrument.multiplier; 0 = none recorded
+    // The underlying's price recorded with a live option fill (raw_json.underlying, written from 0016's C1): its price, its
+    // basis ("mid" or "last") and the quote's time (UTC ms). Empty for a fill recorded without one.
+    std::optional<double> underlying_px;
+    QString underlying_basis;
+    Millis underlying_at{0};
 };
 
 // The broker an outside order's ref names ("ext:ib:123" -> "ib"); empty for any other ref.
