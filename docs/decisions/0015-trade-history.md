@@ -109,6 +109,21 @@ The full tables are in the plan ("Definitions"); these are the rules the tests h
   hex values.
 - **The demo** gets a synthetic fill source (`--demo --demo-trade-history`) for screenshots; it never writes to `user2.db`.
 
+## Amended by 0016 (chart trade overlays, 2026-12-14)
+
+The charts show the same trades, so three phases gain what they need:
+- **H1:** `FillRow` also carries the underlying's price recorded with an option fill (`raw_json.underlying`, written from
+  0016's C1): `underlying_px`, `underlying_basis` and `underlying_at`, empty when not recorded.
+- **H2:** each `Trade` also carries `matches`, the (opening fill, closing fill, quantity, gross) pairs from FIFO lots, for
+  closed and open trades. Their gross sums to the trade's gross. The chart lines follow them.
+- **H3:** the service is shared with the charts.
+  - Leases replace `set_active(bool)`. The service reads while one is held: by the page while it is shown, and by each
+    chart whose Trades layer is shown.
+  - "Live updates … wait while the page is hidden" becomes "wait while no lease is held".
+  - "The page loads on first show" becomes "the first read happens when the first lease is taken". With the Trades layer
+    on by default, that is at start-up, in the same chunks.
+  - The synthetic source also makes today's fills on the demo symbols.
+
 ## To be measured (recorded here as each phase measures it)
 
 - H1: `EXPLAIN QUERY PLAN` of the fill read (no new index is expected).

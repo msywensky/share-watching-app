@@ -1,0 +1,648 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>SWA mockup: trade entry and exit overlays on charts (plan C0)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+/* Page colours follow docs/mockups/new-ui.html; chart colours follow chart::Theme (src/chart/chart_view.cpp). */
+:root, [data-theme=dark] {
+  --bg:#0f1115; --win:#1b1d22; --panel:#16181d; --hdr:#24272e; --hdr2:#2b2e36;
+  --line:#30333b; --text:#d6d6d6; --dim:#8a8f98; --faint:#5d626b; --accent:#2a6fdb;
+  --paper:#3d7be0; --live:#e5484d; --input:#101216; --shadow:0 8px 28px rgba(0,0,0,.55);
+  --ok:#4caf50; --okBg:#1c3320; --menuHover:#2b2e36; --sel:#264f78;
+}
+[data-theme=light] {
+  --bg:#e9ebef; --win:#ffffff; --panel:#f6f7f9; --hdr:#eceef2; --hdr2:#e2e5ea;
+  --line:#d3d7de; --text:#1f2329; --dim:#616873; --faint:#9aa1ab; --accent:#2a6fdb;
+  --paper:#2a62c9; --live:#d32f2f; --input:#ffffff; --shadow:0 8px 28px rgba(0,0,0,.18);
+  --ok:#2e7d32; --okBg:#e3f3e4; --menuHover:#e2e5ea; --sel:#cfe0fb;
+}
+* { box-sizing:border-box; }
+html,body { margin:0; }
+body { background:var(--bg); color:var(--text); font:12px/1.4 "Segoe UI", system-ui, -apple-system, sans-serif; min-width:1320px; }
+code { font-family:Consolas, "SF Mono", monospace; font-size:11px; }
+.top { display:flex; align-items:center; gap:18px; padding:8px 14px; background:var(--hdr); border-bottom:1px solid var(--line); }
+.top .ttl { flex:1; }
+.dim { color:var(--dim); }
+.seg { display:inline-flex; border:1px solid var(--line); border-radius:5px; overflow:hidden; margin-left:6px; }
+.seg span { padding:2px 10px; cursor:pointer; color:var(--dim); }
+.seg span.on { background:var(--accent); color:#fff; }
+main { display:flex; gap:14px; padding:14px; align-items:flex-start; }
+.appwin { width:1062px; flex:none; background:var(--win); border:1px solid var(--line); border-radius:6px; box-shadow:var(--shadow); position:relative; }
+.tabs { display:flex; gap:2px; padding:4px 6px 0; background:var(--hdr); border-bottom:1px solid var(--line); border-radius:6px 6px 0 0; }
+.tab { padding:4px 14px; border:1px solid var(--line); border-bottom:0; border-radius:4px 4px 0 0; color:var(--dim); background:var(--hdr2); }
+.tab.on { background:var(--win); color:var(--text); font-weight:600; }
+.tab .lk { display:inline-block; width:8px; height:8px; border-radius:2px; margin-right:6px; background:#2a6fdb; }
+.toolbar { display:flex; align-items:center; gap:6px; padding:5px 8px; border-bottom:1px solid var(--line); }
+.toolbar .sym { background:var(--input); border:1px solid var(--line); border-radius:3px; padding:1px 8px; width:84px; font-weight:600; }
+.tb { padding:2px 7px; border-radius:3px; color:var(--text); cursor:default; white-space:nowrap; }
+.tb.box { border:1px solid var(--line); }
+.tb.on { background:var(--accent); border-color:var(--accent); color:#fff; }
+.tb.click { cursor:pointer; }
+.tb.click:hover { filter:brightness(1.15); }
+.combo { border:1px solid var(--line); border-radius:3px; padding:1px 8px; background:var(--input); }
+.linkdot { width:12px; height:12px; border-radius:3px; background:#2a6fdb; display:inline-block; }
+.sp { flex:1; }
+.chartwrap { position:relative; line-height:0; }
+svg#chart { width:1060px; height:560px; display:block; user-select:none; }
+svg text { font-family:"Segoe UI", system-ui, -apple-system, sans-serif; }
+.card { position:absolute; z-index:5; line-height:1.35; font-size:11.5px; padding:8px 10px 7px; border-radius:6px; pointer-events:none; min-width:300px; box-shadow:0 6px 22px rgba(0,0,0,.35); }
+.card .h { font-weight:700; font-size:12px; margin-bottom:1px; }
+.card .acct { margin-bottom:6px; }
+.card .badge { font-size:10px; font-weight:700; padding:0 5px; border-radius:3px; color:#fff; margin:0 4px; }
+.card table { border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums; }
+.card th { font-weight:600; text-align:left; padding:1px 8px 2px 0; font-size:10.5px; }
+.card td { padding:1px 8px 1px 0; white-space:nowrap; }
+.card td.n, .card th.n { text-align:right; }
+.card .foot { margin-top:6px; padding-top:5px; border-top:1px solid; }
+.card .note { margin-top:4px; font-size:11px; }
+.menu { position:absolute; z-index:7; width:280px; background:var(--win); border:1px solid var(--line); border-radius:6px; box-shadow:var(--shadow); padding:5px 0; line-height:1.4; }
+.menu .ttl { padding:4px 12px 2px; font-weight:700; }
+.menu .sec { font-size:10px; font-weight:700; letter-spacing:.06em; color:var(--dim); padding:6px 12px 2px; }
+.menu .it { padding:3px 12px 3px 30px; position:relative; cursor:pointer; display:flex; align-items:center; gap:6px; }
+.menu .it:hover { background:var(--menuHover); }
+.menu .it .mk { position:absolute; left:11px; width:14px; text-align:center; }
+.menu .it.dis { color:var(--faint); cursor:default; }
+.menu .it.dis:hover { background:none; }
+.menu .sepr { border-top:1px solid var(--line); margin:5px 0; }
+.menu .acbadge { font-size:9.5px; font-weight:700; padding:0 5px; border-radius:3px; color:#fff; }
+.menu .hint { padding:2px 12px 4px 30px; color:var(--dim); font-size:11px; }
+.layers { position:absolute; z-index:6; right:72px; top:30px; width:300px; background:var(--win); border:1px solid var(--line); border-radius:6px; box-shadow:var(--shadow); line-height:1.4; padding:6px 0 8px; }
+.layers .head { display:flex; align-items:center; padding:2px 10px 6px; border-bottom:1px solid var(--line); font-weight:700; }
+.layers .head .sp { flex:1; }
+.layers .row { display:flex; align-items:center; gap:8px; padding:5px 10px; }
+.layers .row.sel { background:var(--sel); }
+.layers .eye { width:18px; text-align:center; cursor:pointer; }
+.layers .eye.off { opacity:.35; text-decoration:line-through; }
+.layers .nm { flex:1; }
+.layers .nm small { display:block; color:var(--dim); font-size:10.5px; }
+.layers .gear { cursor:pointer; padding:0 4px; border-radius:3px; }
+.layers .gear:hover { background:var(--menuHover); }
+.layers .fixed { font-size:9.5px; color:var(--dim); border:1px solid var(--line); border-radius:3px; padding:0 4px; }
+.layers .op { display:flex; align-items:center; gap:6px; padding:0 10px 4px 36px; color:var(--dim); }
+.layers .op input { flex:1; }
+.layers .foot { padding:6px 10px 0; margin-top:4px; border-top:1px solid var(--line); color:var(--dim); font-size:11px; }
+.statusbar { border-top:1px solid var(--line); padding:3px 8px; color:var(--dim); display:flex; gap:16px; background:var(--hdr); border-radius:0 0 6px 6px; }
+.notes { flex:1; min-width:300px; background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:10px 14px; }
+.notes h3 { margin:6px 0 6px; font-size:12.5px; }
+.notes h3:first-child { margin-top:0; }
+.notes ul { margin:0 0 8px; padding-left:16px; }
+.notes li { margin:2px 0; }
+.legend { display:grid; grid-template-columns:30px 1fr; gap:3px 6px; align-items:center; margin-bottom:8px; }
+.dec { display:inline-block; font-size:9.5px; font-weight:700; padding:0 5px; border-radius:3px; background:var(--okBg); color:var(--ok); margin-right:4px; }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="ttl"><b>Chart trade overlays</b>
+    <span class="dim">· mockup for <code>docs/chart-trade-overlays-plan.md</code> · SPY 5-minute, RTH · Mon 14 Dec 2026, 14:28 ET · synthetic bars and fills</span></div>
+  <div>Theme <span class="seg" id="themeSeg"><span data-v="dark" class="on">Dark</span><span data-v="light">Light</span></span></div>
+</header>
+
+<main>
+  <section class="appwin" id="appwin">
+    <div class="tabs"><span class="tab on"><span class="lk"></span>SPY</span><span class="tab">+</span></div>
+    <div class="toolbar" id="toolbar">
+      <span class="sym">SPY</span>
+      <span class="tb" title="Search symbols">🔍</span>
+      <span class="combo">5m ▾</span>
+      <span class="tb box">Candles</span>
+      <span class="tb">⚙</span>
+      <span class="tb box">RTH</span>
+      <span class="tb box on">Live</span>
+      <span class="linkdot" title="Link group"></span>
+      <span class="tb box">ƒx Indicators</span>
+      <span class="tb box">✎</span>
+      <span class="tb box click on" id="tradesBtn" title="The Trades layer: entries and exits of the chosen account on this symbol">⇅ Trades · All ▾</span>
+      <span class="sp"></span>
+      <span class="tb box click" id="layersBtn">☰ Layers</span>
+    </div>
+    <div class="chartwrap" id="wrap">
+      <svg id="chart" viewBox="0 0 1060 560" aria-label="SPY 5-minute chart with trade markers">
+        <g id="base"></g><g id="hl"></g><g id="xh"></g>
+      </svg>
+      <div class="card" id="card" hidden></div>
+      <div class="layers" id="layers" hidden></div>
+    </div>
+    <div class="statusbar"><span>IB · paper DU•••123 · connected</span><span>Alpaca · sip</span><span>Trades: 17 fills read</span></div>
+    <div class="menu" id="menu" hidden></div>
+  </section>
+
+  <aside class="notes" id="notes">
+    <h3>Reading the marks</h3>
+    <div class="legend" id="legend"></div>
+    <h3>Try</h3>
+    <ul>
+      <li>Hover the <b>582C</b> call's lines: one entry fans out to two exits (FIFO matches).</li>
+      <li>Hover the 12:30 to 13:40 stock trade: two entries join one exit.</li>
+      <li>The <b>14:00</b> bar: a stock buy and an option buy stack below the wick, 4 px apart. Both are still open. Hover them for the open quantity and the unrealised P&amp;L.</li>
+      <li>The <b>580P</b> put is bearish, so it sits above the bars. Its exit has no recorded underlying ("—", with why).</li>
+      <li>In the Trades menu, set <b>Text</b> to <b>Only on mouseover</b>: labels and badges appear only for the trade under the pointer.</li>
+      <li>Open <b>☰ Layers</b>: the Trades layer, with its eye (Off), opacity and settings, saved with the other layers.</li>
+      <li>Switch the mode to <b>Today</b>: Friday's two trades go. The two open trades stay.</li>
+      <li>Friday's <b>583C</b> expired with no closing fill: a dashed hollow mark at the 16:00 close (D3).</li>
+      <li>Pick another account in the menu: nothing is drawn, and the menu says so.</li>
+    </ul>
+    <h3>Decided (owner, 2026-12-14)</h3>
+    <ul>
+      <li><span class="dec">O5</span>A <b>Trades layer</b>, on by default (All, every switch on, text always). Its settings are saved with the layers: workspace, symbol setup, default setup. Text: Always or Only on mouseover.</li>
+      <li><span class="dec">O6</span>Colour shows the side: buy blue, sell magenta. Green and red mean P&amp;L only, on lines and badges. Amber means open. The theme sets the colours.</li>
+      <li><span class="dec">O7</span>The P&amp;L badge sits just outside the last closing fill's marks.</li>
+      <li><span class="dec">O8</span>No pills for open trades: the hover card gives the figures. A stock keeps its average-price line and axis tag. An option gets an amber ring.</li>
+      <li><span class="dec">O9</span>A fill outside the chart's bars goes on the nearest bar, and the card says so.</li>
+      <li><span class="dec">O10</span>Hover draws the trade on top (halo, solid lines) and opens the card. Other trades aren't dimmed.</li>
+    </ul>
+    <h3>Rules shown here</h3>
+    <ul>
+      <li>One account, shared by every chart (O3). Its PAPER or LIVE badge shows in the menu and the card.</li>
+      <li>Option fills are shown on the underlying's chart (O2). A bullish trade (long call, short put) goes below the bars, a bearish one above.</li>
+      <li>A stock fill gets a tick at its price, with the triangle outside the wick. Markers never change the price scale.</li>
+      <li>Badges show net after fees and hold time, the same figures as the trade history page (H2).</li>
+      <li>The card's "SPY at fill" is the underlying's price recorded when the option filled (C1, O4).</li>
+      <li>Labels appear only at a bar spacing of 7 px or more. Past three marks on one side of a bar, a "+N" chip.</li>
+    </ul>
+  </aside>
+</main>
+
+<script>
+"use strict";
+// ------------------------------------------------------------------ state: the window's Trades layer and the shared account
+const S = {
+  theme:"dark", account:"DU123",
+  layer:{ visible:true, mode:"all", stocks:true, options:true, lines:true, text:"always", opacity:1, name:"Trades" },
+  hover:null, mouse:null, mouseCss:null, menu:false, layers:false,
+};
+const ACCOUNTS = [
+  { id:"DU123", label:"DU•••123", paper:true,  broker:"IB" },
+  { id:"U789",  label:"U•••789",  paper:false, broker:"IB" },
+  { id:"PA456", label:"PA•••456", paper:true,  broker:"Alpaca" },
+];
+const CHART = {
+  dark:  { bg:"#131722", grid:"#2a2e39", text:"#b2b5be", cross:"#787b86", border:"#363a45", label:"#363c4e" },
+  light: { bg:"#ffffff", grid:"#f0f3fa", text:"#131722", cross:"#9598a1", border:"#e0e3eb", label:"#131722" },
+};
+const CANDLE = { up:"#26a69a", down:"#ef5350" };  // ChartConfig defaults (chart_types.hpp:27)
+function palette() {  // O6: the colour shows the side; green and red mean P&L; amber means open
+  const d = S.theme === "dark";
+  return {
+    buy: d ? "#3d8bff" : "#1f5fd6", sell: d ? "#e040fb" : "#a21caf",
+    win: d ? "#26a69a" : "#067d6b", loss: d ? "#ef5350" : "#c62828", scratch: d ? "#8a8f98" : "#616873",
+    badgeText: d ? "#0b0e14" : "#ffffff", open: d ? "#f5a524" : "#b45309", openText: d ? "#0b0e14" : "#ffffff",
+    cardBg: d ? "#1b1f2a" : "#ffffff", cardBorder: d ? "#363a45" : "#d1d4dc", cardText: d ? "#d1d4dc" : "#131722", cardDim: d ? "#8a8f98" : "#616873",
+  };
+}
+
+// ------------------------------------------------------------------ bars (synthetic)
+function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const rnd = mulberry32(20261214);
+const N = 90;  // 30 bars on Friday 13:30-15:55, 60 on Monday 09:30-14:25
+const ANCH = [[0,579.40],[7,579.72],[15,580.60],[19,580.95],[22,581.30],[29,581.00],[30,580.80],[34,581.08],[41,582.30],[45,582.86],
+              [52,582.50],[57,583.22],[66,583.00],[70,582.42],[80,584.08],[84,583.52],[89,583.92]];
+function target(i) {
+  for (let k = 0; k < ANCH.length - 1; k++) {
+    const [a, va] = ANCH[k], [b, vb] = ANCH[k + 1];
+    if (i >= a && i <= b) return va + (vb - va) * (i - a) / Math.max(1, b - a);
+  }
+  return ANCH[ANCH.length - 1][1];
+}
+const isAnchor = new Set(ANCH.map(a => a[0]));
+const bars = [];
+let prev = 579.30;
+for (let i = 0; i < N; i++) {
+  const fri = i < 30;
+  const mins = fri ? 13 * 60 + 30 + 5 * i : 9 * 60 + 30 + 5 * (i - 30);
+  const c = target(i) + (rnd() - 0.5) * (isAnchor.has(i) ? 0.06 : 0.26);
+  const o = i === 30 ? 580.92 : prev;
+  const h = Math.max(o, c) + 0.03 + rnd() * 0.2, l = Math.min(o, c) - 0.03 - rnd() * 0.2;
+  bars.push({ i, fri, mins, o, h, l, c });
+  prev = c;
+}
+bars[89].c = 583.92; bars[89].h = Math.max(bars[89].h, 583.98); bars[89].l = Math.min(bars[89].l, 583.80);
+
+// ------------------------------------------------------------------ trades (account DU•••123, IB paper)
+// Figures follow the trade history plan's definitions: gross from the FIFO matches, fees per fill, net = gross - fees.
+let ord = 0;
+const F = (bar, time, side, qty, px, role, extra = {}) => ({ bar, time, side, qty, px, role, ord: ord++, ...extra });
+const TRADES = [
+  { id:"T1", kind:"stock", dir:"long", today:false, fills:[
+      F(7,  "Fri 11 Dec 14:06:41", "BUY", 100, 579.80, "open", { id:"a1" }),
+      F(22, "Fri 11 Dec 15:21:07", "SELL", 100, 581.35, "close", { id:"a2" }) ],
+    matches:[["a1","a2",100]], gross:155.00, fees:2.00, net:153.00, hold:"1h 15m" },
+  { id:"T0", kind:"option", contract:"SPY 583C 0DTE (11 Dec)", short:"583C", right:"C", dir:"long", bullish:true, today:false, expired:true, fills:[
+      F(19, "Fri 11 Dec 15:05:16", "BUY", 3, 0.40, "open", { id:"b1", und:"581.02", basis:"mid" }),
+      F(29, "Fri 11 Dec 16:00:00", "SELL", 3, 0.00, "close", { id:"b2", expired:true }) ],
+    matches:[["b1","b2",3]], gross:-120.00, fees:1.95, net:-121.95, hold:"55m",
+    note:"Expired (estimated): no closing fill. Closed at 0.00 at the 16:00 regular close (D3). Out of the money: SPY closed at 581.00." },
+  { id:"T2", kind:"option", contract:"SPY 582C 0DTE", short:"582C", right:"C", dir:"long", bullish:true, today:true, fills:[
+      F(34, "09:50:12", "BUY", 10, 3.10, "open", { id:"c1", und:"581.12", basis:"mid" }),
+      F(41, "10:25:40", "SELL", 4, 3.85, "close", { id:"c2", und:"582.31", basis:"mid" }),
+      F(45, "10:45:03", "SELL", 6, 4.40, "close", { id:"c3", und:"582.88", basis:"last" }) ],
+    matches:[["c1","c2",4],["c1","c3",6]], gross:1080.00, fees:13.00, net:1067.00, hold:"55m" },
+  { id:"T3", kind:"option", contract:"SPY 580P 0DTE", short:"580P", right:"P", dir:"long", bullish:false, today:true, fills:[
+      F(52, "11:20:31", "BUY", 8, 2.65, "open", { id:"d1", und:"582.47", basis:"mid" }),
+      F(57, "11:45:58", "SELL", 8, 1.90, "close", { id:"d2", und:null, why:"not recorded: no fresh quote" }) ],
+    matches:[["d1","d2",8]], gross:-600.00, fees:10.40, net:-610.40, hold:"25m" },
+  { id:"T4", kind:"stock", dir:"long", today:true, fills:[
+      F(66, "12:31:15", "BUY", 50, 583.00, "open", { id:"e1" }),
+      F(70, "12:52:02", "BUY", 50, 582.40, "open", { id:"e2" }),
+      F(80, "13:41:20", "SELL", 100, 584.10, "close", { id:"e3" }) ],
+    matches:[["e1","e3",50],["e2","e3",50]], gross:140.00, fees:3.00, net:137.00, hold:"1h 10m" },
+  { id:"T5", kind:"stock", dir:"long", today:true, open:true, fills:[
+      F(84, "14:01:09", "BUY", 100, 583.50, "open", { id:"g1" }) ],
+    matches:[], openQty:100, avg:583.50, unreal:42.00, mark:"583.92", held:"27m so far" },
+  { id:"T6", kind:"option", contract:"SPY 585C 0DTE", short:"585C", right:"C", dir:"long", bullish:true, today:true, open:true, fills:[
+      F(84, "14:03:27", "BUY", 5, 0.95, "open", { id:"h1", und:"583.61", basis:"mid" }) ],
+    matches:[], openQty:5, avg:0.95, unreal:60.00, mark:"1.07", held:"25m so far" },
+];
+// A stock fill's price lies inside its bar.
+TRADES.filter(t => t.kind === "stock").forEach(t => t.fills.forEach(f => {
+  const b = bars[f.bar]; b.l = Math.min(b.l, f.px - 0.06); b.h = Math.max(b.h, f.px + 0.06);
+}));
+
+// ------------------------------------------------------------------ geometry
+const VBW = 1060, VBH = 560, AXW = 64, XAH = 24, PR = VBW - AXW, PT = 0, PB = VBH - XAH, RO = 5;
+const sp = PR / (N + RO);
+let lo = Infinity, hi = -Infinity;
+bars.forEach(b => { lo = Math.min(lo, b.l); hi = Math.max(hi, b.h); });
+{ const pad = (hi - lo) * 0.08; lo -= pad; hi += pad; }
+const X = i => PR - (RO + (N - 1 - i)) * sp - sp / 2;
+const Y = v => PB - (v - lo) / (hi - lo) * (PB - PT);
+const V = y => lo + (PB - y) / (PB - PT) * (hi - lo);
+const hhmm = m => String(Math.floor(m / 60)).padStart(2, "0") + ":" + String(m % 60).padStart(2, "0");
+const money = v => (v >= 0 ? "+$" : "-$") + Math.abs(v).toLocaleString("en-US", { minimumFractionDigits:2, maximumFractionDigits:2 });
+const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+const measure = (() => { const c = document.createElement("canvas").getContext("2d"); return (t, px, bold) => { c.font = (bold ? "700 " : "400 ") + px + "px Segoe UI, system-ui, sans-serif"; return c.measureText(t).width; }; })();
+const L = () => S.layer;
+const modeName = () => !L().visible ? "Off" : L().mode === "today" ? "Today" : "All";
+
+function visibleTrades() {
+  if (!L().visible || S.account !== "DU123") return [];
+  return TRADES.filter(t => (L().mode === "all" || t.today || t.open) && (t.kind === "stock" ? L().stocks : L().options));
+}
+const below = (t, f) => t.kind === "stock" ? f.side === "BUY" : t.bullish;
+const markColour = m => m.fill.side === "BUY" ? palette().buy : palette().sell;
+const pnlColour = t => { const P = palette(); return Math.abs(t.net) < 0.005 ? P.scratch : t.net > 0 ? P.win : P.loss; };
+function label(m) {
+  const t = m.trade, f = m.fill;
+  if (f.expired) return "Expired (est.)";
+  return t.kind === "stock" ? String(f.qty) : `${t.short} ×${f.qty} @ ${f.px.toFixed(2)}`;
+}
+
+let G = null;  // the built overlay: marks, links, badges, open lines (with hit geometry)
+function build() {
+  const vis = visibleTrades();
+  const s = Math.max(4, Math.min(8, sp * 0.5));
+  const marks = [], groups = {};
+  vis.forEach(t => t.fills.forEach(f => marks.push({ trade:t, fill:f, i:f.bar, below:below(t, f), s })));
+  marks.sort((a, b) => a.i - b.i || a.fill.ord - b.fill.ord);
+  marks.forEach(m => { const k = m.i + (m.below ? "b" : "a"); (groups[k] ||= []).push(m); m.group = k; });
+  Object.values(groups).forEach(g => g.forEach((m, k) => {
+    const b = bars[m.i], off = 8 + Math.min(k, 3) * (2 * s + 4) + s;
+    m.k = k; m.hidden = k >= 3; m.cx = X(m.i); m.cy = m.below ? Y(b.l) + off : Y(b.h) - off;
+  }));
+  const byId = {}; marks.forEach(m => { byId[m.fill.id] = m; });
+  const anchor = m => m.trade.kind === "stock" ? { x:m.cx, y:Y(m.fill.px) } : { x:m.cx, y:m.cy };
+  const links = [];
+  if (L().lines) vis.forEach(t => t.matches.forEach(([a, b, q]) => {
+    const A = byId[a], B = byId[b];
+    if (A && B) links.push({ trade:t, qty:q, x1:anchor(A).x, y1:anchor(A).y, x2:anchor(B).x, y2:anchor(B).y });
+  }));
+  const openLines = [];
+  vis.filter(t => t.open && t.kind === "stock").forEach(t => {
+    const first = byId[t.fills[0].id];
+    if (first) openLines.push({ trade:t, x1:first.cx, x2:PR, y:Y(t.avg) });
+  });
+  // Obstacles a badge must not cover: the header row, every mark and its label (placed whether or not text is shown,
+  // so a badge stays put when Text switches to mouseover).
+  const placed = [{ x:0, y:0, w:PR, h:24 }];
+  const overlaps = r => placed.some(p => r.x < p.x + p.w && p.x < r.x + r.w && r.y < p.y + p.h && p.y < r.y + r.h);
+  const inside = r => r.x >= 2 && r.x + r.w <= PR - 2 && r.y >= PT + 24 && r.y + r.h <= PB - 2;
+  marks.forEach(m => {
+    if (m.hidden) return;
+    placed.push({ x:m.cx - m.s, y:m.cy - m.s, w:2 * m.s, h:2 * m.s });
+    m.labelW = measure(label(m), 10);
+    if (sp >= 7) placed.push({ x:m.cx + m.s + 4, y:m.cy - 7, w:m.labelW, h:13 });
+  });
+  // Badges: just outside the last closing fill's marks (O7); if taken, further out, then beside the mark, then the other side.
+  const badges = [];
+  vis.filter(t => !t.open).forEach(t => {
+    const closes = t.fills.filter(f => f.role === "close").map(f => byId[f.id]).filter(Boolean);
+    const m = closes[closes.length - 1];
+    if (!m) return;
+    const text = money(t.net) + " · " + t.hold, w = measure(text, 10.5, true) + 14, h = 17;
+    const g = groups[m.group], n = Math.min(g.length, 4), b = bars[m.i];
+    const outer = 8 + n * (2 * s + 4) + 3, dir = m.below ? 1 : -1;
+    const base = m.below ? Y(b.l) + outer : Y(b.h) - outer - h;
+    const cands = [0, 1, 2, 3].map(k => ({ x:m.cx - w / 2, y:base + dir * k * (h + 3), w, h }));
+    cands.push({ x:m.cx - m.s - 6 - w, y:m.cy - h / 2, w, h });
+    cands.push({ x:m.cx + m.s + 4 + m.labelW + 6, y:m.cy - h / 2, w, h });
+    cands.push({ x:m.cx - w / 2, y:m.below ? Y(b.h) - 8 - h : Y(b.l) + 8, w, h });
+    let r = cands.find(c => inside(c) && !overlaps(c));
+    if (!r) { r = cands[0]; r.y = Math.max(PT + 24, Math.min(PB - h - 2, r.y)); }
+    placed.push(r);
+    badges.push({ trade:t, text, ...r });
+  });
+  G = { s, marks, groups, links, badges, openLines, byId };
+}
+
+// ------------------------------------------------------------------ painting
+function markSvg(m, scale = 1) {
+  const P = palette(), col = markColour(m), s = m.s * scale, x = m.cx, y = m.cy, C = CHART[S.theme];
+  const filled = m.fill.role === "open";
+  const fill = filled ? col : C.bg, dash = m.fill.expired ? ` stroke-dasharray="2.5 2"` : "";
+  let shape;
+  if (m.trade.kind === "stock") {
+    const up = m.fill.side === "BUY";
+    const pts = up ? [[x, y - s], [x - s, y + s * 0.8], [x + s, y + s * 0.8]] : [[x, y + s], [x - s, y - s * 0.8], [x + s, y - s * 0.8]];
+    shape = `<polygon points="${pts.map(p => p.join(",")).join(" ")}" fill="${fill}" stroke="${col}" stroke-width="1.6"${dash}/>`;
+  } else {
+    shape = `<polygon points="${x},${y - s} ${x + s},${y} ${x},${y + s} ${x - s},${y}" fill="${fill}" stroke="${col}" stroke-width="1.6"${dash}/>`;
+  }
+  if (m.trade.open && filled && m.trade.kind === "option") shape += `<circle cx="${x}" cy="${y}" r="${s + 3.2}" fill="none" stroke="${P.open}" stroke-width="1.6"/>`;
+  return shape;
+}
+const labelSvg = m => `<text x="${m.cx + m.s + 4}" y="${m.cy + 3.6}" font-size="10" fill="${markColour(m)}" stroke="${CHART[S.theme].bg}" stroke-width="3" paint-order="stroke">${esc(label(m))}</text>`;
+function badgeSvg(b, strong = false) {
+  const P = palette();
+  return `<rect x="${b.x}" y="${b.y}" width="${b.w}" height="${b.h}" rx="8.5" fill="${pnlColour(b.trade)}"${strong ? ` stroke="${CHART[S.theme].text}" stroke-width="1.5"` : ""}/>` +
+         `<text x="${b.x + b.w / 2}" y="${b.y + 12.3}" font-size="10.5" font-weight="700" text-anchor="middle" fill="${P.badgeText}">${esc(b.text)}</text>`;
+}
+function render() {
+  build();
+  const C = CHART[S.theme], P = palette(), text = L().text === "always";
+  const out = [];
+  out.push(`<rect x="0" y="0" width="${VBW}" height="${VBH}" fill="${C.bg}"/>`);
+  const step = 0.5, y0 = Math.ceil(lo / step) * step;
+  for (let v = y0; v <= hi; v += step) out.push(`<line x1="0" x2="${PR}" y1="${Y(v)}" y2="${Y(v)}" stroke="${C.grid}"/>`);
+  bars.forEach(b => { if (b.mins % 30 === 0) out.push(`<line x1="${X(b.i)}" x2="${X(b.i)}" y1="${PT}" y2="${PB}" stroke="${C.grid}"/>`); });
+  const bw = Math.max(1, sp * 0.7);
+  bars.forEach(b => {
+    const col = b.c >= b.o ? CANDLE.up : CANDLE.down, x = X(b.i);
+    out.push(`<line x1="${x}" x2="${x}" y1="${Y(b.h)}" y2="${Y(b.l)}" stroke="${col}"/>`);
+    const top = Y(Math.max(b.o, b.c)), ht = Math.max(1, Y(Math.min(b.o, b.c)) - top);
+    out.push(`<rect x="${x - bw / 2}" y="${top}" width="${bw}" height="${ht}" fill="${col}"/>`);
+  });
+  const last = bars[N - 1], lcol = last.c >= last.o ? CANDLE.up : CANDLE.down;
+  out.push(`<line x1="0" x2="${PR}" y1="${Y(last.c)}" y2="${Y(last.c)}" stroke="${lcol}" stroke-dasharray="1 3"/>`);
+  // ---- the Trades layer (cached pass, at its place in z-order: top by default), at the layer's opacity
+  out.push(`<g clip-path="url(#plot)" opacity="${L().opacity}">`);
+  G.openLines.forEach(o => out.push(`<line x1="${o.x1}" x2="${o.x2}" y1="${o.y}" y2="${o.y}" stroke="${P.open}" stroke-width="1.5" stroke-dasharray="6 4"/>`));
+  G.links.forEach(l => out.push(`<line x1="${l.x1}" y1="${l.y1}" x2="${l.x2}" y2="${l.y2}" stroke="${pnlColour(l.trade)}" stroke-opacity="0.55" stroke-width="1.5" stroke-dasharray="5 4"/>`));
+  G.marks.forEach(m => {
+    if (m.hidden) return;
+    if (m.trade.kind === "stock") {
+      const tw = Math.max(6, sp * 0.9);
+      out.push(`<line x1="${m.cx - tw / 2}" x2="${m.cx + tw / 2}" y1="${Y(m.fill.px)}" y2="${Y(m.fill.px)}" stroke="${markColour(m)}" stroke-width="2"/>`);
+    }
+    out.push(markSvg(m));
+    if (text && sp >= 7) out.push(labelSvg(m));
+  });
+  Object.values(G.groups).forEach(g => {
+    if (g.length <= 3) return;
+    const m = g[3];
+    out.push(`<rect x="${m.cx - 9}" y="${m.cy - 7}" width="18" height="14" rx="3" fill="${C.label}"/><text x="${m.cx}" y="${m.cy + 3.5}" font-size="9.5" text-anchor="middle" fill="#fff">+${g.length - 3}</text>`);
+  });
+  if (text) G.badges.forEach(b => out.push(badgeSvg(b)));
+  out.push(`</g>`);
+  // axes
+  out.push(`<rect x="${PR}" y="0" width="${AXW}" height="${VBH}" fill="${C.bg}"/><line x1="${PR}" x2="${PR}" y1="0" y2="${PB}" stroke="${C.border}"/>`);
+  for (let v = y0; v <= hi; v += step) out.push(`<text x="${PR + 6}" y="${Y(v) + 4}" font-size="11" fill="${C.text}">${v.toFixed(2)}</text>`);
+  out.push(`<rect x="${PR}" y="${Y(last.c) - 9}" width="${AXW}" height="18" fill="${lcol}"/><text x="${PR + 6}" y="${Y(last.c) + 4}" font-size="11" fill="#fff">${last.c.toFixed(2)}</text>`);
+  G.openLines.forEach(o => out.push(`<rect x="${PR}" y="${o.y - 9}" width="${AXW}" height="18" fill="${P.open}"/><text x="${PR + 6}" y="${o.y + 4}" font-size="11" fill="${P.openText}">${o.trade.avg.toFixed(2)}</text>`));
+  out.push(`<rect x="0" y="${PB}" width="${VBW}" height="${XAH}" fill="${C.bg}"/><line x1="0" x2="${PR}" y1="${PB}" y2="${PB}" stroke="${C.border}"/>`);
+  bars.forEach(b => {
+    if (b.mins % 30 !== 0 && b.i !== 30) return;
+    const day = b.i === 30 ? "Mon 14" : b.i === 0 ? "Fri 11" : null, edge = X(b.i) < 24;
+    out.push(`<text x="${edge ? 3 : X(b.i)}" y="${PB + 16}" font-size="11" text-anchor="${edge ? "start" : "middle"}" fill="${C.text}"${day ? ' font-weight="700"' : ""}>${day || hhmm(b.mins)}</text>`);
+  });
+  out.push(`<g id="legendLine"></g>`);
+  const live = "Live", lw = measure(live, 11) + 12;
+  out.push(`<rect x="${PR - 8 - lw}" y="4" width="${lw}" height="18" rx="4" fill="rgba(41,98,255,.8)"/><text x="${PR - 8 - lw / 2}" y="17" font-size="11" text-anchor="middle" fill="#fff">${live}</text>`);
+  out.push(`<defs><clipPath id="plot"><rect x="0" y="0" width="${PR}" height="${PB}"/></clipPath></defs>`);
+  document.getElementById("base").innerHTML = out.join("");
+  renderHover();
+  syncControls();
+  if (S.layers) renderLayers();
+}
+
+// ------------------------------------------------------------------ hover: highlight, text on mouseover, card, crosshair
+function renderHover() {
+  const C = CHART[S.theme], P = palette(), t = S.hover, out = [];
+  if (t) {
+    G.openLines.filter(o => o.trade === t).forEach(o => out.push(`<line x1="${o.x1}" x2="${o.x2}" y1="${o.y}" y2="${o.y}" stroke="${P.open}" stroke-width="2.5" stroke-dasharray="6 4"/>`));
+    G.links.filter(l => l.trade === t).forEach(l => out.push(`<line x1="${l.x1}" y1="${l.y1}" x2="${l.x2}" y2="${l.y2}" stroke="${pnlColour(t)}" stroke-width="2.5"/>`));
+    G.marks.filter(m => m.trade === t && !m.hidden).forEach(m => {
+      out.push(`<circle cx="${m.cx}" cy="${m.cy}" r="${m.s + 6}" fill="${C.text}" fill-opacity="0.16" stroke="${C.text}" stroke-opacity="0.55"/>`);
+      out.push(markSvg(m, 1.15));
+      out.push(labelSvg(m));  // the hovered trade's labels at any spacing, and with Text on mouseover
+    });
+    G.badges.filter(b => b.trade === t).forEach(b => out.push(badgeSvg(b, true)));
+  }
+  document.getElementById("hl").innerHTML = out.join("");
+  const xh = [];
+  if (S.mouse && S.mouse.x < PR && S.mouse.y < PB) {
+    const i = Math.max(0, Math.min(N - 1, Math.round(N - 1 - ((PR - S.mouse.x - sp / 2) / sp - RO))));
+    const cx = X(i);
+    xh.push(`<line x1="${cx}" x2="${cx}" y1="0" y2="${PB}" stroke="${C.cross}" stroke-dasharray="4 4"/>`);
+    xh.push(`<line x1="0" x2="${PR}" y1="${S.mouse.y}" y2="${S.mouse.y}" stroke="${C.cross}" stroke-dasharray="4 4"/>`);
+    xh.push(`<rect x="${PR}" y="${S.mouse.y - 9}" width="${AXW}" height="18" fill="${C.label}"/><text x="${PR + 6}" y="${S.mouse.y + 4}" font-size="11" fill="#fff">${V(S.mouse.y).toFixed(2)}</text>`);
+    const tl = (bars[i].fri ? "Fri 11 Dec " : "Mon 14 Dec ") + hhmm(bars[i].mins), tw = measure(tl, 11) + 12;
+    xh.push(`<rect x="${cx - tw / 2}" y="${PB}" width="${tw}" height="${XAH}" fill="${C.label}"/><text x="${cx}" y="${PB + 16}" font-size="11" text-anchor="middle" fill="#fff">${tl}</text>`);
+    S.barIdx = i;
+  } else S.barIdx = N - 1;
+  document.getElementById("xh").innerHTML = xh.join("");
+  renderLegend();
+  renderCard();
+}
+function renderLegend() {
+  const C = CHART[S.theme], b = bars[S.barIdx ?? N - 1], col = b.c >= b.o ? CANDLE.up : CANDLE.down, f = v => v.toFixed(2);
+  const el = document.getElementById("legendLine");
+  if (el) el.innerHTML = `<text x="8" y="17" font-size="11.5" fill="${C.text}"><tspan font-weight="700">SPY  ·  5m</tspan>` +
+    `<tspan dx="10" fill="${col}">O ${f(b.o)}  H ${f(b.h)}  L ${f(b.l)}  C ${f(b.c)}</tspan></text>`;
+}
+function renderCard() {
+  const card = document.getElementById("card"), t = S.hover;
+  if (!t || !S.mouseCss) { card.hidden = true; return; }
+  const P = palette(), acc = ACCOUNTS.find(a => a.id === S.account);
+  card.style.background = P.cardBg; card.style.border = `1px solid ${P.cardBorder}`; card.style.color = P.cardText;
+  const dimS = `style="color:${P.cardDim}"`;
+  const head = t.kind === "stock" ? `SPY · ${t.dir === "long" ? "Long" : "Short"} stock` :
+    `${t.contract} · ${t.dir === "long" ? "Long" : "Short"} ${t.right === "C" ? "call" : "put"}`;
+  const state = t.open ? "Open" : t.expired ? "Expired (estimated)" : "Closed";
+  const opt = t.kind === "option";
+  const rows = t.fills.map(f => {
+    const role = f.expired ? "Expiry" : f.role === "open" ? "Entry" : "Exit";
+    const und = !opt ? "" : f.expired ? `<td ${dimS}>—</td>` : f.und ? `<td class="n">${f.und} <span ${dimS}>${f.basis}</span></td>` : `<td ${dimS}>— ${f.why}</td>`;
+    const px = f.expired ? `0.00 <span ${dimS}>est.</span>` : f.px.toFixed(2);
+    return `<tr><td ${dimS}>${role}</td><td>${f.time}</td><td style="color:${f.side === "BUY" ? P.buy : P.sell}">${f.side}</td><td class="n">${f.qty}</td><td class="n">${px}</td>${und}</tr>`;
+  }).join("");
+  const thead = `<tr ${dimS}><th></th><th>Time (ET)</th><th>Side</th><th class="n">Qty</th><th class="n">Price</th>${opt ? "<th class=\"n\">SPY at fill</th>" : ""}</tr>`;
+  const foot = t.open
+    ? `Open ${t.openQty} · avg ${t.avg.toFixed(2)} · mark ${t.mark} · held ${t.held}<br>Unrealised <b style="color:${t.unreal >= 0 ? P.win : P.loss}">${money(t.unreal)}</b> <span ${dimS}>(Portfolio panel)</span>`
+    : `Hold ${t.hold} · Gross ${money(t.gross)} · Fees $${t.fees.toFixed(2)} · Net <b style="color:${pnlColour(t)}">${money(t.net)}</b>`;
+  const note = t.note ? `<div class="note" ${dimS}>${esc(t.note)}</div>` : "";
+  const hm = s => s.slice(-8, -3);
+  const fifo = t.matches.length > 1 ? `<div class="note" ${dimS}>FIFO: ${t.matches.map(([a, b, q]) => `${q} from ${hm(t.fills.find(f => f.id === a).time)} → ${hm(t.fills.find(f => f.id === b).time)}`).join(" · ")}</div>` : "";
+  card.innerHTML = `<div class="h">${esc(head)} <span ${dimS}>· ${state}</span></div>` +
+    `<div class="acct" ${dimS}>${acc.label}<span class="badge" style="background:${acc.paper ? "var(--paper)" : "var(--live)"}">${acc.paper ? "PAPER" : "LIVE"}</span>${acc.broker}</div>` +
+    `<table>${thead}${rows}</table><div class="foot" style="border-color:${P.cardBorder}">${foot}</div>${fifo}${note}`;
+  card.hidden = false;
+  const wrap = document.getElementById("wrap"), W = wrap.clientWidth, H = wrap.clientHeight;
+  let x = S.mouseCss.x + 16, y = S.mouseCss.y + 16;
+  if (x + card.offsetWidth > W - 4) x = S.mouseCss.x - 16 - card.offsetWidth;
+  if (y + card.offsetHeight > H - 4) y = H - 4 - card.offsetHeight;
+  card.style.left = Math.max(4, x) + "px"; card.style.top = Math.max(4, y) + "px";
+}
+
+// ------------------------------------------------------------------ hit test (8 px marks, 5 px lines, badge rects)
+function segDist(px, py, l) {
+  const dx = l.x2 - l.x1, dy = l.y2 - l.y1, LL = dx * dx + dy * dy;
+  const u = LL ? Math.max(0, Math.min(1, ((px - l.x1) * dx + (py - l.y1) * dy) / LL)) : 0;
+  return Math.hypot(px - (l.x1 + u * dx), py - (l.y1 + u * dy));
+}
+function hit(px, py) {
+  if (!G) return null;
+  let best = null, bd = 8.0001;
+  G.marks.forEach(m => { if (m.hidden) return; const d = Math.hypot(px - m.cx, py - m.cy); if (d < bd) { bd = d; best = m.trade; } });
+  if (best) return best;
+  if (L().text === "always") for (const b of G.badges) if (px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h) return b.trade;
+  bd = 5.0001;
+  G.links.forEach(l => { const d = segDist(px, py, l); if (d < bd) { bd = d; best = l.trade; } });
+  G.openLines.forEach(o => { const d = segDist(px, py, { x1:o.x1, y1:o.y, x2:o.x2, y2:o.y }); if (d < bd) { bd = d; best = o.trade; } });
+  return best;
+}
+const svg = document.getElementById("chart");
+svg.addEventListener("mousemove", e => {
+  const r = svg.getBoundingClientRect(), wr = document.getElementById("wrap").getBoundingClientRect();
+  S.mouse = { x:(e.clientX - r.left) * VBW / r.width, y:(e.clientY - r.top) * VBH / r.height };
+  S.mouseCss = { x:e.clientX - wr.left, y:e.clientY - wr.top };
+  S.hover = hit(S.mouse.x, S.mouse.y);
+  svg.style.cursor = S.hover ? "pointer" : "crosshair";
+  renderHover();
+});
+svg.addEventListener("mouseleave", () => { S.mouse = null; S.mouseCss = null; S.hover = null; renderHover(); });
+
+// ------------------------------------------------------------------ the Trades menu (toolbar) = the layer's Settings…
+function menuHtml() {
+  const radio = on => on ? "●" : "○", check = on => on ? "☑" : "☐", off = !L().visible;
+  const acc = ACCOUNTS.find(a => a.id === S.account), items = [];
+  items.push(`<div class="ttl">Trades layer</div><div class="sec">SHOW TRADES</div>`);
+  [["off", "Off (hides the layer)"], ["today", "Today (this trading day, and open trades)"], ["all", "All"]].forEach(([v, l]) =>
+    items.push(`<div class="it" data-mode="${v}"><span class="mk">${radio(v === "off" ? off : !off && L().mode === v)}</span>${l}</div>`));
+  items.push(`<div class="sepr"></div><div class="sec">ACCOUNT · EVERY CHART</div>`);
+  ACCOUNTS.forEach(a => items.push(`<div class="it" data-acct="${a.id}"><span class="mk">${radio(S.account === a.id)}</span>${a.label}` +
+    `<span class="acbadge" style="background:${a.paper ? "var(--paper)" : "var(--live)"}">${a.paper ? "PAPER" : "LIVE"}</span><span class="dim">${a.broker}</span></div>`));
+  if (S.account !== "DU123") items.push(`<div class="hint">No SPY trades in ${acc.label}.</div>`);
+  items.push(`<div class="sepr"></div><div class="sec">SHOW</div>`);
+  [["stocks", "Stock trades"], ["options", "Option trades (on the underlying)"], ["lines", "Lines (entry → exit)"]].forEach(([k, l]) =>
+    items.push(`<div class="it${off ? " dis" : ""}" data-sw="${k}"><span class="mk">${check(L()[k])}</span>${l}</div>`));
+  items.push(`<div class="sepr"></div><div class="sec">TEXT · LABELS AND P&amp;L BADGES</div>`);
+  [["always", "Always"], ["hover", "Only on mouseover"]].forEach(([v, l]) =>
+    items.push(`<div class="it${off ? " dis" : ""}" data-text="${v}"><span class="mk">${radio(L().text === v)}</span>${l}</div>`));
+  items.push(`<div class="sepr"></div><div class="it dis"><span class="mk"></span>Not shown on Renko or Kagi charts</div>`);
+  return items.join("");
+}
+const menu = document.getElementById("menu"), btn = document.getElementById("tradesBtn");
+let menuAnchor = btn;
+function placeMenu() {
+  menu.innerHTML = menuHtml();
+  const ar = menuAnchor.getBoundingClientRect(), pr = document.getElementById("appwin").getBoundingClientRect();
+  let left = ar.left - pr.left;
+  if (menuAnchor !== btn) left = ar.right - pr.left - 280;  // from the layer manager's gear: align right
+  menu.style.left = left + "px";
+  menu.style.top = (ar.bottom - pr.top + 4) + "px";
+}
+function openMenu(anchor) { menuAnchor = anchor; S.menu = true; menu.hidden = false; placeMenu(); }
+btn.addEventListener("click", e => { e.stopPropagation(); if (S.menu && menuAnchor === btn) { S.menu = false; menu.hidden = true; } else openMenu(btn); });
+menu.addEventListener("click", e => {
+  const it = e.target.closest(".it"); e.stopPropagation();
+  if (!it || it.classList.contains("dis")) return;
+  if (it.dataset.mode) { if (it.dataset.mode === "off") L().visible = false; else { L().visible = true; L().mode = it.dataset.mode; } }
+  if (it.dataset.acct) S.account = it.dataset.acct;
+  if (it.dataset.sw) L()[it.dataset.sw] = !L()[it.dataset.sw];
+  if (it.dataset.text) L().text = it.dataset.text;
+  S.hover = null; render(); placeMenu();
+});
+document.addEventListener("click", () => { if (S.menu) { S.menu = false; menu.hidden = true; } });
+function syncControls() {
+  btn.textContent = `⇅ Trades · ${modeName()} ▾`;
+  btn.classList.toggle("on", L().visible);
+}
+
+// ------------------------------------------------------------------ the layer manager (☰ Layers)
+const layersEl = document.getElementById("layers"), layersBtn = document.getElementById("layersBtn");
+function renderLayers() {
+  const l = L();
+  const sub = !l.visible ? "Off" : `${l.mode === "today" ? "Today" : "All"} · ${[l.stocks && "stocks", l.options && "options", l.lines && "lines"].filter(Boolean).join(", ") || "nothing"} · text ${l.text === "always" ? "always" : "on mouseover"}`;
+  layersEl.innerHTML =
+    `<div class="head">Layers<span class="sp"></span><span class="dim">+ Layer ▾</span></div>` +
+    `<div class="row sel"><span class="eye${l.visible ? "" : " off"}" id="trEye" title="Show or hide (Off)">👁</span><span>⇅</span>` +
+      `<span class="nm">${esc(l.name)} <span class="fixed">fixed</span><small>${sub}</small></span><span class="gear" id="trGear" title="Settings…">⚙</span></div>` +
+    `<div class="op">Opacity <input type="range" min="10" max="100" value="${Math.round(l.opacity * 100)}" id="trOp"><span id="trOpV">${Math.round(l.opacity * 100)}%</span></div>` +
+    `<div class="row"><span class="eye">👁</span><span>✎</span><span class="nm">Drawings</span></div>` +
+    `<div class="row"><span class="eye">👁</span><span>▮</span><span class="nm">Chart <span class="fixed">fixed</span></span></div>` +
+    `<div class="row"><span class="eye">👁</span><span>▥</span><span class="nm">Volume <span class="fixed">fixed</span></span></div>` +
+    `<div class="foot">Saved with the layers: in the workspace, the SPY setup and the default setup. Every change is an undo step. ` +
+      `The Trades layer can be hidden, renamed, moved and faded, but not duplicated or deleted. The account is shared by every chart.</div>`;
+  document.getElementById("trEye").onclick = e => { e.stopPropagation(); L().visible = !L().visible; S.hover = null; render(); };
+  document.getElementById("trGear").onclick = e => { e.stopPropagation(); openMenu(e.currentTarget); };
+  const op = document.getElementById("trOp");
+  op.oninput = () => { L().opacity = op.value / 100; document.getElementById("trOpV").textContent = op.value + "%"; render(); };
+  op.onclick = e => e.stopPropagation();
+}
+layersBtn.addEventListener("click", e => {
+  e.stopPropagation(); S.layers = !S.layers; layersEl.hidden = !S.layers; layersBtn.classList.toggle("on", S.layers);
+  if (S.layers) renderLayers();
+});
+layersEl.addEventListener("click", e => e.stopPropagation());
+
+// ------------------------------------------------------------------ legend in the notes
+function renderNotesLegend() {
+  const P = palette(), bg = CHART[S.theme].bg;
+  const box = inner => `<svg width="28" height="20" viewBox="0 0 28 20"><rect width="28" height="20" rx="3" fill="${bg}"/>${inner}</svg>`;
+  const tri = (up, col, filled) => { const x = 14, y = 10, s = 6; const pts = up ? `${x},${y - s} ${x - s},${y + s * 0.8} ${x + s},${y + s * 0.8}` : `${x},${y + s} ${x - s},${y - s * 0.8} ${x + s},${y - s * 0.8}`;
+    return box(`<polygon points="${pts}" fill="${filled ? col : bg}" stroke="${col}" stroke-width="1.6"/>`); };
+  const dia = (col, filled, dash, ring) => box(`<polygon points="14,4 20,10 14,16 8,10" fill="${filled ? col : bg}" stroke="${col}" stroke-width="1.6"${dash ? ' stroke-dasharray="2.5 2"' : ""}/>` +
+    (ring ? `<circle cx="14" cy="10" r="8.6" fill="none" stroke="${P.open}" stroke-width="1.4"/>` : ""));
+  const rows = [
+    [tri(true, P.buy, true), "Stock buy that opens (below the bar). A tick on the bar marks the fill price."],
+    [tri(false, P.sell, false), "Stock sell that closes (above the bar). Hollow means closing."],
+    [dia(P.buy, true), "Option fill that opens. Blue: a buy; magenta: a sell. Below the bars: bullish; above: bearish."],
+    [dia(P.sell, false), "Option fill that closes (hollow)."],
+    [dia(P.sell, false, true), "Expired (estimated): no closing fill (D3, D17)."],
+    [box(`<line x1="3" y1="15" x2="25" y2="5" stroke="${P.win}" stroke-opacity=".55" stroke-width="1.5" stroke-dasharray="5 4"/>`), "Opening fill → the fill that closed it (FIFO). Green: the trade won; red: it lost."],
+    [box(`<rect x="2" y="4" width="24" height="12" rx="6" fill="${P.win}"/>`), "The trade's net after fees, and its hold (Text: Always or Only on mouseover)."],
+    [box(`<line x1="2" y1="10" x2="26" y2="10" stroke="${P.open}" stroke-width="1.5" stroke-dasharray="6 4"/>`), "An open stock trade: its average price to the right edge, with a tag on the price axis."],
+    [dia(P.buy, true, false, true), "An open option trade: an amber ring. Hover either for the open figures."],
+  ];
+  document.getElementById("legend").innerHTML = rows.map(([s, t]) => `${s}<div>${t}</div>`).join("");
+}
+
+// ------------------------------------------------------------------ page controls and review presets
+document.querySelectorAll("#themeSeg span").forEach(el => el.addEventListener("click", () => {
+  document.querySelectorAll("#themeSeg span").forEach(o => o.classList.toggle("on", o === el));
+  S.theme = el.dataset.v; document.documentElement.dataset.theme = S.theme;
+  render(); renderNotesLegend();
+}));
+// Presets for review links and screenshots: #theme=light&mode=today&text=hover&account=U789&hover=T2&menu=1&layers=1
+const Q = new URLSearchParams(location.hash.slice(1));
+if (Q.get("theme")) document.querySelector(`#themeSeg span[data-v="${Q.get("theme")}"]`)?.click();
+if (Q.get("mode") === "off") L().visible = false; else if (Q.get("mode")) L().mode = Q.get("mode");
+if (Q.get("text")) L().text = Q.get("text");
+if (Q.get("account")) S.account = Q.get("account");
+render(); renderNotesLegend();
+if (Q.get("layers") === "1") layersBtn.click();
+if (Q.get("hover")) {
+  const t = TRADES.find(x => x.id === Q.get("hover")), m = t && G.marks.find(k => k.trade === t && !k.hidden);
+  if (m) {
+    const r = svg.getBoundingClientRect(), wr = document.getElementById("wrap").getBoundingClientRect();
+    S.mouse = { x:m.cx, y:m.cy };
+    S.mouseCss = { x:m.cx * r.width / VBW + (r.left - wr.left), y:m.cy * r.height / VBH + (r.top - wr.top) };
+    S.hover = t; renderHover();
+  }
+}
+if (Q.get("menu") === "1") openMenu(btn);
+</script>
+</body>
+</html>
