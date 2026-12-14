@@ -652,7 +652,7 @@ outgoing hook (so the rate limit stays out of the protocol layer) and `raise_nex
   - *Status before execution.* A closing order out of the working netting (Filled, Cancelled) still holds back what its status
     says filled and its executions haven't yet shown, until they arrive.
   - *An error that isn't a known refusal* (`OrderUpdate::refusal_certain`: 161, 10147-10149, 110, 111, 201) on an acknowledged order with an
-    amend pending stops the wait but keeps the amend in the netting (and blocks a second amend) until the broker's details settle it.
+    amend pending stops the wait but keeps the amend in the netting (and blocks a second amend) until details match it, a certain refusal arrives (IB 104, 105, 135, 110, 111 for a modify; a 201 after the acknowledgement is not certain), or the order ends.
   - *Resync.* `IbAccount` takes the connection generation for a position list when it clears and re-requests, under the same lock,
     so an old complete list can't be published under the new generation.
   - *Inactive and Unknown.* Inactive maps to Unknown, and an order can stay Unknown until the reconciliation shows its state or the

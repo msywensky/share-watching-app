@@ -165,9 +165,10 @@ struct OrderUpdate {
     // With both an amend and a cancel pending and nothing said, neither is undone (the wait ends in Unknown).
     enum class Refused : std::uint8_t { Unspecified, Cancel };
     Refused refused{Refused::Unspecified};
-    // The broker's error is a known refusal of the change (a cancel's 161 and 10147-10149, an explicit 201). Without it
-    // the error only says something is wrong with an acknowledged order: a pending amend stops being waited for but may
-    // still land, so it stays in the netting until the broker's details settle it.
+    // The broker's error is a known refusal of the change (IB: a cancel's 161 and 10147-10149, a modify's 104, 105, 135,
+    // 110 and 111; Alpaca's replace and cancel rejections and definite answers). Without it the error only says something
+    // is wrong with an acknowledged order: a pending amend stops being waited for but may still land, so it stays in the
+    // netting (and blocks a second amend) until details match it, a certain refusal arrives, or the order ends.
     bool refusal_certain{false};
     Millis time{0};
 };

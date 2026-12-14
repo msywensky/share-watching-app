@@ -552,13 +552,18 @@ TEST_CASE("an error never ends an order IB has already reported on, unless IB sa
         CHECK(rig.last_update("ref-b")->state == S::Rejected);
         CHECK_FALSE(rig.last_update("ref-b")->warning_only);
     }
-    SECTION("only a known refusal is certain: 161 and 201 are, an unclassified error is not") {
+    SECTION("only a known refusal is certain: 161 and a modify refusal are; 201 and an unclassified error are not") {
         rig.server.send_frame(error_frame(ida, 404, "Order held while securities are located."));
         REQUIRE(wait_for([&] { return rig.last_update("ref-a")->source == "error"; }));
         CHECK(rig.last_update("ref-a")->change_refused);
         CHECK_FALSE(rig.last_update("ref-a")->refusal_certain);
+        // A 201 after the acknowledgement can come from a later check, not the modify: an amend may still land.
         rig.server.send_frame(error_frame(ida, 201, "Order rejected - reason: synthetic"));
         REQUIRE(wait_for([&] { return rig.last_update("ref-a")->message.contains("201"); }));
+        CHECK(rig.last_update("ref-a")->change_refused);
+        CHECK_FALSE(rig.last_update("ref-a")->refusal_certain);
+        rig.server.send_frame(error_frame(ida, 105, "Order being modified does not match original order."));
+        REQUIRE(wait_for([&] { return rig.last_update("ref-a")->message.contains("105"); }));
         CHECK(rig.last_update("ref-a")->refusal_certain);
         rig.server.send_frame(error_frame(ida, 161, "Cancel attempted when order is not in a cancellable state."));
         REQUIRE(wait_for([&] { return rig.last_update("ref-a")->message.contains("161"); }));

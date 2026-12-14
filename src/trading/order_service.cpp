@@ -1140,7 +1140,8 @@ void OrderService::undo_pending(TrackedOrder& o, const QString& message, Change 
     } else if (c == Change::Amend) {
         o.amend_waiting = false;
         // Only a known refusal says the amend failed; any other error on the order stops the wait but the amend may
-        // still land, so it stays in the netting (and blocks a second amend) until the broker's details settle it.
+        // still land, so it stays in the netting (and blocks a second amend) until details match it, a certain refusal
+        // arrives, or the order ends: details that don't match aren't proof the amend failed.
         if (certain) clear_pending_amend(o);
         o.replaced_by.clear();
     } else {
