@@ -358,6 +358,12 @@ std::optional<double> AlpacaAccount::held(const QString& symbol) const {
     return q;
 }
 
+void AlpacaAccount::expect_fill(const QString& symbol, double signed_qty) {
+    if (symbol.isEmpty() || !positions_) return;  // no list yet: the order service refuses until a complete one comes
+    const double base = expected_.contains(symbol) ? expected_.value(symbol) : held(symbol).value_or(0.0);
+    expected_.insert(symbol, base + signed_qty);
+}
+
 void AlpacaAccount::reload() {
     if (reading_) {
         again_ = true;
@@ -374,7 +380,8 @@ void AlpacaAccount::reload() {
     };
     auto reads = std::make_shared<Reads>();
     QPointer<AlpacaAccount> self(this);
-    auto finish = [self, reads] {
+    const Millis sent = now_ms();  // a list is never newer than its read's request
+    auto finish = [self, reads, sent] {
         if (!self || --reads->left > 0) return;
         self->reading_ = false;
         // The account first: the positions' account number comes from it. A failed read means not known, never empty.
@@ -388,12 +395,30 @@ void AlpacaAccount::reload() {
             }
         }
         self->positions_.reset();
+        bool settle_again = false;
         if (reads->positions_ok) {
             const QString account = self->info_ ? self->info_->account_number : QString();
             self->positions_ = parse_positions(reads->positions, account, now_ms());
+            // Trusted as of this read only if it shows every fill received so far (expect_fill).
+            bool shows_fills = true;
+            for (auto it = self->expected_.cbegin(); it != self->expected_.cend(); ++it)
+                if (std::abs(self->held(it.key()).value_or(0.0) - it.value()) > 1e-9) shows_fills = false;
+            if (shows_fills || ++self->settle_tries_ >= kSettleTries) {
+                if (!shows_fills)
+                    qWarning().noquote() << "Alpaca positions: a fill is still not in the positions after" << kSettleTries
+                                         << "reads; taking the list as it is";
+                self->expected_.clear();
+                self->settle_tries_ = 0;
+                self->as_of_ = sent;
+            } else {
+                settle_again = true;  // keep the earlier as_of_: the fill stays counted as not in the positions
+            }
         }
         self->publish();
         if (self->again_) self->reload();
+        else if (settle_again) QTimer::singleShot(kSettleMs, self.data(), [self] {
+            if (self) self->reload();
+        });
     };
 
     auto get = [this, reads, finish](const QString& path, bool positions) {
@@ -431,7 +456,8 @@ void AlpacaAccount::publish() {
     list.complete = positions_.has_value();
     if (positions_) list.positions = *positions_;
     list.generation = generation_ ? generation_() : 0;
-    list.time = now_ms();
+    // As of the read that showed every fill received (expect_fill); until a read has, the time before them.
+    list.time = as_of_;
     hub_.publish(market::PositionsTopic{kId}, list);
     if (info_) {
         market::AccountSummary s;
@@ -876,6 +902,7 @@ bool AlpacaOrderRouter::new_fill(const market::Execution& x) {
 void AlpacaOrderRouter::on_frame(const QJsonObject& frame) {
     const TradeEvent e = map_trade_event(frame, account_.account_number(), now_ms());
     if (e.exec && new_fill(*e.exec)) {
+        account_.expect_fill(e.exec->symbol, e.exec->side == market::Side::Sell ? -e.exec->qty : e.exec->qty);
         publish_execution(*e.exec);
         account_.reload();  // the position moved with the fill (A1 items 3 and 8)
     }

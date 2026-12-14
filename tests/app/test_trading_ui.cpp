@@ -445,8 +445,10 @@ TEST_CASE("the ticket acknowledges the duplicate warning in its status line and 
         u.open(ui::TicketRequest::Side::Buy, 1, 9.50);  // works, doesn't fill
         u.submit(true);
         REQUIRE(wait_for([&] { return u.only_order() && u.only_order()->state == market::OrderState::Working; }));
-        u.ticket->revalidate();
-        auto* ack = u.ticket->ack_box("duplicate");  // no field change needed: a warning outranks the "sent" outcome
+        CHECK(u.ticket->quantity_box()->value() == 0);  // a sent order's quantity doesn't carry over
+        u.ticket->quantity_box()->setValue(1);          // the same order entered again
+        spin(20);
+        auto* ack = u.ticket->ack_box("duplicate");
         REQUIRE(ack);
         CHECK(ack->text() == "Send again");
         CHECK(ack->isVisibleTo(u.ticket.get()));
@@ -549,7 +551,8 @@ TEST_CASE("a warning's acknowledgement survives a revalidation that changes its 
     u.open(ui::TicketRequest::Side::Buy, 1, 9.50);
     u.submit(true);
     REQUIRE(wait_for([&] { return u.only_order() && u.only_order()->state == market::OrderState::Working; }));
-    u.ticket->revalidate();
+    u.ticket->quantity_box()->setValue(1);  // the same order entered again (a sent order's quantity is cleared)
+    spin(20);
     QPointer<QCheckBox> ack = u.ticket->ack_box("duplicate");
     REQUIRE(ack);
     CHECK_FALSE(u.ticket->submit_button()->isEnabled());
@@ -1641,4 +1644,16 @@ TEST_CASE("the confirmation shows the cautions it is given, and none without the
     ui::OrderConfirmDialog without(make_confirmation(market::PaperFlag::Paper, market::Side::Buy, now + 30000, in),
                                    {"Demo", "$606.20", ""}, [&] { return now; });
     CHECK(without.findChildren<QLabel*>("confirm_caution").isEmpty());
+}
+
+TEST_CASE("after a new order is sent the ticket's quantity is cleared; a modification keeps its fields", "[trading][ui]") {
+    // Seen on paper (2026-12-14): after 10 puts were sold to close, the ticket still said Sell 10, which would now open a
+    // short, and showed "short put not secured by cash" as if about the order just sent.
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Buy, 3, 9.50);  // works, doesn't fill
+    u.submit(true);
+    REQUIRE(wait_for([&] { return u.only_order() && u.only_order()->state == market::OrderState::Working; }));
+    CHECK(u.ticket->quantity_box()->value() == 0);
+    CHECK(u.ticket->status_text().contains("Order sent"));
+    CHECK_FALSE(u.ticket->submit_button()->isEnabled());  // nothing to send until a quantity is entered
 }

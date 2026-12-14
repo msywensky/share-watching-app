@@ -318,6 +318,19 @@ Alpaca account. The plan's A4 section was brought up to date first (2026-12-14),
     checks); an acknowledgement is kept per code when the quantity grows; a pending Alpaca replace counts twice
     (conservative); pre-A4 and outside sales count as openings; a class share whose OCC root differs from its ticker
     (BRK.B, BRKB) shows no shares held.
+- **Owner's first paper trial (2026-12-14), two fixes.** 10 puts bought, then sold to close 30 s later: the ticket
+  showed "short put not secured by cash" first. The sale itself went as a close (journal: `effect` close, filled).
+  - **A position read that predates a fill.** The account stamped each list with the time it arrived, and the order
+    service takes a list stamped after a fill to include it. A read already under way when the fill came, or Alpaca's
+    positions lagging its fill event, gave a list without the puts stamped after the fill: the sale looked like an
+    opening, and the `intent.fill` refusal didn't hold. Now the list is stamped with the time its read was sent, and a
+    list that doesn't show every fill received keeps its earlier time (`AlpacaAccount::expect_fill`); the account reads
+    again every second until one does (at most 10, then it takes the list and logs a warning). Until then the order
+    service counts the fill as not in the positions: an option order is refused (`intent.fill`) and the covered-close
+    netting holds the fill back.
+  - **The ticket's quantity after a send.** The ticket kept Sell 10 after the close was sent, which would then open a
+    short, so the warning read as if about the order just sent. After a new order is sent the quantity is cleared to 0;
+    a modification keeps its fields. The duplicate guard still catches the same order entered again.
 - **Tests.** `[trading][options]` (open/close and the cover warnings, on the demo broker, plus the review cases),
   `[trading][reconcile]` (the watch list), `[alpaca][trading][options]` and `[alpaca][trading][reconcile]` (the router,
   plus failed, repeated, other-account and fill-bearing lookups and a page without an id), and the conformance cases.

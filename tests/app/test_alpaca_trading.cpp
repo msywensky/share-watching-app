@@ -786,7 +786,7 @@ struct FakeOrderBook {
         if (method == "DELETE" && path.startsWith("/v2/orders/")) return cancel(path.mid(11));
         if (method != "GET") return http(404, "{}");
         if (path == "/v2/account") return http(200, kAccountJson);
-        if (path == "/v2/positions") return http(200, "[]");
+        if (path == "/v2/positions") return http(200, positions_body);
         if (path == "/v2/assets/AAPL") return http(200, kAssetJson);
         if (path == QString("/v2/options/contracts/") + kOCC) return http(200, kOptionJson);
         if (path == "/v2/orders:by_client_order_id") {
@@ -899,6 +899,7 @@ struct FakeOrderBook {
     std::map<QString, QJsonObject> orders;  // by broker id, in id order
     int seq{0}, execs{0}, posts{0}, patches{0}, deletes{0}, fill_reads{0};
     int lookup_status{0};  // nonzero: every lookup by client order id answers with it
+    QByteArray positions_body{"[]"};  // what /v2/positions answers
     QWebSocketServer server;
     QWebSocket* socket{nullptr};
 
@@ -1749,6 +1750,33 @@ TEST_CASE("an unclear amend whose replacement Alpaca never made is Rejected; the
     REQUIRE(swa_test::conformance::wait([&] { return rec.state(amend.request.order_ref) == market::OrderState::Rejected; }));
     CHECK(rec.state(op.request.order_ref) != market::OrderState::Replaced);
     CHECK(rig.book.patches == 0);
+}
+
+TEST_CASE("a position list that doesn't show a fill yet keeps its earlier time, and is read again until it does", "[alpaca][trading][account]") {
+    // Seen on paper (2026-12-14): 10 puts bought, and the read right after the fill still showed none, stamped after the
+    // fill. A sale of them looked like an opening, with "short put not secured by cash".
+    OrderRig rig;
+    rig.open();
+    swa_test::conformance::Recorder rec(rig.hub, alpaca::kId);
+    std::vector<market::PositionList> lists;
+    QObject ctx;
+    auto sub = rig.hub.subscribe(market::PositionsTopic{alpaca::kId}, &ctx, [&](const market::PositionList& l) { lists.push_back(l); });
+    const auto op = place_op(rig, 2, 150.25);
+    REQUIRE(dispatch_now(rig, op).sent);
+    REQUIRE(swa_test::conformance::wait([&] { return rec.state(op.request.order_ref) == market::OrderState::Working; }));
+    const Millis before_fill = now_ms();
+    const int reads = rig.rest_shared->count_path("/v2/positions");
+    rig.book.fill("ord-1", 1, 150.25);  // Alpaca's positions still say nothing is held
+    REQUIRE(swa_test::conformance::wait([&] { return rig.rest_shared->count_path("/v2/positions") >= reads + 2; }, 4000));
+    REQUIRE_FALSE(lists.empty());
+    CHECK(lists.back().complete);
+    CHECK(lists.back().time < before_fill);  // the fill still counts as not in the positions
+    rig.book.positions_body = R"([{"symbol":"AAPL","asset_class":"us_equity","qty":"1","side":"long","avg_entry_price":"150.25"}])";
+    REQUIRE(swa_test::conformance::wait([&] { return !lists.empty() && lists.back().time >= before_fill; }, 4000));
+    CHECK(rig.account->held("AAPL") == std::optional<double>(1.0));
+    const int settled = rig.rest_shared->count_path("/v2/positions");
+    swa_test::spin(1500);
+    CHECK(rig.rest_shared->count_path("/v2/positions") == settled);  // no more reads once it shows
 }
 
 TEST_CASE("a fill reloads the positions, as the account does on reconnect", "[alpaca][trading][account]") {

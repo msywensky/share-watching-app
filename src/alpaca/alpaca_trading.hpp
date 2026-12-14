@@ -174,6 +174,13 @@ public:
     std::optional<QVector<market::Position>> complete_positions() const { return positions_; }
     // Signed quantity held of a symbol in the complete list (0 when absent); nullopt when the list is not complete.
     std::optional<double> held(const QString& symbol) const;
+    // A fill the app received (signed: a sell is negative). The list is "as of" a time after it only once a read shows
+    // the position moved by it: Alpaca's positions can lag its fill event, and a read already under way when the fill
+    // came returns the position before it. Until then the list keeps its earlier time, so the order service still counts
+    // the fill as not in the positions, and the account reads again every second, for up to kSettleTries reads.
+    void expect_fill(const QString& symbol, double signed_qty);
+    static constexpr int kSettleTries = 10;
+    static constexpr int kSettleMs = 1000;
 
 private:
     void publish();
@@ -189,6 +196,11 @@ private:
     std::optional<QVector<market::Position>> positions_;
     bool reading_{false};
     bool again_{false};
+    // GUI thread. as_of_: when the read the list is trusted as of was sent (PositionList::time). expected_: the position
+    // each fill not yet seen in a read should leave, by symbol. settle_tries_: reads since the first unseen fill.
+    Millis as_of_{0};
+    QHash<QString, double> expected_;
+    int settle_tries_{0};
 };
 
 // ---------------------------------------------------------------- orders (phase A3)
