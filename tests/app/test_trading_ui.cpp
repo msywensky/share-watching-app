@@ -233,6 +233,16 @@ TEST_CASE("the ladder spin box steps across a tier boundary", "[trading][ui]") {
     CHECK(b.decimals() == 4);
 }
 
+TEST_CASE("the order ticket shows the quantity and the limit price", "[trading][ui]") {
+    TradeUi t;
+    t.open(ui::TicketRequest::Side::Buy, 25, 10.02);
+    for (QWidget* box : {static_cast<QWidget*>(t.ticket->quantity_box()), static_cast<QWidget*>(t.ticket->limit_box())}) {
+        const auto* edit = box->findChild<QLineEdit*>();
+        REQUIRE(edit);
+        CHECK(edit->width() >= edit->fontMetrics().horizontalAdvance(edit->text()));
+    }
+}
+
 TEST_CASE("trading entry points are hidden without an order router", "[trading][ui]") {
     TradeUi u({}, false);
     CHECK_FALSE(ui::trading_available(u.ctx));
