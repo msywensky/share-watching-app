@@ -1416,6 +1416,13 @@ TEST_CASE("a cancel of an order Alpaca doesn't have is Unknown, not Working, and
     const auto op = place_op(rig, 2, 150.25);
     CHECK(dispatch_now(rig, op).sent);
     REQUIRE(swa_test::conformance::wait([&] { return rec.state(op.request.order_ref) == market::OrderState::Working; }));
+    // The place is acknowledged twice: by the REST reply and by the stream's "new" event. Let the echo land first, or it arrives
+    // after the cancel's 404 and puts Working back on top of Unknown.
+    REQUIRE(swa_test::conformance::wait([&] {
+        int working = 0;
+        for (const auto& u : rec.updates) working += u.handle.order_ref == op.request.order_ref && u.state == market::OrderState::Working;
+        return working >= 2;
+    }));
     rig.book.orders.clear();  // Alpaca has no such order, by its id or its client id
     auto cancel = op;
     cancel.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
