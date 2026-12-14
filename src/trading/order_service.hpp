@@ -155,6 +155,7 @@ public:
     void set_limits(const Limits& l);
     Limits limits() const { return limits_; }
     void set_freshness_ms(int ms) { freshness_ms_ = ms > 0 ? ms : 15000; }
+    int freshness_ms() const { return freshness_ms_; }  // the display freshness (the ticket marks an older quote)
     void set_live_signed_off(bool on) {  // from the data directory's config file only
         live_signed_off_ = on;
         bump_epoch();

@@ -194,6 +194,26 @@ table.grid tr.sel td { background:var(--sel) !important; }
 .pass { color:var(--ok); font-weight:600; } .fail { color:var(--bad); font-weight:600; }
 .overlay { position:absolute; inset:0; background:rgba(0,0,0,.45); display:flex; align-items:center; justify-content:center; z-index:4; }
 [data-theme=light] .overlay { background:rgba(40,40,60,.25); }
+
+/* Order ticket redesign (decision 0014) */
+.tkb { display:flex; flex-direction:column; gap:10px; }
+.tcard { background:var(--input); border:1px solid var(--line); border-radius:8px; padding:10px 14px; }
+.tkhead { display:flex; justify-content:space-between; align-items:center; }
+.tksym { font-size:20px; } .badge.pill { border-radius:9px; padding:1px 9px; line-height:16px; }
+.tkacct { margin-top:6px; } .tkprice { text-align:right; } .tkprice b { font-size:28px; font-variant-numeric:tabular-nums; }
+.tkquote { display:flex; justify-content:space-around; text-align:center; } .tkquote div { display:flex; flex-direction:column; flex:1; } .tkquote b { font-size:17px; font-variant-numeric:tabular-nums; }
+.tkside { display:flex; gap:10px; align-items:stretch; } .seg-big { display:flex; flex:1; border:1px solid var(--line); border-radius:8px; padding:3px; gap:3px; background:var(--input); }
+.seg-big span { flex:1; text-align:center; padding:7px 0; border-radius:6px; font-weight:700; color:var(--dim); } .seg-big span.on.buy { background:var(--up); color:#fff; } .seg-big span.on.sell { background:var(--down); color:#fff; }
+.pill2 { border:1px solid var(--line); border-radius:8px; padding:3px 10px; text-align:center; background:var(--input); }
+.tkgrid { display:grid; grid-template-columns:1fr 1fr; gap:6px 12px; } .tkgrid label { display:block; margin-bottom:2px; } .tkgrid .combo, .tkgrid .field { display:flex; width:auto; }
+.qbtns { display:flex; gap:5px; margin-top:6px; } .qbtns .btn { flex:1; text-align:center; padding:3px 0; }
+.px { border-radius:4px; padding:0 7px; color:#fff; font-size:11px; font-weight:600; margin-left:4px; } .px.bid { background:var(--up); } .px.mid { background:var(--paper); } .px.ask { background:#e8590c; } .px.dis { background:var(--hdr2); color:var(--dim); }
+.field .px:first-of-type { margin-left:auto; }
+.tknot { display:flex; flex-direction:column; gap:4px; } .tkn1 { display:flex; justify-content:space-between; } .tkn2 { min-height:1.2em; font-size:12px; }
+.tkstat { border-radius:8px; padding:8px 12px; border:1px solid var(--line); display:flex; justify-content:space-between; align-items:center; min-height:20px; }
+.tkstat.ok { background:var(--okBg); color:var(--ok); } .tkstat.warn { background:var(--warnBg); color:var(--warn); }
+.btn.outline { background:transparent; }
+.dialog.tk { border:2px solid var(--paper); }
 </style>
 </head>
 <body>
@@ -414,6 +434,8 @@ table.grid tr.sel td { background:var(--sel) !important; }
           <label>Maximum quantity</label><span><span class="field" style="width:70px">10</span> contracts &nbsp; <span class="field" style="width:70px">500</span> shares</span>
           <label>Maximum notional</label><span><span class="field" style="width:100px">10,000</span> USD <span class="help">(an estimate for market orders)</span></span>
           <label>Quote freshness</label><span><span class="field" style="width:70px">5</span> s <span class="help">older quotes can't be used for live market-order checks</span></span>
+          <label>Quantity buttons, shares</label><span><span class="field" style="width:130px">1, 5, 10, 100</span> <span class="help">four whole numbers on the order ticket</span></span>
+          <label>Quantity buttons, options</label><span><span class="field" style="width:130px">1, 2, 5, 10</span> <span class="help">invalid input is refused; the old values stay</span></span>
           <label></label><span class="help">Closing orders up to the quantity held are never blocked by these limits (paper and live).</span>
         </div>
       </div>
@@ -622,93 +644,72 @@ table.grid tr.sel td { background:var(--sel) !important; }
 <!-- ================================================================= ORDER TICKET -->
 <section class="screen" id="s-ticket" data-title="Order ticket" data-phase="Phase 8" data-grp="Trading">
   <h2>Order ticket</h2>
-  <div class="sub">Every field change re-runs <code>OrderService::validate()</code>; the ticket only shows its refusals and warnings and collects acknowledgements.</div>
+  <div class="sub">Redesigned (decision 0014). Every field change re-runs <code>OrderService::validate()</code>; the ticket shows one status line (a warning with its acknowledge box, else the trading state) and puts the refusals and notices in the action button's tooltip. It checks nothing itself.</div>
   <div class="states">
     <span class="lbl">State</span>
     <button data-st="ok">Paper limit buy: clean</button>
-    <button data-st="warn">Notices (0DTE / open)</button>
-    <button data-st="stale">Live market: stale quote</button>
-    <button data-st="close">Live close above limit (allowed)</button>
-    <button data-st="amend">Amend part-filled order</button>
+    <button data-st="dup">Duplicate warning (Send again)</button>
+    <button data-st="refused">Refused (Buy… disabled, tooltip)</button>
+    <button data-st="live">LIVE market sell</button>
+    <button data-st="amend">Modify a part-filled order</button>
   </div>
   <div class="layout">
-    <div class="dialog" style="max-width:620px">
-      <div class="dt"><span class="st" data-st="ok warn stale close">Order ticket <span class="dim" style="font-weight:400">· floating window</span></span><span class="st" data-st="amend">Amend order · this app · #1043</span><span class="sp"></span><span class="x">✕</span></div>
-      <div class="db">
-        <div class="form">
-          <label>Account</label>
-          <span><span class="combo st" data-st="ok warn amend" style="width:240px">DU•••123 · Interactive Brokers</span><span class="combo st" data-st="stale close" style="width:240px">U•••789 · Interactive Brokers</span>
-            <span class="badge b-paper st" data-st="ok warn amend">PAPER</span><span class="badge b-live st" data-st="stale close">LIVE</span></span>
-          <label>Contract</label>
-          <span><b class="st" data-st="ok warn stale amend">AAPL 18 Dec 26 250 C</b><b class="st" data-st="close">AAPL</b> <span class="dim st" data-st="ok warn stale amend">· ×100 · conId 7••••••41</span>
-            <span class="dim st" data-st="close">· Apple Inc · stock</span></span>
-          <label>Quote</label>
-          <span class="st" data-st="ok warn amend">bid <b>3.40</b> · mid 3.45 · ask <b>3.50</b> <span class="age">1 s</span> <span class="dim">· IB</span></span>
-          <span class="st" data-st="stale">bid <b class="stale">3.40</b> · ask <b class="stale">3.50</b> <span class="age" style="color:var(--warn)">snapshot · 23 s</span> <span class="dim">· IB</span></span>
-          <span class="st" data-st="close">bid <b>247.82</b> · ask <b>247.84</b> <span class="age">0 s</span> <span class="dim">· IB</span></span>
-          <label>Side</label>
-          <span><span class="seg-ctl st" data-st="ok warn stale amend"><span class="buy on">Buy</span><span class="sell">Sell</span></span><span class="seg-ctl st" data-st="close"><span class="buy">Buy</span><span class="sell on">Sell</span></span>
-            <span class="dim st" data-st="ok warn stale">&nbsp; opens a long position</span><span class="dim st" data-st="amend">&nbsp; adds to a long position</span><span class="dim st" data-st="close">&nbsp; closes 600 of 600 shares</span></span>
-          <label class="st" data-st="ok warn stale close">Quantity</label>
-          <span class="st" data-st="ok warn stale close"><span class="field st" data-st="ok stale" style="width:80px">2</span><span class="field st" data-st="warn" style="width:80px">2</span><span class="field st" data-st="close" style="width:80px">600</span>
-            <span class="dim st" data-st="ok warn stale">contracts</span><span class="dim st" data-st="close">shares</span></span>
-          <label class="st" data-st="amend">Total quantity</label>
-          <span class="st" data-st="amend"><span class="field focus" style="width:80px">5</span> <span class="dim">contracts (2 already filled)</span></span>
-          <label>Type</label>
-          <span><span class="seg-ctl st" data-st="ok warn amend"><span class="on">Limit</span><span>Market</span></span><span class="seg-ctl st" data-st="stale close"><span>Limit</span><span class="on">Market</span></span>
-            &nbsp;<span class="dim">TIF</span> <span class="combo" style="width:80px">DAY</span></span>
-          <label class="st" data-st="ok warn amend">Limit price</label>
-          <span class="st" data-st="ok warn amend"><span class="field focus st" data-st="ok amend" style="width:90px">3.45 ⇕</span><span class="field focus st" data-st="warn" style="width:90px">3.85 ⇕</span>
-            <span class="btn" style="padding:2px 8px">Bid</span><span class="btn" style="padding:2px 8px">Mid</span><span class="btn" style="padding:2px 8px">Ask</span> <span class="help">tick 0.01 (from the IB market rule)</span></span>
-          <label>Estimated cost</label>
-          <span class="st" data-st="ok amend"><b>690.00</b> <span class="dim">USD (2 × 3.45 × 100) · estimate</span></span>
-          <span class="st" data-st="warn"><b>770.00</b> <span class="dim">USD (2 × 3.85 × 100) · estimate</span></span>
-          <span class="st" data-st="stale"><span class="blank">— no usable quote</span></span>
-          <span class="st" data-st="close"><b>148,692.00</b> <span class="dim">USD (600 × 247.82) · estimate</span></span>
+    <div class="dialog tk st-border" style="max-width:440px">
+      <div class="dt"><span class="st" data-st="ok dup refused live">Order ticket <span class="dim" style="font-weight:400">· floating window</span></span><span class="st" data-st="amend">Modify order</span><span class="sp"></span><span class="x">✕</span></div>
+      <div class="db tkb">
+        <div class="tcard tkhead">
+          <div>
+            <div><b class="tksym">DEMO1</b> <span class="badge pill b-paper st" data-st="ok dup refused amend">PAPER</span><span class="badge pill b-live st" data-st="live">LIVE</span></div>
+            <div class="tkacct"><span class="combo">DE•••001</span> <span class="dim">demo · snapshot</span></div>
+          </div>
+          <div class="tkprice"><b>303.10</b><div class="dim">Last · 50 h</div><div class="tkstale st" data-st="ok" title="">&nbsp;</div></div>
         </div>
-        <div class="sect">Checks</div>
-        <div class="issues">
-          <div class="issue okI st" data-st="ok"><span class="ic">✓</span><span class="txt">All checks passed.</span></div>
-          <div class="issue st" data-st="warn" style="color:var(--dim)"><span class="ic">i</span><span class="txt">Limit 3.85 is 10% through the ask (3.50); it will likely fill at the market.</span></div>
-          <div class="issue st" data-st="warn" style="color:var(--dim)"><span class="ic">i</span><span class="txt">Spread 0.10 is 2.9% of mid.</span></div>
-          <div class="issue warnI st" data-st="warn"><span class="ic">!</span><span class="txt">Same order sent 3 s ago (buy 2 AAPL 18 Dec 26 250 C at 3.85).</span><span class="chk"><i class="on"></i>Acknowledge</span></div>
-          <div class="issue refuse st" data-st="stale"><span class="ic">✕</span><span class="txt">Market order refused: no fresh real-time quote.<small>Live market orders need a real-time bid/ask under 5 s old, not crossed. This quote is a 23 s snapshot. Use a limit order or wait for the stream.</small></span></div>
-          <div class="issue st" data-st="stale" style="color:var(--dim)"><span class="ic">i</span><span class="txt">Spread 0.10 is 2.9% of mid.</span></div>
-          <div class="issue st" data-st="close" style="color:var(--dim)"><span class="ic">i</span><span class="txt">Above the 500-share limit, allowed: closes no more than the 600 shares held.</span></div>
-          <div class="issue okI st" data-st="close"><span class="ic">✓</span><span class="txt">Closing quantity checked against position 600 minus working/Unknown closing orders (0).</span></div>
-          <div class="issue okI st" data-st="amend"><span class="ic">✓</span><span class="txt">New total 5 is above the 2 already filled.</span></div>
+        <div class="tcard tkquote"><div><span class="dim">BID</span><b>303.05</b></div><div><span class="dim">MID</span><b>303.10</b></div><div><span class="dim">ASK</span><b>303.15</b></div></div>
+        <div class="tkside">
+          <span class="seg-big st" data-st="ok dup refused amend"><span class="buy on">BUY</span><span class="sell">SELL</span></span>
+          <span class="seg-big st" data-st="live"><span class="buy">BUY</span><span class="sell on">SELL</span></span>
+          <span class="pill2">Pos: 0<br><span class="dim st" data-st="ok dup refused amend">(opens)</span><span class="dim st" data-st="live">(opens)</span></span>
         </div>
-        <div class="st" data-st="ok amend">
-          <div class="sect">Preview <span class="dim" style="font-weight:400">(IB what-if · 14:02:40)</span></div>
-          <div class="kv"><span>Commission</span><span>1.30 – 1.30 USD</span><span>Initial margin change</span><span>+690.00</span><span>Maint. margin change</span><span>+690.00</span><span>Equity with loan after</span><span>1,003,528.40</span><span>Buying power after</span><span class="dim">N/A (not reported)</span></div>
+        <div class="tkgrid">
+          <div><label class="dim">Order Type</label><span class="combo st" data-st="ok dup refused amend">Limit</span><span class="combo st" data-st="live">Market</span></div>
+          <div><label class="dim">Time in Force</label><span class="combo">DAY</span></div>
+          <div><label class="dim st" data-st="ok dup refused live">Quantity</label><label class="dim st" data-st="amend">New total quantity (2 already filled)</label>
+            <span class="field">1 <span class="dim st" data-st="refused">→ 600</span></span>
+            <div class="qbtns"><span class="btn">1</span><span class="btn">5</span><span class="btn">10</span><span class="btn">100</span></div></div>
+          <div><label class="dim">Limit Price</label>
+            <span class="field st" data-st="ok dup refused amend">303.10 <span class="px bid">Bid</span><span class="px mid">Mid</span><span class="px ask">Ask</span> ⇕</span>
+            <span class="field st" data-st="live" style="opacity:.45">disabled for Market <span class="px dis">Bid</span><span class="px dis">Mid</span><span class="px dis">Ask</span></span></div>
         </div>
+        <div class="tcard tknot"><div class="tkn1"><span>Est. Notional: <b class="st" data-st="ok dup amend live">$303.10</b><b class="st" data-st="refused">$181,860.00</b></span><span class="dim">Max Allowed: $25,000</span></div>
+          <div class="dim tkn2 st" data-st="ok">Commission $1.00 · Margin change $303.10 · Equity with loan $100,000.00</div><div class="dim tkn2 st" data-st="dup refused live amend">&nbsp;</div></div>
+        <div class="tkstat ok st" data-st="ok">✓ Trading enabled for paper account</div>
+        <div class="tkstat warn st" data-st="dup"><span>The same order was just sent. Send it again?</span><span class="chk"><i></i>Send again</span></div>
+        <div class="tkstat ok st" data-st="refused">✓ Trading enabled for paper account</div>
+        <div class="tkstat ok st" data-st="live">Trading enabled for <b style="color:var(--live)">LIVE</b> account</div>
+        <div class="tkstat ok st" data-st="amend">✓ Trading enabled for paper account</div>
       </div>
       <div class="df">
-        <span class="btn">Preview</span><span class="sp"></span><span class="btn">Cancel</span>
-        <span class="btn buyb st" data-st="ok warn">Buy…</span>
-        <span class="btn buyb st" data-st="stale" disabled>Buy…</span>
-        <span class="btn sellb st" data-st="close">Sell…</span>
-        <span class="btn buyb st" data-st="amend">Send amendment…</span>
+        <span class="btn outline st" data-st="ok dup refused live">Preview</span><span class="sp"></span><span class="btn">Close</span>
+        <span class="btn buyb st" data-st="ok">Buy…</span>
+        <span class="btn buyb st" data-st="dup refused" disabled title="Refused: Quantity 600 is above the 500-share limit (Settings → Trading).">Buy…</span>
+        <span class="btn sellb st" data-st="live">Sell…</span>
+        <span class="btn buyb st" data-st="amend">Modify…</span>
       </div>
     </div>
     <div class="notes">
-      <h3>From the plan</h3>
+      <h3>Decisions (0014)</h3>
       <ul>
-        <li>Account with PAPER/LIVE badge; contract read-only with live bid/ask/mid; side with opens/closes/adds; quantity with × multiplier.</li>
-        <li>Type and TIF only as capabilities allow (LMT/MKT, DAY); limit spin box stepping by the tick ladder; Bid/Mid/Ask buttons.</li>
-        <li>Preview only when the broker supports it (IB what-if); DBL_MAX shown as N/A.</li>
-        <li>Strict quotes for live market orders; 5% through-the-market warning; spread warning; duplicate guard; notional an estimate.</li>
-        <li>Amend: "Total quantity (X already filled)".</li>
-        <li>Submit opens a separate confirmation; no hot keys or one-click.</li>
+        <li>Header card: symbol, PAPER / LIVE badge, masked account combo and source line; the last price large with <b>"Last · age"</b>. An older quote than the display freshness gets a tooltip ("Quote is 50 h old (snapshot), not live").</li>
+        <li>BID | MID | ASK, display only: no per-field ages.</li>
+        <li>BUY / SELL segmented control (green / red) and the position pill (opens / adds / closes / closes and reverses).</li>
+        <li>Quantity buttons (Settings → Trading; shares 1, 5, 10, 100, options 1, 2, 5, 10). A button above the limits just sets the quantity.</li>
+        <li>Limit Price: one framed field with Bid (green), Mid (blue) and Ask (orange) beside it and its own arrows that step by the tick ladder; all disabled for Market.</li>
+        <li>Two-line notional card at constant height: Est. Notional and Max Allowed, then the Preview line.</li>
+        <li><b>One status line</b>, no checks list: an error outcome (refused, contract can't be traded) first, then a warning with its <b>Send again</b> box (it outranks "Order sent"), then the other outcome, else the trading state (a link to Settings → Trading when it is off).</li>
+        <li><b>Buy… / Sell… / Modify…</b> in the side's colour. When disabled, the <b>tooltip</b> lists why (refusals, an unacknowledged warning); when enabled, the notices.</li>
+        <li>A 2 px window border: PAPER blue, LIVE red, neutral without an account.</li>
+        <li>Amend is "Modify" everywhere: title "Modify order", account, side, type and TIF fixed, quantity is the new total.</li>
       </ul>
-      <h3>Suggestions</h3>
-      <ul>
-        <li><span class="sugg">SUGGESTION</span> Quote age next to the bid/ask; stale values amber.</li>
-        <li><span class="sugg">SUGGESTION</span> Passed checks listed in green (e.g. how the close quantity was computed) so you can see what was checked.</li>
-        <li><span class="sugg">SUGGESTION</span> Submit disabled until every warning is acknowledged.</li>
-      </ul>
-      <h3>Questions (answered in your review; see the plan's decisions table)</h3>
-      <ul><li class="q">Should the ticket be modal (blocks the app) or a floating window you can keep open beside the chain?</li></ul>
     </div>
   </div>
 </section>
@@ -716,35 +717,35 @@ table.grid tr.sel td { background:var(--sel) !important; }
 <!-- ================================================================= CONFIRM -->
 <section class="screen" id="s-confirm" data-title="Order confirmation" data-phase="Phase 8" data-grp="Trading">
   <h2>Order confirmation and dispatch re-check</h2>
-  <div class="sub">Bound to the exact order, account, paper flag and connection; expires after 30 s; validated again immediately before sending.</div>
-  <div class="states"><span class="lbl">State</span><button data-st="paper">Paper (buy)</button><button data-st="live">Live (sell)</button><button data-st="changed">Re-check failed at dispatch</button><button data-st="expired">Expired</button></div>
+  <div class="sub">Bound to the exact order, account, paper flag and connection; expires after 30 s; validated again immediately before sending. Same look as the ticket (decision 0014).</div>
+  <div class="states"><span class="lbl">State</span><button data-st="paper">Paper (buy)</button><button data-st="live">Live (sell)</button><button data-st="modify">Modify</button><button data-st="changed">Re-check failed at dispatch</button><button data-st="expired">Expired</button></div>
   <div class="layout">
-    <div style="max-width:520px">
+    <div style="max-width:440px">
       <div class="dialog">
-        <div class="confirmHead paper st" data-st="paper changed expired"><span class="badge" style="background:#fff;color:var(--paper)">PAPER</span> DU•••123 · Interactive Brokers</div>
-        <div class="confirmHead live st" data-st="live"><span class="badge" style="background:#fff;color:var(--live)">LIVE</span> U•••789 · Interactive Brokers · real money</div>
-        <div class="db st" data-st="paper live">
-          <div class="big st" data-st="paper" style="margin-bottom:8px"><span class="up">BUY</span> 2 AAPL 18 Dec 26 250 C</div><div class="big st" data-st="live" style="margin-bottom:8px"><span class="down">SELL</span> 2 AAPL 18 Dec 26 250 C</div>
+        <div class="confirmHead paper st" data-st="paper modify changed expired">PAPER ACCOUNT &nbsp;DE•••001 · Demo</div>
+        <div class="confirmHead live st" data-st="live">LIVE ACCOUNT &nbsp;U•••789 · Interactive Brokers</div>
+        <div class="db st" data-st="paper live modify">
+          <div class="big st" data-st="paper modify" style="margin-bottom:8px;font-size:20px"><span class="up">BUY</span> <b>2 AAPL</b></div><div class="big st" data-st="live" style="margin-bottom:8px;font-size:20px"><span class="down">SELL</span> <b>2 AAPL</b></div>
           <div class="kv">
-            <span>Order</span><span>Limit 3.45 · DAY</span>
-            <span>Multiplier</span><span>× 100 (200 shares)</span>
-            <span>Estimated cost</span><span>690.00 USD + commission 1.30</span>
-            <span>Quote now</span><span>3.40 / 3.50 <span class="age">1 s</span></span>
-            <span>Acknowledged</span><span class="dim">none needed</span>
+            <span>Order</span><span>Limit 303.10 · DAY</span>
+            <span>Est. notional</span><span>$606.20</span>
+            <span>Quote now</span><span>bid 303.05 · ask 303.15 (2 s)</span>
           </div>
-          <div class="help" style="margin-top:10px">Checks run again when you click Place order. If anything changed (account, connection, quotes, positions) the order is not sent and the ticket asks again.</div>
+          <div class="help st" data-st="modify" style="margin-top:8px">Modifies the working order: the new total quantity and price.</div>
+          <div class="help" style="margin-top:10px">Expires in 24 s. Checks run again when you click the button. If anything changed (account, connection, quotes, positions) the order is not sent and the ticket asks again.</div>
         </div>
         <div class="db st" data-st="changed">
           <div class="issue refuse" style="border:1px solid var(--line);border-radius:4px"><span class="ic">✕</span><span class="txt"><b>Order not sent.</b> The IB connection was re-established after you confirmed.<small>Confirmations are tied to one connection. Nothing was transmitted. Review the ticket and confirm again.</small></span></div>
         </div>
         <div class="db st" data-st="expired">
-          <div class="issue warnI" style="border:1px solid var(--line);border-radius:4px"><span class="ic">!</span><span class="txt"><b>Confirmation expired</b> (older than 30 s). Nothing was sent.</span></div>
+          <div class="issue warnI" style="border:1px solid var(--line);border-radius:4px"><span class="ic">!</span><span class="txt"><b>This confirmation expired.</b> Nothing was transmitted: check the ticket and submit again.</span></div>
         </div>
         <div class="df">
-          <span class="dim st" data-st="paper live">expires in 0:24</span><span class="sp"></span>
-          <span class="btn st" data-st="paper live">Back</span>
+          <span class="sp"></span>
+          <span class="btn outline st" data-st="paper live modify">Cancel <span class="dim">(default)</span></span>
           <span class="btn buyb st" data-st="paper">Place order</span>
-          <span class="btn sellb st" data-st="live">Place LIVE order</span>
+          <span class="btn sellb st" data-st="live">Place order</span>
+          <span class="btn buyb st" data-st="modify">Modify order</span>
           <span class="btn primary st" data-st="changed expired">Back to ticket</span>
         </div>
       </div>
@@ -752,14 +753,11 @@ table.grid tr.sel td { background:var(--sel) !important; }
     <div class="notes">
       <h3>From the plan</h3>
       <ul>
-        <li>Separate confirmation, LIVE (red) or PAPER (blue) at the top, explicit "Place order".</li>
-        <li>Confirmation bound to payload hash, connection generation, account and paper flag; expires after 30 s; re-validated before dispatch.</li>
+        <li>Separate confirmation, LIVE (red) or PAPER (blue) strip at the top with the masked account and the broker, explicit "Place order" (a modification says "Modify order", title "Confirm the modification"), coloured by side.</li>
+        <li>Cancel is the default button, so Enter never places an order; the action button is disabled once the 30 s countdown has run out.</li>
+        <li>Confirmation bound to payload hash, connection generation, account and paper flag; re-validated before dispatch.</li>
         <li>Never retried or re-sent automatically.</li>
-      </ul>
-      <h3>Suggestions</h3>
-      <ul>
-        <li><span class="sugg">SUGGESTION</span> A visible countdown; the live button labelled "Place LIVE order".</li>
-        <li><span class="sugg">SUGGESTION</span> On a failed re-check, say plainly that nothing was transmitted.</li>
+        <li>Amber caution lines (decision 0014): a limit more than 5% through the market, and a wide option spread (over 10% of the mid). From the checks run at Submit; they never block. Drawn as a bold amber line under the rows, e.g. “⚠ Spread 0.40 (14.0% of the mid)”.</li>
       </ul>
     </div>
   </div>
@@ -778,7 +776,7 @@ table.grid tr.sel td { background:var(--sel) !important; }
       <div class="toolbar">
         <span class="dim">Account</span><span class="combo" style="width:180px">DU•••123 <span class="badge b-paper">PAPER</span></span>
         <span class="sp" style="flex:1"></span>
-        <span class="tb-btn box">Refresh</span><span class="tb-btn box">Amend…</span><span class="tb-btn box">Cancel</span><span class="tb-btn box">Cancel all working…</span>
+        <span class="tb-btn box">Refresh</span><span class="tb-btn box">Modify…</span><span class="tb-btn box">Cancel</span><span class="tb-btn box">Cancel all working…</span>
       </div>
       <div class="tabs">
         <span class="st" data-st="work cancelall paused" style="background:var(--win);border-color:var(--line);color:var(--text)">Working<span class="cnt">3</span></span><span class="st" data-st="unk">Working<span class="cnt">2</span></span>
@@ -812,7 +810,7 @@ table.grid tr.sel td { background:var(--sel) !important; }
       <ul>
         <li>Tabs Working, Filled, Cancelled/Rejected (today), Unknown (until resolved, across restarts).</li>
         <li>Columns: Time, Account, Symbol, Side, Qty, Type, Limit, Status, Filled, Avg fill, Commission, Source; raw broker status in the tooltip.</li>
-        <li>Amend, Cancel; Cancel all: app-owned, selected account, one by one, after confirmation; never a global cancel.</li>
+        <li>Modify (was Amend), Cancel; Cancel all: app-owned, selected account, one by one, after confirmation; never a global cancel.</li>
         <li>Refresh = reconcile; TWS orders read-only; trading paused on order-event backlog.</li>
       </ul>
       <h3>Suggestions</h3>

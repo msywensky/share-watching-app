@@ -258,7 +258,7 @@ OrdersPanel::OrdersPanel(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
     message_->setWordWrap(true);
     v->addWidget(message_);
     auto* actions = new QHBoxLayout();
-    amend_ = new QPushButton("Amend…", this);
+    amend_ = new QPushButton("Modify…", this);
     cancel_ = new QPushButton("Cancel", this);
     cancel_all_ = new QPushButton("Cancel all working", this);
     cancel_all_->setToolTip("Cancels this app's working orders in the selected account, one by one");
@@ -449,7 +449,7 @@ void OrdersPanel::context_menu(const QPoint& p) {
     table_->selectRow(row);
     update_actions();
     QMenu m(this);
-    if (amend_->isEnabled()) m.addAction("Amend…", this, &OrdersPanel::amend_selected);
+    if (amend_->isEnabled()) m.addAction("Modify…", this, &OrdersPanel::amend_selected);
     if (cancel_->isEnabled()) m.addAction("Cancel", this, &OrdersPanel::cancel_selected);
     if (resolve_->isVisible() && resolve_->isEnabled()) {
         m.addAction("Check again", check_, &QPushButton::click);

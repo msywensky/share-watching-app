@@ -29,11 +29,11 @@
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QToolButton>
-
-#include <algorithm>
 #include <QVBoxLayout>
 
+#include <algorithm>
 #include <cmath>
+#include <tuple>
 
 #include "base/base.hpp"
 #include "history/history.hpp"
@@ -1533,6 +1533,24 @@ TradingPage::TradingPage(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
     market_quote_age_->setToolTip("A live market order is priced only from a real-time quote no older than this. Separate from "
                                   "the portfolio's \"Live marks no older than\".");
     lf->addRow("Live market order: quote no older than", market_quote_age_);
+    // The order ticket's quantity buttons: four positive whole numbers each; anything else is refused on save.
+    auto make_qty = [&](const char* key, const char* def) {
+        auto* e = new QLineEdit(lim);
+        const QString stored = ctx_.user ? ctx_.user->setting(key, def).toString() : QString(def);
+        const auto parsed = parse_qty_buttons(stored);
+        QStringList parts;
+        for (int n : parsed.isEmpty() ? parse_qty_buttons(def) : parsed) parts << QString::number(n);
+        e->setText(parts.join(", "));
+        e->setToolTip(QString("Four positive whole numbers, separated by commas (default %1).").arg(def));
+        connect(e, &QLineEdit::textChanged, e, [e](const QString& t) {
+            e->setStyleSheet(parse_qty_buttons(t).isEmpty() ? "border: 1px solid #c5221f;" : QString());
+        });
+        return e;
+    };
+    qty_shares_ = make_qty("trading_qty_buttons_shares", kDefaultQtyButtonsShares);
+    qty_options_ = make_qty("trading_qty_buttons_options", kDefaultQtyButtonsOptions);
+    lf->addRow("Quantity buttons, shares", qty_shares_);
+    lf->addRow("Quantity buttons, options", qty_options_);
     lf->addRow(new QLabel("Closing an existing position, up to its size, is never blocked by these limits.", lim));
     v->addWidget(lim);
     v->addStretch(1);
@@ -1552,6 +1570,24 @@ void TradingPage::save() {
     l.max_notional = max_notional_->value();
     l.market_quote_max_age_s = market_quote_age_->value();
     svc->set_limits(l);
+    // The quantity buttons: a value that isn't four positive whole numbers is refused and the field goes back to what is stored.
+    auto* u = ctx_.user;
+    if (!u) return;
+    for (auto [edit, key, def] : {std::tuple{qty_shares_, "trading_qty_buttons_shares", kDefaultQtyButtonsShares},
+                                  std::tuple{qty_options_, "trading_qty_buttons_options", kDefaultQtyButtonsOptions}}) {
+        const auto parsed = parse_qty_buttons(edit->text());
+        if (parsed.isEmpty()) {
+            const auto kept = parse_qty_buttons(u->setting(key, def).toString());
+            QStringList parts;
+            for (int n : kept.isEmpty() ? parse_qty_buttons(def) : kept) parts << QString::number(n);
+            edit->setText(parts.join(", "));
+            continue;
+        }
+        QStringList parts;
+        for (int n : parsed) parts << QString::number(n);
+        u->set_setting(key, parts.join(", "));
+        edit->setText(parts.join(", "));
+    }
 }
 
 // ================================================================ data browser

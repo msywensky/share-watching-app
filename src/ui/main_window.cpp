@@ -163,7 +163,10 @@ void MainWindow::open_orders(int tab) {
 void MainWindow::open_settings(const QString& page) {
     SettingsDialog d(ctx_, this);
     if (!page.isEmpty()) d.show_page(page);
-    if (d.exec() == QDialog::Accepted) apply_display_settings();
+    if (d.exec() == QDialog::Accepted) {
+        apply_display_settings();
+        if (ticket_) ticket_->reload_settings();  // the quantity buttons
+    }
 }
 
 void MainWindow::apply_display_settings() {
