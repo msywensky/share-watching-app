@@ -119,7 +119,6 @@ public:
     bool in_view(const PositionRow& r) const;
     SummaryView summary() const;
     std::optional<market::AccountSummary> account_summary(const QString& broker, const QString& account) const;
-    std::optional<double> pct_of_net_liq(const PositionRow& r) const;
     // Executions in the selected view, newest first.
     QVector<market::Execution> executions() const;
     // Where a broker's executions come from: the order service, which holds every execution once per order. The
