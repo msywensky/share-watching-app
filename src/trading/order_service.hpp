@@ -306,7 +306,10 @@ private:
     // shares, a put the cash), and for a stock sell that would leave a short call uncovered. Cover is netted against the
     // short calls and puts held and the working orders that use it.
     void cover_issues(QVector<Issue>& out, const QString& broker_id, const QString& account, const market::OrderRequest& r,
-                      const TrackedOrder* target, market::PositionEffect effect) const;
+                      const TrackedOrder* target) const;
+    // Gives the router the app's orders not ended on it (IOrderRouter::watch_orders): when it is added, and before each
+    // reconcile the service asks for.
+    void watch_open_orders(Broker& b) const;
     SubmitResult send(const Draft& d, const QJsonObject& acks, const QByteArray& hash, quint64 generation,
                       market::PaperFlag paper);
 

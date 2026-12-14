@@ -1470,7 +1470,6 @@ TEST_CASE("an order opens or closes as the covered-close rule says, decided at c
         CHECK(c->draft.request.effect == PositionEffect::Close);
         const auto r = rig.svc->submit(*c);
         REQUIRE(r.sent);
-        spin(30);
         CHECK(rig.order(r.order_ref).request.effect == PositionEffect::Close);
         rig.restart();
         CHECK(rig.order(r.order_ref).request.effect == PositionEffect::Close);
@@ -1550,7 +1549,73 @@ TEST_CASE("an uncovered short is a warning to acknowledge, netted against what a
         none.broker = "demo";
         none.account = "DEMO001";
         rig.hub.publish(market::AccountSummaryTopic{"demo", "DEMO001"}, none);
-        spin(20);
         CHECK(has(rig.issues(rig.place(put_500(), Side::Sell, 1, 11.00)), "cover.unknown", Issue::Warning));
     }
+}
+
+TEST_CASE("review fixes: outside option orders, an amended close, and the intent never guessed", "[trading][options][cover]") {
+    SECTION("a working option sale placed outside the app uses the cover too") {
+        TradeRig rig;
+        rig.broker->set_position("DEMO1", 200, 25);
+        rig.wait_position("DEMO1", 200);
+        market::OrderUpdate u;
+        u.handle = {"demo", {}, "950"};
+        u.state = OrderState::Working;
+        u.account = "DEMO001";
+        u.perm_ref = "p950";
+        u.app_owned = false;
+        u.details = market::OrderDetails{"DEMO1260116C00012000", Side::Sell, 2, market::OrderType::Limit, 11.0, market::Tif::Day};
+        rig.hub.publish(market::OrdersTopic{"demo"}, u);
+        REQUIRE(rig.spin_until([&] { return rig.svc->order("ext:demo:p950") != nullptr; }));
+        CHECK(has(rig.issues(rig.place(call_10(), Side::Sell, 1, 11.00)), "cover.call", Issue::Warning));
+    }
+    SECTION("an amend of a close whose position has gone is checked for cover") {
+        TradeRig rig;
+        hold_option(rig, call_10(), 2);
+        const auto placed = rig.send(rig.place(call_10(), Side::Sell, 2, 11.00));
+        REQUIRE(placed.sent);
+        REQUIRE(rig.order(placed.order_ref).request.effect == market::PositionEffect::Close);
+        rig.broker->set_position(call_10().code, 0, 1.00, 100, true);  // sold elsewhere
+        rig.wait_position(call_10().code, 0);
+        const auto d = rig.svc->amend_draft(placed.order_ref, 2, 11.10);
+        REQUIRE(d);
+        CHECK(has(rig.issues(*d), "cover.call", Issue::Warning));
+    }
+    SECTION("a broker that takes an intent gets no new option order while the positions aren't loaded") {
+        demo::DemoBroker::Options o;
+        o.position_intent = true;
+        TradeRig rig(o);
+        rig.broker->publish_positions_incomplete();
+        rig.wait_positions_incomplete();
+        CHECK(has(rig.issues(rig.place(call_10(), Side::Buy, 1, 9.00)), "intent.positions", Issue::Refusal));
+        CHECK_FALSE(has(rig.issues(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00)), "intent.positions", Issue::Refusal));
+    }
+    SECTION("without that, the open or close isn't re-checked at the send for a stock order") {
+        TradeRig rig;
+        const auto c = rig.svc->confirm(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00), {});
+        REQUIRE(c);
+        rig.broker->set_position("DEMO1", -20, 25);
+        rig.wait_position("DEMO1", -20);
+        CHECK(rig.svc->submit(*c).sent);
+    }
+}
+
+TEST_CASE("the router is given the app's open orders, but not those still being sent", "[trading][reconcile]") {
+    TradeRig rig;
+    CHECK(rig.broker->watch_calls() >= 1);  // when it was added: the journal's orders
+    const auto working = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(working.sent);
+    demo::DemoBroker::Faults hold;
+    hold.hold_dispatch = true;
+    rig.broker->set_faults(hold);
+    const auto sending = rig.send(rig.place(TradeRig::stock(), Side::Buy, 5, 9.00));
+    REQUIRE(sending.sent);
+    REQUIRE(rig.order(sending.order_ref).state == OrderState::Submitting);
+    const int before = rig.broker->watch_calls();
+    rig.svc->reconcile("demo");
+    CHECK(rig.broker->watch_calls() == before + 1);
+    QStringList refs;
+    for (const auto& w : rig.broker->watched()) refs << w.order_ref;
+    CHECK(refs.contains(working.order_ref));
+    CHECK_FALSE(refs.contains(sending.order_ref));
 }

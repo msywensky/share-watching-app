@@ -790,6 +790,7 @@ struct FakeOrderBook {
         if (path == "/v2/assets/AAPL") return http(200, kAssetJson);
         if (path == QString("/v2/options/contracts/") + kOCC) return http(200, kOptionJson);
         if (path == "/v2/orders:by_client_order_id") {
+            if (lookup_status) return http(lookup_status, "{}");
             for (const auto& [id, o] : orders)
                 if (o.value("client_order_id").toString() == q.queryItemValue("client_order_id")) return http(200, json(o));
             return http(404, R"({"code":40410000,"message":"order not found"})");
@@ -897,6 +898,7 @@ struct FakeOrderBook {
     QJsonArray activities;
     std::map<QString, QJsonObject> orders;  // by broker id, in id order
     int seq{0}, execs{0}, posts{0}, patches{0}, deletes{0}, fill_reads{0};
+    int lookup_status{0};  // nonzero: every lookup by client order id answers with it
     QWebSocketServer server;
     QWebSocket* socket{nullptr};
 
@@ -1399,12 +1401,85 @@ TEST_CASE("an order that ended while the stream was down, and that the closed re
 
     SECTION("the order service's open orders are looked up after a restart too") {
         // A new router (a restart) has published nothing: the service gives it the journal's open refs.
-        rig.router->watch_orders({op.request.order_ref});
+        rig.router->watch_orders({{op.request.order_ref, "PA1234567", false}});
         std::optional<market::ReconcileResult> again;
         rig.router->reconcile([&](market::ReconcileResult res) { again = res; });
         REQUIRE(swa_test::conformance::wait([&] { return again.has_value(); }));
         CHECK(rig.rest_shared->count_path("/v2/orders:by_client_order_id") == 2);
     }
+}
+
+TEST_CASE("review fixes: lookups that fail, find nothing new, belong elsewhere, or find fills", "[alpaca][trading][reconcile]") {
+    OrderRig rig;
+    rig.open();
+    swa_test::conformance::Recorder rec(rig.hub, alpaca::kId);
+    const auto op = place_op(rig, 1, 150.00);
+    REQUIRE(dispatch_now(rig, op).sent);
+    REQUIRE(swa_test::conformance::wait([&] { return rec.state(op.request.order_ref) == market::OrderState::Working; }));
+    const QString id = rec.broker_id_of(op.request.order_ref);
+    auto& o = rig.book.orders[id];
+    o["submitted_at"] = "2020-01-02T15:00:00Z";  // outside the closed read's window
+    auto run = [&] {
+        std::optional<market::ReconcileResult> r;
+        rig.router->reconcile([&](market::ReconcileResult res) { r = res; });
+        REQUIRE(swa_test::conformance::wait([&] { return r.has_value(); }));
+        return *r;
+    };
+    auto unknowns = [&] {
+        int n = 0;
+        for (const auto& u : rec.updates)
+            if (u.handle.order_ref == op.request.order_ref && u.state == market::OrderState::Unknown) ++n;
+        return n;
+    };
+    SECTION("a failed lookup doesn't fail the pass, and the order keeps its state") {
+        o["status"] = "canceled";
+        rig.book.lookup_status = 503;
+        const auto r = run();
+        CHECK(r.ok);
+        CHECK(r.sources.contains("order lookups (1 failed)"));
+        CHECK(rec.state(op.request.order_ref) == market::OrderState::Working);
+        CHECK(unknowns() == 0);
+    }
+    SECTION("not found: Unknown once; an order already Unknown isn't published again") {
+        o["status"] = "canceled";
+        rig.book.lookup_status = 404;
+        run();
+        CHECK(unknowns() == 1);
+        rig.router->watch_orders({{op.request.order_ref, "PA1234567", true}});
+        run();
+        CHECK(unknowns() == 1);
+    }
+    SECTION("another account's order isn't looked up") {
+        o["status"] = "canceled";
+        rig.router->watch_orders({{op.request.order_ref, "PA0000000", false}});
+        const int before = rig.rest_shared->count_path("/v2/orders:by_client_order_id");
+        run();
+        CHECK(rig.rest_shared->count_path("/v2/orders:by_client_order_id") == before);
+    }
+    SECTION("a fill of an order found only by its lookup takes the order's ref") {
+        o["status"] = "filled";
+        o["filled_qty"] = "1";
+        rig.book.activities.append(QJsonObject{{"id", "act-lk"}, {"activity_type", "FILL"}, {"order_id", id}, {"symbol", "AAPL"},
+                                               {"side", "buy"}, {"qty", "1"}, {"cum_qty", "1"}, {"price", "150"},
+                                               {"transaction_time", kOrderTs}});
+        REQUIRE(run().ok);
+        REQUIRE_FALSE(rec.execs.empty());
+        CHECK(rec.execs.back().order_ref == op.request.order_ref);
+    }
+}
+
+TEST_CASE("a full page of fills that ends without an id fails the read rather than stop early", "[alpaca][trading][reconcile]") {
+    OrderRig rig;
+    rig.open();
+    for (int i = 1; i <= 100; ++i)
+        rig.book.activities.append(QJsonObject{{"id", i == 100 ? QString() : QString("act-%1").arg(i, 4, 10, QChar('0'))},
+                                               {"activity_type", "FILL"}, {"order_id", QString("outside-%1").arg(i)}, {"symbol", "AAPL"},
+                                               {"side", "buy"}, {"qty", "1"}, {"cum_qty", "1"}, {"price", "150"}, {"transaction_time", kOrderTs}});
+    std::optional<market::ReconcileResult> r;
+    rig.router->reconcile([&](market::ReconcileResult res) { r = res; });
+    REQUIRE(swa_test::conformance::wait([&] { return r.has_value(); }, 6000));
+    CHECK_FALSE(r->ok);
+    CHECK(r->message.contains("without an id"));
 }
 
 TEST_CASE("the fills read takes every page, not only the first hundred", "[alpaca][trading][reconcile]") {

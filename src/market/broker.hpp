@@ -63,6 +63,10 @@ struct BrokerCapabilities {
     bool multi_leg{false};
     bool reports_commission{false};
     bool modify_keeps_id{true};  // IB: true (same id re-sent); Alpaca: false (replace makes a new order)
+    // The broker takes an open-or-close intent with each option order (Alpaca's position_intent). The order service then
+    // never guesses one: an option order is refused while the positions aren't loaded, or are older than a fill on that
+    // contract (Alpaca plan, decision 7).
+    bool position_intent{false};
 };
 
 struct Position {
@@ -345,10 +349,15 @@ public:
     virtual void dispatch(const OrderOp& op, std::function<void(DispatchResult)> done) = 0;
     // Open orders, completed orders (where supported) and executions, published on the topics; then `done`.
     virtual void reconcile(std::function<void(ReconcileResult)> done) = 0;
-    // The app's orders that OrderService holds as not ended on this broker (working, pending, or Unknown and unresolved),
-    // by order ref, given before each reconcile it asks for. A router whose reconcile reads can miss an order that ended
-    // while it was disconnected (Alpaca's closed orders are read by submit time) looks each missing one up. Default: unused.
-    virtual void watch_orders(const QStringList& order_refs) { (void)order_refs; }
+    // The app's orders that OrderService holds as not ended on this broker (working, pending, or Unknown and unresolved;
+    // not those still being sent), given when the router is added and before each reconcile the service asks for. A
+    // router whose reconcile reads can miss an order that ended while it was disconnected (Alpaca's closed orders are read
+    // by submit time) looks each missing one up. Default: unused.
+    struct WatchedOrder {
+        QString order_ref, account;
+        bool unknown{false};  // the service holds it as Unknown: a lookup that finds nothing changes nothing
+    };
+    virtual void watch_orders(const QVector<WatchedOrder>& orders) { (void)orders; }
 };
 
 }  // namespace swa::market

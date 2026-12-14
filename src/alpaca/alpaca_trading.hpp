@@ -241,7 +241,7 @@ public:
     void dispatch(const market::OrderOp& op, std::function<void(market::DispatchResult)> done) override;
     void reconcile(std::function<void(market::ReconcileResult)> done) override;
     // The order service's app orders not yet ended: replaces the set the next reconcile looks up when its reads miss one.
-    void watch_orders(const QStringList& order_refs) override;
+    void watch_orders(const QVector<WatchedOrder>& orders) override;
     // The trade-updates connection. Reconcile starts it too; it's idempotent.
     void start_stream();
     bool listening() const { return listening_; }
@@ -283,8 +283,15 @@ private:
     QSet<QString> seen_execs_;                                      // execution ids already published from trade updates
     QHash<QString, double> filled_hw_;                              // highest cumulative fill published per broker order id
     // GUI thread: the app's orders not yet ended, by order ref, as last published or as the order service last gave them
-    // (watch_orders). A reconcile looks up those its order reads don't return.
-    QSet<QString> open_refs_;
+    // (watch_orders). A reconcile looks up those of this account that its order reads don't return. `touched` is when the
+    // router last published the order (0 = given by the service): a lookup's "not found" is dropped for an order
+    // published after its pass started, and for one already Unknown.
+    struct Watched {
+        QString account;
+        bool unknown{false};
+        Millis touched{0};
+    };
+    QHash<QString, Watched> open_refs_;
     // Liveness token: reply callbacks hold a weak_ptr and return once the router is gone (a reply can outlive it in the lane or scheduler).
     std::shared_ptr<int> alive_{std::make_shared<int>(0)};
 };

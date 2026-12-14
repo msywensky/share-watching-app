@@ -304,8 +304,9 @@ reuses them:
   multiplier, size and penny ladder come from the contract record. Since #62, a contract the chain loaded is cached with
   the same facts.
 - Item 8 below is already built (0013, review M7).
-- What A4 adds: the router's `capabilities().options` is still false, which is the gate the ticket shows ("The broker
-  doesn't take option orders here."). The router's order body has no `position_intent`.
+- What A4 added (as found before it): the router's `capabilities().options` was false, the gate the ticket shows ("The
+  broker doesn't take option orders here."), and its order body had no `position_intent`. Both are done (0013, "Phase A4
+  as built").
 
 1. **Contract**: the OCC symbol from the contract record. The multiplier and the size come from the contract (100 for
    standard), never from a constant. Positions are the exception: `parse_positions` still sets an option position's
@@ -322,11 +323,12 @@ reuses them:
    and the journal records it with the payload. The journal's request JSON and `orm.json` change in the same change; an
    older payload reads as unset. The router sends `position_intent` on every option POST, and refuses an option request
    without one at the write. Stock orders carry none.
-   - **Positions not complete:**
-     - a buy goes as `buy_to_open`; if Alpaca holds a short, its intent check rejects the order (`42210000`), so a
-       mismatch never reaches the market;
-     - a sell goes as `sell_to_open`, with decision 9's "cover could not be checked" warning. If Alpaca holds a long
-     position, its intent check rejects the order.
+   - **Positions not complete, or older than a fill on the contract:** a new option order is refused for a broker that
+     takes an intent (`BrokerCapabilities::position_intent`, Alpaca), so the intent is never a guess (decision 7). The
+     review of the first build found that guessing an open there could send the sale of calls just bought, before the
+     positions reload, as `sell_to_open`. Other brokers decide it the same way but send none; for them a short option
+     gets decision 9's "cover could not be checked" warning.
+     Alpaca's intent check (`42210000`) stays the backstop.
    - **Amend:** the PATCH takes no `position_intent`, and the replacement keeps the original's. An amend that raises a
      close beyond what is free is already refused.
 3. **Options rules**: whole contracts of at least 1; limit and market; DAY only; market orders in regular hours only
@@ -344,10 +346,13 @@ reuses them:
    a generic `OrderService` check, shown for every broker, IB and the demo included (owner, 2026-12-14). The sums (owner,
    2026-12-14):
    - **Short call (sell to open):** the cover is the shares of the underlying held, less 100 for each contract of the
-     short calls already held, less the shares in working stock sells. The order needs 100 shares per contract within
-     that cover.
-   - **Stock sell:** a sell that would leave fewer shares than the short calls held need (100 each) gets the same
-     warning. Short calls are already-held option positions on that underlying.
+     short calls already held and of the calls being sold to open, less the shares in working stock sells. The order
+     needs 100 shares per contract within that cover.
+   - **Stock sell:** a sell that would leave fewer shares than the short calls need (100 each; those held and those being
+     sold to open) gets the same warning.
+   - **Orders counted:** the app's and outside ones (an outside option order is known by its OCC code; with no intent,
+     its sale counts as an opening), working, pending or Unknown, by what they can still fill, plus what they filled
+     after the position list's time. An amend is checked afresh: a close whose position has gone is checked for cover.
    - **Short put (sell to open):** the cover is the account's cash, less strike × 100 for each short put held and for each
      working sell-to-open put. The order needs strike × 100 × contracts within that cover. The figure is not
      `options_buying_power`, so this is not a buying-power check.

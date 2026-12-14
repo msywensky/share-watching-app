@@ -713,6 +713,7 @@ market::BrokerCapabilities AlpacaOrderRouter::capabilities() const {
     c.fractional_shares = false;
     c.outside_rth = false;
     c.options = true;  // single-leg, from phase A4: every option order carries its position_intent
+    c.position_intent = true;  // so the order service never guesses one (decision 7)
     c.multi_leg = false;
     c.reports_commission = false;
     c.modify_keeps_id = false;  // a replace is a new order with a new id (decision 1)
@@ -902,14 +903,14 @@ void AlpacaOrderRouter::publish_update(market::OrderUpdate u) {
     // The app's orders not yet ended, as last published: a reconcile looks up any that its reads don't return.
     if (u.app_owned && !u.warning_only && !u.handle.order_ref.isEmpty()) {
         if (market::order_state_terminal(u.state)) open_refs_.remove(u.handle.order_ref);
-        else open_refs_.insert(u.handle.order_ref);
+        else open_refs_.insert(u.handle.order_ref, Watched{u.account, u.state == market::OrderState::Unknown, now_ms()});
     }
     hub_.publish(market::OrdersTopic{kId}, std::move(u));
 }
 
-void AlpacaOrderRouter::watch_orders(const QStringList& order_refs) {
+void AlpacaOrderRouter::watch_orders(const QVector<WatchedOrder>& orders) {
     open_refs_.clear();
-    for (const auto& r : order_refs) open_refs_.insert(r);
+    for (const auto& o : orders) open_refs_.insert(o.order_ref, Watched{o.account, o.unknown, 0});
 }
 
 void AlpacaOrderRouter::publish_execution(market::Execution x) { hub_.publish(market::ExecutionsTopic{kId}, std::move(x)); }
@@ -1153,7 +1154,7 @@ void AlpacaOrderRouter::reconcile_reads(std::function<void(market::ReconcileResu
         std::vector<market::Execution> fills;
         QHash<QString, QString> app_refs;  // Alpaca order id -> the app's order ref, from the order records
         int lookups_left{0};
-        bool lookups_ok{true};
+        int lookups_failed{0};
     };
     auto pass = std::make_shared<Pass>();
     QPointer<AlpacaOrderRouter> self(this);
@@ -1161,7 +1162,7 @@ void AlpacaOrderRouter::reconcile_reads(std::function<void(market::ReconcileResu
         if (is_app_order_ref(o.client_order_id)) pass->app_refs.insert(o.id, ref_from_client_id(o.client_order_id));
     };
     auto flush_fills = [this, pass] {
-        if (!pass->fills_read || pass->order_reads_left > 0) return;
+        if (!pass->fills_read || pass->order_reads_left > 0 || pass->lookups_left > 0) return;
         for (auto x : pass->fills) {
             if (const auto it = pass->app_refs.constFind(x.broker_order_id); it != pass->app_refs.constEnd()) x.order_ref = it.value();
             if (new_fill(x)) publish_execution(x);
@@ -1186,21 +1187,62 @@ void AlpacaOrderRouter::reconcile_reads(std::function<void(market::ReconcileResu
         }
         done({pass->ok, pass->sources, pass->message});
     };
-    lookup_missing = [this, pass, finish] {
+    lookup_missing = [this, pass, finish, note_ref, started, flush_fills] {
         if (pass->order_reads_left > 0 || !pass->ok) return;
         QStringList missing;
+        const QString account = account_.account_number();
         const auto seen = pass->app_refs.values();
-        for (const auto& ref : open_refs_)
-            if (!seen.contains(ref)) missing << ref;
+        for (auto it = open_refs_.cbegin(); it != open_refs_.cend(); ++it)
+            // This login's account only: after a switch of keys, the other account's orders aren't here to find.
+            if (!seen.contains(it.key()) && (it->account.isEmpty() || it->account == account)) missing << it.key();
         if (missing.isEmpty()) return;
         ++pass->left;  // one more source: the lookups, finished when the last answers
         pass->lookups_left = int(missing.size());
-        for (const auto& ref : missing)
-            lookup(ref, [pass, finish](bool found, int status) {
-                if (!found && status != 404) pass->lookups_ok = false;  // a 404 is an answer (Unknown, shown); a failure isn't
-                if (--pass->lookups_left > 0) return;
-                finish("order lookups", pass->lookups_ok, pass->lookups_ok ? QString() : tr("An order lookup failed."));
-            });
+        auto one_done = [pass, finish, flush_fills] {
+            if (--pass->lookups_left > 0) return;
+            flush_fills();
+            // A failed lookup doesn't fail the pass: the order keeps its state (still counted as open), and the next
+            // reconcile looks again. Writes don't wait on one order's lookup.
+            finish(pass->lookups_failed == 0 ? QStringLiteral("order lookups")
+                                             : QStringLiteral("order lookups (%1 failed)").arg(pass->lookups_failed),
+                   true, {});
+        };
+        for (const auto& ref : missing) {
+            const QString wire = wire_client_id(ref);
+            read("/v2/orders:by_client_order_id?client_order_id=" + QUrl::toPercentEncoding(wire), market::Background,
+                 [this, alive = std::weak_ptr<int>(alive_), ref, pass, note_ref, started, one_done](const market::HttpResponse& resp) {
+                     if (alive.expired()) return;
+                     if (resp.status == 200) {
+                         const TradeOrder o = parse_trade_order(QJsonDocument::fromJson(resp.body).object());
+                         if (!o.id.isEmpty()) {
+                             note_ref(o);  // its fills in this pass take its ref
+                             publish_record(o, state_for_status(o.status), "order_status");
+                             return one_done();
+                         }
+                     }
+                     if (resp.status == 404) {
+                         // Not at Alpaca. Shown as Unknown, unless it already is, or the router has heard of the order since
+                         // this pass began (its send was answered meanwhile): then the 404 is older than what is known.
+                         const auto it = open_refs_.constFind(ref);
+                         if (it != open_refs_.constEnd() && !it->unknown && it->touched < started) {
+                             market::OrderUpdate u;
+                             u.handle.broker = kId;
+                             u.handle.order_ref = ref;
+                             u.state = market::OrderState::Unknown;
+                             u.account = account_.account_number();
+                             u.app_owned = true;
+                             u.source = "local";
+                             u.time = now_ms();
+                             u.message = tr("Alpaca has no order with this client order id. Checked by client order id; not resent.");
+                             publish_update(u);
+                         }
+                     } else {
+                         ++pass->lookups_failed;
+                         qWarning().noquote() << "Alpaca: reconcile order lookup failed, HTTP" << resp.status << "- the order keeps its state";
+                     }
+                     one_done();
+                 });
+        }
     };
     read("/v2/orders?status=open&limit=500&nested=false", market::Background,
          [this, alive = std::weak_ptr<int>(alive_), finish, pass, note_ref, flush_fills, lookup_missing](const market::HttpResponse& resp) {
@@ -1216,8 +1258,8 @@ void AlpacaOrderRouter::reconcile_reads(std::function<void(market::ReconcileResu
                  note_ref(o);
                  publish_record(o, state_for_status(o.status), "open_order");
              }
+             lookup_missing();  // first: the fills wait for its records
              flush_fills();
-             lookup_missing();
              finish("open orders", true, {});
          });
     read("/v2/orders?status=closed&limit=500&nested=false&after=" + QUrl::toPercentEncoding(after), market::Background,
@@ -1234,8 +1276,8 @@ void AlpacaOrderRouter::reconcile_reads(std::function<void(market::ReconcileResu
                  note_ref(o);
                  publish_record(o, state_for_status(o.status), "completed_order");
              }
-             flush_fills();
              lookup_missing();
+             flush_fills();
              finish("completed orders", true, {});
          });
     // Fills from the activities, every page (0013 minor 8, fixed in A4). Executions the stream already published are
@@ -1283,9 +1325,10 @@ void AlpacaOrderRouter::read_fills(const QString& after, const QString& page_tok
                  acc->push_back(x);
              }
              // A full page may have more after it: the next starts after its last activity's id.
-             if (page.size() < kFillsPageSize || last_id.isEmpty()) return done(true, {});
+             if (page.size() < kFillsPageSize) return done(true, {});
+             if (last_id.isEmpty()) return done(false, tr("A page of fills ended without an id, so the next can't be read."));
              if (pages + 1 >= kFillsMaxPages)
-                 return done(false, tr("More than %1 fills since the last check; read them in Alpaca's own app.").arg(kFillsPageSize * kFillsMaxPages));
+                 return done(false, tr("At least %1 fills since the last check; read them in Alpaca's own app.").arg(kFillsPageSize * kFillsMaxPages));
              read_fills(after, last_id, acc, pages + 1, done);
          });
 }
