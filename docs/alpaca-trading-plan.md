@@ -1,7 +1,7 @@
 # Plan: Alpaca stock and option trading
 
-Status: **proposed; phases A0 to A3 built** (see `STATUS.md` and 0013; the code review's findings are applied, see 0013 "Review fixes"). Phases A4 and A5 are not started. Owner decisions answered 2026-12-12 (see "Owner decisions"). Written 2026-12-12 and checked against Alpaca's public API documentation the same day. Nothing in
-this plan is started. Findings from the review in [`alpaca-trading-plan-review.md`](alpaca-trading-plan-review.md) are applied where they were accepted. When a phase starts, its row in [`STATUS.md`](STATUS.md) changes in the same change. The few
+Status: **proposed; phases A0 to A3 built** (see `STATUS.md` and 0013; the code review's findings are applied, see 0013 "Review fixes"). Phases A4 and A5 are not started. Owner decisions answered 2026-12-12 (see "Owner decisions"). Written 2026-12-12 and checked against Alpaca's public API documentation the same day. Phase A4 was
+reviewed against the code on 2026-12-14 (main at 4e44015). Findings from the review in [`alpaca-trading-plan-review.md`](alpaca-trading-plan-review.md) are applied where they were accepted. When a phase starts, its row in [`STATUS.md`](STATUS.md) changes in the same change. The few
 points the docs don't settle are listed under "Still open", and each is measured on paper before the phase that needs
 it.
 
@@ -123,10 +123,12 @@ The rest are measured in the phase that uses them.
 8. **Errors by code.** The router maps Alpaca's numeric codes (`40310000`, `42210000`, `40410000`) to refusals. Only a 4xx
    with a parseable body and a documented code is a refusal; anything else is ambiguous (decision 3). A 429 is never a
    refusal. Messages are shown to the owner but not matched on, because the docs say they can change.
-9. **Uncovered short options are refused in the app.** A sell to open a call without 100 shares per contract, or a put
-   without the cash to cover it, is refused before it is sent. Alpaca checks these too, and its reject is shown. All other
-   approval, funding and expiry checks are Alpaca's. The cover check uses the complete position list and the account's
-   cash; if either is not loaded, the order is refused.
+9. **Uncovered short options are a warning in the app** (a refusal until the owner changed it on 2026-12-14). A sell to
+   open a call without 100 shares per contract, or a put without the cash to cover it, shows a warning that the owner
+   must acknowledge before the order is sent. So does a stock sell that would leave a short call uncovered. Alpaca checks
+   these too, and its reject is shown. All other approval, funding and expiry checks are Alpaca's. The cover check uses
+   the complete position list and the account's cash. If either is not loaded, the warning says that cover could not be
+   checked. It applies to every broker. The sums are in A4, item 4.
 10. **Broker-originated orders show as outside orders.** An order with `origin: broker` (expiry exercise or liquidation,
     margin call) is shown in the Orders dock as outside the app, with `broker_reason`. It is never treated as the app's.
 11. **Unmapped statuses are Unknown.** Any status not in the table in A3, item 5 becomes Unknown and stays visible until
@@ -204,7 +206,7 @@ Goal: the ticket opens on Alpaca orders for stocks and options, and refuses what
    delayed feed refuses live market orders, which is already the rule. Options use the OPRA stream (A4).
 5. **Mixed case**: an option seen on an IB chain with an Alpaca account resolves by OCC symbol at Alpaca. If Alpaca has
    no matching contract, the ticket refuses with that reason.
-6. **Eligibility is Alpaca's, except uncovered shorts.** The app refuses uncovered short options (decision 9) and checks
+6. **Eligibility is Alpaca's, except uncovered shorts.** The app warns about uncovered short options (decision 9) and checks
    nothing else: approval levels, buying power and the expiry cut-off are Alpaca's.
    It sends the order, and Alpaca's reject (code and message) is shown on the ticket and in the Orders dock.
 7. **Tests**: resolve on synthetic JSON (stock, standard option, non-standard option, inactive, not found `40410000`);
@@ -287,34 +289,112 @@ during the POST: the order shows Unknown and then resolves through the lookup, w
 Goal: option limit and market orders work on paper, with the same rules as IB's option orders and Alpaca's approval
 levels.
 
+**Already in place** (reviewed 2026-12-14, main at 4e44015). Most option rules exist from IB Phase 8 and A2, and A4
+reuses them:
+
+- `OrderService::validate_order` already refuses each of these:
+  - a contract count that is not whole, or below 1;
+  - a market order outside the regular session;
+  - a limit price off the contract's ladder;
+  - a close beyond what is free after the open closing orders (`available_to_close`). This also refuses an order that
+    would cross zero, so decision 7 already holds for every router.
+
+  The spread notice, the per-order limits and the 5 s duplicate warning apply to options unchanged.
+- A2's `resolve` already gives the OCC contract and the refusals (not tradable, inactive, expired, non-standard). The
+  multiplier, size and penny ladder come from the contract record. Since #62, a contract the chain loaded is cached with
+  the same facts.
+- Item 8 below is already built (0013, review M7).
+- What A4 adds: the router's `capabilities().options` is still false, which is the gate the ticket shows ("The broker
+  doesn't take option orders here."). The router's order body has no `position_intent`.
+
 1. **Contract**: the OCC symbol from the contract record. The multiplier and the size come from the contract (100 for
-   standard), never from a constant.
-2. **Position intent** is derived from the position list, and is always sent:
-   - flat, or adding to the same side → `buy_to_open` or `sell_to_open`;
-   - reducing or closing → `buy_to_close` or `sell_to_close`, and only up to the held quantity (decision 7, no crossing).
-   If the list is not complete, a closing order is refused and no intent is guessed. Alpaca infers the intent too and
-   rejects a mismatch (`42210000`), so a mismatch never reaches the market.
+   standard), never from a constant. Positions are the exception: `parse_positions` still sets an option position's
+   multiplier to 100 (0013, minor 6). Non-standard contracts are refused, so this affects display only; A4 takes the
+   multiplier from the cached contract where there is one.
+2. **Position intent** is decided by `OrderService`, not the router, because only the order service nets the open
+   orders. The rule is the covered-close rule `validate_order` already applies:
+   - an order against a complete position on the other side that fits in `available_to_close` is a close
+     (`buy_to_close` or `sell_to_close`);
+   - flat, or adding to the same side, is an open (`buy_to_open` or `sell_to_open`);
+   - a close beyond what is free is refused (decision 7, already the rule).
+
+   The intent travels in the request: a new neutral field on `market::OrderRequest`. The confirmation hash then pins it,
+   and the journal records it with the payload. The journal's request JSON and `orm.json` change in the same change; an
+   older payload reads as unset. The router sends `position_intent` on every option POST, and refuses an option request
+   without one at the write. Stock orders carry none.
+   - **Positions not complete:**
+     - a buy goes as `buy_to_open`; if Alpaca holds a short, its intent check rejects the order (`42210000`), so a
+       mismatch never reaches the market;
+     - a sell goes as `sell_to_open`, with decision 9's "cover could not be checked" warning. If Alpaca holds a long
+     position, its intent check rejects the order.
+   - **Amend:** the PATCH takes no `position_intent`, and the replacement keeps the original's. An amend that raises a
+     close beyond what is free is already refused.
 3. **Options rules**: whole contracts of at least 1; limit and market; DAY only; market orders in regular hours only
-   (Alpaca rejects them outside market hours). The option quote is an OPRA stream quote that is fresh.
-   `market::BlackScholes` is not used for orders. The spread is a notice, never a block (IB plan, Phase 8).
-4. **Eligibility is Alpaca's, except uncovered shorts.** The app refuses an uncovered short option before sending (decision
-   9: a call needs the shares, a put needs the cash). Approval levels, buying power and expiry are Alpaca's. The option
-   rules on the app side are this item and item 2: a close is never sent beyond the held quantity. Level 3
-   spreads are out of scope.
+   (Alpaca rejects them outside market hours). All of these are enforced already (above). `market::BlackScholes` is not
+   used for orders. The spread is a notice, never a block (IB plan, Phase 8).
+
+   **Quotes:** the ticket's option quote comes from the Alpaca option stream, through the instrument's snapshot. A paper
+   market order needs a quote that is fresh by the display freshness. Without one, there is no price for the limits
+   check, and the order is refused. A live option market order also needs the `opra` feed: `market_order_feed_ok` is
+   extended to options and checked at the write, as for stocks. Basic's `indicative` feed is not the real-time NBBO, and
+   its quotes are not flagged as delayed today. Live stays off until A5.
+4. **Eligibility is Alpaca's, except uncovered shorts.** The app warns about an uncovered short before sending (decision
+   9). The warning is an `Issue::Warning`, so the ticket sends only after the owner acknowledges it. Approval levels,
+   buying power and expiry are Alpaca's. Level 3 spreads are out of scope. The check is new: IB Phase 8 has none. It is
+   a generic `OrderService` check, shown for every broker, IB and the demo included (owner, 2026-12-14). The sums (owner,
+   2026-12-14):
+   - **Short call (sell to open):** the cover is the shares of the underlying held, less 100 for each contract of the
+     short calls already held, less the shares in working stock sells. The order needs 100 shares per contract within
+     that cover.
+   - **Stock sell:** a sell that would leave fewer shares than the short calls held need (100 each) gets the same
+     warning. Short calls are already-held option positions on that underlying.
+   - **Short put (sell to open):** the cover is the account's cash, less strike × 100 for each short put held and for each
+     working sell-to-open put. The order needs strike × 100 × contracts within that cover. The figure is not
+     `options_buying_power`, so this is not a buying-power check.
+   - **Not loaded:** if the position list isn't complete, or the cash isn't read, the warning says that the cover could
+     not be checked.
+   - **Underlying:** the underlying of a standard contract is its root (adjusted roots are refused already).
+
+   The option rules on the app side are this item and item 2: a close is never sent beyond the held quantity.
 5. **Expiry day**: Alpaca's 3:30 p.m. ET cut-off on new openings is left to Alpaca's reject. The app doesn't duplicate it.
-6. **Amend** is offered for options. The PATCH is documented for options, with a limit price example. The
-   partly-filled rule is measured (Still open, 10).
+6. **Amend** is offered for options. The PATCH is documented for options, with a limit price example. An option
+   replacement takes A3's replace path unchanged. The partly-filled rule is measured (Still open, 10).
 7. **Expiry and assignment** change positions without an order. Exercise and assignment are shown after a reconcile as
    outside changes, with their activity type (`OPXRC` or `OPEXC` for exercise, `OPASN`, `OPEXP`; Still open, 13). The owner must read them. Handling them in the
    app is out of scope.
 8. **Trading entry points** now appear whenever any order router is connected, so Linux shows them with Alpaca, and with IB where IB is connected.
    This is a deliberate change: the IB plan hides them "with Alpaca data only", and this plan replaces that rule.
-9. **Tests**: position intent for every case, including a zero-crossing refusal and an incomplete list; the option ladder;
-   the stale OPRA quote refusal; the error mapping by code, with Alpaca's reject shown; the conformance suite's option cases.
+   **Built already:** the ticket and the Orders dock show whenever the order service has a router
+   (`OrderService::has_router()`), and the Alpaca entry has provided one since A0.
+9. **Tests**:
+   - position intent for every case (open, close, add to the same side, an incomplete list, an amend), and the body
+     field;
+   - the uncovered-short warnings: a covered call, an uncovered call, shares already covering another call, a stock
+     sell that uncovers a call, a cash-secured and an unsecured put, and positions or cash not loaded;
+   - the live `opra` rule;
+   - the conformance suite's option cases. These don't exist yet: an option place, amend and cancel are added to
+     `broker_conformance.hpp` and run against the demo broker, IB and Alpaca.
+
+   The ladder, the stale-quote refusal and the error mapping by code are tested already (A2, A3, IB Phase 8).
+
+**Carried from A3.** These are open in 0013 and matter more with options, because options expire:
+
+- The closed-orders reconcile reads by submit time (A3 safety review, item 1). An option order that ends while the
+  stream is down stays Working until a restart. **Fixed in A4** (owner, 2026-12-14).
+- The fills read takes one page of 100 (0013, minor 8). **Fixed in A4** (owner, 2026-12-14).
+- At the close, an unfilled DAY option ends as `expired` or `done_for_day`. Both are mapped already; the event time is
+  measured (Still open, 11).
+- A cancel is refused while the router is blocked (A3 safety review, item 2). This is still the owner's decision.
+- Deliverables (A2 deviation): the chain's list call could ask for `show_deliverables=true` and store them, so a
+  contract loaded from the chain could be checked. A lookup by symbol still can't be. Check on paper before a live order.
+
+**Order of work.** A4 can be built and tested against the fakes now. Its paper exit comes after A3's paper exit, which
+hasn't been run (`STATUS.md`). Still open 10 to 13 are measured on paper during A4.
 
 **Exit (owner, paper):** buy 1 call with a limit order; amend it; cancel; market buy to open in regular hours; sell to
 close. The covered-close rule from IB Phase 8 holds on the Alpaca account unchanged. A covered call on held shares is
-accepted, and an uncovered short call is refused by the app before it is sent, with the reason shown (decision 9).
+accepted with no warning. An uncovered short call shows the warning with its reason, and nothing is sent until the
+warning is acknowledged (decision 9).
 
 ## Phase A5: Gates, multiple brokers and live readiness
 
@@ -350,10 +430,11 @@ until the owner's sign-off.
 
 ## Owner decisions (answered 2026-12-12)
 
-1. **Approval levels, buying power and expiry: Alpaca decides. Uncovered shorts: the app refuses them.** The owner doesn't
-   want the app to check approval levels, buying power or the expiry cut-off. The app does refuse uncovered short options
+1. **Approval levels, buying power and expiry: Alpaca decides. Uncovered shorts: the app warns.** The owner doesn't
+   want the app to check approval levels, buying power or the expiry cut-off. The app checks uncovered short options
    before sending (decision 9). It was amended on this point after the first answer, and the owner asked for the check
-   to be kept. Everything else goes to Alpaca, and its reject is shown. Level 3 spreads stay out of scope.
+   to be kept. On 2026-12-14 the owner made it a warning to acknowledge instead of a refusal (see A4 decisions below).
+   Everything else goes to Alpaca, and its reject is shown. Level 3 spreads stay out of scope.
 2. **A3 while the market is closed: yes, in part.** A3 is built after A0–A2. Its fake-server tests run any time. Checks
    that need a fill wait for the open on Monday 14 December 2026 (see A3, "When each check can run").
 3. **Linux: both brokers.** IB stays supported on Linux, and the Alpaca router is offered on Linux as well. The IB plan's
@@ -362,6 +443,16 @@ until the owner's sign-off.
 4. **Pattern day trader: accepted.** Alpaca's reject text is shown. The app doesn't predict or work around the rule. For margin accounts the operative rule is FINRA's intraday-margin rule, not fixed day-trade counts, and the app writes no PDT numbers into code.
 5. **Fees.** The order API reports no commission. The fee schedule is written in 0013 for the record. The app doesn't
    compute fees (the IB plan's `reports_commission` = false).
+
+**A4 decisions (answered 2026-12-14, after the A4 review):**
+
+6. **Uncovered shorts are a warning, not a refusal, for every broker.** The ticket shows the reason, and the order is
+   sent only after the owner acknowledges it (decision 9). IB and the demo show it too.
+7. **A short put's cover is cash netted by the app:** the account's cash, less what already secures the short puts held
+   and the working sell-to-open puts. It is not Alpaca's `options_buying_power`.
+8. **A short call's cover is netted, and stock sells are checked too:** the shares held, less the shares covering short
+   calls held and the working stock sells. A stock sell that would uncover a short call gets the same warning.
+9. **Two A3 issues are fixed inside A4:** the closed-orders reconcile by submit time, and the fills read of one page.
 
 ## Risks
 

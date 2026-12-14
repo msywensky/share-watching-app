@@ -45,10 +45,14 @@ needs them.
 8. **Errors by code.** Only a 4xx with a parseable body and a documented code is a refusal. A 429 is never a refusal.
    Messages are shown to the owner and never matched on. *(A0 for the mapping; used from A3)*
 
-9. **Uncovered short options are refused in the app.** A sell to open a call without 100 shares per contract, or a put
-   without the cash to secure it, is refused before it is sent. The check uses the complete position list and the
-   account's cash; if either is not loaded, the order is refused. All other approval, funding and expiry checks are
-   Alpaca's. *(A4)*
+9. **Uncovered short options are a warning in the app** (amended by the owner on 2026-12-14; it was a refusal). A sell
+   to open a call without 100 shares per contract, or a put without the cash to secure it, shows a warning that must be
+   acknowledged before the order is sent. So does a stock sell that would leave a short call uncovered. The cover is
+   netted: shares less those already covering short calls and in working stock sells; cash less what already secures
+   short puts and working sell-to-open puts (not `options_buying_power`). If the positions or the cash aren't loaded, the
+   warning says that cover could not be checked. It is a generic order-service check, shown for every broker (IB
+   and the demo too). All other approval, funding and
+   expiry checks are Alpaca's. *(A4)*
 
 10. **Broker-originated orders show as outside orders.** An order with `origin: broker` (expiry, margin call) is shown as
     outside the app, with its `broker_reason`. *(A3)*
