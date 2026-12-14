@@ -109,6 +109,9 @@ target_compile_definitions(swa_scripting PRIVATE
 swa_module(swa_portfolio SOURCES portfolio/portfolio.cpp portfolio/portfolio.hpp DEPS swa_history)
 swa_module(swa_trading SOURCES trading/journal.cpp trading/journal.hpp trading/order_service.cpp trading/order_service.hpp
   DEPS swa_market)
+# L6, above the order path: the trade history (docs/trade-history-plan.md, decision 0015). It reads the journal through
+# swa_trading; nothing on the order path links it, so no order check can read its results.
+swa_module(swa_trades SOURCES trades/round_trips.cpp trades/round_trips.hpp DEPS swa_trading)
 swa_module(swa_chart SOURCES chart/chart_types.cpp chart/chart_view.cpp chart/chart_types.hpp chart/chart_view.hpp
   DEPS swa_history Qt6::Widgets)
 # L7

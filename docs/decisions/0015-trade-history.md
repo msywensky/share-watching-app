@@ -110,6 +110,19 @@ The full tables are in the plan ("Definitions"); these are the rules the tests h
   hex values.
 - **The demo** gets a synthetic fill source (`--demo --demo-trade-history`) for screenshots; it never writes to `user2.db`.
 
+## Engine choices made in H2
+
+- **Underlying.** An option's underlying is the instrument master's, else its OCC root with a trailing digit removed: an
+  adjusted class (AAPL1) counts under its stock, as `InstrumentMaster::ensure` already treats it. Its multiplier is still
+  flagged as assumed unless the order recorded one.
+- **Cash-settled index.** The index a cash-settled root settles on is fixed per root (SPXW and SPX on SPX, NDXP on NDX,
+  RUTW on RUT, VIXW on VIX, XSP and DJX on themselves); the history cache's close of that index is the settlement estimate.
+- **Paper flag.** A fill's paper flag is its order's op, else another op's for the same account, else the broker's current
+  login (`OrderService::paper_of`), else Unknown. An account with Unknown is listed last, with no badge.
+- **Completeness** compares only accounts the broker's current login holds (`paper_of` is not Unknown): a complete list
+  speaks for its own login's accounts, not for an account the journal knows from another login.
+- **A selection without an account selects nothing** (D2): the engine has no "all accounts" path to misuse.
+
 ## Amended by 0016 (chart trade overlays, 2026-12-14)
 
 The charts show the same trades, so three phases gain what they need:
@@ -134,5 +147,11 @@ The charts show the same trades, so three phases gain what they need:
   nothing is sorted). No new index. Written plainly (`e.source IN (...)`), the planner chose the `UNIQUE (source, exec_id)` index instead and
   then sorted every fill for each chunk, so the filter is written `+e.source IN (...)` to keep it off that index. A test
   (`[trades][journal]`, "chunks that cover every row once") checks the plan.
+- **H2 (checked): the cash-settled list against Cboe's product pages** (2026-12-14, the specification pages and the SPX
+  Weeklys comparison table). Confirmed: SPX AM-settled, SPXW PM-settled, XSP PM-settled (no AM XSP series found), RUT
+  AM-settled (third Fridays), RUTW PM-settled ("End of Week and Months"; the page's settlement-value text describes opening
+  prices, a conflict on Cboe's own page). Not confirmed, because the pages failed (404) or their specification cells were
+  empty in the fetched text: NDX, NDXP, VIX, VIXW and DJX. They stay on the list as the owner set it (D17); the H8 paper
+  check compares one settlement. Cboe also lists SPXO, an AM-settled weekly SPX root, which is not on the owner's list.
 - H3: the longest chunk under the store lock, and the rebuild time for 50,000 fills; whether the rebuild moves to a worker
   (about 30 ms threshold).

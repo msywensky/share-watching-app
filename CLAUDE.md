@@ -115,7 +115,7 @@ Two halves:
    | L2 | `swa_store` (SQLite: market cache db and user db, `PRAGMA user_version` migrations) |
    | L3 / L3.5 | `swa_market` (provider interfaces, US calendars, instrument master, symbology, `RequestScheduler`, `ResourceAllocator`, `SnapshotRotator`, `FeedThread`, `BrokerRegistry`, `msgpack`, Nasdaq symbol files), `swa_demo` (synthetic provider, load generator), `swa_alpaca` (REST + MessagePack stream); `swa_ibproto` (IB wire protocol, Qt only) and `swa_ib` (IB adapters), decision 0010 |
    | L4 | `swa_history` (`HistoryService`, `LiveBarBuilder`, `QuoteService`, transforms), `swa_options` (`OptionChainService`) |
-   | L5–L6 | `swa_indicators`, `swa_scripting`, `swa_portfolio`, `swa_trading` (`OrderJournal`, `OrderService`; namespace `swa::orders`), `swa_chart` |
+   | L5–L6 | `swa_indicators`, `swa_scripting`, `swa_portfolio`, `swa_trading` (`OrderJournal`, `OrderService`; namespace `swa::orders`), `swa_trades` (the trade history: round trips and statistics over the journal's fills, read-only; above `swa_trading`, which never links it; decision 0015), `swa_chart` |
    | L7 | `swa_ui` (main window, ADS docks, panels, dialogs, chart windows, script editor) |
    | L8 | `swa_app_lib` (`app/live.*`) + `app/main.cpp`: the composition root |
 

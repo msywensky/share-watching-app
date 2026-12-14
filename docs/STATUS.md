@@ -32,7 +32,7 @@ checked against a live broker, unless the row says so.
 | Alpaca A4 | Alpaca single-leg option orders on paper: position intent from the order service, the uncovered-short warning (every broker), the live OPRA rule, and two A3 carry-overs (closed-orders reconcile by id, paged fills). Plan reviewed against the code 2026-12-14 | Built against the fakes | #63 | Exit: on the owner's paper account, after A3's paper exit: buy 1 call with a limit order, amend it, cancel it; a market buy to open in regular hours; sell to close; a covered call on held shares sends with no warning; an uncovered short call shows the warning and is sent only once acknowledged (0013 "Phase A4 as built"). Still open 10 to 13 are measured then |
 | Trade history H0 | Decisions and documents: the plan, decision 0015, the owner's mockup | Done | — | none |
 | Trade history H1 | Journal fill read (`OrderJournal::read_fills`), read-only | Built (not yet merged) | — | Code review and trading-safety review; CI on Linux, macOS and Windows |
-| Trade history H2 | Trade engine (`swa_trades`): round trips, statistics, calendar grid, fee estimates | Not started | — | — |
+| Trade history H2 | Trade engine (`swa_trades`): round trips, statistics, calendar grid, fee estimates | Built (not yet merged) | — | Code review; CI on Linux, macOS and Windows. NDX, NDXP, VIX, VIXW and DJX settlement styles not confirmed on Cboe's pages (0015) |
 | Trade history H3 | `TradeHistoryService`, wiring, CLI options, measurements | Not started | — | — |
 | Trade history H4 | Charts / Trade history view switch (charts keep streaming) and the page frame | Not started | — | — |
 | Trade history H5 | Filters, KPI cards, day table, fee-rate settings | Not started | — | — |
