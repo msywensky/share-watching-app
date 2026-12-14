@@ -471,7 +471,7 @@ void TradeHistoryService::on_clock() {
 }
 
 void TradeHistoryService::watch_positions() {
-    if (!hub_) return;
+    if (!hub_ || source_->synthetic()) return;
     QSet<QString> brokers;
     for (const auto& a : accounts_) brokers.insert(a.broker);
     for (const auto& b : brokers) {
@@ -485,7 +485,8 @@ void TradeHistoryService::watch_positions() {
 
 Completeness TradeHistoryService::completeness(const QString& broker, const QString& account) const {
     QHash<QString, market::PositionList> lists;
-    if (hub_)
+    // Synthetic fills (--demo-trade-history) aren't the demo broker's: its positions can't be compared with them.
+    if (hub_ && !source_->synthetic())
         if (auto l = hub_->last(market::PositionsTopic{broker})) lists.insert(broker, *l);
     // A complete list speaks for the accounts of the broker's current login only.
     auto on_login = [this](const QString& b, const QString& a) {

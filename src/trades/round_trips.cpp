@@ -850,4 +850,17 @@ Completeness completeness(const QVector<Trade>& open, const QHash<QString, marke
     return c;
 }
 
+
+QString fee_setting_key(const QString& broker, bool per_share) {
+    return (per_share ? QStringLiteral("trade_history_fee_per_share.") : QStringLiteral("trade_history_fee_per_contract.")) + broker;
+}
+
+std::optional<double> parse_fee_rate(const QString& text) {
+    const QString t = text.trimmed();
+    bool ok = false;
+    const double v = t.toDouble(&ok);
+    if (t.isEmpty() || !ok || !std::isfinite(v) || v < 0) return std::nullopt;
+    return v;
+}
+
 }  // namespace swa::trades

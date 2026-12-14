@@ -163,6 +163,25 @@ As built in H3 (2026-12-14):
   knows the root as a stock (H2's amendment). `InstrumentMaster::ensure` still drops every trailing digit when it makes an
   option's underlying; that is outside this plan.
 
+## As built in H5 (2026-12-14)
+
+- **Cards.** Net P&L's lines are Won and Lost, the win rate with "(3W / 2L)" and any scratches, the profit factor, Trades
+  and Fees. Fees read "≈$2.60 (estimated)" when every known fee is an estimate, "$0.00" when every fee is reported as
+  zero, "— (not reported)" with no fee at all, and add "some not reported or pending" when a trade's fees aren't complete
+  (D14). Options volume says "No option trades" for a selection without options, Stocks included (D13).
+- **Day table.** It starts on the latest day with trades in the calendar's month and keeps a day the calendar chose (H6)
+  while the data changes; a new selection starts again on its latest day. A trade opened on an earlier day shows its open
+  date in Time. Times are New York's.
+- **Completeness badge.** "⚠ Positions differ" when the broker's positions don't match what the recorded fills leave open,
+  else "⚠ N fills skipped" for other instruments (D15); its tooltip lists the differences and says which fills the page
+  holds. Hidden when neither applies. With `--demo-trade-history` the fills aren't the demo broker's, so its positions
+  are never compared with them (the service neither watches nor reads them).
+- **Fee estimates** (Settings → Trading) list each broker that doesn't report commissions: its router's capability when
+  connected, else its registry entry (Alpaca today). They save without an order service. A value that isn't a number of
+  zero or more is refused, and the field shows the stored value again.
+- **Account box default** follows D2: the account chosen last (the page's saved state), else the first live account, else
+  the first paper account.
+
 ## To be measured (recorded here as each phase measures it)
 
 - **H1 (measured): the fill read's query plan.** With the bundled SQLite (3.54.1) and the user store's schema at

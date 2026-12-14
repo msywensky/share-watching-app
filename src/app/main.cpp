@@ -363,15 +363,9 @@ int main(int argc, char** argv) {
     history_env.paper_of = [&orders](const QString& broker, const QString& account) { return orders.paper_of(broker, account); };
     // Whether a broker reports commissions: its router when it has one this run, else its registry entry (the journal holds
     // earlier runs' fills of brokers that aren't connected now).
-    auto fee_setting = [&user](const QString& key) -> std::optional<double> {
-        const QString text = user->setting(key).toString().trimmed();
-        bool ok = false;
-        const double v = text.toDouble(&ok);
-        if (text.isEmpty() || !ok || !std::isfinite(v) || v < 0) return std::nullopt;
-        return v;
-    };
-    history_env.fee_rate = [fee_setting](const QString& broker) {
-        return trades::FeeRate{fee_setting("trade_history_fee_per_contract." + broker), fee_setting("trade_history_fee_per_share." + broker)};
+    history_env.fee_rate = [&user](const QString& broker) {
+        return trades::FeeRate{trades::parse_fee_rate(user->setting(trades::fee_setting_key(broker, false)).toString()),
+                               trades::parse_fee_rate(user->setting(trades::fee_setting_key(broker, true)).toString())};
     };
     history_env.reports_commission = [&orders, &registry](const QString& broker) {
         if (auto* r = orders.router(broker)) return r->capabilities().reports_commission;

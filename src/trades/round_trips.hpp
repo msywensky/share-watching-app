@@ -41,6 +41,11 @@ struct FeeRate {
     std::optional<double> per_contract, per_share;
 };
 
+// The fee-rate settings (D6): Setting "trade_history_fee_per_contract.<broker>" and "trade_history_fee_per_share.<broker>",
+// dollars as text. Empty, not a number or negative means no rate.
+QString fee_setting_key(const QString& broker, bool per_share);
+std::optional<double> parse_fee_rate(const QString& text);
+
 // TradeHistoryService may rebuild on a worker thread. It calls paper_of, reports_commission and fee_rate on the GUI thread
 // only (it resolves them for every broker and account before the worker starts); every other function must be safe to
 // call from any thread (the calendar and the stores lock their own state).

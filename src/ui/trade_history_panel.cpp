@@ -4,8 +4,12 @@
 #include <QButtonGroup>
 #include <QColor>
 #include <QComboBox>
+#include <QDateTime>
+#include <QEvent>
 #include <QFrame>
+#include <QGridLayout>
 #include <QHBoxLayout>
+#include <QHeaderView>
 #include <QJsonArray>
 #include <QLabel>
 #include <QLocale>
@@ -13,10 +17,13 @@
 #include <QScrollArea>
 #include <QSet>
 #include <QSplitter>
+#include <QTableView>
+#include <QTimeZone>
 #include <QToolButton>
 #include <QVBoxLayout>
 
 #include "base/base.hpp"
+#include "market/market.hpp"
 #include "market/registry.hpp"
 #include "trades/trade_history.hpp"
 
@@ -50,7 +57,123 @@ const char* kNotRecorded =
     "This page shows the fills this app recorded, live or in a broker's reconcile; fills from before you used it, or from "
     "while it was closed longer than the broker keeps them, aren't included.";
 
+const QLocale& en_us() {
+    static const QLocale l(QLocale::English, QLocale::UnitedStates);
+    return l;
+}
+
+QString plural(int n, const char* one, const char* many) { return QString("%1 %2").arg(en_us().toString(n), n == 1 ? one : many); }
+
 }  // namespace
+
+// ================================================================ the day's trades
+DayTradesModel::DayTradesModel(std::function<qint64(Millis)> to_local, QObject* parent)
+    : QAbstractTableModel(parent), to_local_(std::move(to_local)) {}
+
+void DayTradesModel::set_trades(QVector<trades::Trade> list) {
+    beginResetModel();
+    rows_ = std::move(list);
+    endResetModel();
+}
+
+void DayTradesModel::set_style(const PnlStyle& s) {
+    style_ = s;
+    if (!rows_.isEmpty()) Q_EMIT dataChanged(index(0, 0), index(rows_.size() - 1, ColumnCount - 1));
+}
+
+int DayTradesModel::rowCount(const QModelIndex& parent) const { return parent.isValid() ? 0 : rows_.size(); }
+int DayTradesModel::columnCount(const QModelIndex& parent) const { return parent.isValid() ? 0 : ColumnCount; }
+
+QVariant DayTradesModel::headerData(int section, Qt::Orientation o, int role) const {
+    if (o != Qt::Horizontal) return {};
+    static const char* names[] = {"Time", "Contract", "Side", "Qty", "Entry / Exit", "Hold", "Fees", "Net P&L"};
+    if (role == Qt::DisplayRole && section >= 0 && section < ColumnCount) return QString(names[section]);
+    if (role == Qt::TextAlignmentRole) return section >= Qty ? int(Qt::AlignRight | Qt::AlignVCenter) : int(Qt::AlignLeft | Qt::AlignVCenter);
+    return {};
+}
+
+QString DayTradesModel::cell_text(int row, int col) const {
+    const auto& t = rows_[row];
+    switch (col) {
+        case Time: {
+            const auto dt = QDateTime::fromMSecsSinceEpoch(to_local_(t.open_time), QTimeZone::UTC);
+            return en_us().toString(dt, t.open_date != t.close_date ? "d MMM HH:mm" : "HH:mm");
+        }
+        case Contract: {
+            QString c = trades::contract_label(t);
+            if (t.expired) c += QString::fromUtf8(" · Expired");
+            if (t.check != trades::Trade::Check::None) c += QString::fromUtf8(" · Check");
+            return c;
+        }
+        case Side: return trades::side_label(t);
+        case Qty: return count(t.qty);
+        case EntryExit: return price(t.entry) + " / " + price(t.exit);
+        case Hold: return trades::hold_label(t.hold());
+        case Fees:
+            switch (t.fee_state) {
+                case trades::FeeState::Estimated: return QString::fromUtf8("≈") + en_us().toString(t.fees, 'f', 2);
+                case trades::FeeState::Pending: return "pending";
+                case trades::FeeState::NotReported: return QString::fromUtf8("—");
+                default: return en_us().toString(t.fees, 'f', 2);
+            }
+        case Net: return money(t.net);
+        default: return {};
+    }
+}
+
+QString DayTradesModel::tool_tip(int row, int col) const {
+    const auto& t = rows_[row];
+    auto when = [this](Millis ms) {
+        return en_us().toString(QDateTime::fromMSecsSinceEpoch(to_local_(ms), QTimeZone::UTC), "d MMM yyyy HH:mm");
+    };
+    switch (col) {
+        case Time: return QString("Opened %1, closed %2 (New York)").arg(when(t.open_time), when(t.close_time));
+        case Contract: {
+            QStringList tip;
+            if (t.option) tip << t.symbol;
+            if (t.expired) tip << QString("Expired (estimated): closed at %1 at the regular close on %2").arg(price(t.exit), en_us().toString(t.expiry, "d MMM yyyy"));
+            if (t.am_settled) tip << "Approximate: AM-settled, so the settlement value comes from the next morning's opening prices";
+            if (t.check == trades::Trade::Check::MayBeExercised) tip << "Check: in the money at expiry; it may have been exercised or assigned";
+            if (t.check == trades::Trade::Check::CashValueUnknown) tip << "Check: settled in cash, value unknown (no index close in the history cache)";
+            if (t.multiplier_assumed) tip << QString("Multiplier %1 assumed").arg(t.multiplier);
+            return tip.join("\n");
+        }
+        case Fees:
+            switch (t.fee_state) {
+                case trades::FeeState::Estimated: return "Estimated from the fee rate in Settings → Trading";
+                case trades::FeeState::Pending: return "The broker hasn't reported this commission yet";
+                case trades::FeeState::NotReported:
+                    return t.fees > 0 ? QString("Not every fill's fee is known (%1 known)").arg(money_abs(t.fees))
+                                      : "The broker doesn't report commissions and no fee rate is set (Settings → Trading)";
+                default: return {};
+            }
+        case Net: return QString("Gross %1 · Fees %2").arg(money(t.gross), money_abs(t.fees));
+        default: return {};
+    }
+}
+
+QVariant DayTradesModel::data(const QModelIndex& idx, int role) const {
+    if (!idx.isValid() || idx.row() >= rows_.size()) return {};
+    const int col = idx.column();
+    switch (role) {
+        case Qt::DisplayRole: return cell_text(idx.row(), col);
+        case Qt::ToolTipRole: {
+            const QString tip = tool_tip(idx.row(), col);
+            return tip.isEmpty() ? QVariant() : QVariant(tip);
+        }
+        case Qt::TextAlignmentRole: return col >= Qty ? int(Qt::AlignRight | Qt::AlignVCenter) : int(Qt::AlignLeft | Qt::AlignVCenter);
+        case Qt::ForegroundRole:
+            if (col == Net) return style_.color(rows_[idx.row()].net);
+            if (col == Fees && rows_[idx.row()].fee_state != trades::FeeState::Reported) return style_.muted;
+            return {};
+        case Qt::FontRole:
+            if (col == Time || col >= Qty) return tabular(QFont());
+            return {};
+        default: return {};
+    }
+}
+
+// ================================================================ the page
 
 QFrame* TradeHistoryPanel::section(const QString& title, const QString& object_name, QVBoxLayout** body) {
     auto* box = new QFrame;
@@ -126,6 +249,7 @@ TradeHistoryPanel::TradeHistoryPanel(AppContext& ctx, QWidget* parent) : QWidget
     bar->addStretch(1);
     completeness_ = new QLabel(this);
     completeness_->setObjectName("completeness");
+    completeness_->setAccessibleName("Completeness warning");
     completeness_->hide();
     bar->addWidget(completeness_);
     refresh_ = new QToolButton(this);
@@ -155,9 +279,13 @@ TradeHistoryPanel::TradeHistoryPanel(AppContext& ctx, QWidget* parent) : QWidget
     cv->setSpacing(10);
     kpi_row_ = new QWidget(content);
     kpi_row_->setObjectName("kpi_row");
-    auto* kr = new QHBoxLayout(kpi_row_);
+    auto* kr = new QGridLayout(kpi_row_);
     kr->setContentsMargins(0, 0, 0, 0);
     kr->setSpacing(10);
+    cards_ = {card("net", "Net P&L", {"won_lost", "win_rate", "profit_factor", "trades", "fees"}),
+              card("avg", "Avg day / trade", {"trade", "win_loss", "hold"}), card("med", "Med day / trade", {"trade", "win_loss", "hold"}),
+              card("drawdown", "Drawdown", {"win", "loss"}), card("options", "Options volume", {"zero_dte"})};
+    place_cards(5);
     cv->addWidget(kpi_row_);
 
     splitter_ = new QSplitter(Qt::Horizontal, content);
@@ -191,6 +319,26 @@ TradeHistoryPanel::TradeHistoryPanel(AppContext& ctx, QWidget* parent) : QWidget
     day_body_->setObjectName("day_body");
     auto* db = new QVBoxLayout(day_body_);
     db->setContentsMargins(0, 0, 0, 0);
+    day_model_ = new DayTradesModel([this](Millis t) { return to_local(t); }, this);
+    day_view_ = new QTableView(day_body_);
+    day_view_->setObjectName("day_table");
+    day_view_->setAccessibleName("The day's trades");
+    day_view_->setModel(day_model_);
+    day_view_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    day_view_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    day_view_->setAlternatingRowColors(true);
+    day_view_->setShowGrid(false);
+    day_view_->verticalHeader()->hide();
+    day_view_->horizontalHeader()->setStretchLastSection(true);
+    day_view_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    day_view_->horizontalHeader()->setSectionResizeMode(DayTradesModel::Contract, QHeaderView::Stretch);
+    day_view_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    day_view_->setSizeAdjustPolicy(QAbstractScrollArea::AdjustToContents);
+    db->addWidget(day_view_);
+    day_empty_ = new QLabel(day_body_);
+    day_empty_->setObjectName("day_empty");
+    day_empty_->setForegroundRole(QPalette::PlaceholderText);
+    db->addWidget(day_empty_);
     dv->addWidget(day_body_);
     lv->addWidget(day_box_);
     lv->addStretch(1);
@@ -207,7 +355,8 @@ TradeHistoryPanel::TradeHistoryPanel(AppContext& ctx, QWidget* parent) : QWidget
     splitter_->addWidget(right_);
     splitter_->setStretchFactor(0, 2);
     splitter_->setStretchFactor(1, 1);
-    cv->addWidget(splitter_, 1);
+    cv->addWidget(splitter_);
+    cv->addStretch(1);
     scroll_->setWidget(content);
     outer->addWidget(scroll_, 1);
 
@@ -264,6 +413,7 @@ TradeHistoryPanel::TradeHistoryPanel(AppContext& ctx, QWidget* parent) : QWidget
             refresh_->setEnabled(!reading);
             update_message();
         });
+        connect(svc_, &trades::TradeHistoryService::completeness_changed, this, &TradeHistoryPanel::refresh_completeness);
     } else {
         refresh_->setEnabled(false);
     }
@@ -271,10 +421,56 @@ TradeHistoryPanel::TradeHistoryPanel(AppContext& ctx, QWidget* parent) : QWidget
     fill_months();
     fill_accounts();
     fill_tickers();
+    style_ = PnlStyle::from(palette());
+    day_model_->set_style(style_);
+    apply_style();
     update_message();
+    refresh_sections();
 }
 
 TradeHistoryPanel::~TradeHistoryPanel() = default;
+
+QFrame* TradeHistoryPanel::card(const QString& name, const QString& title, const QStringList& lines) {
+    auto* box = new QFrame;
+    box->setObjectName("kpi_card");
+    box->setAccessibleName(title);
+    auto* v = new QVBoxLayout(box);
+    v->setContentsMargins(14, 10, 14, 12);
+    v->setSpacing(3);
+    auto* t = new QLabel(title, box);
+    t->setObjectName("kpi_" + name + "_title");
+    QFont tf = t->font();
+    tf.setBold(true);
+    t->setFont(tf);
+    v->addWidget(t);
+    auto* value = new QLabel(box);
+    value->setObjectName("kpi_" + name + "_value");
+    value->setTextFormat(Qt::RichText);
+    QFont vf = tabular(font());
+    vf.setPointSizeF(font().pointSizeF() * 1.7);
+    vf.setBold(true);
+    value->setFont(vf);
+    v->addWidget(value);
+    kpi_.insert(name + "_value", value);
+    for (const auto& l : lines) {
+        auto* line = new QLabel(box);
+        line->setObjectName("kpi_" + name + "_" + l);
+        line->setTextFormat(Qt::RichText);
+        line->setFont(tabular(font()));
+        line->setForegroundRole(QPalette::PlaceholderText);
+        line->setWordWrap(true);
+        v->addWidget(line);
+        kpi_.insert(name + "_" + l, line);
+    }
+    v->addStretch(1);
+    return box;
+}
+
+qint64 TradeHistoryPanel::to_local(Millis t) const {
+    if (ctx_.calendar)
+        if (auto z = ctx_.calendar->zone("America/New_York")) return z->utc_to_local(t);
+    return t - 5 * 3600000LL;  // no calendar (some tests): Eastern Standard Time
+}
 
 trades::Selection TradeHistoryPanel::selection() const {
     trades::Selection s;
@@ -384,6 +580,7 @@ void TradeHistoryPanel::on_service_changed() {
     fill_tickers();
     --building_;
     update_message();
+    refresh_sections();
     Q_EMIT selection_changed();
 }
 
@@ -422,13 +619,220 @@ void TradeHistoryPanel::set_day_collapsed(bool on) {
 
 void TradeHistoryPanel::emit_changed() {
     if (building_) return;
+    day_chosen_ = false;  // a new selection starts on its latest day
     update_message();
+    refresh_sections();
     Q_EMIT selection_changed();
     Q_EMIT state_changed();
 }
 
+void TradeHistoryPanel::refresh_sections() {
+    if (!svc_ || !svc_->loaded()) {
+        completeness_->hide();
+        return;
+    }
+    const auto s = selection();
+    const auto res = svc_->results(s);
+    refresh_cards(res.summary, s.kind);
+    refresh_completeness();
+    // The calendar's month (D10): the chosen month, else the latest with trades.
+    if (s.month > 0) {
+        cal_year_ = s.from.year();
+        cal_month_ = s.month;
+    } else if (res.latest_month) {
+        cal_year_ = s.from.year();
+        cal_month_ = *res.latest_month;
+    } else {
+        cal_year_ = cal_month_ = 0;
+    }
+    refresh_day();
+}
+
+void TradeHistoryPanel::refresh_cards(const trades::Summary& sum, trades::KindFilter kind) {
+    auto m = [this](double v) { return coloured(money(v), v, style_); };
+    auto om = [&](const std::optional<double>& v) { return v ? m(*v) : QString::fromUtf8("—"); };
+    auto hold = [](const std::optional<Millis>& h) { return h ? trades::hold_label(*h) : QString::fromUtf8("—"); };
+    auto set = [this](const QString& k, const QString& text) {
+        if (auto* l = kpi_.value(k)) l->setText(text);
+    };
+    const QString dash = QString::fromUtf8("—"), dot = QString::fromUtf8(" · ");
+    // Net P&L, with Trades and Fees (D13: they follow every filter).
+    set("net_value", m(sum.net));
+    set("net_won_lost", "Won " + m(sum.won) + dot + "Lost " + m(sum.lost));
+    QString rate = "Win rate " + (sum.win_rate ? percent(*sum.win_rate) : dash) + QString(" (%1W / %2L)").arg(sum.wins).arg(sum.losses);
+    if (sum.scratches > 0) rate += dot + plural(sum.scratches, "scratch", "scratches");
+    set("net_win_rate", rate);
+    set("net_profit_factor", "Profit factor " + (sum.profit_factor ? QString::number(*sum.profit_factor, 'f', 2) : dash));
+    set("net_trades", "Trades " + en_us().toString(sum.trades));
+    QString fees;
+    if (!sum.any_fee) {
+        fees = sum.fees_complete ? "Fees " + money_abs(0) : "Fees " + dash + " (not reported)";
+    } else if (sum.fees_estimated > 0.005 && std::abs(sum.fees_estimated - sum.fees) < 0.005) {
+        fees = "Fees " + QString::fromUtf8("≈") + money_abs(sum.fees) + " (estimated)";
+    } else {
+        fees = "Fees " + money_abs(sum.fees);
+        if (sum.fees_estimated > 0.005) fees += QString::fromUtf8(" (≈") + money_abs(sum.fees_estimated) + " estimated)";
+    }
+    if (sum.any_fee && !sum.fees_complete) fees += dot + "some not reported or pending";
+    set("net_fees", fees);
+    // Averages and medians (D8: days with a closed trade).
+    set("avg_value", sum.avg_day ? m(*sum.avg_day) + " / day" : dash);
+    set("avg_trade", "Avg trade " + om(sum.avg_trade));
+    set("avg_win_loss", "Avg win " + om(sum.avg_win) + dot + "Avg loss " + om(sum.avg_loss));
+    set("avg_hold", "Avg hold " + hold(sum.avg_hold));
+    set("med_value", sum.med_day ? m(*sum.med_day) + " / day" : dash);
+    set("med_trade", "Med trade " + om(sum.med_trade));
+    set("med_win_loss", "Med win " + om(sum.med_win) + dot + "Med loss " + om(sum.med_loss));
+    set("med_hold", "Med hold " + hold(sum.med_hold));
+    // Drawdown (D12).
+    set("drawdown_value", m(sum.max_drawdown));
+    if (auto* l = kpi_.value("drawdown_value")) {
+        l->setToolTip(sum.dd_trough.isValid()
+                          ? QString("From the peak %1 to %2, by closed trades per day")
+                                .arg(sum.dd_peak.isValid() ? en_us().toString(sum.dd_peak, "d MMM yyyy") : QString("at the start"),
+                                     en_us().toString(sum.dd_trough, "d MMM yyyy"))
+                          : QString("No drawdown"));
+    }
+    auto extreme = [&](const char* label, const std::optional<trades::Extreme>& e) {
+        if (!e) return QString(label) + " " + dash;
+        return QString(label) + " " + m(e->net) + dot + e->contract.toHtmlEscaped() + dot + en_us().toString(e->date, "d MMM");
+    };
+    set("drawdown_win", extreme("Largest win", sum.largest_win));
+    set("drawdown_loss", extreme("Largest loss", sum.largest_loss));
+    // Options volume: options only (D13).
+    if (kind == trades::KindFilter::Stocks || sum.option_trades == 0) {
+        set("options_value", "No option trades");
+        set("options_zero_dte", QString());
+    } else {
+        set("options_value", count(sum.contracts) + " contracts");
+        set("options_zero_dte", "0DTE " + percent(double(sum.zero_dte) / sum.option_trades, 0) +
+                                    QString(" (%1 of %2)").arg(sum.zero_dte).arg(plural(sum.option_trades, "trade", "trades")));
+    }
+}
+
+void TradeHistoryPanel::refresh_completeness() {
+    const auto s = selection();
+    if (!svc_ || !svc_->loaded() || s.account.isEmpty()) {
+        completeness_->hide();
+        return;
+    }
+    const auto c = svc_->completeness(s.broker, s.account);
+    if (!c.differs() && c.skipped == 0) {
+        completeness_->hide();
+        return;
+    }
+    QStringList tip;
+    if (c.differs()) {
+        completeness_->setText(QString::fromUtf8("⚠ Positions differ"));
+        tip << "The recorded fills leave open positions that the broker's list doesn't match, so some fills may be missing:";
+        for (const auto& d : c.differences)
+            tip << QString("%1: recorded %2, broker %3").arg(d.symbol, count(d.journal), count(d.broker_qty));
+    } else {
+        completeness_->setText(QString::fromUtf8("⚠ ") + plural(c.skipped, "fill skipped", "fills skipped"));
+    }
+    if (c.skipped > 0)
+        tip << QString("%1 of instruments other than US stocks, ETFs and options (futures, FX, bonds, crypto) not counted.")
+                   .arg(plural(c.skipped, "fill", "fills"));
+    tip << kNotRecorded;
+    completeness_->setToolTip(tip.join("\n"));
+    completeness_->show();
+}
+
+void TradeHistoryPanel::show_day(const QDate& day) {
+    day_from_ = day_to_ = day;
+    week_ = false;
+    day_chosen_ = true;
+    refresh_day();
+}
+
+void TradeHistoryPanel::show_week(const QDate& monday) {
+    day_from_ = monday;
+    day_to_ = monday.addDays(4);
+    week_ = true;
+    day_chosen_ = true;
+    refresh_day();
+}
+
+void TradeHistoryPanel::refresh_day() {
+    QVector<trades::Trade> list;
+    const auto s = selection();
+    if (svc_ && svc_->loaded() && cal_month_ > 0) {
+        const QDate first(cal_year_, cal_month_, 1), last = first.addMonths(1).addDays(-1);
+        const bool inside = day_from_.isValid() && day_to_ >= first && day_from_ <= last;
+        if (!day_chosen_ || !inside) {
+            // The latest day with trades in the calendar's month.
+            const auto month = svc_->closing_between(s, first, last);
+            QDate latest;
+            for (const auto& t : month) latest = std::max(latest, t.close_date);
+            day_from_ = day_to_ = latest;
+            week_ = false;
+            day_chosen_ = false;
+        }
+        if (day_from_.isValid()) list = svc_->closing_between(s, day_from_, day_to_);
+    } else {
+        day_from_ = day_to_ = QDate();
+        week_ = false;
+    }
+    double net = 0;
+    for (const auto& t : list) net += t.net;
+    QString title = "Trades";
+    if (day_from_.isValid()) {
+        title = week_ ? "Trades for the week of " + en_us().toString(day_from_, "MMM d, yyyy")
+                      : "Trades for " + en_us().toString(day_from_, "dddd, MMM d, yyyy");
+        title += list.isEmpty() ? QString(" (no trades)")
+                                : QString(" (%1%2%3)").arg(plural(list.size(), "trade", "trades"), QString::fromUtf8(" · "), money(net));
+    }
+    day_header_->setText(title);
+    day_model_->set_trades(list);
+    day_view_->setVisible(!list.isEmpty());
+    day_empty_->setText(list.isEmpty() ? QString("No closed trades to list.") : QString());
+    day_empty_->setVisible(list.isEmpty());
+}
+
+void TradeHistoryPanel::apply_style() {
+    const QPalette p = palette();
+    const QColor b = p.color(QPalette::Base), t = p.color(QPalette::Text);
+    auto mix = [&](double k) {
+        return QColor::fromRgbF(b.redF() + (t.redF() - b.redF()) * k, b.greenF() + (t.greenF() - b.greenF()) * k,
+                                b.blueF() + (t.blueF() - b.blueF()) * k);
+    };
+    const QString base = b.name(), border = mix(0.16).name(),
+                  button = p.color(QPalette::Button).name(), hl = p.color(QPalette::Highlight).name(),
+                  hl_text = p.color(QPalette::HighlightedText).name();
+    const QString sheet = QString(
+                              "QFrame#kpi_card, QFrame#calendar_section, QFrame#day_section, QFrame#curve_section, "
+                              "QFrame#calls_puts_section, QFrame#tickers_section { background: %1; border: 1px solid %2; "
+                              "border-radius: 6px; }"
+                              "QWidget#timeframes QToolButton, QWidget#kinds QToolButton { padding: 3px 10px; border: 1px solid %2; "
+                              "background: %3; }"
+                              "QWidget#timeframes QToolButton:checked, QWidget#kinds QToolButton:checked { background: %4; "
+                              "color: %5; border-color: %4; }"
+                              "QLabel#completeness { color: %6; }")
+                              .arg(base, border, button, hl, hl_text, style_.dark ? "#f9ab00" : "#b06000");
+    if (styleSheet() != sheet) setStyleSheet(sheet);
+}
+
+void TradeHistoryPanel::changeEvent(QEvent* e) {
+    QWidget::changeEvent(e);
+    if (e->type() != QEvent::PaletteChange) return;
+    style_ = PnlStyle::from(palette());
+    day_model_->set_style(style_);
+    apply_style();
+    refresh_sections();
+}
+
+void TradeHistoryPanel::place_cards(int columns) {
+    auto* grid = static_cast<QGridLayout*>(kpi_row_->layout());
+    if (grid->columnCount() == columns && grid->count() == cards_.size() && placed_columns_ == columns) return;
+    for (auto* c : cards_) grid->removeWidget(c);
+    for (int i = 0; i < cards_.size(); ++i) grid->addWidget(cards_[i], i / columns, i % columns);
+    for (int c = 0; c < 5; ++c) grid->setColumnStretch(c, c < columns ? 1 : 0);
+    placed_columns_ = columns;
+}
+
 void TradeHistoryPanel::apply_orientation() {
     const bool narrow = width() < kNarrowWidth;
+    place_cards(narrow ? 3 : 5);
     if (narrow && splitter_->orientation() == Qt::Horizontal) {
         splitter_->setOrientation(Qt::Vertical);
     } else if (!narrow && splitter_->orientation() == Qt::Vertical) {
@@ -489,6 +893,7 @@ void TradeHistoryPanel::restore(const QJsonObject& o) {
     fill_tickers();
     --building_;
     update_message();
+    refresh_sections();
     Q_EMIT selection_changed();
 }
 

@@ -5,13 +5,18 @@
 // filters apply to everything on the page.
 #pragma once
 
+#include <QAbstractTableModel>
+#include <QHash>
 #include <QJsonObject>
 #include <QList>
 #include <QWidget>
 
+#include <functional>
+
 #include "trades/round_trips.hpp"
 #include "trades/trade_history.hpp"
 #include "ui/app_context.hpp"
+#include "ui/pnl_style.hpp"
 
 class QButtonGroup;
 class QComboBox;
@@ -19,6 +24,7 @@ class QFrame;
 class QLabel;
 class QScrollArea;
 class QSplitter;
+class QTableView;
 class QToolButton;
 class QVBoxLayout;
 
@@ -27,6 +33,30 @@ class TradeHistoryService;
 }
 
 namespace swa::ui {
+
+// The day's trades (docs/trade-history-plan.md, "Day table"): a static model of closed trades, rebuilt when the day or
+// the data changes (not a LiveTableModel: nothing here ticks).
+class DayTradesModel : public QAbstractTableModel {
+    Q_OBJECT
+public:
+    enum Column { Time, Contract, Side, Qty, EntryExit, Hold, Fees, Net, ColumnCount };
+    // `to_local`: a UTC time as New York wall-clock milliseconds since the epoch.
+    explicit DayTradesModel(std::function<qint64(Millis)> to_local, QObject* parent = nullptr);
+    void set_trades(QVector<trades::Trade> list);
+    void set_style(const PnlStyle& s);
+    int rowCount(const QModelIndex& parent = {}) const override;
+    int columnCount(const QModelIndex& parent = {}) const override;
+    QVariant data(const QModelIndex& idx, int role) const override;
+    QVariant headerData(int section, Qt::Orientation o, int role) const override;
+    const trades::Trade& trade(int row) const { return rows_[row]; }
+    QString cell_text(int row, int col) const;
+    QString tool_tip(int row, int col) const;
+
+private:
+    QVector<trades::Trade> rows_;
+    std::function<qint64(Millis)> to_local_;
+    PnlStyle style_;
+};
 
 class TradeHistoryPanel : public QWidget {
     Q_OBJECT
@@ -56,12 +86,27 @@ public:
     QWidget* right_column() const { return right_; }
     bool day_collapsed() const { return day_collapsed_; }
     void set_day_collapsed(bool on);
+    // A KPI card's label by name ("net_value", "net_win_rate", "avg_value", "drawdown_value", "options_value", ...).
+    QLabel* kpi(const QString& name) const { return kpi_.value(name); }
+    QLabel* completeness_badge() const { return completeness_; }
+    // The day table: one day's closed trades, or one week's (Monday to Friday). It starts on the latest day with trades
+    // in the calendar's month; the calendar (H6) chooses others.
+    void show_day(const QDate& day);
+    void show_week(const QDate& monday);
+    QDate day() const { return day_from_; }
+    bool showing_week() const { return week_; }
+    DayTradesModel* day_model() const { return day_model_; }
+    QTableView* day_view() const { return day_view_; }
+    QToolButton* day_header() const { return day_header_; }
+    // The month the calendar shows: the chosen month, else the latest with trades (D10). {0, 0} without trades.
+    QPair<int, int> calendar_month() const { return {cal_year_, cal_month_}; }
 
 Q_SIGNALS:
     void selection_changed();
     void state_changed();  // something saved with the workspace changed
 
 protected:
+    void changeEvent(QEvent* e) override;
     void showEvent(QShowEvent* e) override;
     void hideEvent(QHideEvent* e) override;
     void resizeEvent(QResizeEvent* e) override;
@@ -77,6 +122,15 @@ private:
     void update_message();
     void apply_orientation();
     void emit_changed();
+    void apply_style();
+    // Everything the page shows for the selection: the cards, the completeness badge, the calendar's month and the day table.
+    void refresh_sections();
+    void refresh_cards(const trades::Summary& sum, trades::KindFilter kind);
+    void refresh_completeness();
+    void refresh_day();
+    QFrame* card(const QString& name, const QString& title, const QStringList& lines);
+    void place_cards(int columns);  // five in a row, or a grid of three columns when narrow
+    qint64 to_local(Millis t) const;
 
     AppContext& ctx_;
     trades::TradeHistoryService* svc_{nullptr};
@@ -100,6 +154,17 @@ private:
     QToolButton* day_header_{nullptr};
     QWidget* day_body_{nullptr};
     bool day_collapsed_{false};
+    QHash<QString, QLabel*> kpi_;
+    QList<QFrame*> cards_;
+    int placed_columns_{0};
+    DayTradesModel* day_model_{nullptr};
+    QTableView* day_view_{nullptr};
+    QLabel* day_empty_{nullptr};
+    QDate day_from_, day_to_;  // the day table's range: one day, or Monday to Friday
+    bool week_{false};
+    bool day_chosen_{false};  // chosen on the calendar: kept while the data changes
+    int cal_year_{0}, cal_month_{0};
+    PnlStyle style_;
     QList<int> wide_sizes_;  // the splitter's sizes side by side (saved); unused while narrow
     // What a restore asked for, applied as the lists fill (the service may not have read yet).
     QString wanted_timeframe_, wanted_account_, wanted_ticker_;

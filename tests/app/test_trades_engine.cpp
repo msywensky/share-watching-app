@@ -10,38 +10,6 @@ using Side = market::Side;
 
 namespace {
 
-const QString kV1 = "SPY261016C00582000";
-const QString kV2 = "QQQ261015P00495000";
-const QString kV6 = "AAPL261016C00260000";
-
-void add_v1(TradesRig& r, const QString& account = "DU1", int stop_after = 4) {
-    r.buy(kV1, 5, 2.00, r.ny(2026, 10, 15, 9, 30), 3.25, account);
-    if (stop_after > 1) r.buy(kV1, 5, 2.20, r.ny(2026, 10, 15, 9, 35), 3.25, account);
-    if (stop_after > 2) r.sell(kV1, 4, 3.00, r.ny(2026, 10, 15, 9, 50), 2.60, account);
-    if (stop_after > 3) r.sell(kV1, 6, 2.50, r.ny(2026, 10, 15, 10, 10), 3.90, account);
-}
-
-void add_v2(TradesRig& r, const QString& account = "DU1", const QString& broker = "ib", std::optional<double> c1 = 1.30,
-            std::optional<double> c2 = 1.30) {
-    r.sell(kV2, 2, 1.50, r.ny(2026, 10, 15, 10, 18), c1, account, broker);
-    r.buy(kV2, 2, 0.40, r.ny(2026, 10, 15, 10, 30), c2, account, broker);
-}
-
-void add_v6(TradesRig& r) { r.buy(kV6, 3, 0.50, r.ny(2026, 10, 16, 15, 0), 1.95); }
-
-// V10: +300.00 (10-14), -100.00 (10-14), +587.00 (10-15, V1), +217.40 (10-15, V2), 0.00 (10-15, scratch), -151.95 (10-16, V6).
-void add_v10(TradesRig& r) {
-    r.buy("AAPL", 100, 200.00, r.ny(2026, 10, 14, 10, 0));
-    r.sell("AAPL", 100, 203.00, r.ny(2026, 10, 14, 11, 0));
-    r.buy("TSLA", 10, 250.00, r.ny(2026, 10, 14, 12, 0));
-    r.sell("TSLA", 10, 240.00, r.ny(2026, 10, 14, 13, 0));
-    add_v1(r);
-    add_v2(r);
-    r.buy("QQQ", 10, 500.00, r.ny(2026, 10, 15, 11, 0));
-    r.sell("QQQ", 10, 500.00, r.ny(2026, 10, 15, 11, 30));
-    add_v6(r);
-}
-
 const Trade* only(const QVector<Trade>& list, const QString& symbol) {
     const Trade* found = nullptr;
     for (const auto& t : list)

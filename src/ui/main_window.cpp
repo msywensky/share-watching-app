@@ -47,6 +47,7 @@
 #include "ui/option_chain.hpp"
 #include "ui/order_ticket.hpp"
 #include "ui/orders_panel.hpp"
+#include "trades/trade_history.hpp"
 #include "trading/order_service.hpp"
 #include "ui/chart_prefs.hpp"
 #include "ui/ui_font.hpp"
@@ -216,6 +217,7 @@ void MainWindow::open_settings(const QString& page) {
     if (d.exec() == QDialog::Accepted) {
         apply_display_settings();
         if (ticket_) ticket_->reload_settings();  // the quantity buttons
+        if (ctx_.trade_history) ctx_.trade_history->reload_settings();  // the fee estimates (D6)
     }
 }
 

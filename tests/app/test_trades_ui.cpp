@@ -13,12 +13,21 @@
 #include <QScrollArea>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QGroupBox>
+#include <QLineEdit>
 #include <QStatusBar>
+#include <QTableView>
+#include <QTextDocument>
 #include <QToolBar>
 
+#include "alpaca/alpaca.hpp"
+#include "demo/demo.hpp"
+#include "ib/ib.hpp"
+#include "market/registry.hpp"
 #include "options/options.hpp"
 #include "trades/trade_history.hpp"
 #include "ui/chart_window.hpp"
+#include "ui/dialogs.hpp"
 #include "ui/main_window.hpp"
 #include "ui/trade_history_panel.hpp"
 
@@ -421,4 +430,323 @@ TEST_CASE("the page says what it is doing and when there is nothing to show", "[
     r.win->resize(1500, 900);
     spin(30);
     CHECK(page->splitter()->orientation() == Qt::Horizontal);
+}
+
+// ================================================================ H5: filters, KPI cards and the day table
+
+namespace {
+
+// The page on its own over a service, with the broker registry's entries, and fee rates read from the user store as the
+// app reads them.
+struct PageRig : TradesRig {
+    hub::DataHub hub;
+    market::BrokerRegistry brokers;
+    std::unique_ptr<TradeHistoryService> svc;
+    ui::AppContext ctx;
+    std::unique_ptr<ui::TradeHistoryPanel> page;
+
+    PageRig() {
+        brokers.add(swa::demo::registry_entry());
+        brokers.add(swa::alpaca::registry_entry());
+        brokers.add(swa::ib::registry_entry());
+        ctx.hub = &hub;
+        ctx.user = stores.user.get();
+        ctx.calendar = &cal;
+        ctx.brokers = &brokers;
+    }
+    trades::Env page_env() const {
+        auto e = env();
+        e.fee_rate = [this](const QString& b) {
+            return trades::FeeRate{trades::parse_fee_rate(stores.user->setting(trades::fee_setting_key(b, false)).toString()),
+                                   trades::parse_fee_rate(stores.user->setting(trades::fee_setting_key(b, true)).toString())};
+        };
+        return e;
+    }
+    // Builds the service and shows the page, then waits for the first read.
+    ui::TradeHistoryPanel* show(int width = 1400) {
+        svc = std::make_unique<TradeHistoryService>(std::make_unique<RowsSource>(&rows), page_env(), &hub);
+        ctx.trade_history = svc.get();
+        page = std::make_unique<ui::TradeHistoryPanel>(ctx);
+        page->resize(width, 900);
+        page->show();
+        REQUIRE(wait_until([&] { return svc->loaded(); }, 3000));
+        spin(10);
+        return page.get();
+    }
+    QString text(const QString& kpi) const {
+        auto* l = page->kpi(kpi);
+        REQUIRE(l);
+        QTextDocument d;
+        d.setHtml(l->text());
+        return d.toPlainText();
+    }
+    void choose_account(const QString& key) {
+        const int i = page->account_box()->findData(key);
+        REQUIRE(i >= 0);
+        page->account_box()->setCurrentIndex(i);
+    }
+    QStringList day_column(int col) const {
+        QStringList out;
+        for (int i = 0; i < page->day_model()->rowCount(); ++i) out << page->day_model()->cell_text(i, col);
+        return out;
+    }
+};
+
+}  // namespace
+
+TEST_CASE("the KPI cards show a selection's statistics", "[trades][ui]") {
+    PageRig r;
+    add_v10(r);
+    r.show();
+    CHECK(r.page->selection().account == "DU1");
+    CHECK(r.text("net_value") == "+$852.45");
+    CHECK(r.text("net_won_lost") == QString::fromUtf8("Won +$1,104.40 · Lost -$251.95"));
+    CHECK(r.text("net_win_rate") == QString::fromUtf8("Win rate 60.0% (3W / 2L) · 1 scratch"));
+    CHECK(r.text("net_profit_factor") == "Profit factor 4.38");
+    CHECK(r.text("net_trades") == "Trades 6");
+    CHECK(r.text("drawdown_value") == "-$151.95");
+    CHECK(r.text("drawdown_win").startsWith("Largest win +$587.00"));
+    CHECK(r.text("drawdown_win").contains("SPY 582C 16 Oct 26"));
+    CHECK(r.text("drawdown_loss").startsWith("Largest loss -$151.95"));
+    // Three days with trades: +200.00, +804.40, -151.95.
+    CHECK(r.text("avg_value") == "+$284.15 / day");
+    CHECK(r.text("med_value") == "+$200.00 / day");
+    CHECK(r.text("options_value") == "15 contracts");  // V1 10, V2 2, V6 3
+    // The values use digits of one width.
+    CHECK(r.page->kpi("net_value")->font().pointSizeF() > r.page->font().pointSizeF());
+}
+
+TEST_CASE("the account box lists each account with its PAPER or LIVE badge, and has no All entry", "[trades][ui]") {
+    PageRig r;
+    r.buy("AAPL", 1, 100, r.ny(2026, 10, 14, 10));
+    r.sell("AAPL", 1, 101, r.ny(2026, 10, 14, 11));
+    r.exec("ib", "U2", "TSLA", market::Side::Buy, 1, 100, r.ny(2026, 10, 14, 10), 1.0, market::PaperFlag::Live);
+    r.exec("alpaca", "PA1", "MSFT", market::Side::Buy, 1, 100, r.ny(2026, 10, 14, 10), std::nullopt, market::PaperFlag::Paper);
+    r.show();
+    auto* box = r.page->account_box();
+    REQUIRE(box->count() == 3);
+    QStringList texts;
+    for (int i = 0; i < box->count(); ++i) {
+        texts << box->itemText(i);
+        CHECK_FALSE(box->itemText(i).startsWith("All"));
+        CHECK_FALSE(box->itemText(i).contains("DU1"));  // masked
+        CHECK_FALSE(box->itemText(i).contains("PA1"));
+    }
+    CHECK(texts.filter("PAPER").size() == 2);
+    CHECK(texts.filter("LIVE").size() == 1);
+    // More than one broker: each entry names its broker.
+    CHECK(texts.filter("Alpaca").size() == 1);
+    CHECK(texts.filter("Interactive Brokers").size() == 2);
+}
+
+TEST_CASE("the year buttons read YTD, 2025, 2024 in 2026", "[trades][ui]") {
+    PageRig r;
+    r.show();
+    const auto buttons = r.page->timeframe_group()->buttons();
+    QStringList labels;
+    for (int i = 0; i < 3; ++i) labels << r.page->timeframe_group()->button(i)->text();
+    CHECK(labels == QStringList{"YTD", "2025", "2024"});
+    CHECK(buttons.size() == 3);
+    CHECK(r.page->timeframe_group()->checkedId() == 0);
+    CHECK(r.page->selection().from == QDate(2026, 1, 1));
+    // After New Year's Day the buttons move on.
+    r.now = r.ny(2027, 1, 4, 12);
+    r.svc->on_clock();
+    spin(10);
+    CHECK(r.page->timeframe_group()->button(0)->text() == "YTD");
+    CHECK(r.page->timeframe_group()->button(1)->text() == "2026");
+    CHECK(r.page->timeframe_group()->button(2)->text() == "2025");
+}
+
+TEST_CASE("changing the timeframe, month, account, ticker or kind changes the cards", "[trades][ui]") {
+    PageRig r;
+    add_v10(r);
+    r.buy("NVDA", 10, 100.00, r.ny(2026, 9, 30, 10, 0));
+    r.sell("NVDA", 10, 105.00, r.ny(2026, 9, 30, 11, 0));  // +50.00 in September
+    r.buy("AAPL", 10, 100.00, r.ny(2025, 6, 2, 10, 0));
+    r.sell("AAPL", 10, 90.00, r.ny(2025, 6, 2, 11, 0));  // -100.00 in 2025
+    r.exec("ib", "U2", "TSLA", market::Side::Buy, 1, 100, r.ny(2026, 10, 14, 10), 0.0, market::PaperFlag::Live);
+    r.exec("ib", "U2", "TSLA", market::Side::Sell, 1, 120, r.ny(2026, 10, 14, 11), 0.0, market::PaperFlag::Live);
+    r.show();
+    CHECK(r.page->selection().account == "U2");  // live first (D2)
+    CHECK(r.text("net_value") == "+$20.00");
+    r.choose_account("ib/DU1");
+    int changes = 0;
+    QObject::connect(r.page.get(), &ui::TradeHistoryPanel::selection_changed, [&] { ++changes; });
+    CHECK(r.text("net_value") == "+$902.45");
+    r.page->month_box()->setCurrentIndex(r.page->month_box()->findData(10));
+    CHECK(r.text("net_value") == "+$852.45");
+    r.page->month_box()->setCurrentIndex(r.page->month_box()->findData(9));
+    CHECK(r.text("net_value") == "+$50.00");
+    r.page->month_box()->setCurrentIndex(0);
+    r.page->ticker_box()->setCurrentIndex(r.page->ticker_box()->findData("SPY"));
+    CHECK(r.text("net_value") == "+$587.00");
+    CHECK(r.text("net_trades") == "Trades 1");
+    r.page->ticker_box()->setCurrentIndex(0);
+    r.page->kind_group()->button(int(trades::KindFilter::Stocks))->click();
+    CHECK(r.text("net_value") == "+$250.00");  // AAPL +300, TSLA -100, QQQ 0, NVDA +50
+    r.page->kind_group()->button(int(trades::KindFilter::All))->click();
+    r.page->timeframe_group()->button(1)->click();  // 2025
+    CHECK(r.text("net_value") == "-$100.00");
+    r.page->timeframe_group()->button(0)->click();
+    r.choose_account("ib/U2");
+    CHECK(r.text("net_value") == "+$20.00");
+    CHECK(changes == 10);
+}
+
+TEST_CASE("the month box starts on Whole year, and changing the timeframe sets it back", "[trades][ui]") {
+    PageRig r;
+    add_v10(r);
+    r.show();
+    auto* m = r.page->month_box();
+    CHECK(m->currentData().toInt() == 0);
+    CHECK(m->currentText() == "Whole year");
+    // YTD on 19 Oct 2026: January to October only.
+    CHECK(m->count() == 11);
+    CHECK(m->itemText(m->count() - 1).startsWith("Oct"));
+    m->setCurrentIndex(m->findData(10));
+    CHECK(r.page->selection().month == 10);
+    r.page->timeframe_group()->button(1)->click();
+    CHECK(m->currentData().toInt() == 0);
+    CHECK(m->count() == 13);  // 2025: every month
+    // The calendar's month: the chosen month, else the latest with trades.
+    r.page->timeframe_group()->button(0)->click();
+    CHECK(r.page->calendar_month() == QPair<int, int>(2026, 10));
+    m->setCurrentIndex(m->findData(3));
+    CHECK(r.page->calendar_month() == QPair<int, int>(2026, 3));
+}
+
+TEST_CASE("with the kind filter on Stocks the option figures say No option trades, and Trades and Fees follow the filter",
+          "[trades][ui]") {
+    PageRig r;
+    add_v10(r);
+    r.show();
+    CHECK(r.text("net_trades") == "Trades 6");
+    CHECK(r.text("net_fees") == "Fees $17.55");  // V1 13.00 + V2 2.60 + V6 1.95
+    r.page->kind_group()->button(int(trades::KindFilter::Stocks))->click();
+    CHECK(r.text("options_value") == "No option trades");
+    CHECK(r.text("options_zero_dte").isEmpty());
+    CHECK(r.text("net_trades") == "Trades 3");
+    CHECK(r.text("net_fees") == "Fees $0.00");
+    r.page->kind_group()->button(int(trades::KindFilter::Options))->click();
+    CHECK(r.text("net_trades") == "Trades 3");
+    CHECK(r.text("options_value") != "No option trades");
+}
+
+TEST_CASE("the day table lists a day's trades under its title, with the open date of a trade opened on an earlier day",
+          "[trades][ui]") {
+    PageRig r;
+    add_v10(r);
+    r.buy("MSFT", 10, 400.00, r.ny(2026, 10, 13, 15, 0));
+    r.sell("MSFT", 10, 401.00, r.ny(2026, 10, 15, 10, 0));  // opened on Tuesday, closed on Thursday: +10.00
+    r.show();
+    // The default day: the latest with trades in the calendar's month (Friday 16 Oct: V6 expired).
+    CHECK(r.page->day() == QDate(2026, 10, 16));
+    CHECK(r.page->day_header()->text() == QString::fromUtf8("Trades for Friday, Oct 16, 2026 (1 trade · -$151.95)"));
+    CHECK(r.day_column(ui::DayTradesModel::Contract).value(0).contains("Expired"));
+    r.page->show_day(QDate(2026, 10, 15));
+    CHECK(r.page->day_header()->text() == QString::fromUtf8("Trades for Thursday, Oct 15, 2026 (4 trades · +$814.40)"));
+    CHECK(r.page->day_model()->rowCount() == 4);
+    QStringList headers;
+    for (int c = 0; c < r.page->day_model()->columnCount(); ++c)
+        headers << r.page->day_model()->headerData(c, Qt::Horizontal, Qt::DisplayRole).toString();
+    CHECK(headers == QStringList{"Time", "Contract", "Side", "Qty", "Entry / Exit", "Hold", "Fees", "Net P&L"});
+    const auto times = r.day_column(ui::DayTradesModel::Time);
+    CHECK(times.contains("13 Oct 15:00"));  // opened on an earlier day: its date shows
+    CHECK(times.contains("09:30"));
+    const auto nets = r.day_column(ui::DayTradesModel::Net);
+    CHECK(nets.contains("+$587.00"));
+    CHECK(nets.contains("$0.00"));
+    // A day without trades says so; a chosen day is kept while the data changes.
+    r.page->show_day(QDate(2026, 10, 12));
+    CHECK(r.page->day_header()->text() == "Trades for Monday, Oct 12, 2026 (no trades)");
+    CHECK(r.page->day_model()->rowCount() == 0);
+    r.buy("AAPL", 1, 1, r.ny(2026, 10, 19, 10));
+    r.svc->on_executions_changed();
+    REQUIRE(wait_until([&] { return r.svc->row_count() == int(r.rows.size()); }, 2000));
+    spin(10);
+    CHECK(r.page->day() == QDate(2026, 10, 12));
+    // The week: Monday to Friday.
+    r.page->show_week(QDate(2026, 10, 12));
+    CHECK(r.page->showing_week());
+    CHECK(r.page->day_header()->text() == QString::fromUtf8("Trades for the week of Oct 12, 2026 (7 trades · +$862.45)"));
+    // Collapsing hides the table and keeps the title.
+    r.page->set_day_collapsed(true);
+    CHECK_FALSE(r.page->day_view()->isVisibleTo(r.page.get()));
+    CHECK(r.page->day_header()->isVisibleTo(r.page.get()));
+}
+
+TEST_CASE("with no fills the page explains what it shows", "[trades][ui]") {
+    PageRig r;
+    r.show();
+    CHECK(r.page->message()->isVisible());
+    CHECK(r.page->message()->text().startsWith("No fills recorded yet."));
+    CHECK(r.page->message()->text().contains("fills this app recorded"));
+    CHECK_FALSE(r.page->completeness_badge()->isVisible());
+}
+
+TEST_CASE("the fee estimate fields save their rates, and the page re-prices Alpaca trades", "[trades][ui]") {
+    PageRig r;
+    r.exec("alpaca", "PA1", kV2, market::Side::Sell, 2, 1.50, r.ny(2026, 10, 15, 10, 18), std::nullopt, market::PaperFlag::Paper);
+    r.exec("alpaca", "PA1", kV2, market::Side::Buy, 2, 0.40, r.ny(2026, 10, 15, 10, 30), std::nullopt, market::PaperFlag::Paper);
+    r.show();
+    CHECK(r.text("net_value") == "+$220.00");
+    CHECK(r.text("net_fees") == QString::fromUtf8("Fees — (not reported)"));
+    {
+        ui::TradingPage settings(r.ctx);  // no order service: the fee estimates still show and save
+        // Alpaca doesn't report commissions; IB and the demo do.
+        REQUIRE(settings.fee_per_contract("alpaca"));
+        CHECK_FALSE(settings.fee_per_contract("ib"));
+        CHECK_FALSE(settings.fee_per_contract("demo"));
+        CHECK(settings.findChild<QGroupBox*>("fee_estimates")->title() ==
+              "Fee estimates (trade history only; orders don't use them)");
+        settings.fee_per_contract("alpaca")->setText("0.65");
+        settings.fee_per_share("alpaca")->setText("-1");  // refused: the field goes back to what is stored
+        settings.save();
+        CHECK(r.stores.user->setting("trade_history_fee_per_contract.alpaca").toString() == "0.65");
+        CHECK(r.stores.user->setting("trade_history_fee_per_share.alpaca").toString().isEmpty());
+        CHECK(settings.fee_per_share("alpaca")->text().isEmpty());
+    }
+    r.svc->reload_settings();  // what closing Settings does
+    spin(10);
+    CHECK(r.text("net_value") == "+$217.40");
+    CHECK(r.text("net_fees") == QString::fromUtf8("Fees ≈$2.60 (estimated)"));
+    r.page->show_day(QDate(2026, 10, 15));
+    CHECK(r.day_column(ui::DayTradesModel::Fees) == QStringList{QString::fromUtf8("≈2.60")});
+    // Emptying the field removes the rate.
+    {
+        ui::TradingPage settings(r.ctx);
+        CHECK(settings.fee_per_contract("alpaca")->text() == "0.65");
+        settings.fee_per_contract("alpaca")->clear();
+        settings.save();
+    }
+    r.svc->reload_settings();
+    spin(10);
+    CHECK(r.text("net_value") == "+$220.00");
+}
+
+TEST_CASE("the Fees column shows ≈ for an estimate, pending for a missing IB commission, and — with no rate", "[trades][ui]") {
+    PageRig r;
+    add_v2(r, "DU1", "ib", 1.30, std::nullopt);  // the closing fill's commission hasn't arrived
+    r.exec("alpaca", "PA1", "AAPL", market::Side::Buy, 10, 100, r.ny(2026, 10, 15, 11), std::nullopt, market::PaperFlag::Paper);
+    r.exec("alpaca", "PA1", "AAPL", market::Side::Sell, 10, 101, r.ny(2026, 10, 15, 12), std::nullopt, market::PaperFlag::Paper);
+    r.show();
+    r.choose_account("ib/DU1");
+    r.page->show_day(QDate(2026, 10, 15));
+    CHECK(r.day_column(ui::DayTradesModel::Fees) == QStringList{"pending"});
+    CHECK(r.page->day_model()->tool_tip(0, ui::DayTradesModel::Fees).contains("hasn't reported"));
+    CHECK(r.text("net_fees").contains("some not reported or pending"));
+    r.choose_account("alpaca/PA1");
+    r.page->show_day(QDate(2026, 10, 15));
+    CHECK(r.day_column(ui::DayTradesModel::Fees) == QStringList{QString::fromUtf8("—")});
+    CHECK(r.page->day_model()->tool_tip(0, ui::DayTradesModel::Fees).contains("no fee rate"));
+    r.stores.user->set_setting(trades::fee_setting_key("alpaca", true), "0.005");
+    r.svc->reload_settings();
+    spin(10);
+    r.page->show_day(QDate(2026, 10, 15));
+    CHECK(r.day_column(ui::DayTradesModel::Fees) == QStringList{QString::fromUtf8("≈0.10")});
+    CHECK(r.day_column(ui::DayTradesModel::Net) == QStringList{"+$9.90"});
+    // The muted colour marks the fees that aren't the broker's own.
+    const auto fg = r.page->day_model()->data(r.page->day_model()->index(0, ui::DayTradesModel::Fees), Qt::ForegroundRole);
+    CHECK(fg.isValid());
 }

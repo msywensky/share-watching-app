@@ -288,6 +288,17 @@ TEST_CASE("the synthetic source makes the latest session's fills on the demo sym
         CHECK(open.contains("DEMO2261218C00400000"));
         for (const auto& t : svc.trades().open)
             if (t.symbol.startsWith("DEMO2")) CHECK(t.underlying == "DEMO2");
+        // The synthetic fills aren't the demo broker's: its positions are never compared with them.
+        hub::DataHub hub;
+        TradeHistoryService with_hub(std::make_unique<trades::SyntheticFillSource>(r.env(), 20261213, price), r.env(), &hub);
+        with_hub.set_include_demo(true);
+        r.login.insert("demo/DEMO001", market::PaperFlag::Paper);  // on the demo broker's login
+        market::PositionList none;
+        none.complete = true;  // the demo broker: nothing open
+        hub.publish(market::PositionsTopic{"demo"}, none);
+        const auto l2 = with_hub.lease();
+        REQUIRE(wait_until([&] { return with_hub.loaded() && !with_hub.rebuilding(); }, 5000));
+        CHECK_FALSE(with_hub.completeness("demo", "DEMO001").differs());
     }
     SECTION("before the open: the last session's") {
         r.now = r.ny(2026, 12, 14, 9, 0);

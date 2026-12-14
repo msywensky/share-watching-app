@@ -71,6 +71,12 @@
 #include "ui/ui_font.hpp"
 #include "ui/chart_prefs.hpp"
 
+// Failed checks print a QString (and a QStringList's items) as text, not as "{?}".
+template <>
+struct Catch::StringMaker<QString> {
+    static std::string convert(const QString& s) { return '"' + s.toStdString() + '"'; }
+};
+
 namespace swa_test {
 using namespace swa;
 
