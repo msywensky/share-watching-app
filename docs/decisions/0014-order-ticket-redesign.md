@@ -1,0 +1,91 @@
+# 0014: The order ticket redesign
+
+Status: accepted (owner's approved mockup; amends plan Phase 8 item 5 where stated below).
+
+## Context
+
+The Phase 8 ticket listed every check on screen (refusals, warnings with an acknowledge box, notices, and the checks that
+passed), with a per-field age on the quote and a plain form layout. The owner reviewed a mockup of a calmer ticket and
+approved it with the decisions below. Behaviour does not change: `OrderService::validate()` is still the only validator,
+the ticket revalidates on every field change and shows what comes back, and the confirmation still binds the exact order
+for 30 s.
+
+## Decisions (owner)
+
+- **The checks are not listed on screen.** The ticket has one status line. Highest priority first: an outcome of an
+  action that failed (a contract that can't be traded here, the router's refusal) or is under way (finding the
+  contract); then a warning from validate (today only the duplicate guard) with its acknowledge box, which outranks the
+  Ok and Info outcomes (sent, not sent, confirmation expired); then those outcomes; then the trading
+  state read from the issues validate returned ("Trading enabled for paper account", "... for LIVE account", "Trading not
+  enabled for this account" as a link to Settings → Trading, "Choose an account" when the account was lost). Outcomes
+  clear on the next field change or reopen; the contract message stays while it applies.
+- **A tooltip on the action button says why.** Disabled: the refusal texts and any warning not yet acknowledged.
+  Enabled: the notices (through the market, spread, delayed quote, positions loading). The ticket shows no refusal,
+  notice or pass anywhere else. `OrderTicket::issues()` stays as the test accessor.
+- **The confirmation repeats two notices as amber caution lines** (owner decision, after the review): a limit more
+  than 5% through the market (`price.through`) and a wide option spread (`spread` with `Issue::highlight`, over 10% of
+  the mid). They come from the checks `OrderService::confirm()` runs when Submit is pressed, so they match the order
+  being confirmed, and they never block (`ConfirmDetails::cautions`).
+- **The duplicate acknowledgement lives in the status line** as a "Send again" box. It is the same acknowledgement as
+  before: `ack_box(code)` returns it and the reconciliation by code keeps the box (and a click on it) alive across
+  revalidations.
+- **Quote age only.** The header shows the last price large with "Last · age". The BID | MID | ASK card is display only.
+  A quote older than the order service's display freshness (`OrderService::freshness_ms()`, the setting behind "Live
+  marks no older than") gets a tooltip ("Quote is 50 h old (snapshot), not live") and an amber age. No new threshold.
+- **Bid / Mid / Ask sit beside the limit field**, in one framed field with its own up/down arrows (they call
+  `LadderSpinBox::stepBy`, so the tick ladder still applies). The whole field is disabled for Market orders.
+- **Configurable quantity buttons** under Quantity: four positive whole numbers for shares and four for options,
+  in Settings → Trading ("Quantity buttons, shares" / "options"; stored as `trading_qty_buttons_shares` and
+  `trading_qty_buttons_options`; defaults 1, 5, 10, 100 and 1, 2, 5, 10). Invalid input is refused on save and the field
+  goes back to the stored value. A button above the limits only sets the quantity; validation still refuses it. The
+  ticket reads the values on open and again when its window is activated (so after Settings is saved).
+- **Buy… / Sell… / Modify…** replace "Submit…" and "Amend…". "Modify" is the owner's word everywhere: the window title
+  "Modify order", the confirmation "Confirm the modification" with a "Modify order" button, and the status text
+  "Modification sent". The action button is filled in the side's colour; the Buy/Sell control is a segmented control.
+- **The confirmation takes the same look**: a header strip (PAPER blue, LIVE red) with the masked account and broker,
+  a large "BUY 2 AAPL" line coloured by side, key-value rows (Order, Est. notional, Quote now), the countdown, and Cancel
+  (the default, so Enter never places an order) beside the side-coloured action button. Every safety behaviour is kept.
+- The ticket has a 2 px window border (PAPER blue, LIVE red, neutral without an account) and builds its stylesheet from
+  the palette plus a few semantic colours per theme (buy, sell, warning, ok); the PAPER and LIVE colours are the same in
+  both themes. Fonts follow the user's UI font; prices use tabular figures.
+
+## Deviations from plan Phase 8 item 5
+
+1. **No per-field ages** on bid, ask and last: only the last price's age is shown.
+2. **The checks are not listed**, and passed checks are not shown in green. What the plan called "lists the refusals,
+   warnings (with an acknowledge box) and notices" is now the status line plus the tooltip above.
+3. **The limit refusal no longer links to Settings → Trading.** It only appears in the tooltip, which can't hold a link.
+   The one remaining link is the status line's "Trading not enabled for this account".
+4. Preview's "estimated cost" moved out of the Preview line into the notional card above it (Est. Notional); the Preview
+   line carries the commission, the margin change, the equity with loan and the broker's warning.
+
+5. **Superseded in the plan's Phase 8 text** (each place carries a note pointing here): the highlighted option-spread
+   notice (on the ticket it is a plain line in the Submit tooltip; the highlight now shows as a caution line in the
+   confirmation instead), "the ticket links to the setting" for the limits, and the on-screen issue list with the
+   green passed checks.
+
+## Review fixes (same change)
+
+- **The account a ticket acts for.** When modifying, the order's own broker and account are used everywhere (status line,
+  badge, border, position, router, capabilities, contract lookup), never what the combo shows. If that account isn't on a
+  login, the combo holds it as its own disabled entry "(not connected)". A new ticket opened for an account that isn't
+  listed (Portfolio's "Close position…" on a reconnecting account) opens on no account ("Choose an account"), not on the
+  first enabled one, which could have been LIVE. Only a request that names no account starts on the first enabled one.
+- **The header never cuts a name with "…".** It shrinks the font (not below the widget's base size), then wraps.
+- A warning outranks an Ok or Info outcome in the status line, so "Send again" is visible right after "Order sent".
+  Errors still come first. Only `account.off` reads "Trading not enabled for this account" (with the link); any other
+  refusal shows its own text.
+- A quote is stale (amber, "not live") by its newest bid, ask or trade time; if only the last trade is old, the tooltip
+  says "Last trade was N h ago".
+- The limit box keeps 4 decimals for a sub-cent tier but shows the precision of the tier at that price, adding digits
+  when the value needs them, so the display never hides the value.
+- Orders panel: "Amend…" is "Modify…".
+
+## Small implementation notes
+
+- `OrderService::freshness_ms()` is a const getter added for the ticket (nothing else in `swa_trading` changed).
+- When validate stops before the `account.on` pass without an account refusal (a modification of an order that can't be
+  changed any more), the status line shows validate's first refusal text instead of "Trading not enabled", which would
+  be untrue there.
+- The account combo's drop-down entries keep the masked account, PAPER/LIVE and "(trading off)"; the broker's name is in
+  each entry's tooltip.

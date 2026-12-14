@@ -10,6 +10,13 @@
 #include <QPushButton>
 #include <QTabBar>
 #include <QTableView>
+#include <QToolButton>
+#include <QToolTip>
+#include <QHelpEvent>
+#include <QStyle>
+#include <QKeyEvent>
+#include <QLineEdit>
+#include <QDialog>
 
 #include "demo/demo_broker.hpp"
 #include "market/symbology.hpp"
@@ -80,6 +87,29 @@ struct FakeChain final : market::IOptionChainProvider {
     }
 };
 
+// Money as the product formats it (the user's locale), so the expected strings follow the locale the tests run in.
+QString cur(double v) { return QLocale().toCurrencyString(v, "$"); }
+QString cur0(double v) { return "$" + QLocale().toString(v, 'f', 0); }
+
+// Forwards to a demo broker but never answers a preview until the test does.
+struct HoldPreviewRouter final : market::IOrderRouter {
+    market::IOrderRouter& inner;
+    std::function<void(market::OrderPreview)> held;
+    int calls{0};
+    explicit HoldPreviewRouter(demo::DemoBroker& b) : inner(static_cast<market::IOrderRouter&>(b)) {}
+    QString broker_id() const override { return inner.broker_id(); }
+    market::BrokerCapabilities capabilities() const override { return inner.capabilities(); }
+    void resolve(const Instrument& in, std::function<void(market::BrokerContract)> done) override { inner.resolve(in, std::move(done)); }
+    void preview(const market::OrderRequest&, std::function<void(market::OrderPreview)> done) override {
+        held = std::move(done);
+        ++calls;
+    }
+    quint64 connection_generation() const override { return inner.connection_generation(); }
+    QString trading_blocked() const override { return inner.trading_blocked(); }
+    void dispatch(const market::OrderOp& op, std::function<void(market::DispatchResult)> done) override { inner.dispatch(op, std::move(done)); }
+    void reconcile(std::function<void(market::ReconcileResult)> done) override { inner.reconcile(std::move(done)); }
+};
+
 struct TradeUi {
     TempStores s;
     hub::DataHub hub;
@@ -95,12 +125,13 @@ struct TradeUi {
     std::unique_ptr<demo::DemoBroker> broker;
     std::unique_ptr<orders::OrderJournal> journal;
     std::unique_ptr<orders::OrderService> svc;
+    std::unique_ptr<HoldPreviewRouter> hold;
     std::unique_ptr<ui::OrderTicket> ticket;
     ui::AppContext ctx;
     Instrument aaa;
     double bid{10.00}, ask{10.05};
 
-    explicit TradeUi(demo::DemoBroker::Options o = {}, bool with_router = true) {
+    explicit TradeUi(demo::DemoBroker::Options o = {}, bool with_router = true, bool hold_preview = false) {
         ctx.hub = &hub;
         ctx.market = s.market.get();
         ctx.user = s.user.get();
@@ -134,7 +165,12 @@ struct TradeUi {
         env.regular_session = [](const Instrument&, Millis) { return std::optional<bool>(true); };
         svc->set_env(env);
         if (with_router) {
-            svc->add_router(broker.get());
+            if (hold_preview) {
+                hold = std::make_unique<HoldPreviewRouter>(*broker);
+                svc->add_router(hold.get());
+            } else {
+                svc->add_router(broker.get());
+            }
             ctx.orders = svc.get();
             svc->set_account_enabled(o.id, o.account, true);
             ticket = std::make_unique<ui::OrderTicket>(ctx);
@@ -234,14 +270,14 @@ TEST_CASE("double-clicking Ask in the chain opens a Buy ticket at the ask, Bid a
     Q_EMIT p.view()->doubleClicked(m->index(row, ask_col));
     REQUIRE(u.ticket->isVisible());
     CHECK(u.ticket->instrument().id == call.id);
-    CHECK(u.ticket->side_box()->currentData().toInt() == int(market::Side::Buy));
+    CHECK(u.ticket->side() == market::Side::Buy);
     CHECK(u.ticket->limit_box()->value() == Catch::Approx(1.20));
     REQUIRE(wait_for([&] { return u.ticket->contract_resolved(); }));
     // The ticket holds its own demand while open.
     CHECK(u.hub.demand_priority("snapshot", QString::number(call.id)) == hub::TicketDemand);
     // Bid: the same ticket, reused, now a Sell at the bid.
     Q_EMIT p.view()->doubleClicked(m->index(row, bid_col));
-    CHECK(u.ticket->side_box()->currentData().toInt() == int(market::Side::Sell));
+    CHECK(u.ticket->side() == market::Side::Sell);
     CHECK(u.ticket->limit_box()->value() == Catch::Approx(1.10));
     u.ticket->close();
     CHECK(u.hub.demand_priority("optiontick", QString::number(call.id)) != hub::TicketDemand);
@@ -297,7 +333,7 @@ TEST_CASE("a demo order goes from the ticket through preview and confirmation to
 
     u.ticket->preview_button()->click();
     REQUIRE(wait_for([&] { return !u.ticket->preview_label()->text().startsWith("Asking"); }));
-    CHECK(u.ticket->preview_label()->text().contains("Estimated cost"));
+    CHECK(u.ticket->preview_label()->text().contains("Commission"));  // the notional is in the card above
     CHECK(u.broker->dispatched() == 0);  // a preview is not an order
 
     SECTION("no order goes out without the confirmation") {
@@ -365,7 +401,7 @@ TEST_CASE("the ticket shows the router's refusal instead of 'sent'", "[trading][
         u.ticket->limit_box()->setValue(9.60);
         spin(20);
         u.submit(true);
-        CHECK(u.ticket->status_label()->text().contains("Amendment sent"));
+        CHECK(u.ticket->status_label()->text().contains("Modification sent"));
         CHECK(u.ticket->last_order_ref() != old_ref);  // the replacement order
         // The refusal names the replacement, which the ticket follows: it reaches the ticket, not only the Orders panel.
         REQUIRE(wait_for([&] { return u.ticket->status_label()->text().contains("Not transmitted"); }));
@@ -391,30 +427,105 @@ TEST_CASE("the Orders panel offers Cancel only once the broker has identified th
     CHECK_FALSE(p.cancel_all_button()->isEnabled());
 }
 
-TEST_CASE("the ticket acknowledges warnings and links refusals to Settings → Trading", "[trading][ui]") {
+TEST_CASE("the ticket acknowledges the duplicate warning in its status line and lists refusals in Submit's tooltip", "[trading][ui]") {
     TradeUi u;
-    QString opened;
-    u.ctx.open_settings = [&](const QString& page) { opened = page; };
-    SECTION("a refusal blocks Submit") {
+    SECTION("a refusal blocks Submit and its text is the tooltip, not a line on screen") {
         u.open(ui::TicketRequest::Side::Buy, 600);  // above the 500-share limit
         CHECK_FALSE(u.ticket->submit_button()->isEnabled());
-        auto* l = u.ticket->findChild<QLabel*>("issue:limit.quantity");
-        REQUIRE(l);
-        CHECK(l->text().contains("Settings"));
-        Q_EMIT l->linkActivated("trading");
-        CHECK(wait_for([&] { return opened == "trading"; }));  // opened after the click returns
+        CHECK(u.ticket->submit_button()->toolTip().contains("500"));
+        CHECK(u.ticket->findChild<QLabel*>("issue:limit.quantity") == nullptr);
+        CHECK(u.ticket->status_text() == "✓ Trading enabled for paper account");  // refusals aren't shown in the line
+        // Back under the limit: Submit is on and the tooltip no longer lists the refusal.
+        u.ticket->quantity_box()->setValue(1);
+        spin(20);
+        CHECK(u.ticket->submit_button()->isEnabled());
+        CHECK_FALSE(u.ticket->submit_button()->toolTip().contains("500"));
     }
-    SECTION("the duplicate guard needs an acknowledgement") {
+    SECTION("the duplicate guard shows in the status line with a Send again box, even right after Order sent") {
         u.open(ui::TicketRequest::Side::Buy, 1, 9.50);  // works, doesn't fill
         u.submit(true);
         REQUIRE(wait_for([&] { return u.only_order() && u.only_order()->state == market::OrderState::Working; }));
         u.ticket->revalidate();
-        auto* ack = u.ticket->ack_box("duplicate");
+        auto* ack = u.ticket->ack_box("duplicate");  // no field change needed: a warning outranks the "sent" outcome
         REQUIRE(ack);
+        CHECK(ack->text() == "Send again");
+        CHECK(ack->isVisibleTo(u.ticket.get()));
+        CHECK(u.ticket->status_text().contains("The same order was just sent"));
         CHECK_FALSE(u.ticket->submit_button()->isEnabled());
+        CHECK(u.ticket->submit_button()->toolTip().contains("same order was just sent"));
         ack->setChecked(true);
         spin(20);
         CHECK(u.ticket->submit_button()->isEnabled());
+        CHECK_FALSE(u.ticket->submit_button()->toolTip().contains("same order was just sent"));
+        CHECK(u.ticket->status_text().contains("The same order was just sent"));  // still the line until a field changes
+        // The outcome comes back once the warning is gone (the quantity changes: it is another order).
+        u.ticket->quantity_box()->setValue(2);
+        spin(20);
+        CHECK(u.ticket->status_text() == "✓ Trading enabled for paper account");
+    }
+}
+
+TEST_CASE("the status line says the trading state, derived from the issues", "[trading][ui]") {
+    TradeUi u;
+    QString opened;
+    int calls = 0;
+    u.ctx.open_settings = [&](const QString& page) {
+        ++calls;
+        opened = page;
+        // What a modal Settings does meanwhile: the account is switched on, the ticket revalidates, deferred deletions run.
+        u.svc->set_account_enabled("demo", "DEMO001", true);
+        u.ticket->revalidate();
+        spin(20);
+    };
+    SECTION("paper account, trading on") {
+        u.open(ui::TicketRequest::Side::Buy, 1);
+        CHECK(u.ticket->status_text() == "✓ Trading enabled for paper account");
+        CHECK(u.ticket->badge_label()->text() == "PAPER");
+    }
+    SECTION("live account, trading on") {
+        u.broker->set_paper_flag(market::PaperFlag::Live);
+        u.svc->set_live_signed_off(true);
+        REQUIRE(wait_for([&] { return u.svc->paper_of("demo", "DEMO001") == market::PaperFlag::Live; }));
+        u.open(ui::TicketRequest::Side::Buy, 1);
+        CHECK(u.ticket->status_text() == "Trading enabled for LIVE account");
+        CHECK(u.ticket->status_label()->text().contains("LIVE"));
+        CHECK(u.ticket->badge_label()->text() == "LIVE");
+    }
+    SECTION("not enabled: a link to Settings → Trading, opened after the click returns") {
+        u.svc->set_account_enabled("demo", "DEMO001", false);
+        u.open(ui::TicketRequest::Side::Buy, 1);
+        CHECK(u.ticket->status_text() == "Trading not enabled for this account");
+        CHECK_FALSE(u.ticket->submit_button()->isEnabled());
+        CHECK(u.ticket->submit_button()->toolTip().contains("Trading is off"));
+        Q_EMIT u.ticket->status_label()->linkActivated("trading");
+        CHECK(calls == 0);  // not from inside the signal
+        REQUIRE(wait_for([&] { return calls == 1; }));
+        CHECK(opened == "trading");
+        spin(20);
+        CHECK(u.ticket->status_text() == "✓ Trading enabled for paper account");  // rebuilt safely while Settings was open
+    }
+    SECTION("a contract that can't be traded here stays on the line through field changes") {
+        Instrument opt;
+        opt.code = market::symbology::occ_compact({"DEMO21", QDate(2026, 12, 18), QChar('C'), 100.0});
+        opt.exchange = "USOPT";
+        opt.kind = InstrumentKind::Option;
+        opt.expiry = QDate(2026, 12, 18);
+        opt.strike = 100;
+        opt.right = 'C';
+        opt.multiplier = 100;
+        opt.option_root = "DEMO21";
+        opt.synthetic = true;
+        opt.id = u.master.ensure(opt);
+        ui::TicketRequest r;
+        r.instrument = opt;
+        r.price = 1.0;
+        u.ctx.open_ticket(r);
+        REQUIRE(wait_for([&] { return u.ticket->contract_resolved(); }));
+        spin(20);
+        CHECK(u.ticket->status_text().startsWith("This contract can't be traded here"));
+        u.ticket->quantity_box()->setValue(3);
+        spin(20);
+        CHECK(u.ticket->status_text().startsWith("This contract can't be traded here"));
     }
 }
 
@@ -464,32 +575,6 @@ TEST_CASE("a warning's acknowledgement survives a revalidation that changes its 
     CHECK(u.ticket->submit_button()->isEnabled());
 }
 
-TEST_CASE("the Settings link opens Settings after the click returns, so the issue list can change meanwhile", "[trading][ui]") {
-    TradeUi u;
-    int calls = 0;
-    QString opened;
-    QPointer<QLabel> label;
-    u.ctx.open_settings = [&](const QString& page) {
-        ++calls;
-        opened = page;
-        // What a modal Settings does meanwhile: the ticket revalidates (here with the refusal gone) and deferred
-        // deletions run.
-        u.ticket->quantity_box()->setValue(1);
-        u.ticket->revalidate();
-        spin(20);
-    };
-    u.open(ui::TicketRequest::Side::Buy, 600);  // above the 500-share limit
-    label = u.ticket->findChild<QLabel*>("issue:limit.quantity");
-    REQUIRE(label);
-    Q_EMIT label->linkActivated("trading");
-    CHECK(calls == 0);  // not from inside the signal
-    REQUIRE(wait_for([&] { return calls == 1; }));
-    CHECK(opened == "trading");
-    spin(20);
-    CHECK_FALSE(label);  // the refusal is gone and its label was released safely
-    CHECK(u.ticket->findChild<QLabel*>("issue:limit.quantity") == nullptr);
-}
-
 TEST_CASE("capabilities drive the ticket: a replacing broker has no preview", "[trading][ui]") {
     demo::DemoBroker::Options o;
     o.replace_mode = true;
@@ -532,14 +617,16 @@ TEST_CASE("an account that leaves the login clears the ticket's account instead 
     CHECK_FALSE(u.ticket->submit_button()->isEnabled());
     CHECK_FALSE(u.ticket->preview_button()->isEnabled());
     // Side, quantity and price are kept; the issue list says why and what to do.
-    CHECK(u.ticket->side_box()->currentData().toInt() == int(market::Side::Sell));
+    CHECK(u.ticket->side() == market::Side::Sell);
     CHECK(u.ticket->quantity_box()->value() == Catch::Approx(7));
     CHECK(u.ticket->limit_box()->value() == Catch::Approx(9.75));
     const auto& issues = u.ticket->issues();
     REQUIRE(issues.size() == 1);
     CHECK(issues.front().level == orders::Issue::Refusal);
     CHECK(issues.front().code == "ticket.account.gone");
-    CHECK(u.ticket->findChild<QLabel*>("issue:ticket.account.gone"));
+    CHECK(u.ticket->status_text() == "Choose an account");
+    CHECK(u.ticket->submit_button()->toolTip().contains("no longer available"));
+    CHECK_FALSE(u.ticket->badge_label()->isVisibleTo(u.ticket.get()));
     // Pressing Submit does nothing: no confirmation is shown.
     bool dialog = false;
     u.ticket->on_confirm_dialog = [&](ui::OrderConfirmDialog*) { dialog = true; };
@@ -564,7 +651,7 @@ TEST_CASE("an account that leaves the login clears the ticket's account instead 
     CHECK(u.ticket->draft().request.account == "DEMO001");
     CHECK(u.ticket->submit_button()->isEnabled());
     CHECK(u.ticket->preview_button()->isEnabled());
-    CHECK(u.ticket->findChild<QLabel*>("issue:ticket.account.gone") == nullptr);
+    CHECK(u.ticket->status_text() == "✓ Trading enabled for paper account");
     live.stop();
 }
 
@@ -584,6 +671,31 @@ TEST_CASE("the confirmation names the broker and the masked account under the PA
     CHECK(banner.contains("demo"));  // the broker (its id when no registry names it)
 }
 
+TEST_CASE("the confirmation shows a limit far through the market as a caution line, and a normal limit shows none",
+          "[trading][ui]") {
+    TradeUi u;
+    auto cautions = [&](double limit) {
+        u.open(ui::TicketRequest::Side::Buy, 1, limit);
+        QStringList found;
+        bool shown = false;
+        u.ticket->on_confirm_dialog = [&](ui::OrderConfirmDialog* d) {
+            shown = true;
+            for (auto* l : d->findChildren<QLabel*>("confirm_caution")) found << l->text();
+            QTimer::singleShot(0, d, [d] { d->reject(); });
+        };
+        REQUIRE(u.ticket->submit_button()->isEnabled());
+        u.ticket->submit_button()->click();
+        CHECK(shown);
+        return found;
+    };
+    CHECK(cautions(10.00).isEmpty());
+    // 11.00 against the 10.05 ask is 9.5% through: a notice on the ticket (tooltip only), a caution line here.
+    const auto through = cautions(11.00);
+    REQUIRE(through.size() == 1);
+    CHECK(through.first().contains("through the market"));
+    CHECK(u.ticket->submit_button()->toolTip().contains("through the market"));
+}
+
 TEST_CASE("the Orders panel lists, amends, cancels and resolves orders", "[trading][ui]") {
     TradeUi u;
     ui::OrdersPanel p(u.ctx);
@@ -599,6 +711,7 @@ TEST_CASE("the Orders panel lists, amends, cancels and resolves orders", "[tradi
     CHECK(p.model()->cell_text(0, "Source") == "this app");
     p.select_row(0);
     CHECK(p.amend_button()->isEnabled());
+    CHECK(p.amend_button()->text() == "Modify…");
     CHECK(p.cancel_button()->isEnabled());
 
     SECTION("amend through the ticket") {
@@ -779,4 +892,753 @@ TEST_CASE("the Orders panel lists an outside Unknown order without the banner or
     CHECK_FALSE(p.banner()->isVisible());
     p.select_row(0);
     CHECK_FALSE(p.resolve_button()->isEnabled());
+}
+
+// ---------------------------------------------------------------- the redesigned ticket (decision 0014)
+TEST_CASE("the side is a Buy/Sell segmented control and the action button is named and coloured by side", "[trading][ui]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Buy, 1);
+    CHECK(u.ticket->buy_button()->isChecked());
+    CHECK(u.ticket->submit_button()->text() == "Buy…");
+    CHECK((u.ticket->submit_button()->styleSheet().contains("#1fa457", Qt::CaseInsensitive) ||
+           u.ticket->submit_button()->styleSheet().contains("#1e8e3e", Qt::CaseInsensitive)));
+    u.ticket->sell_button()->click();
+    CHECK(u.ticket->side() == market::Side::Sell);
+    CHECK_FALSE(u.ticket->buy_button()->isChecked());  // exclusive
+    CHECK(u.ticket->submit_button()->text() == "Sell…");
+    CHECK((u.ticket->submit_button()->styleSheet().contains("#d6453f", Qt::CaseInsensitive) ||
+           u.ticket->submit_button()->styleSheet().contains("#c5221f", Qt::CaseInsensitive)));
+    CHECK(u.ticket->draft().request.side == market::Side::Sell);
+    CHECK(u.ticket->position_label()->text().contains("opens"));
+    CHECK(u.ticket->position_label()->text().startsWith("Pos: 0"));
+}
+
+TEST_CASE("the limit field and its Bid/Mid/Ask buttons are disabled for a Market order, and its arrows step", "[trading][ui]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Buy, 1, 10.00);
+    REQUIRE(u.ticket->type_box()->findData(int(market::OrderType::Market)) >= 0);
+    CHECK(u.ticket->limit_box()->isEnabled());
+    CHECK(u.ticket->bid_button()->isEnabled());
+    auto arrow = [&](bool up) {
+        const auto tbs = u.ticket->limit_field()->findChildren<QToolButton*>("arrow");
+        REQUIRE(tbs.size() == 2);
+        return up ? tbs[0] : tbs[1];
+    };
+    arrow(true)->click();
+    CHECK(u.ticket->limit_box()->value() == Catch::Approx(10.01));
+    arrow(false)->click();
+    CHECK(u.ticket->limit_box()->value() == Catch::Approx(10.00));
+    u.ticket->bid_button()->click();
+    CHECK(u.ticket->limit_box()->value() == Catch::Approx(10.00));
+    u.ticket->ask_button()->click();
+    CHECK(u.ticket->limit_box()->value() == Catch::Approx(10.05));
+    u.ticket->type_box()->setCurrentIndex(u.ticket->type_box()->findData(int(market::OrderType::Market)));
+    CHECK_FALSE(u.ticket->limit_field()->isEnabled());
+    CHECK_FALSE(u.ticket->limit_box()->isEnabled());
+    CHECK_FALSE(u.ticket->bid_button()->isEnabled());
+    CHECK_FALSE(u.ticket->mid_button()->isEnabled());
+    CHECK_FALSE(u.ticket->ask_button()->isEnabled());
+    CHECK(u.ticket->draft().request.type == market::OrderType::Market);
+}
+
+TEST_CASE("the quantity buttons come from Settings, one set for shares and one for options", "[trading][ui]") {
+    TradeUi u;
+    auto texts = [&] {
+        QStringList t;
+        for (auto* b : u.ticket->qty_buttons()) t << b->text();
+        return t.join(",");
+    };
+    u.open(ui::TicketRequest::Side::Buy, 1);
+    CHECK(texts() == "1,5,10,100");  // the defaults for shares
+    u.ticket->qty_buttons()[3]->click();
+    CHECK(u.ticket->quantity_box()->value() == Catch::Approx(100));
+    u.s.user->set_setting("trading_qty_buttons_shares", "2, 4, 6, 8");
+    u.open(ui::TicketRequest::Side::Buy, 1);
+    CHECK(texts() == "2,4,6,8");
+    // An open ticket follows a saved setting: on reload (the main window calls it after Settings), and when shown again.
+    u.s.user->set_setting("trading_qty_buttons_shares", "3, 4, 5, 6");
+    u.ticket->reload_settings();
+    CHECK(texts() == "3,4,5,6");
+    u.s.user->set_setting("trading_qty_buttons_shares", "2, 4, 6, 8");
+    u.ticket->hide();
+    u.ticket->show();
+    CHECK(texts() == "2,4,6,8");
+    // A value above the limits only sets the quantity; the check still refuses it.
+    u.s.user->set_setting("trading_qty_buttons_shares", "1, 5, 10, 1000");
+    u.open(ui::TicketRequest::Side::Buy, 1);
+    u.ticket->qty_buttons()[3]->click();
+    CHECK(u.ticket->quantity_box()->value() == Catch::Approx(1000));
+    CHECK_FALSE(u.ticket->submit_button()->isEnabled());
+
+    Instrument opt;
+    opt.code = market::symbology::occ_compact({"AAA", QDate(2026, 12, 18), QChar('C'), 100.0});
+    opt.exchange = "USOPT";
+    opt.kind = InstrumentKind::Option;
+    opt.expiry = QDate(2026, 12, 18);
+    opt.strike = 100;
+    opt.right = 'C';
+    opt.multiplier = 100;
+    opt.option_root = "AAA";
+    opt.synthetic = true;
+    opt.id = u.master.ensure(opt);
+    ui::TicketRequest r;
+    r.instrument = opt;
+    r.price = 1.0;
+    u.ctx.open_ticket(r);
+    CHECK(texts() == "1,2,5,10");  // the defaults for options
+    u.s.user->set_setting("trading_qty_buttons_options", "3, 6, 9, 12");
+    u.ctx.open_ticket(r);
+    CHECK(texts() == "3,6,9,12");
+    u.s.user->set_setting("trading_qty_buttons_options", "nonsense");  // an invalid stored value falls back to the defaults
+    u.ctx.open_ticket(r);
+    CHECK(texts() == "1,2,5,10");
+}
+
+TEST_CASE("Settings → Trading stores the quantity buttons and keeps the old values when the input is invalid", "[trading][ui]") {
+    TradeUi u;
+    ui::TradingPage page(u.ctx);
+    CHECK(page.qty_buttons_shares()->text() == "1, 5, 10, 100");
+    CHECK(page.qty_buttons_options()->text() == "1, 2, 5, 10");
+    page.qty_buttons_shares()->setText("2 4 6 8");
+    page.qty_buttons_options()->setText("1, 2, 3");  // three: refused
+    page.save();
+    CHECK(u.s.user->setting("trading_qty_buttons_shares", "").toString() == "2, 4, 6, 8");
+    CHECK(page.qty_buttons_shares()->text() == "2, 4, 6, 8");
+    CHECK(page.qty_buttons_options()->text() == "1, 2, 5, 10");  // back to what was stored (the default)
+    page.qty_buttons_shares()->setText("1, 0, 5, 10");  // zero: refused
+    page.save();
+    CHECK(page.qty_buttons_shares()->text() == "2, 4, 6, 8");
+    CHECK(ui::parse_qty_buttons("1,2,3,4,5").isEmpty());
+    CHECK(ui::parse_qty_buttons("1, 2.5, 3, 4").isEmpty());
+    CHECK(ui::parse_qty_buttons("-1, 2, 3, 4").isEmpty());
+    CHECK(ui::parse_qty_buttons("7;8;9;10") == QVector<int>{7, 8, 9, 10});
+}
+
+TEST_CASE("the notional card shows the estimate and the limit, and Preview fills only its second line", "[trading][ui]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Buy, 3, 10.00);
+    CHECK(u.ticket->notional_label()->text() == "Est. Notional: " + cur(30.0));
+    CHECK(u.ticket->max_notional_label()->text() == "Max Allowed: " + cur0(10000));
+    const int h = u.ticket->preview_label()->height();
+    CHECK(u.ticket->preview_label()->text().isEmpty());
+    u.ticket->quantity_box()->setValue(5);
+    CHECK(u.ticket->notional_label()->text() == "Est. Notional: " + cur(50.0));
+    u.ticket->preview_button()->click();
+    REQUIRE(wait_for([&] { return !u.ticket->preview_label()->text().startsWith("Asking"); }));
+    CHECK(u.ticket->preview_label()->text().contains("Commission"));
+    CHECK(u.ticket->preview_label()->height() == h);  // the card does not change height
+    // A changed field makes the preview's figures old: they are cleared (and an answer still on its way is dropped).
+    u.ticket->quantity_box()->setValue(6);
+    CHECK(u.ticket->preview_label()->text().isEmpty());
+    u.ticket->preview_button()->click();
+    REQUIRE(wait_for([&] { return u.ticket->preview_label()->text().contains("Commission"); }));
+    u.ticket->quantity_box()->setValue(7);
+    spin(100);
+    CHECK(u.ticket->preview_label()->text().isEmpty());
+    // A Market order is estimated from the quote.
+    u.ticket->type_box()->setCurrentIndex(u.ticket->type_box()->findData(int(market::OrderType::Market)));
+    CHECK(u.ticket->notional_label()->text() == "Est. Notional: " + cur(70.35));
+}
+
+TEST_CASE("the header shows the last price and only its age, and marks an old quote", "[trading][ui]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Buy, 1);
+    CHECK(u.ticket->contract_label()->text() == "AAA");
+    CHECK(u.ticket->price_label()->text() == "10.03");  // the test quote's last: (bid + ask) / 2
+    CHECK(u.ticket->age_label()->text().startsWith("Last · "));
+    CHECK(u.ticket->bid_value()->text() == "10.00");
+    CHECK(u.ticket->mid_value()->text() == "10.03");
+    CHECK(u.ticket->ask_value()->text() == "10.05");
+    CHECK(u.ticket->quote_label()->text().contains("test"));
+    CHECK(u.ticket->price_label()->toolTip().isEmpty());
+    // The same quote 50 hours old: past the service's display freshness.
+    orders::OrderService::Env env;
+    env.quote = [&](const Instrument&) -> std::optional<market::MarketQuote> {
+        market::MarketQuote q;
+        q.bid = u.bid;
+        q.ask = u.ask;
+        q.last = 10.03;
+        q.bid_time = q.ask_time = q.last_time = QDateTime::currentMSecsSinceEpoch() - 50LL * 3600 * 1000;
+        q.provider = "demo";
+        return q;
+    };
+    env.regular_session = [](const Instrument&, Millis) { return std::optional<bool>(true); };
+    u.svc->set_env(env);
+    u.ticket->revalidate();
+    REQUIRE(wait_for([&] { return u.ticket->age_label()->text() == "Last · 50 h"; }, 3000));  // the ticket's own timer refreshes it
+    CHECK(u.ticket->price_label()->toolTip() == "Quote is 50 h old (snapshot), not live");
+    CHECK(u.ticket->quote_label()->text() == "demo · snapshot");
+}
+
+TEST_CASE("an option's name keeps its strike and C/P in the header: it shrinks, then wraps, and is never cut", "[trading][ui]") {
+    TradeUi u;
+    Instrument opt;
+    opt.code = market::symbology::occ_compact({"GOOGL", QDate(2026, 12, 18), QChar('P'), 1234.5});
+    opt.exchange = "USOPT";
+    opt.kind = InstrumentKind::Option;
+    opt.expiry = QDate(2026, 12, 18);
+    opt.strike = 1234.5;
+    opt.right = 'P';
+    opt.multiplier = 100;
+    opt.option_root = "GOOGL";
+    opt.synthetic = true;
+    opt.id = u.master.ensure(opt);
+    ui::TicketRequest r;
+    r.instrument = opt;
+    r.price = 1.0;
+    u.ctx.open_ticket(r);
+    auto* fl = static_cast<ui::FitLabel*>(u.ticket->contract_label());
+    const QString name = opt.display_name();
+    CHECK(fl->text() == name);
+    CHECK(name.contains("1234.5"));
+    CHECK(name.endsWith("P"));
+    const qreal base = u.ticket->font().pointSizeF();
+    for (int w : {420, 300, 200, 120}) {
+        const QFont f = fl->fitted_font(w);
+        INFO("width " << w);
+        CHECK(f.pointSizeF() >= base - 0.01);  // never below the widget's base size
+        // Everything is drawn: the lines at this width need no more height than the label asks for.
+        CHECK(fl->heightForWidth(w) >= QFontMetrics(f).height() * fl->line_count(w));
+    }
+    CHECK(fl->line_count(420) == 1);
+    CHECK(fl->line_count(120) > 1);  // too narrow even at the base size: it wraps instead of cutting
+    CHECK(fl->fitted_font(120).pointSizeF() == Catch::Approx(base));
+    // The ticket stays as wide as it was while the name changes.
+    u.ticket->show();
+    const int w = u.ticket->width();
+    spin(30);
+    CHECK(u.ticket->width() == w);
+}
+
+TEST_CASE("the position pill fits its longest wording", "[trading][ui]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Sell, 5);
+    const QFontMetrics fm(u.ticket->position_label()->font());
+    CHECK(u.ticket->position_label()->minimumWidth() >= fm.horizontalAdvance("(closes and reverses)"));
+}
+
+TEST_CASE("Submit's tooltip on a disabled button is delivered as a tooltip event", "[trading][ui]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Buy, 600);  // above the 500-share limit: Submit is disabled
+    REQUIRE_FALSE(u.ticket->submit_button()->isEnabled());
+    const QString tip = u.ticket->submit_button()->toolTip();
+    REQUIRE(tip.contains("500"));
+    // QWidget::event answers a QEvent::ToolTip with the widget's tooltip whether or not it is enabled.
+    QHelpEvent he(QEvent::ToolTip, QPoint(5, 5), u.ticket->submit_button()->mapToGlobal(QPoint(5, 5)));
+    QApplication::sendEvent(u.ticket->submit_button(), &he);
+    CHECK(QToolTip::isVisible());
+    CHECK(QToolTip::text() == tip);
+    QToolTip::hideText();
+}
+
+TEST_CASE("an amend is the Modify ticket", "[trading][ui]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Buy, 4, 9.50);
+    u.submit(true);
+    REQUIRE(wait_for([&] { return u.only_order() && u.only_order()->state == market::OrderState::Working; }));
+    const QString ref = u.only_order()->order_ref;
+    ui::TicketRequest r;
+    r.amend_ref = ref;
+    u.ctx.open_ticket(r);
+    REQUIRE(u.ticket->amending());
+    CHECK(u.ticket->windowTitle() == "Modify order");
+    CHECK(u.ticket->submit_button()->text() == "Modify…");
+    CHECK_FALSE(u.ticket->account_box()->isEnabled());
+    CHECK_FALSE(u.ticket->buy_button()->isEnabled());
+    CHECK_FALSE(u.ticket->sell_button()->isEnabled());
+    CHECK_FALSE(u.ticket->type_box()->isEnabled());
+    CHECK_FALSE(u.ticket->tif_box()->isEnabled());
+    CHECK_FALSE(u.ticket->preview_button()->isVisible());
+    CHECK(u.ticket->quantity_box()->value() == Catch::Approx(4));
+    CHECK_FALSE(u.ticket->submit_button()->isEnabled());  // nothing changed yet
+    CHECK(u.ticket->submit_button()->toolTip().contains("Nothing to change"));
+    u.ticket->limit_box()->setValue(9.60);
+    spin(20);
+    QString title, place, banner;
+    u.ticket->on_confirm_dialog = [&](ui::OrderConfirmDialog* d) {
+        title = d->windowTitle();
+        place = d->place_button()->text();
+        QTimer::singleShot(0, d, [d] { d->reject(); });
+    };
+    REQUIRE(u.ticket->submit_button()->isEnabled());
+    u.ticket->submit_button()->click();
+    CHECK(title == "Confirm the modification");
+    CHECK(place == "Modify order");
+    // A new order's dialog says Place order.
+    u.open(ui::TicketRequest::Side::Buy, 1, 10.00);
+    CHECK(u.ticket->windowTitle() == "Order ticket");
+    u.ticket->submit_button()->click();
+    CHECK(title == "Confirm the order");
+    CHECK(place == "Place order");
+}
+
+TEST_CASE("the ticket's stylesheet follows the palette: dark and light both build", "[trading][ui]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Buy, 1);
+    const QPalette original = qApp->palette();
+    QPalette light;
+    light.setColor(QPalette::Window, QColor(240, 240, 240));
+    light.setColor(QPalette::WindowText, Qt::black);
+    light.setColor(QPalette::Base, Qt::white);
+    light.setColor(QPalette::Button, QColor(225, 225, 225));
+    qApp->setPalette(light);
+    spin(20);
+    const QString light_css = u.ticket->styleSheet();
+    QPalette dark;
+    dark.setColor(QPalette::Window, QColor(30, 34, 45));
+    dark.setColor(QPalette::WindowText, QColor(209, 212, 220));
+    dark.setColor(QPalette::Base, QColor(24, 27, 36));
+    dark.setColor(QPalette::Button, QColor(42, 46, 57));
+    qApp->setPalette(dark);
+    spin(20);
+    CHECK(u.ticket->styleSheet() != light_css);
+    qApp->setPalette(original);
+}
+
+// Hidden: writes the review screenshots (run: swa_tests "[.screens]").
+TEST_CASE("ticket screenshots for review", "[.screens]") {
+    const QString dir = qEnvironmentVariable("SWA_SCREEN_DIR");
+    if (dir.isEmpty()) {
+        WARN("SWA_SCREEN_DIR is not set: no screenshots written");
+        return;
+    }
+    const QPalette original = qApp->palette();
+    auto dark = [] {
+        QPalette p;
+        p.setColor(QPalette::Window, QColor(30, 34, 45));
+        p.setColor(QPalette::WindowText, QColor(209, 212, 220));
+        p.setColor(QPalette::Base, QColor(24, 27, 36));
+        p.setColor(QPalette::AlternateBase, QColor(34, 38, 50));
+        p.setColor(QPalette::Text, QColor(209, 212, 220));
+        p.setColor(QPalette::Button, QColor(42, 46, 57));
+        p.setColor(QPalette::ButtonText, QColor(209, 212, 220));
+        p.setColor(QPalette::Highlight, QColor(41, 98, 255));
+        p.setColor(QPalette::HighlightedText, Qt::white);
+        p.setColor(QPalette::ToolTipBase, QColor(42, 46, 57));
+        p.setColor(QPalette::ToolTipText, QColor(209, 212, 220));
+        p.setColor(QPalette::PlaceholderText, QColor(120, 123, 134));
+        p.setColor(QPalette::Disabled, QPalette::Text, QColor(100, 100, 110));
+        p.setColor(QPalette::Disabled, QPalette::ButtonText, QColor(100, 100, 110));
+        return p;
+    };
+    auto shot = [&](QWidget* w, const QString& name) {
+        spin(60);
+        w->grab().save(dir + "/" + name);
+    };
+    {
+        TradeUi u;
+        qApp->setPalette(dark());
+        u.ticket->setPalette(dark());
+        u.open(ui::TicketRequest::Side::Buy, 1, 10.03);
+        shot(u.ticket.get(), "ticket-dark-paper-buy.png");
+        u.ticket->preview_button()->click();
+        spin(50);
+        shot(u.ticket.get(), "ticket-dark-preview.png");
+        // dark, refusal
+        u.ticket->quantity_box()->setValue(600);
+        shot(u.ticket.get(), "ticket-dark-refusal.png");
+        u.ticket->quantity_box()->setValue(1);
+        // dark, duplicate warning
+        u.open(ui::TicketRequest::Side::Buy, 1, 9.50);
+        u.submit(true);
+        REQUIRE(wait_for([&] { return u.only_order() && u.only_order()->state == market::OrderState::Working; }));
+        shot(u.ticket.get(), "ticket-dark-sent.png");
+        u.ticket->quantity_box()->setValue(2);
+        u.ticket->quantity_box()->setValue(1);
+        shot(u.ticket.get(), "ticket-dark-duplicate.png");
+        // dark, amend
+        ui::TicketRequest r;
+        r.amend_ref = u.only_order()->order_ref;
+        u.ctx.open_ticket(r);
+        u.ticket->limit_box()->setValue(9.60);
+        shot(u.ticket.get(), "ticket-dark-amend.png");
+        // the confirmation (paper buy)
+        u.open(ui::TicketRequest::Side::Buy, 2, 10.03);
+        u.ticket->on_confirm_dialog = [&](ui::OrderConfirmDialog* d) {
+            spin(60);
+            d->grab().save(dir + "/ticket-confirm-paper-buy.png");
+            QTimer::singleShot(0, d, [d] { d->reject(); });
+        };
+        u.ticket->submit_button()->click();
+    }
+    {
+        TradeUi u;
+        u.broker->set_paper_flag(market::PaperFlag::Live);
+        u.svc->set_live_signed_off(true);
+        REQUIRE(wait_for([&] { return u.svc->paper_of("demo", "DEMO001") == market::PaperFlag::Live; }));
+        qApp->setPalette(dark());
+        u.ticket->setPalette(dark());
+        u.open(ui::TicketRequest::Side::Sell, 2, 10.00);
+        shot(u.ticket.get(), "ticket-dark-live-sell.png");
+        u.ticket->on_confirm_dialog = [&](ui::OrderConfirmDialog* d) {
+            spin(60);
+            d->grab().save(dir + "/ticket-confirm-live-sell.png");
+            QTimer::singleShot(0, d, [d] { d->reject(); });
+        };
+        u.ticket->submit_button()->click();
+    }
+    {
+        TradeUi u;
+        qApp->setPalette(qApp->style()->standardPalette());
+        u.ticket->setPalette(qApp->style()->standardPalette());
+        u.open(ui::TicketRequest::Side::Buy, 1, 10.03);
+        shot(u.ticket.get(), "ticket-light-paper-buy.png");
+    }
+    qApp->setPalette(original);
+}
+
+TEST_CASE("a live bid/ask with only an old last trade is a live quote; the tooltip names the trade's age", "[trading][ui]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Buy, 1);
+    orders::OrderService::Env env;
+    env.quote = [&](const Instrument&) -> std::optional<market::MarketQuote> {
+        market::MarketQuote q;
+        q.bid = u.bid;
+        q.ask = u.ask;
+        q.last = 10.03;
+        q.bid_time = q.ask_time = QDateTime::currentMSecsSinceEpoch();
+        q.last_time = QDateTime::currentMSecsSinceEpoch() - 18LL * 3600 * 1000;
+        q.stream = true;
+        q.provider = "test";
+        return q;
+    };
+    env.regular_session = [](const Instrument&, Millis) { return std::optional<bool>(true); };
+    u.svc->set_env(env);
+    REQUIRE(wait_for([&] { return u.ticket->age_label()->text() == "Last · 18 h"; }));
+    CHECK(u.ticket->price_label()->toolTip() == "Last trade was 18 h ago");
+    CHECK_FALSE(u.ticket->price_label()->toolTip().contains("not live"));
+}
+
+TEST_CASE("every other refusal shows its own text in the status line; only a switched-off account links to Settings", "[trading][ui]") {
+    TradeUi u;
+    u.broker->set_paper_flag(market::PaperFlag::Live);  // live, and the owner has not signed off
+    REQUIRE(wait_for([&] { return u.svc->paper_of("demo", "DEMO001") == market::PaperFlag::Live; }));
+    u.open(ui::TicketRequest::Side::Buy, 1);
+    CHECK(u.ticket->status_text().startsWith("Live trading is not available yet"));
+    CHECK_FALSE(u.ticket->status_text().contains("Trading not enabled"));
+    CHECK_FALSE(u.ticket->status_label()->text().contains("href"));
+}
+
+TEST_CASE("an instrument the symbol list doesn't know gets its own text, not 'No broker can trade'", "[trading][ui]") {
+    TradeUi u;
+    ui::TicketRequest r;
+    r.instrument = Instrument{};  // id 0
+    u.ctx.open_ticket(r);
+    spin(30);
+    CHECK(u.ticket->status_text().startsWith("This instrument isn't in the symbol list"));
+    CHECK_FALSE(u.ticket->status_text().contains("No broker"));
+}
+
+TEST_CASE("the limit box shows the precision of the tier at its price and never hides the value", "[trading][ui]") {
+    ui::LadderSpinBox b;
+    market::TickLadder l;
+    l.tiers = {{0, 0.0001}, {1, 0.01}};
+    b.set_ladder(l);
+    CHECK(b.decimals() == 4);  // so a sub-cent price can still be typed
+    b.setValue(10.0);
+    CHECK(b.text() == QLocale().toString(10.0, 'f', 2));
+    b.setValue(10.03);
+    CHECK(b.text() == QLocale().toString(10.03, 'f', 2));
+    b.setValue(10.035);  // between ticks: digits are added, not rounded away
+    CHECK(b.text() == QLocale().toString(10.035, 'f', 3));
+    b.setValue(0.5);
+    CHECK(b.text() == QLocale().toString(0.5, 'f', 4));
+    b.setValue(0.1234);
+    CHECK(b.text() == QLocale().toString(0.1234, 'f', 4));
+    market::TickLadder five;
+    five.tiers = {{0, 0.01}, {3, 0.05}};
+    b.set_ladder(five);
+    b.setValue(3.05);
+    CHECK(b.text() == QLocale().toString(3.05, 'f', 2));
+}
+
+// ---------------------------------------------------------------- the account a ticket acts for (safety review)
+// Types into a spin box as the owner does, without committing (no Enter, no focus change).
+static void type_into(QAbstractSpinBox* box, const QString& text) {
+    auto* le = box->findChild<QLineEdit*>();
+    REQUIRE(le);
+    box->setFocus();
+    le->selectAll();
+    for (QChar ch : text) {
+        QKeyEvent press(QEvent::KeyPress, Qt::Key_unknown, Qt::NoModifier, QString(ch));
+        QApplication::sendEvent(box, &press);
+        QKeyEvent rel(QEvent::KeyRelease, Qt::Key_unknown, Qt::NoModifier, QString(ch));
+        QApplication::sendEvent(box, &rel);
+    }
+}
+
+TEST_CASE("a quantity being typed survives a broker's status publish, in a new and in a Modify ticket", "[trading][ui]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Buy, 4, 9.50);
+    u.submit(true);
+    REQUIRE(wait_for([&] { return u.only_order() && u.only_order()->state == market::OrderState::Working; }));
+    const QString ref = u.only_order()->order_ref;
+    for (bool modify : {false, true}) {
+        CAPTURE(modify);
+        if (modify) {
+            ui::TicketRequest r;
+            r.amend_ref = ref;
+            u.ctx.open_ticket(r);
+            REQUIRE(u.ticket->amending());
+        } else {
+            u.open(ui::TicketRequest::Side::Buy, 4, 9.40);
+        }
+        spin(50);
+        auto* q = u.ticket->quantity_box();
+        type_into(q, "250");
+        REQUIRE(q->findChild<QLineEdit*>()->text() == "250");
+        u.broker->set_paper_flag(market::PaperFlag::Paper);  // the broker republishes its status (IB: line usage changed)
+        spin(100);
+        CHECK(q->findChild<QLineEdit*>()->text() == "250");  // the keystrokes are kept, not reset to the stored value
+    }
+}
+
+TEST_CASE("a Modify ticket keeps the order's own LIVE account while its broker is away and a paper broker is connected", "[trading][ui]") {
+    TradeUi u;  // demo / DEMO001
+    u.broker->set_paper_flag(market::PaperFlag::Live);
+    u.svc->set_live_signed_off(true);
+    REQUIRE(wait_for([&] { return u.svc->paper_of("demo", "DEMO001") == market::PaperFlag::Live; }));
+    demo::DemoBroker::Options po;
+    po.id = "demo2";
+    po.account = "PAPER77";
+    po.fill_interval_ms = 0;
+    demo::DemoBroker paper(u.hub, po);
+    paper.set_quote_fn([&](const Instrument&) -> std::optional<std::pair<double, double>> { return std::pair{u.bid, u.ask}; });
+    paper.start();
+    u.svc->add_router(&paper);
+    u.svc->set_account_enabled(po.id, po.account, true);
+    REQUIRE(wait_for([&] { return u.svc->paper_of("demo2", "PAPER77") == market::PaperFlag::Paper; }));
+
+    ui::TicketRequest r0;
+    r0.instrument = u.aaa;
+    r0.side = ui::TicketRequest::Side::Buy;
+    r0.quantity = 4;
+    r0.price = 9.50;
+    r0.broker = "demo";
+    r0.account = "DEMO001";
+    u.ctx.open_ticket(r0);
+    REQUIRE(wait_for([&] { return u.ticket->contract_resolved(); }));
+    spin(20);
+    REQUIRE(u.ticket->badge_label()->text() == "LIVE");
+    u.submit(true);
+    REQUIRE(wait_for([&] { return !u.svc->orders().empty() && u.svc->orders().front().state == market::OrderState::Working; }));
+    const QString ref = u.svc->orders().front().order_ref;
+
+    u.broker->stop();  // the live broker is away (a nightly reset)
+    REQUIRE(wait_for([&] {
+        for (const auto& a : u.svc->accounts())
+            if (a.broker == "demo") return !a.on_login;
+        return false;
+    }));
+    ui::TicketRequest r;
+    r.amend_ref = ref;
+    u.ctx.open_ticket(r);
+    spin(50);
+    // The combo holds the order's own account (not the paper one), the badge says what the order is, and nothing can be sent.
+    CHECK(u.ticket->account_box()->currentData().toString() == "demo/DEMO001");
+    CHECK(u.ticket->badge_label()->text() != "PAPER");
+    CHECK_FALSE(u.ticket->status_text().contains("paper"));
+    CHECK_FALSE(u.ticket->submit_button()->isEnabled());
+
+    u.broker->start();
+    REQUIRE(wait_for([&] { return u.svc->paper_of("demo", "DEMO001") == market::PaperFlag::Live; }));
+    REQUIRE(wait_for([&] { return u.ticket->submit_button()->isEnabled() || u.ticket->status_text().contains("LIVE"); }));
+    u.ticket->limit_box()->setValue(9.60);
+    REQUIRE(wait_for([&] { return u.ticket->status_text() == "Trading enabled for LIVE account"; }));
+    CHECK(u.ticket->badge_label()->text() == "LIVE");
+    CHECK(u.ticket->border_colour() == QColor("#c5221f"));
+    CHECK(u.ticket->draft().request.account == "DEMO001");
+    CHECK(u.ticket->account_box()->currentData().toString() == "demo/DEMO001");
+    paper.stop();
+}
+
+TEST_CASE("a ticket opened for an account that isn't listed opens on none, never on another", "[trading][ui]") {
+    TradeUi u;  // demo / DEMO001 (paper)
+    demo::DemoBroker::Options lo;
+    lo.id = "live";
+    lo.account = "U1234567";
+    lo.fill_interval_ms = 0;
+    demo::DemoBroker live(u.hub, lo);
+    live.set_paper_flag(market::PaperFlag::Live);
+    live.start();
+    u.svc->add_router(&live);
+    u.svc->set_live_signed_off(true);
+    u.svc->set_account_enabled(lo.id, lo.account, true);
+    REQUIRE(wait_for([&] { return u.svc->paper_of(lo.id, lo.account) == market::PaperFlag::Live; }));
+    u.broker->stop();  // the paper account's broker is reconnecting
+    REQUIRE(wait_for([&] {
+        for (const auto& a : u.svc->accounts())
+            if (a.broker == "demo") return !a.on_login;
+        return false;
+    }));
+    ui::TicketRequest r;  // Portfolio → Close position… on the paper account
+    r.instrument = u.aaa;
+    r.side = ui::TicketRequest::Side::Sell;
+    r.quantity = 3;
+    r.broker = "demo";
+    r.account = "DEMO001";
+    u.ctx.open_ticket(r);
+    spin(50);
+    CHECK(u.ticket->account_lost());
+    CHECK(u.ticket->account_box()->currentIndex() == -1);
+    CHECK(u.ticket->status_text() == "Choose an account");
+    CHECK_FALSE(u.ticket->submit_button()->isEnabled());
+    CHECK_FALSE(u.ticket->badge_label()->isVisibleTo(u.ticket.get()));
+    CHECK(u.ticket->draft().request.account.isEmpty());
+    // A request that names no account still starts on the first enabled one.
+    r.broker.clear();
+    r.account.clear();
+    u.ctx.open_ticket(r);
+    spin(50);
+    CHECK_FALSE(u.ticket->account_lost());
+    CHECK(u.ticket->account_box()->currentData().toString() == "live/U1234567");
+    live.stop();
+}
+
+// ---------------------------------------------------------------- the preview's late answer
+TEST_CASE("a preview answer that arrives after the draft changed is dropped", "[trading][ui]") {
+    TradeUi u({}, true, true);
+    u.open(ui::TicketRequest::Side::Buy, 3, 10.00);
+    u.ticket->preview_button()->click();
+    REQUIRE(u.hold->calls == 1);
+    CHECK(u.ticket->preview_label()->text().startsWith("Asking"));
+    u.ticket->quantity_box()->setValue(4);  // the draft changed before the broker answered
+    CHECK(u.ticket->preview_label()->text().isEmpty());
+    market::OrderPreview p;
+    p.ok = true;
+    p.commission_min = p.commission_max = 1.0;
+    u.hold->held(p);  // the answer for the old draft
+    CHECK(u.ticket->preview_label()->text().isEmpty());
+    // An answer for the current draft is shown.
+    u.ticket->preview_button()->click();
+    REQUIRE(u.hold->calls == 2);
+    u.hold->held(p);
+    CHECK(u.ticket->preview_label()->text().contains("Commission"));
+}
+
+// ---------------------------------------------------------------- the confirmation dialog itself
+namespace {
+orders::Confirmation make_confirmation(market::PaperFlag paper, market::Side side, Millis expires, const Instrument& in) {
+    orders::Confirmation c;
+    c.draft.kind = market::OrderOp::Place;
+    c.draft.request.broker = "demo";
+    c.draft.request.account = "DEMO001";
+    c.draft.request.instrument = in;
+    c.draft.request.side = side;
+    c.draft.request.quantity = 2;
+    c.draft.request.type = market::OrderType::Limit;
+    c.draft.request.limit_price = 303.10;
+    c.draft.request.tif = market::Tif::Day;
+    c.account = "DEMO001";
+    c.paper = paper;
+    c.expires_at = expires;
+    return c;
+}
+}  // namespace
+
+TEST_CASE("the confirmation: Cancel is the default, so Enter never places an order", "[trading][ui]") {
+    Millis now = 1000000;
+    Instrument in;
+    in.code = "AAA";
+    in.id = 1;
+    ui::OrderConfirmDialog dlg(make_confirmation(market::PaperFlag::Paper, market::Side::Buy, now + 30000, in), {"Demo", "$606.20", ""},
+                               [&] { return now; });
+    dlg.show();
+    QPushButton* cancel = nullptr;
+    for (auto* b : dlg.findChildren<QPushButton*>())
+        if (b->text() == "Cancel") cancel = b;
+    REQUIRE(cancel);
+    CHECK(cancel->isDefault());
+    CHECK_FALSE(dlg.place_button()->isDefault());
+    CHECK_FALSE(dlg.place_button()->autoDefault());
+    QKeyEvent press(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+    QApplication::sendEvent(&dlg, &press);
+    CHECK(dlg.result() == QDialog::Rejected);  // Enter pressed Cancel
+}
+
+TEST_CASE("the confirmation's Place button is disabled once the confirmation expired", "[trading][ui]") {
+    Millis now = 1000000;
+    Instrument in;
+    in.code = "AAA";
+    in.id = 1;
+    ui::OrderConfirmDialog dlg(make_confirmation(market::PaperFlag::Paper, market::Side::Buy, now + 30000, in), {"Demo", "", ""},
+                               [&] { return now; });
+    dlg.show();
+    CHECK(dlg.place_button()->isEnabled());
+    CHECK(dlg.countdown()->text().startsWith("Expires in"));
+    now += 31000;
+    REQUIRE(wait_for([&] { return !dlg.place_button()->isEnabled(); }));
+    CHECK(dlg.expired());
+    CHECK(dlg.countdown()->text().contains("expired"));
+    dlg.place_button()->click();  // does nothing: disabled
+    CHECK(dlg.result() != QDialog::Accepted);
+}
+
+TEST_CASE("the confirmation's strip is LIVE red or PAPER blue and its lines come from the confirmation", "[trading][ui]") {
+    Millis now = 1000000;
+    Instrument in;
+    in.code = "AAA";
+    in.id = 1;
+    auto strip = [&](market::PaperFlag paper, market::Side side) {
+        ui::OrderConfirmDialog dlg(make_confirmation(paper, side, now + 30000, in), {"Demo", "$606.20", "bid 303.05 · ask 303.15 (2 s)"},
+                                   [&] { return now; });
+        const auto* banner = dlg.findChild<QLabel*>("confirm_banner");
+        const auto* head = dlg.findChild<QLabel*>("confirm_summary");
+        REQUIRE(banner);
+        REQUIRE(head);
+        QStringList texts;
+        for (auto* l : dlg.findChildren<QLabel*>()) texts << l->text();
+        return std::tuple{banner->styleSheet(), banner->text(), head->text(), texts.join("|")};
+    };
+    auto [live_css, live_text, live_head, live_all] = strip(market::PaperFlag::Live, market::Side::Sell);
+    CHECK(live_css.contains("#c5221f"));
+    CHECK(live_text.startsWith("LIVE"));
+    CHECK(live_head.contains("SELL"));
+    CHECK(live_head.contains("2 AAA"));
+    auto [paper_css, paper_text, paper_head, paper_all] = strip(market::PaperFlag::Paper, market::Side::Buy);
+    CHECK(paper_css.contains("#1a73e8"));
+    CHECK(paper_text.startsWith("PAPER"));
+    CHECK(paper_head.contains("BUY"));
+    CHECK(paper_all.contains("Limit 303.10 · DAY"));  // the TIF is the draft's
+    CHECK(paper_all.contains("$606.20"));
+    CHECK(paper_all.contains("bid 303.05"));
+}
+
+TEST_CASE("the confirmation shows the confirmed order even if the ticket's fields change while it is open", "[trading][ui]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Buy, 1, 10.00);
+    QString head, rows;
+    u.ticket->on_confirm_dialog = [&](ui::OrderConfirmDialog* d) {
+        u.ticket->quantity_box()->setValue(7);  // the ticket changes behind the open dialog
+        u.ticket->sell_button()->click();
+        u.ticket->limit_box()->setValue(11.00);
+        head = d->findChild<QLabel*>("confirm_summary")->text();
+        for (auto* l : d->findChildren<QLabel*>()) rows += l->text() + "|";
+        QTimer::singleShot(0, d, [d] { d->place_button()->click(); });
+    };
+    u.ticket->submit_button()->click();
+    CHECK(head.contains("BUY"));
+    CHECK(head.contains("1 AAA"));
+    CHECK(rows.contains("Limit 10.00"));
+    REQUIRE(wait_for([&] { return u.only_order() != nullptr; }));
+    CHECK(u.only_order()->request.quantity == Catch::Approx(1));  // what was confirmed is what is sent
+    CHECK(u.only_order()->request.side == market::Side::Buy);
+    CHECK(u.only_order()->request.limit_price == Catch::Approx(10.00));
+}
+
+TEST_CASE("the confirmation shows the cautions it is given, and none without them", "[trading][ui]") {
+    Millis now = 1000000;
+    Instrument in;
+    in.code = "AAA";
+    in.id = 1;
+    ui::ConfirmDetails details{"Demo", "$606.20", ""};
+    details.cautions << "Spread 0.40 (14.0% of the mid)";
+    ui::OrderConfirmDialog with(make_confirmation(market::PaperFlag::Paper, market::Side::Buy, now + 30000, in), details,
+                                [&] { return now; });
+    const auto lines = with.findChildren<QLabel*>("confirm_caution");
+    REQUIRE(lines.size() == 1);
+    CHECK(lines.first()->text().contains("14.0% of the mid"));
+    ui::OrderConfirmDialog without(make_confirmation(market::PaperFlag::Paper, market::Side::Buy, now + 30000, in),
+                                   {"Demo", "$606.20", ""}, [&] { return now; });
+    CHECK(without.findChildren<QLabel*>("confirm_caution").isEmpty());
 }

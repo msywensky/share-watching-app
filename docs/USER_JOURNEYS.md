@@ -55,7 +55,7 @@ entry point otherwise.
 | Chart context menu "Trade SYMBOL…" | `chart_window.cpp:1959-1962` | instrument |
 | Watchlist row "Trade…" | `panels.cpp:659`, `:671-674` | instrument |
 | Portfolio row "Trade…" / "Close position…" | `portfolio_panel.cpp:442-464` | instrument, broker, account; Close also sets side and `|qty|` |
-| Orders panel "Amend…" | `orders_panel.cpp:401-407` | `amend_ref` → `open_amend` |
+| Orders panel "Modify…" | `orders_panel.cpp:401-407` | `amend_ref` → `open_amend` |
 
 ---
 
@@ -353,11 +353,11 @@ sequenceDiagram
     end
     participant TWS as TWS or IB Gateway
 
-    U->>OP: A1 select a Working row, Amend…
+    U->>OP: A1 select a Working row, Modify…
     OP->>TK: open_ticket with amend_ref, then open_amend
     U->>TK: A2 new total quantity or limit price
     TK->>SVC: validate(amend_draft)
-    U->>TK: A3 Amend…, confirm, Send amendment
+    U->>TK: A3 Modify…, confirm, Modify order
     TK->>SVC: submit(Confirmation)
     SVC->>SW: A4 record_op INSERT order_op amend, same order_ref, and wait
     SVC->>SVC: before_change, pending_amend, amend_waiting, state pending_replace
@@ -486,14 +486,14 @@ sequenceDiagram
 
 | Step | UI action / broker answer | Code path | Thread | `user2.db` rows |
 |---|---|---|---|---|
-| A1 | Orders panel → Amend… (enabled for an own, working, non-Unknown order with no pending amend) | `OrdersPanel::update_actions` (`orders_panel.cpp:385-389`), `amend_selected` (`:401-407`) → `OrderTicket::open_amend` (`order_ticket.cpp:364-401`) | GUI | none |
-| A2–A3 | New total / limit; Amend…; "Send amendment" | `OrderTicket::draft` → `amend_draft` (`order_ticket.cpp:561-567`; `order_service.cpp:902-912`); target checks (`:427-462`); `amend.quantity`, `amend.nochange` (`:481-491`); `confirm`/`submit` as in Journey 1 | GUI | none |
+| A1 | Orders panel → Modify… (enabled for an own, working, non-Unknown order with no pending amend) | `OrdersPanel::update_actions` (`orders_panel.cpp:385-389`), `amend_selected` (`:401-407`) → `OrderTicket::open_amend` (`order_ticket.cpp:364-401`) | GUI | none |
+| A2–A3 | New total / limit; Modify…; "Modify order" | `OrderTicket::draft` → `amend_draft` (`order_ticket.cpp:561-567`; `order_service.cpp:902-912`); target checks (`:427-462`); `amend.quantity`, `amend.nochange` (`:481-491`); `confirm`/`submit` as in Journey 1 | GUI | none |
 | A4 | — | `send` (`order_service.cpp:757-763`, same `order_ref`), `record_op`; `pending_amend` and `PendingReplace` (`:793-797`) | GUI waits on SW, then posts | `order_op[amend]` (`broker_order_id` = the order's id, `replaces_ref` NULL); `order_event[local/pending_replace]` |
 | A5 | — | IB: id = `broker_order_id` (`ib_orders.cpp:406`), `encode_place_order` with the same id (`:413`), contract from `with_contract` (`:447-458`; re-resolved for an order from the journal, `:262-277`) | GUI → FT → GUI | `UPDATE order_op.dispatched_at` |
 | A6 | Row shows the new quantity or price, Working | `on_update`: only details that equal the amend acknowledge it (`amend_landed`, `order_service.cpp:1083-1089`; applied `:1218-1229`) | FT → GUI → SW | `order_event[open_order/working]` with `raw_json` details |
 | A7 | Row back to its earlier state; warning in the tooltip | `IbOrderRouter::on_error`: acknowledged id or 161/10147-10149 → `warning_only`, `change_refused` (`ib_orders.cpp:621-624`) → `on_warning` (`order_service.cpp:1126-1149`) → `undo_pending` (`:1104-1124`) → `restore_pending` (`:1065-1079`) | FT → GUI → SW | `order_event[error/–]` (`raw_json.warning = true`), `order_event[local/working]` |
 | A8 | Unknown tab and banner | `ack_timeout` (`order_service.cpp:1027-1052`); `pending_amend` keeps counting in `available_to_close` (`:356-359`) | GUI → SW | `order_event[local/unknown]` |
-| R1–R2 | Amend… on an Alpaca order | `send`: `replace = Amend && !modify_keeps_id` (`order_service.cpp:754`), new ref and `replaces_ref` (`:759-761`), new `TrackedOrder` (`:774-784`), OLD `PendingReplace` (`:785-790`); ack timer on NEW only (`:821-824`); if it ends with OLD still `PendingReplace`, `ack_timeout` reconciles (`:1036-1050`, DEF-04, fixed in #53) | GUI → SW | `order_op[amend]` (`order_ref` NEW, `replaces_ref` OLD, `broker_order_id` OLD id); `order_event[local/submitting]` for NEW; `order_event[local/pending_replace]` for OLD |
+| R1–R2 | Modify… on an Alpaca order | `send`: `replace = Amend && !modify_keeps_id` (`order_service.cpp:754`), new ref and `replaces_ref` (`:759-761`), new `TrackedOrder` (`:774-784`), OLD `PendingReplace` (`:785-790`); ack timer on NEW only (`:821-824`); if it ends with OLD still `PendingReplace`, `ack_timeout` reconciles (`:1036-1050`, DEF-04, fixed in #53) | GUI → SW | `order_op[amend]` (`order_ref` NEW, `replaces_ref` OLD, `broker_order_id` OLD id); `order_event[local/submitting]` for NEW; `order_event[local/pending_replace]` for OLD |
 | R3 | — | `AlpacaOrderRouter::amend` (`alpaca_trading.cpp:989-1056`): check (`:1001-1005`), PATCH body (`amend_body`, `:625-629`) | GUI | `UPDATE order_op.dispatched_at` |
 | R4 | OLD → Replaced (Closed tab), NEW → Working | 200 publishes OLD `PendingReplace` and NEW's record (`alpaca_trading.cpp:1009-1019`); the `replaced` frame (`map_trade_event`, `:650-657`) → `on_update` keeps the link set at send (`order_service.cpp:1262-1265`) | GUI; frames FT → GUI | `order_event[order_status/pending_replace]`, `[order_status/replaced]` for OLD; `[order_status/working]` for NEW |
 | R5 | OLD back to Working, NEW Rejected | `alpaca_trading.cpp:1031-1044` (or the `order_replace_rejected` frame, `:639-648`) → `on_warning` → `undo_pending` (OLD); NEW `Rejected` (`order_service.cpp:1269-1271` undoes OLD if it is still pending) | GUI → SW | OLD `order_event[error/–]`, `[local/working]`; NEW `order_event[error/rejected]` |
@@ -708,7 +708,7 @@ stateDiagram-v2
 | T08 | No ack in 10 s (`order_service.cpp:1027-1052`); IB pre-ack error (`ib_orders.cpp:627-631`); Alpaca unclear reply (`alpaca_trading.cpp:979-985`); restart (`order_service.cpp:1469-1482`) | `ack_timeout`, `on_update`, `from_journal` | `order_event[local/unknown]` or `[error/unknown]`; restart writes nothing |
 | T09 | Partial execution, or IB `Submitted` with filled > 0 (`ib_orders.cpp:160`), Alpaca `partial_fill` (`alpaca_trading.cpp:590`) | `on_execution` (`order_service.cpp:1350-1354`); `on_update` | `order_event[execution]`, `[order_status/partially_filled]` |
 | T10 | Executions reach the quantity, or a Filled status | `on_execution` (`order_service.cpp:1350`); IB `Filled` (`ib_orders.cpp:163`); Alpaca `fill` (`alpaca_trading.cpp:591`) | `order_event[execution]`, `[order_status/filled]` |
-| T11 | Amend… → `OrderOp::Amend` | `send` (`order_service.cpp:793-797`; replace `:785-790`); Alpaca's `pending_replace` echo (`alpaca_trading.cpp:595`, `:1015`) | `order_op[amend]`, `order_event[local/pending_replace]` |
+| T11 | Modify… → `OrderOp::Amend` | `send` (`order_service.cpp:793-797`; replace `:785-790`); Alpaca's `pending_replace` echo (`alpaca_trading.cpp:595`, `:1015`) | `order_op[amend]`, `order_event[local/pending_replace]` |
 | T12 | Details equal the amend (`amend_landed`, `order_service.cpp:1083-1089`, `:1218-1229`); or the change is refused: IB (`ib_orders.cpp:621-624`), Alpaca (`alpaca_trading.cpp:639-648`, `:1031-1044`), a rejected replacement (`order_service.cpp:1269-1271`), a refused dispatch (`:852-865`) | `undo_pending` (`order_service.cpp:1104-1124`) → `restore_pending` (`:1065-1079`) → `settled_state` (`:1054-1058`) | `order_event[open_order/working]`, or `[error/–]` then `[local/<before_change>]` |
 | T13 | Alpaca `replaced` (`alpaca_trading.cpp:594`, `:657`); demo replace mode (`demo_broker.cpp:189`) | `on_update` (`order_service.cpp:1262-1265`, `:1273`) | `order_event[order_status/replaced]` |
 | T14 | Cancel while an amend waits | `send` cancel branch (`order_service.cpp:798-801`); the amend stays in `pending_amend` | `order_op[cancel]`, `order_event[local/pending_cancel]` |

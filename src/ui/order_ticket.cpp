@@ -1,23 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ui/order_ticket.hpp"
 
+#include <QButtonGroup>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDateTime>
-#include <QElapsedTimer>
-#include <QFormLayout>
+#include <QFontMetrics>
 #include <QFrame>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QHideEvent>
 #include <QLabel>
 #include <QLocale>
+#include <QPaintEvent>
+#include <QPainter>
 #include <QPushButton>
+#include <QRegularExpression>
+#include <QToolButton>
 #include <QVBoxLayout>
 
+#include <algorithm>
 #include <cmath>
 
 #include "base/base.hpp"
 #include "market/registry.hpp"
+#include "store/stores.hpp"
 
 namespace swa::ui {
 
@@ -28,10 +35,11 @@ using orders::Issue;
 namespace {
 
 constexpr int kConfirmMs = 30000;  // OrderService's confirmation lifetime
-constexpr const char* kBuyColour = "#1e8e3e";
-constexpr const char* kSellColour = "#c5221f";
+// PAPER (blue) and LIVE (red) are the same in both themes; they are the documented exceptions to "colours come from the theme".
 constexpr const char* kLiveColour = "#c5221f";
 constexpr const char* kPaperColour = "#1a73e8";
+constexpr const char* kQtyKeyShares = "trading_qty_buttons_shares";
+constexpr const char* kQtyKeyOptions = "trading_qty_buttons_options";
 
 Millis wall_now() { return QDateTime::currentMSecsSinceEpoch(); }
 
@@ -48,9 +56,83 @@ QString age_text(Millis t, Millis now) {
     return QString("%1 h").arg(s / 3600);
 }
 
-QString button_style(const char* colour) {
-    return QString("QPushButton { background: %1; color: white; font-weight: bold; padding: 4px 14px; }"
-                   "QPushButton:disabled { background: palette(mid); color: palette(window); }").arg(colour);
+QString tif_text(market::Tif t) {
+    switch (t) {
+    case market::Tif::Day: return "DAY";
+    }
+    return "?";
+}
+
+QString money(double v) { return QLocale().toCurrencyString(v, "$"); }
+QString money0(double v) { return "$" + QLocale().toString(v, 'f', 0); }
+
+// `a` towards `b` by `t` (0..1).
+QColor mix(const QColor& a, const QColor& b, qreal t) {
+    return QColor::fromRgbF(a.redF() + (b.redF() - a.redF()) * t, a.greenF() + (b.greenF() - a.greenF()) * t,
+                            a.blueF() + (b.blueF() - a.blueF()) * t);
+}
+
+// The semantic colours, chosen per theme (dark or light by the palette's window colour). Everything else in the ticket
+// comes from palette roles.
+struct Tones {
+    QColor buy, sell, warn, ok, orange;
+    bool dark{true};
+};
+Tones tones_for(const QPalette& p) {
+    Tones t;
+    t.dark = p.color(QPalette::Window).lightness() < 128;
+    if (t.dark) {
+        t.buy = "#1fa457";
+        t.sell = "#d6453f";
+        t.warn = "#e3a008";
+        t.ok = "#3fb86f";
+        t.orange = "#e8590c";
+    } else {
+        t.buy = "#1e8e3e";
+        t.sell = "#c5221f";
+        t.warn = "#b06000";
+        t.ok = "#1e8e3e";
+        t.orange = "#d9480f";
+    }
+    return t;
+}
+
+// A label that elides its text with "…" instead of widening the window (option names, the preview line).
+class ElidedLabel : public QLabel {
+public:
+    using QLabel::QLabel;
+    QSize minimumSizeHint() const override { return {0, QLabel::minimumSizeHint().height()}; }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setPen(palette().color(foregroundRole()));
+        p.setFont(font());
+        const QRect r = contentsRect();
+        p.drawText(r, int(alignment()), fontMetrics().elidedText(text(), Qt::ElideRight, r.width()));
+    }
+};
+
+QFont with_tabular_figures(QFont f) {
+    f.setFeature("tnum", 1);
+    return f;
+}
+
+QFont scaled(const QFont& base, qreal factor, bool bold) {
+    QFont f = base;
+    if (base.pointSizeF() > 0) f.setPointSizeF(base.pointSizeF() * factor);
+    f.setBold(bold);
+    return f;
+}
+
+QString action_button_style(const QColor& c, const QPalette& pal) {
+    const QColor win = pal.color(QPalette::Window);
+    return QString("QPushButton { background: %1; color: white; border: none; border-radius: 6px; font-weight: bold; padding: 8px 20px; }"
+                   "QPushButton:hover { background: %2; }"
+                   "QPushButton:disabled { background: %3; color: %4; }")
+        // The disabled label is muted from the palette (WindowText towards Window), so it reads in both themes.
+        .arg(c.name(), c.lighter(112).name(), mix(c, win, 0.75).name(),
+             mix(win, pal.color(QPalette::WindowText), 0.6).name());
 }
 
 }  // namespace
@@ -63,6 +145,24 @@ QString paper_text(market::PaperFlag p) {
     case market::PaperFlag::Live: return "LIVE";
     default: return "UNKNOWN";
     }
+}
+
+QVector<int> parse_qty_buttons(const QString& text) {
+    QVector<int> out;
+    for (const auto& part : text.split(QRegularExpression("[,;\\s]+"), Qt::SkipEmptyParts)) {
+        bool ok = false;
+        const qint64 v = part.toLongLong(&ok);
+        if (!ok || v < 1 || v > 10000000) return {};
+        out.push_back(int(v));
+    }
+    return out.size() == 4 ? out : QVector<int>{};
+}
+
+QVector<int> qty_buttons_for(AppContext& ctx, bool option) {
+    const char* def = option ? kDefaultQtyButtonsOptions : kDefaultQtyButtonsShares;
+    const QString stored = ctx.user ? ctx.user->setting(option ? kQtyKeyOptions : kQtyKeyShares, def).toString() : QString(def);
+    auto v = parse_qty_buttons(stored);
+    return v.isEmpty() ? parse_qty_buttons(def) : v;
 }
 
 // ================================================================ LadderSpinBox
@@ -78,7 +178,8 @@ void LadderSpinBox::set_ladder(const market::TickLadder& l) {
     double smallest = 0.01;
     for (const auto& t : l.tiers)
         if (t.second > 0) smallest = std::min(smallest, t.second);
-    setDecimals(smallest < 0.01 - 1e-12 ? 4 : 2);
+    const int d = smallest < 0.01 - 1e-12 ? 4 : 2;
+    if (decimals() != d) setDecimals(d);  // setDecimals re-sets the value, dropping text being typed
 }
 
 void LadderSpinBox::stepBy(int steps) {
@@ -90,47 +191,174 @@ void LadderSpinBox::stepBy(int steps) {
     if (std::isfinite(next) && next >= 0) setValue(next);
 }
 
+QString LadderSpinBox::textFromValue(double v) const {
+    if (ladder_.tiers.isEmpty()) return QDoubleSpinBox::textFromValue(v);
+    auto scaled_is_whole = [](double x, int d) {
+        const double y = x * std::pow(10.0, d);
+        return std::fabs(y - std::round(y)) <= 1e-6;
+    };
+    int d = 0;
+    if (const double inc = ladder_.increment_at(v); inc > 0)
+        while (d < decimals() && !scaled_is_whole(inc, d)) ++d;
+    d = std::max(d, std::min(2, decimals()));
+    while (d < decimals() && !scaled_is_whole(v, d)) ++d;  // a value between ticks still shows in full
+    return locale().toString(v, 'f', d);
+}
+
 QAbstractSpinBox::StepEnabled LadderSpinBox::stepEnabled() const {
     StepEnabled e = StepUpEnabled;
     if (value() > minimum()) e |= StepDownEnabled;
     return e;
 }
 
+// ================================================================ FitLabel
+void FitLabel::set_fit_fonts(const QFont& largest, const QFont& smallest) {
+    max_font_ = largest;
+    min_font_ = smallest;
+    QLabel::setFont(largest);
+    updateGeometry();
+    update();
+}
+
+QFont FitLabel::fitted_font(int width) const {
+    QFont f = max_font_;
+    const qreal hi = max_font_.pointSizeF(), lo = min_font_.pointSizeF();
+    const QString t = text();
+    if (hi <= 0 || lo <= 0 || lo >= hi || t.isEmpty()) return f;
+    for (qreal pt = hi; pt > lo; pt -= 0.5) {
+        f.setPointSizeF(pt);
+        if (QFontMetrics(f).horizontalAdvance(t) <= width) return f;
+    }
+    f.setPointSizeF(lo);  // the floor: past this the name wraps instead of shrinking
+    return f;
+}
+
+int FitLabel::line_count(int width) const {
+    const QFontMetrics fm(fitted_font(width));
+    const QRect r = fm.boundingRect(QRect(0, 0, std::max(1, width), 100000), Qt::TextWordWrap, text());
+    return std::max(1, int(std::lround(double(r.height()) / fm.lineSpacing())));
+}
+
+int FitLabel::heightForWidth(int w) const {
+    const QFontMetrics fm(fitted_font(w));
+    return fm.boundingRect(QRect(0, 0, std::max(1, w), 100000), Qt::TextWordWrap, text()).height() + 2;
+}
+
+QSize FitLabel::sizeHint() const {
+    const QFontMetrics fm(max_font_);
+    return {fm.horizontalAdvance(text()) + 2, fm.height() + 2};
+}
+
+QSize FitLabel::minimumSizeHint() const {
+    const QFontMetrics fm(min_font_);
+    int widest = 0;
+    for (const auto& w : text().split(' ', Qt::SkipEmptyParts)) widest = std::max(widest, fm.horizontalAdvance(w));
+    return {widest + 2, fm.height() + 2};
+}
+
+void FitLabel::paintEvent(QPaintEvent*) {
+    QPainter p(this);
+    p.setPen(palette().color(foregroundRole()));
+    p.setFont(fitted_font(width()));
+    p.drawText(rect(), Qt::TextWordWrap | Qt::AlignLeft | Qt::AlignTop, text());
+}
+
 // ================================================================ confirmation
-OrderConfirmDialog::OrderConfirmDialog(const orders::Confirmation& c, const QString& summary, const QString& broker_name,
-                                       std::function<Millis()> now, QWidget* parent)
+OrderConfirmDialog::OrderConfirmDialog(const orders::Confirmation& c, const ConfirmDetails& details, std::function<Millis()> now,
+                                       QWidget* parent)
     : QDialog(parent), c_(c), now_(now ? std::move(now) : std::function<Millis()>(wall_now)) {
-    setWindowTitle(c.draft.kind == market::OrderOp::Amend ? "Confirm the amendment" : "Confirm the order");
+    const bool amend = c.draft.kind == market::OrderOp::Amend;
+    setWindowTitle(amend ? "Confirm the modification" : "Confirm the order");
     setModal(true);
-    auto* v = new QVBoxLayout(this);
+    const auto& r = c.draft.request;
+    const bool sell = r.side == Side::Sell;
+    const auto tones = tones_for(palette());
+    const QColor side_colour = sell ? tones.sell : tones.buy;
+    const QColor win = palette().color(QPalette::Window), text = palette().color(QPalette::WindowText);
+    const QColor muted = mix(win, text, 0.62), border = mix(win, text, 0.18);
     const bool live = c.paper == market::PaperFlag::Live;
+    const bool paper = c.paper == market::PaperFlag::Paper;
+
+    auto* v = new QVBoxLayout(this);
+    v->setContentsMargins(0, 0, 0, 0);
+    v->setSpacing(0);
     // LIVE/PAPER first, then the account (masked) and the broker it is at: the owner sees exactly where the order goes.
-    const QString at = broker_name.isEmpty() ? c.draft.request.broker : broker_name;
+    const QString at = details.broker_name.isEmpty() ? r.broker : details.broker_name;
     auto* banner = new QLabel(QString("%1 ACCOUNT  %2 · %3").arg(paper_text(c.paper), base::mask_account(c.account), at), this);
     banner->setObjectName("confirm_banner");
     banner->setAlignment(Qt::AlignCenter);
-    banner->setStyleSheet(QString("background: %1; color: white; font-weight: bold; padding: 8px;").arg(live ? kLiveColour : kPaperColour));
+    const QColor strip = live ? QColor(kLiveColour) : paper ? QColor(kPaperColour) : mix(win, text, 0.4);
+    banner->setStyleSheet(QString("background: %1; color: white; font-weight: bold; padding: 10px 16px;").arg(strip.name()));
     v->addWidget(banner);
-    auto* body = new QLabel(summary, this);
-    body->setObjectName("confirm_summary");
-    body->setWordWrap(true);
-    body->setTextFormat(Qt::RichText);
-    v->addWidget(body);
-    countdown_ = new QLabel(this);
+
+    auto* body = new QWidget(this);
+    auto* bv = new QVBoxLayout(body);
+    bv->setContentsMargins(20, 16, 20, 16);
+    bv->setSpacing(10);
+    auto* head = new QLabel(QString("<b style='color:%1'>%2</b> <b>%3 %4</b>")
+                                .arg(side_colour.name(), sell ? "SELL" : "BUY", QLocale().toString(r.quantity, 'g', 10),
+                                     r.instrument.display_name().toHtmlEscaped()),
+                            body);
+    head->setObjectName("confirm_summary");
+    head->setFont(scaled(font(), 1.7, false));
+    head->setTextFormat(Qt::RichText);
+    head->setWordWrap(true);
+    bv->addWidget(head);
+    auto* rows = new QGridLayout();
+    rows->setHorizontalSpacing(16);
+    rows->setVerticalSpacing(6);
+    int row = 0;
+    auto add_row = [&](const QString& key, const QString& value) {
+        if (value.isEmpty()) return;
+        auto* k = new QLabel(key, body);
+        k->setStyleSheet(QString("color: %1;").arg(muted.name()));
+        auto* val = new QLabel(value, body);
+        val->setWordWrap(true);
+        val->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        rows->addWidget(k, row, 0, Qt::AlignTop);
+        rows->addWidget(val, row, 1);
+        ++row;
+    };
+    add_row("Order", QString("%1 · %2").arg(r.type == OrderType::Limit ? "Limit " + price_text(r.limit_price) : QString("Market"), tif_text(r.tif)));
+    add_row("Est. notional", details.notional);
+    add_row("Quote now", details.quote_now);
+    rows->setColumnStretch(1, 1);
+    bv->addLayout(rows);
+    for (const auto& caution : details.cautions) {
+        auto* l = new QLabel("⚠ " + caution, body);
+        l->setObjectName("confirm_caution");
+        l->setWordWrap(true);
+        l->setStyleSheet(QString("color: %1; font-weight: bold;").arg(QColor(tones.warn).name()));
+        bv->addWidget(l);
+    }
+    if (amend) {
+        auto* note = new QLabel("Modifies the working order: the new total quantity and price.", body);
+        note->setWordWrap(true);
+        note->setStyleSheet(QString("color: %1;").arg(muted.name()));
+        bv->addWidget(note);
+    }
+    countdown_ = new QLabel(body);
     countdown_->setObjectName("confirm_countdown");
-    v->addWidget(countdown_);
-    auto* row = new QHBoxLayout();
-    auto* cancel = new QPushButton("Cancel", this);
-    const bool sell = c.draft.request.side == Side::Sell;
-    place_ = new QPushButton(c.draft.kind == market::OrderOp::Amend ? "Send amendment" : "Place order", this);
+    countdown_->setWordWrap(true);
+    countdown_->setStyleSheet(QString("color: %1;").arg(muted.name()));
+    bv->addWidget(countdown_);
+    auto* row_buttons = new QHBoxLayout();
+    row_buttons->setSpacing(10);
+    auto* cancel = new QPushButton("Cancel", body);
+    cancel->setStyleSheet(QString("QPushButton { background: transparent; border: 1px solid %1; border-radius: 6px; padding: 8px 20px; }"
+                                  "QPushButton:hover { border-color: %2; }")
+                              .arg(border.name(), muted.name()));
+    place_ = new QPushButton(amend ? "Modify order" : "Place order", body);
     place_->setObjectName("confirm_place");
-    place_->setStyleSheet(button_style(sell ? kSellColour : kBuyColour));
+    place_->setStyleSheet(action_button_style(side_colour, palette()));
     place_->setAutoDefault(false);
     cancel->setDefault(true);  // Enter never places an order
-    row->addStretch(1);
-    row->addWidget(cancel);
-    row->addWidget(place_);
-    v->addLayout(row);
+    row_buttons->addStretch(1);
+    row_buttons->addWidget(cancel);
+    row_buttons->addWidget(place_);
+    bv->addLayout(row_buttons);
+    v->addWidget(body);
+    setMinimumWidth(400);
     connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
     connect(place_, &QPushButton::clicked, this, [this] {
         if (!expired()) accept();
@@ -159,111 +387,62 @@ OrderTicket::OrderTicket(AppContext& ctx, QWidget* parent) : QWidget(parent, Qt:
     setObjectName("order-ticket");
     setWindowTitle("Order ticket");
     setAttribute(Qt::WA_DeleteOnClose, false);
-    auto* v = new QVBoxLayout(this);
-    contract_lbl_ = new QLabel(this);
-    contract_lbl_->setObjectName("ticket_contract");
-    contract_lbl_->setStyleSheet("font-weight: bold; font-size: 120%;");
-    v->addWidget(contract_lbl_);
-    quote_ = new QLabel(this);
-    quote_->setObjectName("ticket_quote");
-    quote_->setWordWrap(true);
-    v->addWidget(quote_);
-
-    auto* form = new QFormLayout();
-    account_ = new QComboBox(this);
-    account_->setPlaceholderText("Choose an account");  // shown when the chosen account disappeared
-    form->addRow("Account", account_);
-    side_ = new QComboBox(this);
-    side_->addItem("Buy", int(Side::Buy));
-    side_->addItem("Sell", int(Side::Sell));
-    position_ = new QLabel(this);
-    auto* side_row = new QHBoxLayout();
-    side_row->addWidget(side_);
-    side_row->addWidget(position_, 1);
-    form->addRow("Side", side_row);
-    qty_ = new QDoubleSpinBox(this);
-    qty_->setDecimals(0);
-    qty_->setRange(0, 1e7);
-    qty_->setValue(1);
-    qty_->setKeyboardTracking(false);
-    form->addRow("Quantity", qty_);
-    type_ = new QComboBox(this);
-    form->addRow("Type", type_);
-    tif_ = new QComboBox(this);
-    form->addRow("Time in force", tif_);
-    limit_ = new LadderSpinBox(this);
-    bid_btn_ = new QPushButton("Bid", this);
-    mid_btn_ = new QPushButton("Mid", this);
-    ask_btn_ = new QPushButton("Ask", this);
-    auto* price_row = new QHBoxLayout();
-    price_row->addWidget(limit_, 1);
-    for (auto* b : {bid_btn_, mid_btn_, ask_btn_}) {
-        b->setAutoDefault(false);
-        price_row->addWidget(b);
-    }
-    form->addRow("Limit price", price_row);
-    v->addLayout(form);
-
-    issues_box_ = new QFrame(this);
-    issues_box_->setObjectName("ticket_issues");
-    issues_layout_ = new QVBoxLayout(issues_box_);
-    issues_layout_->setContentsMargins(0, 4, 0, 4);
-    issues_layout_->setSpacing(2);
-    v->addWidget(issues_box_);
-
-    preview_ = new QLabel(this);
-    preview_->setObjectName("ticket_preview");
-    preview_->setWordWrap(true);
-    preview_->hide();
-    v->addWidget(preview_);
-    status_ = new QLabel(this);
-    status_->setObjectName("ticket_status");
-    status_->setWordWrap(true);
-    v->addWidget(status_);
-    auto* buttons = new QHBoxLayout();
-    preview_btn_ = new QPushButton("Preview", this);
-    preview_btn_->setAutoDefault(false);
-    submit_ = new QPushButton("Submit…", this);
-    submit_->setAutoDefault(false);
-    auto* close = new QPushButton("Close", this);
-    close->setAutoDefault(false);
-    buttons->addWidget(preview_btn_);
-    buttons->addStretch(1);
-    buttons->addWidget(close);
-    buttons->addWidget(submit_);
-    v->addLayout(buttons);
-    v->addStretch(1);
-    resize(420, 520);
+    build_ui();
+    apply_style();
+    border_ = palette().color(QPalette::Mid);
+    resize(460, sizeHint().height());
 
     connect(account_, &QComboBox::currentIndexChanged, this, [this] {
         if (!loading_) account_changed();
     });
-    connect(side_, &QComboBox::currentIndexChanged, this, [this] {
-        update_submit_colour();
-        refresh_position();
-        revalidate();
+    connect(buy_, &QPushButton::toggled, this, [this] {  // fires once whenever the side changes (both buttons are exclusive)
+        if (loading_) return;
+        field_changed();
     });
     connect(qty_, &QDoubleSpinBox::valueChanged, this, [this] {
-        refresh_position();
-        revalidate();
+        update_enabled_arrows();
+        if (!loading_) field_changed();
     });
     connect(type_, &QComboBox::currentIndexChanged, this, [this] {
-        const bool limit = type_->currentData().toInt() == int(OrderType::Limit);
-        limit_->setEnabled(limit);
-        for (auto* b : {bid_btn_, mid_btn_, ask_btn_}) b->setEnabled(limit);
-        revalidate();
+        limit_frame_->setEnabled(type_->currentData().toInt() == int(OrderType::Limit));
+        if (!loading_) field_changed();
     });
-    connect(tif_, &QComboBox::currentIndexChanged, this, [this] { revalidate(); });
-    connect(limit_, &QDoubleSpinBox::valueChanged, this, [this] { revalidate(); });
+    connect(tif_, &QComboBox::currentIndexChanged, this, [this] {
+        if (!loading_) field_changed();
+    });
+    connect(limit_, &QDoubleSpinBox::valueChanged, this, [this] {
+        update_enabled_arrows();
+        if (!loading_) field_changed();
+    });
     connect(bid_btn_, &QPushButton::clicked, this, [this] { set_price(0); });
     connect(mid_btn_, &QPushButton::clicked, this, [this] { set_price(1); });
     connect(ask_btn_, &QPushButton::clicked, this, [this] { set_price(2); });
+    connect(qty_up_, &QToolButton::clicked, this, [this] { qty_->stepBy(1); });
+    connect(qty_down_, &QToolButton::clicked, this, [this] { qty_->stepBy(-1); });
+    connect(limit_up_, &QToolButton::clicked, this, [this] {
+        if (limit_->can_step(1)) limit_->stepBy(1);
+    });
+    connect(limit_down_, &QToolButton::clicked, this, [this] {
+        if (limit_->can_step(-1)) limit_->stepBy(-1);
+    });
     connect(preview_btn_, &QPushButton::clicked, this, &OrderTicket::on_preview);
     connect(submit_, &QPushButton::clicked, this, &OrderTicket::on_submit);
-    connect(close, &QPushButton::clicked, this, &QWidget::close);
+    connect(status_, &QLabel::linkActivated, this, [this](const QString& page) {
+        // Opening Settings runs a modal loop: do it after this signal has returned, never from inside it, so the status
+        // line can be rebuilt (by the timer or a quote) while Settings is open.
+        QTimer::singleShot(0, this, [this, page] {
+            if (ctx_.open_settings) ctx_.open_settings(page);
+        });
+    });
     if (svc_) {
         connect(svc_, &orders::OrderService::accounts_changed, this, [this] {
-            if (!isVisible() || !target_ref_.isEmpty()) return;
+            if (!isVisible()) return;
+            if (!target_ref_.isEmpty()) {  // modifying: the order's account, whatever the list shows
+                rebuild_accounts(selected_broker(), selected_account(), true);
+                apply_capabilities();
+                revalidate();
+                return;
+            }
             const QString before = account_->currentData().toString();
             rebuild_accounts(selected_broker(), selected_account(), true);
             // Never leave the selection quietly on another account: a lost account clears it (see rebuild_accounts).
@@ -274,10 +453,7 @@ OrderTicket::OrderTicket(AppContext& ctx, QWidget* parent) : QWidget(parent, Qt:
             if (isVisible()) revalidate();
         });
         connect(svc_, &orders::OrderService::dispatch_failed, this, [this](const QString& ref, const QString& msg) {
-            if (ref == last_ref_) {
-                status_->setStyleSheet(QString("color: %1;").arg(kSellColour));
-                status_->setText(msg);
-            }
+            if (ref == last_ref_) set_transient(msg, Kind::Err);
         });
     }
     age_timer_.setInterval(1000);
@@ -287,14 +463,394 @@ OrderTicket::OrderTicket(AppContext& ctx, QWidget* parent) : QWidget(parent, Qt:
     });
 }
 
-OrderTicket::~OrderTicket() = default;
+OrderTicket::~OrderTicket() {
+    // The children are deleted after this body, when the members are gone. A spin box still holding typed text commits
+    // it as it loses focus then, and its valueChanged would run field_changed on a half-destroyed ticket: cut every
+    // child's connection to the ticket first.
+    age_timer_.stop();
+    for (QObject* child : findChildren<QObject*>()) QObject::disconnect(child, nullptr, this, nullptr);
+}
 
-QString OrderTicket::selected_broker() const { return account_->currentData().toString().section('/', 0, 0); }
-QString OrderTicket::selected_account() const { return account_->currentData().toString().section('/', 1); }
+void OrderTicket::build_ui() {
+    auto* root = new QVBoxLayout(this);
+    root->setContentsMargins(16, 16, 16, 14);  // the 2 px window border is painted inside this margin
+    root->setSpacing(10);
+    auto card = [this](const char* name = "card") {
+        auto* f = new QFrame(this);
+        f->setObjectName(name);
+        return f;
+    };
+
+    // ---- header card: symbol, badge, account and source on the left; the last price on the right
+    auto* head = card();
+    auto* hl = new QHBoxLayout(head);
+    hl->setContentsMargins(14, 12, 14, 12);
+    auto* left = new QVBoxLayout();
+    left->setSpacing(6);
+    auto* top = new QHBoxLayout();
+    contract_lbl_ = new FitLabel(head);
+    contract_lbl_->setObjectName("ticket_contract");
+    contract_lbl_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);  // its text; shrinks, then wraps, never "…"
+    badge_ = new QLabel(head);
+    badge_->setObjectName("ticket_badge");
+    badge_->setAlignment(Qt::AlignCenter);
+    top->addWidget(contract_lbl_, 0);
+    top->addWidget(badge_, 0);
+    top->addStretch(1);
+    left->addLayout(top);
+    auto* acct = new QHBoxLayout();
+    account_ = new QComboBox(head);
+    account_->setPlaceholderText("Choose an account");  // shown when the chosen account disappeared
+    account_->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    quote_ = new QLabel(head);
+    quote_->setObjectName("ticket_quote");
+    acct->addWidget(account_, 0);
+    acct->addWidget(quote_, 1);
+    left->addLayout(acct);
+    hl->addLayout(left, 1);
+    auto* right = new QVBoxLayout();
+    right->setSpacing(0);
+    price_ = new QLabel("—", head);
+    price_->setObjectName("ticket_price");
+    price_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    age_ = new QLabel("Last", head);
+    age_->setObjectName("ticket_age");
+    age_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    right->addStretch(1);
+    right->addWidget(price_);
+    right->addWidget(age_);
+    right->addStretch(1);
+    hl->addLayout(right, 0);
+    root->addWidget(head);
+
+    // ---- quote card: BID | MID | ASK
+    auto* qc = card();
+    auto* ql = new QHBoxLayout(qc);
+    ql->setContentsMargins(8, 10, 8, 10);
+    auto column = [&](const char* caption, QLabel*& value) {
+        auto* c = new QVBoxLayout();
+        c->setSpacing(2);
+        auto* cap = new QLabel(caption, qc);
+        cap->setObjectName("cap");
+        cap->setAlignment(Qt::AlignCenter);
+        value = new QLabel("—", qc);
+        value->setObjectName("quote_value");
+        value->setAlignment(Qt::AlignCenter);
+        c->addWidget(cap);
+        c->addWidget(value);
+        ql->addLayout(c, 1);
+    };
+    auto divider = [&] {
+        auto* d = new QFrame(qc);
+        d->setObjectName("divider");
+        d->setFrameShape(QFrame::VLine);
+        ql->addWidget(d);
+    };
+    column("BID", bid_val_);
+    divider();
+    column("MID", mid_val_);
+    divider();
+    column("ASK", ask_val_);
+    root->addWidget(qc);
+
+    // ---- side row: segmented Buy/Sell and the position pill
+    auto* sr = new QHBoxLayout();
+    sr->setSpacing(10);
+    auto* seg = card("segment");
+    auto* sl = new QHBoxLayout(seg);
+    sl->setContentsMargins(4, 4, 4, 4);
+    sl->setSpacing(4);
+    buy_ = new QPushButton("BUY", seg);
+    buy_->setObjectName("side_buy");
+    sell_ = new QPushButton("SELL", seg);
+    sell_->setObjectName("side_sell");
+    for (auto* b : {buy_, sell_}) {
+        b->setCheckable(true);
+        b->setAutoDefault(false);
+        b->setCursor(Qt::PointingHandCursor);
+        sl->addWidget(b, 1);
+    }
+    auto* group = new QButtonGroup(this);
+    group->setExclusive(true);
+    group->addButton(buy_);
+    group->addButton(sell_);
+    buy_->setChecked(true);
+    position_ = new QLabel(this);
+    position_->setObjectName("pill");
+    position_->setAlignment(Qt::AlignCenter);
+    sr->addWidget(seg, 1);
+    sr->addWidget(position_, 0);
+    root->addLayout(sr);
+
+    // ---- two-column grid
+    auto* grid = new QGridLayout();
+    grid->setHorizontalSpacing(14);
+    grid->setVerticalSpacing(4);
+    auto caption = [this](const QString& t) {
+        auto* l = new QLabel(t, this);
+        l->setObjectName("cap");
+        return l;
+    };
+    type_ = new QComboBox(this);
+    tif_ = new QComboBox(this);
+    grid->addWidget(caption("Order Type"), 0, 0);
+    grid->addWidget(caption("Time in Force"), 0, 1);
+    grid->addWidget(type_, 1, 0);
+    grid->addWidget(tif_, 1, 1);
+
+    // A framed numeric field: a frameless spin box and its own up/down arrows (which call stepBy).
+    auto arrows = [](QWidget* frame, QToolButton*& up, QToolButton*& down) {
+        auto* col = new QVBoxLayout();
+        col->setSpacing(0);
+        col->setContentsMargins(0, 0, 0, 0);
+        up = new QToolButton(frame);
+        down = new QToolButton(frame);
+        up->setArrowType(Qt::UpArrow);
+        down->setArrowType(Qt::DownArrow);
+        for (auto* b : {up, down}) {
+            b->setObjectName("arrow");
+            b->setAutoRepeat(true);
+            b->setFocusPolicy(Qt::NoFocus);
+            b->setFixedSize(20, 13);
+            col->addWidget(b);
+        }
+        return col;
+    };
+    qty_caption_ = caption("Quantity");
+    auto* qf = card("field");
+    auto* qfl = new QHBoxLayout(qf);
+    qfl->setContentsMargins(6, 3, 6, 3);
+    qfl->setSpacing(4);
+    qty_ = new QDoubleSpinBox(qf);
+    qty_->setObjectName("bare");
+    qty_->setDecimals(0);
+    qty_->setRange(0, 1e7);
+    qty_->setValue(1);
+    qty_->setKeyboardTracking(false);
+    qty_->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    qty_->setFrame(false);
+    qfl->addWidget(qty_, 1);
+    qfl->addLayout(arrows(qf, qty_up_, qty_down_));
+    auto* qcol = new QVBoxLayout();
+    qcol->setSpacing(6);
+    qcol->addWidget(qf);
+    auto* qrow = new QHBoxLayout();
+    qrow->setSpacing(6);
+    for (int i = 0; i < 4; ++i) {
+        auto* b = new QPushButton(QString::number(i + 1), this);
+        b->setObjectName("qty");
+        b->setAutoDefault(false);
+        b->setCursor(Qt::PointingHandCursor);
+        qty_buttons_.push_back(b);
+        qrow->addWidget(b, 1);
+        connect(b, &QPushButton::clicked, this, [this, b] {
+            bool ok = false;
+            const int n = b->text().toInt(&ok);
+            if (ok) qty_->setValue(n);  // only sets the quantity; validation still refuses what is over the limits
+        });
+    }
+    qcol->addLayout(qrow);
+    grid->addWidget(qty_caption_, 2, 0);
+    grid->addLayout(qcol, 3, 0, Qt::AlignTop);
+
+    limit_ = new LadderSpinBox(this);
+    limit_->setObjectName("bare");
+    limit_->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    limit_->setFrame(false);
+    bid_btn_ = new QPushButton("Bid", this);
+    bid_btn_->setObjectName("px_bid");
+    mid_btn_ = new QPushButton("Mid", this);
+    mid_btn_->setObjectName("px_mid");
+    ask_btn_ = new QPushButton("Ask", this);
+    ask_btn_->setObjectName("px_ask");
+    limit_frame_ = card("field");
+    auto* lfl = new QHBoxLayout(limit_frame_);
+    lfl->setContentsMargins(6, 3, 6, 3);
+    lfl->setSpacing(4);
+    lfl->addWidget(limit_, 1);
+    limit_->setParent(limit_frame_);
+    for (auto* b : {bid_btn_, mid_btn_, ask_btn_}) {
+        b->setParent(limit_frame_);
+        b->setAutoDefault(false);
+        b->setCursor(Qt::PointingHandCursor);
+        lfl->addWidget(b);
+    }
+    lfl->addLayout(arrows(limit_frame_, limit_up_, limit_down_));
+    grid->addWidget(caption("Limit Price"), 2, 1);
+    grid->addWidget(limit_frame_, 3, 1, Qt::AlignTop);
+    grid->setColumnStretch(0, 1);
+    grid->setColumnStretch(1, 1);
+    root->addLayout(grid);
+
+    // ---- notional card: the estimate and the limit, then the preview's line (blank until Preview), constant height
+    auto* nc = card();
+    auto* nl = new QVBoxLayout(nc);
+    nl->setContentsMargins(14, 10, 14, 10);
+    nl->setSpacing(4);
+    auto* n1 = new QHBoxLayout();
+    notional_ = new QLabel("Est. Notional: —", nc);
+    notional_->setObjectName("ticket_notional");
+    max_notional_lbl_ = new QLabel(nc);
+    max_notional_lbl_->setObjectName("cap");
+    n1->addWidget(notional_);
+    n1->addStretch(1);
+    n1->addWidget(max_notional_lbl_);
+    nl->addLayout(n1);
+    preview_ = new ElidedLabel(nc);
+    preview_->setObjectName("ticket_preview");
+    nl->addWidget(preview_);
+    root->addWidget(nc);
+
+    // ---- the one status line
+    status_frame_ = card("status_frame");
+    auto* sfl = new QHBoxLayout(status_frame_);
+    sfl->setContentsMargins(12, 8, 12, 8);
+    status_ = new QLabel(status_frame_);
+    status_->setObjectName("ticket_status");
+    status_->setWordWrap(true);
+    status_->setTextFormat(Qt::RichText);
+    sfl->addWidget(status_, 1);
+    ack_layout_ = new QHBoxLayout();
+    ack_layout_->setSpacing(8);
+    sfl->addLayout(ack_layout_);
+    root->addWidget(status_frame_);
+
+    // ---- buttons
+    auto* buttons = new QHBoxLayout();
+    buttons->setSpacing(10);
+    preview_btn_ = new QPushButton("Preview", this);
+    preview_btn_->setObjectName("btn_preview");
+    preview_btn_->setAutoDefault(false);
+    submit_ = new QPushButton("Buy…", this);
+    submit_->setObjectName("btn_submit");
+    submit_->setAutoDefault(false);
+    auto* close = new QPushButton("Close", this);
+    close->setAutoDefault(false);
+    buttons->addWidget(preview_btn_);
+    buttons->addStretch(1);
+    buttons->addWidget(close);
+    buttons->addWidget(submit_, 1);
+    root->addLayout(buttons);
+    root->addStretch(1);
+    connect(close, &QPushButton::clicked, this, &QWidget::close);
+    setTabOrder(account_, buy_);
+}
+
+// The stylesheet comes from the palette's roles (cards from Base, borders and muted text mixed from Window and
+// WindowText) plus the few semantic colours, so it follows a theme change; fonts follow the widget font.
+void OrderTicket::apply_style() {
+    if (styling_ || !submit_) return;  // re-entered, or still being built
+    styling_ = true;
+    const QPalette pal = palette();
+    const auto t = tones_for(pal);
+    const QColor win = pal.color(QPalette::Window), text = pal.color(QPalette::WindowText);
+    const QColor card = pal.color(QPalette::Base), btn = pal.color(QPalette::Button);
+    const QColor border = mix(win, text, 0.18), muted = mix(win, text, 0.62);
+    const QColor dis_bg = mix(win, text, 0.10), dis_fg = mix(win, text, 0.42);
+    const QColor buy_dim = mix(t.buy, win, 0.45), sell_dim = mix(t.sell, win, 0.45);
+    const QString css =
+        QString(R"(
+QFrame#card, QFrame#segment, QFrame#field, QFrame#status_frame { background: %1; border: 1px solid %2; border-radius: 8px; }
+QFrame#field { border-radius: 6px; }
+QFrame#divider { background: %2; border: none; max-width: 1px; min-width: 1px; }
+QLabel { background: transparent; border: none; }
+QLabel#cap { color: %3; }
+QLabel#ticket_badge { color: white; font-weight: bold; border-radius: 9px; padding: 1px 10px; }
+QLabel#pill { background: %1; border: 1px solid %2; border-radius: 8px; padding: 4px 10px; color: %3; }
+QComboBox { background: %1; border: 1px solid %2; border-radius: 6px; padding: 5px 8px; }
+QComboBox:disabled { color: %5; }
+QFrame#field:disabled { background: %4; }
+QAbstractSpinBox#bare { background: transparent; border: none; padding: 4px 4px; }
+QToolButton#arrow { background: transparent; border: none; padding: 0; }
+QToolButton#arrow:hover { background: %2; border-radius: 3px; }
+QPushButton { background: %6; border: 1px solid %2; border-radius: 6px; padding: 7px 18px; }
+QPushButton:hover { border-color: %3; }
+QPushButton:disabled { background: %4; color: %5; }
+QPushButton#qty { background: %6; border: 1px solid %2; padding: 5px 0; }
+QPushButton#qty:hover { background: %2; }
+QPushButton#px_bid, QPushButton#px_mid, QPushButton#px_ask { color: white; border: none; border-radius: 5px; padding: 2px 9px; font-weight: 600; }
+QPushButton#px_bid { background: %7; }
+QPushButton#px_mid { background: %8; }
+QPushButton#px_ask { background: %9; }
+QPushButton#px_bid:disabled, QPushButton#px_mid:disabled, QPushButton#px_ask:disabled { background: %4; color: %5; }
+QPushButton#side_buy, QPushButton#side_sell { background: transparent; border: none; border-radius: 6px; color: %3; font-weight: bold; padding: 9px 0; }
+QPushButton#side_buy:checked { background: %7; color: white; }
+QPushButton#side_sell:checked { background: %10; color: white; }
+QPushButton#side_buy:checked:disabled { background: %11; color: %12; }
+QPushButton#side_sell:checked:disabled { background: %13; color: %12; }
+QPushButton#btn_preview { background: transparent; border: 1px solid %3; }
+QPushButton#btn_preview:disabled { border-color: %4; }
+)")
+            .arg(card.name(), border.name(), muted.name(), dis_bg.name(), dis_fg.name(), btn.name())
+            .arg(t.buy.name(), QColor(kPaperColour).name(), t.orange.name(), t.sell.name(), buy_dim.name())
+            .arg(mix(QColor(Qt::white), win, 0.25).name(), sell_dim.name());
+    if (css != applied_style_) {
+        applied_style_ = css;
+        setStyleSheet(css);
+    }
+    const QFont base = font();
+    static_cast<FitLabel*>(contract_lbl_)->set_fit_fonts(scaled(base, 1.5, true), scaled(base, 1.0, true));
+    price_->setFont(with_tabular_figures(scaled(base, 2.0, true)));
+    for (auto* l : {bid_val_, mid_val_, ask_val_}) l->setFont(with_tabular_figures(scaled(base, 1.25, true)));
+    for (auto* w : {static_cast<QWidget*>(limit_), static_cast<QWidget*>(qty_), static_cast<QWidget*>(notional_)})
+        w->setFont(with_tabular_figures(base));
+    for (auto* b : {bid_btn_, mid_btn_, ask_btn_}) b->setFont(scaled(base, 0.92, true));
+    max_notional_lbl_->setFont(with_tabular_figures(base));
+    // The pill must fit its longest wording on two lines.
+    position_->setMinimumWidth(QFontMetrics(base).horizontalAdvance("(closes and reverses)") + 30);
+    preview_->setFixedHeight(QFontMetrics(base).height() + 2);  // one line, always: the card never changes height
+    status_frame_->setMinimumHeight(QFontMetrics(base).height() + 18);
+    QPalette lp = status_->palette();
+    lp.setColor(QPalette::Link, t.warn);
+    status_->setPalette(lp);
+    styling_ = false;
+    update_status();
+    update_submit();
+    refresh_badge();
+    refresh_quote();
+}
+
+void OrderTicket::changeEvent(QEvent* e) {
+    QWidget::changeEvent(e);
+    switch (e->type()) {
+    case QEvent::PaletteChange:
+    case QEvent::ApplicationPaletteChange:
+    case QEvent::FontChange:
+    case QEvent::ApplicationFontChange:
+        apply_style();
+        break;
+    case QEvent::ActivationChange:
+        // Back from Settings (saved quantity buttons) or any other window: the buttons follow the stored values.
+        if (isActiveWindow()) refresh_qty_buttons();
+        break;
+    default: break;
+    }
+}
+
+void OrderTicket::paintEvent(QPaintEvent* e) {
+    QWidget::paintEvent(e);
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing, false);
+    p.setPen(QPen(border_, 2));
+    p.setBrush(Qt::NoBrush);
+    p.drawRect(rect().adjusted(1, 1, -1, -1));  // 2 px inside the client area; logical pixels, so Retina-safe
+}
+
+QString OrderTicket::selected_broker() const {
+    if (!target_ref_.isEmpty() && svc_)
+        if (const auto* o = svc_->order(target_ref_)) return o->broker;
+    return account_->currentData().toString().section('/', 0, 0);
+}
+QString OrderTicket::selected_account() const {
+    if (!target_ref_.isEmpty() && svc_)
+        if (const auto* o = svc_->order(target_ref_)) return o->account;
+    return account_->currentData().toString().section('/', 1);
+}
+bool OrderTicket::have_account() const { return !selected_account().isEmpty() && (!target_ref_.isEmpty() || account_->currentIndex() >= 0); }
 market::IOrderRouter* OrderTicket::router() const { return svc_ ? svc_->router(selected_broker()) : nullptr; }
 
 // `keep_choice` is the rebuild of an open ticket after the accounts changed; false is a (re)open. A reopen picks the
-// requested account, else the first enabled one. A rebuild that no longer lists the account the ticket had selected
+// requested account; if none was requested, the first enabled one; if one was requested and isn't listed, none. A rebuild that no longer lists the account the ticket had selected
 // (it left the login, the broker reconnected) must not move the draft to another broker or from paper to live: it
 // clears the selection and the owner chooses again. Once cleared it stays cleared until an explicit choice.
 void OrderTicket::rebuild_accounts(const QString& broker, const QString& account, bool keep_choice) {
@@ -308,13 +864,24 @@ void OrderTicket::rebuild_accounts(const QString& broker, const QString& account
         if (!a.enabled) text += " (trading off)";
         account_->addItem(text, a.key());
         const int i = account_->count() - 1;
+        if (const auto* e = ctx_.brokers ? ctx_.brokers->entry(a.broker) : nullptr)
+            account_->setItemData(i, e->name + " · " + text, Qt::ToolTipRole);  // the broker's name for the drop-down entry
+        else account_->setItemData(i, a.broker + " · " + text, Qt::ToolTipRole);
         if (a.enabled && first_enabled < 0) first_enabled = i;
         if (a.broker == broker && a.account == account) pick = i;
+    }
+    if (pick < 0 && !target_ref_.isEmpty() && !account.isEmpty()) {
+        // Modifying: the order's own account is always the entry, never another one, even when it isn't on a login now.
+        const auto paper = svc_->paper_of(broker, account);
+        account_->addItem(QString("%1 · %2 (not connected)").arg(base::mask_account(account), paper_text(paper)), broker + "/" + account);
+        pick = account_->count() - 1;
     }
     if (!keep_choice) account_lost_ = false;
     if (pick >= 0) {
         account_lost_ = false;
-    } else if (keep_choice && (account_lost_ || !account.isEmpty())) {
+    } else if (!account.isEmpty() || (keep_choice && account_lost_)) {
+        // The account asked for (a position's, the one the ticket had) isn't listed: nothing is chosen. Falling back to
+        // another account could move a close or a draft from paper to live.
         account_lost_ = true;
         acks_.clear();  // acknowledgements were for the old account
     } else {
@@ -324,6 +891,10 @@ void OrderTicket::rebuild_accounts(const QString& broker, const QString& account
     loading_ = was;
 }
 
+Side OrderTicket::side() const { return sell_->isChecked() ? Side::Sell : Side::Buy; }
+
+void OrderTicket::set_side(Side s) { (s == Side::Sell ? sell_ : buy_)->setChecked(true); }
+
 void OrderTicket::open(const TicketRequest& r) {
     if (!svc_) return;
     loading_ = true;
@@ -331,30 +902,35 @@ void OrderTicket::open(const TicketRequest& r) {
     in_ = r.instrument;
     acks_.clear();
     last_ref_.clear();
-    preview_->hide();
-    status_->clear();
-    status_->setStyleSheet({});
-    for (auto* w : {static_cast<QWidget*>(account_), static_cast<QWidget*>(side_), static_cast<QWidget*>(type_),
-                    static_cast<QWidget*>(tif_)})
+    clear_preview();
+    transient_.clear();
+    transient_kind_ = Kind::None;
+    contract_msg_.clear();
+    finding_ = false;
+    for (auto* w : {static_cast<QWidget*>(account_), static_cast<QWidget*>(buy_), static_cast<QWidget*>(sell_),
+                    static_cast<QWidget*>(type_), static_cast<QWidget*>(tif_)})
         w->setEnabled(true);
     setWindowTitle("Order ticket");
+    qty_caption_->setText("Quantity");
     contract_lbl_->setText(in_.display_name());
+    contract_lbl_->setToolTip(in_.display_name());
     rebuild_accounts(r.broker, r.account, false);
-    side_->setCurrentIndex(r.side == TicketRequest::Side::Sell ? 1 : 0);
+    set_side(r.side == TicketRequest::Side::Sell ? Side::Sell : Side::Buy);
     qty_->setValue(r.quantity > 0 ? r.quantity : 1);
     contract_.reset();
     contract_broker_.clear();
     apply_capabilities();
     limit_->set_ladder({});
     limit_->setValue(std::isfinite(r.price) && r.price > 0 ? r.price : 0);
-    submit_->setText("Submit…");
-    update_submit_colour();
+    submit_->setText(side() == Side::Sell ? "Sell…" : "Buy…");
+    refresh_qty_buttons();
     loading_ = false;
+    update_submit();
     watch_quote();
     refresh_quote();
     refresh_position();
     resolve_contract();
-    if (limit_->value() <= 0) set_price(side_->currentIndex() == 1 ? 0 : 2);
+    if (limit_->value() <= 0) set_price(side() == Side::Sell ? 0 : 2);
     show();
     raise();
     activateWindow();
@@ -370,13 +946,16 @@ void OrderTicket::open_amend(const QString& order_ref) {
     in_ = o->request.instrument;
     acks_.clear();
     last_ref_.clear();
-    preview_->hide();
-    status_->clear();
-    status_->setStyleSheet({});
-    setWindowTitle("Amend order");
-    contract_lbl_->setText("Amend: " + in_.display_name());
+    clear_preview();
+    transient_.clear();
+    transient_kind_ = Kind::None;
+    contract_msg_.clear();
+    finding_ = false;
+    setWindowTitle("Modify order");
+    contract_lbl_->setText(in_.display_name());
+    contract_lbl_->setToolTip(in_.display_name());
     rebuild_accounts(o->broker, o->account, false);
-    side_->setCurrentIndex(o->request.side == Side::Sell ? 1 : 0);
+    set_side(o->request.side == Side::Sell ? Side::Sell : Side::Buy);
     contract_ = o->request.contract;
     contract_broker_ = o->broker;
     apply_capabilities();
@@ -384,13 +963,17 @@ void OrderTicket::open_amend(const QString& order_ref) {
     limit_->set_ladder(o->request.contract.ladder);
     limit_->setValue(std::isfinite(o->request.limit_price) ? o->request.limit_price : 0);
     qty_->setValue(o->request.quantity);
-    for (auto* w : {static_cast<QWidget*>(account_), static_cast<QWidget*>(side_), static_cast<QWidget*>(type_),
-                    static_cast<QWidget*>(tif_)})
+    const double filled = o->filled();
+    qty_caption_->setText(filled > 0 ? QString("New total quantity (%1 already filled)").arg(QLocale().toString(filled, 'g', 10))
+                                     : QString("New total quantity"));
+    for (auto* w : {static_cast<QWidget*>(account_), static_cast<QWidget*>(buy_), static_cast<QWidget*>(sell_),
+                    static_cast<QWidget*>(type_), static_cast<QWidget*>(tif_)})
         w->setEnabled(false);
     preview_btn_->hide();
-    submit_->setText("Amend…");
-    update_submit_colour();
+    submit_->setText("Modify…");
+    refresh_qty_buttons();
     loading_ = false;
+    update_submit();
     watch_quote();
     refresh_quote();
     refresh_position();
@@ -402,12 +985,34 @@ void OrderTicket::open_amend(const QString& order_ref) {
 
 void OrderTicket::account_changed() {
     if (account_->currentIndex() >= 0) account_lost_ = false;  // an explicit choice
-    else acks_.clear();
+    acks_.clear();  // acknowledgements were for the old account
+    transient_.clear();
+    transient_kind_ = Kind::None;
+    clear_preview();
     apply_capabilities();
     if (selected_broker() != contract_broker_) {
         contract_.reset();
         resolve_contract();
     }
+    refresh_position();
+    revalidate();
+}
+
+void OrderTicket::clear_preview() {
+    ++preview_seq_;
+    preview_->clear();
+    preview_->setToolTip({});
+}
+
+// A field the owner changed: what the last send said is old news from here on (the contract message stays: it is about
+// the instrument, not the order).
+void OrderTicket::field_changed() {
+    clear_preview();  // a preview is for the draft it was asked for
+    if (!transient_.isEmpty()) {
+        transient_.clear();
+        transient_kind_ = Kind::None;
+    }
+    update_submit();
     refresh_position();
     revalidate();
 }
@@ -424,11 +1029,12 @@ void OrderTicket::apply_capabilities() {
     type_->setCurrentIndex(std::max(0, type_->findData(type_was)));
     tif_->clear();
     if (caps.tifs.contains(market::Tif::Day)) tif_->addItem("DAY", int(market::Tif::Day));
-    qty_->setDecimals(caps.fractional_shares && !in_.is_option() ? 4 : 0);
+    // setDecimals always re-sets the value, which throws away text being typed: only when it changes (a broker's status
+    // republishes often, and a Modify ticket re-applies the capabilities on each).
+    const int qty_decimals = caps.fractional_shares && !in_.is_option() ? 4 : 0;
+    if (qty_->decimals() != qty_decimals) qty_->setDecimals(qty_decimals);
     preview_btn_->setVisible(caps.preview && target_ref_.isEmpty());
-    const bool limit = type_->currentData().toInt() == int(OrderType::Limit);
-    limit_->setEnabled(limit);
-    for (auto* b : {bid_btn_, mid_btn_, ask_btn_}) b->setEnabled(limit);
+    limit_frame_->setEnabled(type_->currentData().toInt() == int(OrderType::Limit));
     loading_ = was;
 }
 
@@ -436,24 +1042,27 @@ void OrderTicket::resolve_contract() {
     auto* r = router();
     const quint64 seq = ++resolve_seq_;
     contract_broker_ = selected_broker();  // also when there is none, so choosing the old broker again resolves again
+    contract_msg_.clear();
+    finding_ = false;
     if (!r || !in_.valid()) {
-        status_->setText(r ? QString() : "No broker can trade from this account.");
+        if (!in_.valid()) contract_msg_ = "This instrument isn't in the symbol list, so it can't be traded here.";
+        else if (!selected_broker().isEmpty()) contract_msg_ = "No broker can trade from this account.";
+        update_status();
         return;
     }
-    status_->setStyleSheet({});
-    status_->setText("Finding the contract at the broker…");
+    finding_ = true;
+    update_status();
     QPointer<OrderTicket> self(this);
     r->resolve(in_, [self, seq](market::BrokerContract bc) {
         if (!self || seq != self->resolve_seq_) return;
         self->contract_ = bc;
         self->limit_->set_ladder(bc.ladder);
-        if (!bc.tradable || !bc.standard) {
-            self->status_->setStyleSheet(QString("color: %1;").arg(kSellColour));
-            self->status_->setText("This contract can't be traded here: " + (bc.message.isEmpty() ? QString("the broker refused it.") : bc.message));
-        } else {
-            self->status_->clear();
-        }
+        self->finding_ = false;
+        if (!bc.tradable || !bc.standard)
+            self->contract_msg_ = "This contract can't be traded here: " + (bc.message.isEmpty() ? QString("the broker refused it.") : bc.message);
+        else self->contract_msg_.clear();
         self->revalidate();
+        self->update_status();  // also while hidden or loading: revalidate returns early then
     });
 }
 
@@ -485,6 +1094,7 @@ void OrderTicket::hideEvent(QHideEvent* e) {
 
 void OrderTicket::showEvent(QShowEvent* e) {
     QWidget::showEvent(e);
+    refresh_qty_buttons();
     // Shown again with an instrument chosen: the subscriptions and the price hold were let go on hide.
     if (in_.id) {
         watch_quote();
@@ -496,40 +1106,97 @@ void OrderTicket::refresh_quote() {
     const auto q = svc_ ? svc_->quote(in_) : std::nullopt;
     if (!q) {
         quote_->setText("No quote yet");
+        for (auto* l : {bid_val_, mid_val_, ask_val_, price_}) l->setText("—");
+        age_->setText("Last");
+        for (auto* w : {price_, age_}) w->setToolTip({});
         return;
     }
     const Millis now = wall_now();
-    auto field = [&](const QString& name, double v, Millis t) {
-        QString s = name + " " + price_text(v);
-        if (std::isfinite(v) && t > 0) s += " (" + age_text(t, now) + ")";
-        return s;
-    };
     const double mid = std::isfinite(q->bid) && std::isfinite(q->ask) ? (q->bid + q->ask) / 2 : kNaN;
-    QStringList parts{field("Bid", q->bid, q->bid_time), "Mid " + price_text(mid), field("Ask", q->ask, q->ask_time),
-                      field("Last", q->last, q->last_time)};
+    bid_val_->setText(price_text(q->bid));
+    mid_val_->setText(price_text(mid));
+    ask_val_->setText(price_text(q->ask));
+    price_->setText(price_text(q->last));
+    const QString age = age_text(q->last_time, now);
+    age_->setText(age.isEmpty() ? QString("Last") : "Last · " + age);
     QString tail = q->provider;
     if (!q->stream) tail += tail.isEmpty() ? "snapshot" : " · snapshot";
     if (q->delayed) tail += tail.isEmpty() ? "DELAYED" : " · DELAYED";
-    quote_->setText(parts.join(" · ") + (tail.isEmpty() ? QString() : "\n" + tail));
+    quote_->setText(tail);
+    // An older quote than the display freshness is marked, not hidden. The quote is as old as its newest side or trade;
+    // a live bid/ask stream with only an old last trade is a live quote, and the tooltip says the trade is old.
+    const Millis fresh_ms = svc_ ? svc_->freshness_ms() : 15000;
+    const Millis newest = std::max({q->bid_time, q->ask_time, q->last_time});
+    const bool stale = newest > 0 && now - newest > fresh_ms;
+    const bool last_old = !stale && std::isfinite(q->last) && q->last_time > 0 && now - q->last_time > fresh_ms;
+    QString tip;
+    if (stale) tip = QString("Quote is %1 old%2, not live").arg(age_text(newest, now), q->stream ? QString() : QString(" (snapshot)"));
+    else if (last_old) tip = QString("Last trade was %1 ago").arg(age);
+    price_->setToolTip(tip);
+    age_->setToolTip(tip);
+    const auto t = tones_for(palette());
+    const QString css = stale ? QString("color: %1;").arg(t.warn.name()) : QString();
+    if (age_->styleSheet() != css) age_->setStyleSheet(css);
 }
 
 void OrderTicket::refresh_position() {
-    if (!svc_ || selected_account().isEmpty()) {
+    if (!svc_ || !have_account()) {
         position_->clear();
         return;
     }
     const auto pos = svc_->position(selected_broker(), selected_account(), in_.code);
     if (!pos) {
-        position_->setText(svc_->positions_complete(selected_broker()) ? "No position: opens" : "Position loading…");
+        position_->setText(svc_->positions_complete(selected_broker()) ? "Pos: 0\n(opens)" : "Position loading…");
         return;
     }
     const double p = *pos;
-    const bool buy = side_->currentData().toInt() == int(Side::Buy);
+    const bool buy = side() == Side::Buy;
     QString what;
     if (std::fabs(p) < 1e-9) what = "opens";
     else if ((p > 0) == buy) what = "adds";
     else what = qty_->value() > std::fabs(p) + 1e-9 ? "closes and reverses" : "closes";
-    position_->setText(QString("Position %1%2: %3").arg(p > 0 ? "+" : "").arg(p, 0, 'g', 10).arg(what));
+    position_->setText(QString("Pos: %1\n(%2)").arg(std::fabs(p) < 1e-9 ? QString("0") : QString::number(p, 'g', 10), what));
+}
+
+void OrderTicket::refresh_notional() {
+    const bool limit = type_->currentData().toInt() == int(OrderType::Limit);
+    double price = kNaN;
+    if (limit) {
+        if (limit_->value() > 0) price = limit_->value();
+    } else if (svc_) {
+        price = svc_->estimate_price(in_, side()).value_or(kNaN);
+    }
+    const double mult = contract_ && contract_->multiplier > 0 ? contract_->multiplier : in_.is_option() && in_.multiplier > 0 ? in_.multiplier : 1;
+    const double notional = std::isfinite(price) ? qty_->value() * price * mult : kNaN;
+    notional_->setText("Est. Notional: " + (std::isfinite(notional) ? money(notional) : QString("—")));
+    max_notional_lbl_->setText(svc_ ? "Max Allowed: " + money0(svc_->limits().max_notional) : QString());
+}
+
+void OrderTicket::reload_settings() { refresh_qty_buttons(); }
+
+void OrderTicket::refresh_qty_buttons() {
+    const auto values = qty_buttons_for(ctx_, in_.is_option());
+    for (int i = 0; i < qty_buttons_.size() && i < values.size(); ++i) qty_buttons_[i]->setText(QString::number(values[i]));
+}
+
+void OrderTicket::refresh_badge() {
+    const bool have = have_account() && svc_;
+    const auto paper = have ? svc_->paper_of(selected_broker(), selected_account()) : market::PaperFlag::Unknown;
+    const QPalette pal = palette();
+    const QColor win = pal.color(QPalette::Window), text = pal.color(QPalette::WindowText);
+    QColor c = mix(win, text, 0.4);
+    if (paper == market::PaperFlag::Paper) c = kPaperColour;
+    else if (paper == market::PaperFlag::Live) c = kLiveColour;
+    badge_->setVisible(have);
+    badge_->setText(paper_text(paper));
+    const QString css = QString("background: %1;").arg(c.name());
+    if (badge_->styleSheet() != css) badge_->setStyleSheet(css);
+    const QColor neutral = mix(win, text, 0.3);
+    const QColor nb = have && paper != market::PaperFlag::Unknown ? c : neutral;
+    if (nb != border_) {
+        border_ = nb;
+        update();
+    }
 }
 
 void OrderTicket::set_price(int which) {
@@ -544,16 +1211,26 @@ void OrderTicket::set_price(int which) {
     if (which == 1 && !limit_->ladder().tiers.isEmpty() && !limit_->ladder().on_ladder(p)) {
         const double inc = limit_->ladder().increment_at(p);
         if (inc > 0) {
-            const bool buy = side_->currentData().toInt() == int(Side::Buy);
+            const bool buy = side() == Side::Buy;
             p = buy ? std::floor(p / inc + 1e-9) * inc : std::ceil(p / inc - 1e-9) * inc;
         }
     }
     limit_->setValue(p);
 }
 
-void OrderTicket::update_submit_colour() {
-    const bool sell = side_->currentData().toInt() == int(Side::Sell);
-    submit_->setStyleSheet(button_style(sell ? kSellColour : kBuyColour));
+void OrderTicket::update_enabled_arrows() {
+    qty_up_->setEnabled(qty_->value() < qty_->maximum());
+    qty_down_->setEnabled(qty_->value() > qty_->minimum());
+    limit_up_->setEnabled(limit_->can_step(1));
+    limit_down_->setEnabled(limit_->can_step(-1));
+}
+
+void OrderTicket::update_submit() {
+    const bool sell = side() == Side::Sell;
+    const auto t = tones_for(palette());
+    const QString css = action_button_style(sell ? t.sell : t.buy, palette());
+    if (submit_->styleSheet() != css) submit_->setStyleSheet(css);
+    if (target_ref_.isEmpty()) submit_->setText(sell ? "Sell…" : "Buy…");
 }
 
 orders::Draft OrderTicket::draft() const {
@@ -572,7 +1249,7 @@ orders::Draft OrderTicket::draft() const {
     r.account = selected_account();
     r.instrument = in_;
     if (contract_) r.contract = *contract_;
-    r.side = side_->currentData().toInt() == int(Side::Sell) ? Side::Sell : Side::Buy;
+    r.side = side();
     r.quantity = qty_->value();
     r.type = limit ? OrderType::Limit : OrderType::Market;
     r.limit_price = limit ? limit_->value() : kNaN;
@@ -599,130 +1276,190 @@ void OrderTicket::revalidate() {
     acks_.intersect(warnings);
     issues_ = list;
 
-    // Reconcile the widgets with the issues by (level, code): a widget that is still wanted is updated in place, so a
-    // warning's checkbox (and a click on it) survives a change of its text. Only gone issues lose their widget.
-    const auto key_of_issue = [](const Issue& i) { return QString::number(int(i.level)) + ":" + i.code; };
-    QSet<QString> wanted;
-    for (const auto& i : issues_) wanted.insert(key_of_issue(i));
-    for (auto it = issue_widgets_.begin(); it != issue_widgets_.end();) {
-        if (wanted.contains(it.key())) {
+    // Reconcile the acknowledge boxes with the warnings by code: a box that is still wanted is kept (and the click on it),
+    // whatever its text does. Only a gone warning loses its box.
+    for (auto it = ack_boxes_.begin(); it != ack_boxes_.end();) {
+        if (warnings.contains(it.key())) {
             ++it;
             continue;
         }
-        QWidget* w = it.value();
-        if (auto* box = qobject_cast<QCheckBox*>(w)) ack_boxes_.remove(box->objectName().mid(4));
-        w->hide();
-        w->deleteLater();
-        it = issue_widgets_.erase(it);
+        QCheckBox* box = it.value();
+        ack_layout_->removeWidget(box);
+        box->hide();
+        box->deleteLater();
+        it = ack_boxes_.erase(it);
     }
-    // Put the widgets back in the issues' order (the items are taken out; the widgets stay).
-    while (auto* item = issues_layout_->takeAt(0)) delete item;
-    const auto set_style = [](QWidget* w, const QString& css) {
-        if (w->styleSheet() != css) w->setStyleSheet(css);
-    };
     for (const auto& i : issues_) {
-        const QString key = key_of_issue(i);
-        QWidget* w = issue_widgets_.value(key);
-        if (i.level == Issue::Warning) {
-            auto* box = static_cast<QCheckBox*>(w);
-            if (!box) {
-                box = new QCheckBox(issues_box_);
-                box->setObjectName("ack:" + i.code);
-                box->setStyleSheet("color: #b06000;");
-                connect(box, &QCheckBox::toggled, this, [this, code = i.code](bool on) {
-                    if (on) acks_.insert(code);
-                    else acks_.remove(code);
-                    QTimer::singleShot(0, this, [this] { revalidate(); });
-                });
-                issue_widgets_.insert(key, box);
-                ack_boxes_.insert(i.code, box);
-                box->show();
-            }
-            if (box->text() != i.text) box->setText(i.text);
-            if (box->isChecked() != acks_.contains(i.code)) {
-                const QSignalBlocker block(box);
-                box->setChecked(acks_.contains(i.code));
-            }
-            issues_layout_->addWidget(box);
-            continue;
-        }
-        auto* l = static_cast<QLabel*>(w);
-        if (!l) {
-            l = new QLabel(issues_box_);
-            l->setObjectName("issue:" + i.code);
-            l->setWordWrap(true);
-            l->setTextFormat(Qt::RichText);
-            // Opening Settings runs a modal loop: do it after this signal has returned, never from inside it, so the
-            // issue list can be rebuilt (by the timer or a quote) while Settings is open.
-            connect(l, &QLabel::linkActivated, this, [this](const QString& page) {
-                QTimer::singleShot(0, this, [this, page] {
-                    if (ctx_.open_settings) ctx_.open_settings(page);
-                });
+        if (i.level != Issue::Warning) continue;
+        QCheckBox* box = ack_boxes_.value(i.code);
+        if (!box) {
+            box = new QCheckBox(i.code == "duplicate" ? "Send again" : "Acknowledge", status_frame_);
+            box->setObjectName("ack:" + i.code);
+            box->setToolTip(i.text);
+            connect(box, &QCheckBox::toggled, this, [this, code = i.code](bool on) {
+                if (on) acks_.insert(code);
+                else acks_.remove(code);
+                QTimer::singleShot(0, this, [this] { revalidate(); });
             });
-            issue_widgets_.insert(key, l);
-            l->show();
+            ack_boxes_.insert(i.code, box);
+            ack_layout_->addWidget(box);
+            box->setVisible(false);  // update_status shows it while it is the line's content
         }
-        QString text = i.text.toHtmlEscaped();
-        if (i.setting == "trading") text += " <a href=\"trading\">Settings → Trading</a>";
-        QString shown, css;
-        switch (i.level) {
-        case Issue::Refusal: shown = "✖ " + text; css = QString("color: %1;").arg(kSellColour); break;
-        case Issue::Notice: shown = "• " + text; css = i.highlight ? "color: #b06000; font-weight: bold;" : ""; break;
-        case Issue::Pass: shown = "✔ " + text; css = QString("color: %1;").arg(kBuyColour); break;
-        default: break;
+        if (box->toolTip() != i.text) box->setToolTip(i.text);
+        if (box->isChecked() != acks_.contains(i.code)) {
+            const QSignalBlocker block(box);
+            box->setChecked(acks_.contains(i.code));
         }
-        if (l->text() != shown) l->setText(shown);
-        set_style(l, css);
-        issues_layout_->addWidget(l);
     }
-    submit_->setEnabled(!orders::blocks(issues_, acks_) && !account_lost_);
+    const bool can = !orders::blocks(issues_, acks_) && !account_lost_;
+    submit_->setEnabled(can);
     preview_btn_->setEnabled(!account_lost_);
+
+    // The tooltip says why Submit is off (refusals, warnings not yet acknowledged), or, when it is on, what to look at.
+    QStringList lines;
+    for (const auto& i : issues_) {
+        if (can ? i.level == Issue::Notice : (i.level == Issue::Refusal || (i.level == Issue::Warning && !acks_.contains(i.code))))
+            lines << "• " + i.text.toHtmlEscaped();
+    }
+    submit_->setToolTip(lines.isEmpty() ? QString() : "<div>" + lines.join("<br>") + "</div>");
+
+    refresh_notional();
+    refresh_badge();
+    update_enabled_arrows();
+    update_status();
 }
 
-QString OrderTicket::order_summary(const orders::Draft& d) const {
-    const auto& r = d.request;
-    const bool sell = r.side == Side::Sell;
-    QString s = QString("<p style='font-size:130%%'><b style='color:%1'>%2</b> <b>%3</b> %4</p>")
-                    .arg(sell ? kSellColour : kBuyColour, sell ? "SELL" : "BUY", QLocale().toString(r.quantity, 'g', 10),
-                         r.instrument.display_name().toHtmlEscaped());
-    s.replace("%%", "%");
-    s += QString("<p>%1 · DAY</p>").arg(r.type == OrderType::Limit ? "Limit " + price_text(r.limit_price) : QString("Market"));
-    if (r.type == OrderType::Limit && std::isfinite(r.limit_price)) {
-        const double mult = r.contract.multiplier > 0 ? r.contract.multiplier : 1;
-        s += QString("<p>Notional (estimate): %1</p>").arg(QLocale().toCurrencyString(r.quantity * r.limit_price * mult, "$"));
+void OrderTicket::set_transient(const QString& text, Kind kind) {
+    transient_ = text;
+    transient_kind_ = kind;
+    update_status();
+}
+
+// The one status line. Highest priority first: an error outcome; the contract lookup; a warning from validate (with its
+// acknowledge box; it outranks the Ok and Info outcomes, so "Send again" is still there after "Order sent"); an
+// Ok or Info outcome; otherwise the trading state, read from the issues validate returned.
+void OrderTicket::update_status() {
+    if (!status_) return;
+    QString html, tip;
+    Kind kind = Kind::None;
+    bool show_acks = false;
+    const auto t = tones_for(palette());
+    auto esc = [](const QString& s) { return s.toHtmlEscaped(); };
+    QStringList warn;
+    bool pass = false, gone = false, account_off = false;
+    QString first_refusal;
+    for (const auto& i : issues_) {
+        if (i.level == Issue::Warning) warn << i.text;
+        if (i.level == Issue::Pass && i.code == "account.on") pass = true;
+        if (i.level == Issue::Refusal) {
+            if (i.code == "ticket.account.gone") gone = true;
+            if (i.code == "account.off") account_off = true;
+            if (first_refusal.isEmpty()) first_refusal = i.text;
+        }
     }
-    if (d.kind == market::OrderOp::Amend) s += "<p>Amends the working order: the new total quantity and price.</p>";
-    return s;
+    const bool outcome = !transient_.isEmpty();
+    if (outcome && transient_kind_ == Kind::Err) {
+        html = esc(transient_);
+        kind = transient_kind_;
+        status_plain_ = transient_;
+    } else if (finding_) {
+        html = "Finding the contract at the broker…";
+        kind = Kind::Info;
+        status_plain_ = html;
+    } else if (!contract_msg_.isEmpty()) {
+        html = esc(contract_msg_);
+        kind = Kind::Err;
+        status_plain_ = contract_msg_;
+    } else if (!warn.isEmpty()) {
+        QStringList h;
+        for (const auto& w : warn) h << esc(w);
+        html = h.join("<br>");
+        status_plain_ = warn.join("\n");
+        kind = Kind::Warn;
+        show_acks = true;
+    } else if (outcome) {
+        html = esc(transient_);
+        kind = transient_kind_;
+        status_plain_ = transient_;
+    } else if (gone) {
+        html = "Choose an account";
+        status_plain_ = html;
+        kind = Kind::Warn;
+    } else if (pass) {
+        const bool live = svc_ && svc_->paper_of(selected_broker(), selected_account()) == market::PaperFlag::Live;
+        if (live) {
+            html = QString("Trading enabled for <b style='color:%1'>LIVE</b> account")
+                       .arg(t.dark ? QString("#ff6b64") : QString(kLiveColour));
+            status_plain_ = "Trading enabled for LIVE account";
+        } else {
+            html = "✓ Trading enabled for paper account";
+            status_plain_ = html;
+        }
+        kind = Kind::Ok;
+    } else if (account_off) {
+        status_plain_ = "Trading not enabled for this account";
+        html = QString("<a href=\"trading\">%1</a>").arg(status_plain_);
+        kind = Kind::Warn;
+    } else if (!first_refusal.isEmpty()) {
+        // Any other refusal (the broker is blocked or not connected, live not signed off, an order that can't be changed):
+        // the line says what validate said.
+        html = esc(first_refusal);
+        status_plain_ = first_refusal;
+        kind = Kind::Err;
+    } else {
+        status_plain_.clear();
+    }
+    for (auto* box : ack_boxes_) box->setVisible(show_acks);
+    if (status_->text() != html) status_->setText(html);
+    status_->setToolTip(tip);
+    QColor fg = palette().color(QPalette::WindowText), bg = palette().color(QPalette::Base);
+    const QColor win = palette().color(QPalette::Window);
+    QColor edge = mix(win, fg, 0.18);
+    switch (kind) {
+    case Kind::Ok: fg = t.ok; bg = mix(bg, t.ok, 0.14); edge = mix(win, t.ok, 0.45); break;
+    case Kind::Warn: fg = t.warn; bg = mix(bg, t.warn, 0.14); edge = mix(win, t.warn, 0.45); break;
+    case Kind::Err: fg = t.sell; bg = mix(bg, t.sell, 0.14); edge = mix(win, t.sell, 0.45); break;
+    case Kind::Info: fg = mix(win, fg, 0.75); break;
+    case Kind::None: break;
+    }
+    const QString css = QString("QFrame#status_frame { background: %1; border: 1px solid %2; border-radius: 8px; }"
+                                "QFrame#status_frame QLabel { color: %3; background: transparent; border: none; }"
+                                "QFrame#status_frame QCheckBox { color: %3; }")
+                            .arg(bg.name(), edge.name(), fg.name());
+    if (css != status_style_) {
+        status_style_ = css;
+        status_frame_->setStyleSheet(css);
+    }
 }
 
 void OrderTicket::on_preview() {
     if (!svc_ || account_lost_) return;
     const auto d = draft();
-    preview_->show();
+    clear_preview();
+    const quint64 seq = preview_seq_;
     preview_->setText("Asking the broker for a preview…");
     QPointer<OrderTicket> self(this);
-    double price = d.request.limit_price;
-    if (!std::isfinite(price)) price = svc_->estimate_price(in_, d.request.side).value_or(kNaN);
-    const double mult = d.request.contract.multiplier > 0 ? d.request.contract.multiplier : 1;
-    const double cost = std::isfinite(price) ? d.request.quantity * price * mult : kNaN;
-    svc_->preview(d.request, [self, cost](market::OrderPreview p) {
-        if (!self) return;
+    svc_->preview(d.request, [self, seq](market::OrderPreview p) {
+        if (!self || seq != self->preview_seq_) return;  // the draft changed while the broker answered
+        auto set = [&](const QString& text) {
+            self->preview_->setText(text);
+            self->preview_->setToolTip(text);  // the line elides; the tooltip has all of it
+        };
         if (!p.ok) {
-            self->preview_->setText("No preview: " + p.message);
+            set("No preview: " + p.message);
             return;
         }
-        auto money = [&](const std::optional<double>& v) { return v ? QLocale().toCurrencyString(*v, "$") : QString("—"); };
+        auto val = [&](const std::optional<double>& v) { return v ? money(*v) : QString("—"); };
         QStringList parts;
-        if (std::isfinite(cost)) parts << "Estimated cost " + QLocale().toCurrencyString(cost, "$");
         if (p.commission_min || p.commission_max) {
-            const QString lo = money(p.commission_min), hi = money(p.commission_max);
+            const QString lo = val(p.commission_min), hi = val(p.commission_max);
             parts << "Commission " + (lo == hi ? lo : lo + " – " + hi);
         }
-        if (p.init_margin_change) parts << "Margin change " + money(p.init_margin_change);
-        if (p.equity_with_loan) parts << "Equity with loan after " + money(p.equity_with_loan);
+        if (p.init_margin_change) parts << "Margin change " + val(p.init_margin_change);
+        if (p.equity_with_loan) parts << "Equity with loan " + val(p.equity_with_loan);
         QString text = parts.join(" · ");
-        if (!p.warning.isEmpty()) text += "\nBroker warning: " + p.warning;
-        self->preview_->setText(text.isEmpty() ? QString("The broker returned no figures for this order.") : text);
+        if (!p.warning.isEmpty()) text += (text.isEmpty() ? "" : " · ") + QString("Broker warning: ") + p.warning;
+        set(text.isEmpty() ? QString("The broker returned no figures for this order.") : text);
     });
 }
 
@@ -733,8 +1470,13 @@ void OrderTicket::on_submit() {
     auto c = svc_->confirm(d, acks_, &issues);
     if (!c) {
         revalidate();
-        status_->setStyleSheet(QString("color: %1;").arg(kSellColour));
-        status_->setText("Not ready to send: see the checks above.");
+        QString why;
+        for (const auto& i : issues)
+            if (i.level == Issue::Refusal || (i.level == Issue::Warning && !acks_.contains(i.code))) {
+                why = i.text;
+                break;
+            }
+        set_transient(why.isEmpty() ? QString("Not ready to send.") : "Not ready to send: " + why, Kind::Err);
         return;
     }
     // The dialog counts the 30 s down on the wall clock; OrderService checks its own expiry again at submit.
@@ -742,24 +1484,40 @@ void OrderTicket::on_submit() {
     shown.expires_at = wall_now() + kConfirmMs;
     const QString broker_id = c->draft.request.broker;
     const auto* entry = ctx_.brokers ? ctx_.brokers->entry(broker_id) : nullptr;
-    OrderConfirmDialog dlg(shown, order_summary(c->draft), entry ? entry->name : broker_id, wall_now, this);
+    ConfirmDetails details;
+    details.broker_name = entry ? entry->name : broker_id;
+    {
+        const auto& r = c->draft.request;
+        double price = r.limit_price;
+        if (!std::isfinite(price)) price = svc_->estimate_price(in_, r.side).value_or(kNaN);
+        const double mult = r.contract.multiplier > 0 ? r.contract.multiplier : 1;
+        if (std::isfinite(price)) details.notional = money(r.quantity * price * mult);
+        if (const auto q = svc_->quote(r.instrument); q && (std::isfinite(q->bid) || std::isfinite(q->ask))) {
+            const Millis now = wall_now();
+            const Millis t = std::max(q->bid_time, q->ask_time);
+            details.quote_now = QString("bid %1 · ask %2%3")
+                                    .arg(price_text(q->bid), price_text(q->ask), t > 0 ? " (" + age_text(t, now) + ")" : QString());
+        }
+    }
+    // From the checks confirm() just ran: a limit far through the market, and a wide option spread (decision 0014).
+    for (const auto& i : issues)
+        if (i.level == Issue::Notice && (i.code == "price.through" || (i.code == "spread" && i.highlight))) details.cautions << i.text;
+    OrderConfirmDialog dlg(shown, details, wall_now, this);
     if (on_confirm_dialog) on_confirm_dialog(&dlg);
     if (dlg.exec() != QDialog::Accepted) {
-        status_->setStyleSheet({});
-        status_->setText(dlg.expired() ? "The confirmation expired. Nothing was transmitted." : "Not sent.");
+        set_transient(dlg.expired() ? "The confirmation expired. Nothing was transmitted." : "Not sent.", Kind::Info);
         return;
     }
     const auto res = svc_->submit(*c);
     if (!res.sent) {
-        status_->setStyleSheet(QString("color: %1;").arg(kSellColour));
-        status_->setText(res.message.isEmpty() ? QString("Nothing was transmitted.") : res.message);
+        set_transient(res.message.isEmpty() ? QString("Nothing was transmitted.") : res.message, Kind::Err);
         revalidate();
         return;
     }
     last_ref_ = res.order_ref;
-    status_->setStyleSheet(QString("color: %1;").arg(kBuyColour));
-    status_->setText(d.kind == market::OrderOp::Amend ? QString("Amendment sent. Follow it in the Orders panel.")
-                                                       : QString("Order sent. Follow it in the Orders panel."));
+    transient_ = d.kind == market::OrderOp::Amend ? QString("Modification sent. Follow it in the Orders panel.")
+                                                  : QString("Order sent. Follow it in the Orders panel.");
+    transient_kind_ = Kind::Ok;
     acks_.clear();
     revalidate();
     Q_EMIT submitted(res.order_ref);
