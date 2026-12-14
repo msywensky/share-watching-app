@@ -27,6 +27,7 @@
 
 #include <atomic>
 #include <map>
+#include <deque>
 #include <mutex>
 #include <optional>
 
@@ -116,6 +117,7 @@ private:
     quint64 subscribed_conn_{0};  // IbClient::connections() when the subscriptions were last made; 0 = none
     QString wanted_detail_, subscribed_detail_;
     bool loaded_{false};  // positionEnd seen since the last (re)subscription
+    quint64 positions_generation_{0};  // the connection generation the held positions were requested under (with m_)
     std::map<Key, Entry> positions_;
     QHash<QString, market::AccountSummary> summaries_;  // by account
     int summary_req_{0};
@@ -125,7 +127,14 @@ private:
     QHash<QString, double> early_commissions_;    // commission reports ahead of their execution
     QHash<QString, QString> exec_latest_;         // exec_prefix -> the latest exec id with it (corrections)
     QHash<qint64, Millis> live_exec_at_;          // contract id -> last live execution report
-    std::map<Key, Millis> held_execs_;            // position -> local receipt time of its oldest live execution awaiting a position message
+    // Live executions whose effect on the position IB hasn't reported yet, per position, oldest first: when each
+    // arrived (local clock) and the signed quantity (buy +, sell -) not yet reflected. Each position message takes off the
+    // change in the position, oldest fill first; the list is as of before the oldest one still left.
+    struct HeldExec {
+        Millis received{0};
+        double qty{0};
+    };
+    std::map<Key, std::deque<HeldExec>> held_execs_;
     void resync_positions();                      // TWS regained its link (1101/1102): the positions are asked for again
 };
 

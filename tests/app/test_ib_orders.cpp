@@ -131,12 +131,7 @@ struct OrderRig {
         client->start();
         REQUIRE(wait_for([this] { return client->connected(); }));
     }
-    ~OrderRig() {
-        client->stop();
-        // The connection's end fails every contract lookup still pending, and the completions are queued to the GUI
-        // thread: let them run now, while the contract cache and the stores they write to still exist.
-        swa_test::spin(50);
-    }
+    ~OrderRig() { client->stop(); }
 
     QList<QList<QByteArray>> sent(const QByteArray& id) const {
         QList<QList<QByteArray>> out;
@@ -556,6 +551,18 @@ TEST_CASE("an error never ends an order IB has already reported on, unless IB sa
         REQUIRE(wait_for([&] { return rig.last_update("ref-b") != nullptr; }));
         CHECK(rig.last_update("ref-b")->state == S::Rejected);
         CHECK_FALSE(rig.last_update("ref-b")->warning_only);
+    }
+    SECTION("only a known refusal is certain: 161 and 201 are, an unclassified error is not") {
+        rig.server.send_frame(error_frame(ida, 404, "Order held while securities are located."));
+        REQUIRE(wait_for([&] { return rig.last_update("ref-a")->source == "error"; }));
+        CHECK(rig.last_update("ref-a")->change_refused);
+        CHECK_FALSE(rig.last_update("ref-a")->refusal_certain);
+        rig.server.send_frame(error_frame(ida, 201, "Order rejected - reason: synthetic"));
+        REQUIRE(wait_for([&] { return rig.last_update("ref-a")->message.contains("201"); }));
+        CHECK(rig.last_update("ref-a")->refusal_certain);
+        rig.server.send_frame(error_frame(ida, 161, "Cancel attempted when order is not in a cancellable state."));
+        REQUIRE(wait_for([&] { return rig.last_update("ref-a")->message.contains("161"); }));
+        CHECK(rig.last_update("ref-a")->refusal_certain);
     }
     SECTION("a refused cancel names the cancel") {
         rig.server.send_frame(error_frame(ida, 161, "Cancel attempted when order is not in a cancellable state."));
@@ -1118,4 +1125,34 @@ TEST_CASE("a whatIf answer with DBL_MAX fields has no margin or equity, and the 
     CHECK_FALSE(via->equity_with_loan.has_value());
     CHECK(rig.svc->orders().empty());
     CHECK(rig.updates.isEmpty());
+}
+
+TEST_CASE("an IB instance released with a contract lookup pending drops the lookup's completion", "[ib][contracts][lifetime]") {
+    // What ~IbInstance does while the event loop runs: stop the client (every pending lookup fails, the completions are
+    // queued to the GUI thread), then free the contracts and the cache. The completions must not reach the freed cache.
+    swa_test::FakeIbServer server;
+    REQUIRE(server.listen());
+    int contract_requests = 0;
+    server.on_frame = [&](const QList<QByteArray>& f) { contract_requests += f.value(0) == "9"; };  // never answered
+    hub::DataHub hub;
+    swa_test::TempStores stores;
+    bool completed = false;
+    {
+        auto cache = std::make_unique<market::BrokerContractCache>(*stores.user);
+        auto client = std::make_unique<ib::IbClient>(fast_config(server.port()), hub);
+        auto contracts = std::make_unique<ib::IbContracts>(*client, *cache);
+        client->start();
+        REQUIRE(wait_for([&] { return client->connected(); }));
+        Instrument in;
+        in.code = "TESTA";
+        in.primary_exchange = "NYSE";
+        contracts->resolve(in, [&](std::optional<ib::ResolvedContract>) { completed = true; });
+        REQUIRE(wait_for([&] { return contract_requests == 1; }));
+        client->stop();
+        contracts.reset();
+        client.reset();
+        cache.reset();
+    }
+    swa_test::spin(200);  // the queued completions run now, after the cache is gone
+    CHECK_FALSE(completed);
 }

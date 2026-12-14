@@ -353,7 +353,14 @@ double OrderService::available_to_close(const QString& broker_id, const QString&
         for (const auto& [id, x] : o.executions)
             if (x.received > as_of) held_back += x.qty;
         if (o.order_ref == exclude_ref) continue;
-        if (!(pending_or_working(o.state) || (o.state == OrderState::Unknown && !o.resolved))) continue;
+        if (!(pending_or_working(o.state) || (o.state == OrderState::Unknown && !o.resolved))) {
+            // Out of the working netting (Filled, Cancelled, ...): but a fill the status reported before its execution
+            // arrived is in neither the executions above nor, perhaps, the positions yet.
+            double seen = 0;
+            for (const auto& [id, x] : o.executions) seen += x.qty;
+            if (o.status_filled > seen + kEps) held_back += o.status_filled - seen;
+            continue;
+        }
         // An amend the broker hasn't confirmed may still land: the larger quantity counts until it is known.
         double qty = std::max(o.request.quantity, o.net_floor);
         if (o.pending_amend) qty = std::max(qty, o.pending_amend->quantity);
@@ -1121,7 +1128,7 @@ void apply_outside_details(TrackedOrder& o, const market::OrderDetails& d) {
 
 }  // namespace
 
-void OrderService::undo_pending(TrackedOrder& o, const QString& message, Change which) {
+void OrderService::undo_pending(TrackedOrder& o, const QString& message, Change which, bool certain) {
     // The change the broker names; with none named, the only one pending. With both pending and nothing said, neither is
     // undone: the order keeps waiting (and goes Unknown at the timeout) rather than guess which one failed.
     const bool amend = o.amend_waiting, cancel = o.pending_cancel;
@@ -1132,7 +1139,9 @@ void OrderService::undo_pending(TrackedOrder& o, const QString& message, Change 
         o.pending_cancel = false;
     } else if (c == Change::Amend) {
         o.amend_waiting = false;
-        clear_pending_amend(o);
+        // Only a known refusal says the amend failed; any other error on the order stops the wait but the amend may
+        // still land, so it stays in the netting (and blocks a second amend) until the broker's details settle it.
+        if (certain) clear_pending_amend(o);
         o.replaced_by.clear();
     } else {
         changed(o);
@@ -1153,12 +1162,12 @@ void OrderService::on_warning(TrackedOrder& o, const market::OrderUpdate& u) {
     // and ask the broker what the order is now rather than guess.
     const Change which = u.refused == market::OrderUpdate::Refused::Cancel ? Change::Cancel : Change::Unspecified;
     if (pending_state(o.state)) {
-        undo_pending(o, u.message, which);
+        undo_pending(o, u.message, which, u.refusal_certain);
     } else {
         // Not waiting on a change: an amend that went Unknown and is still unconfirmed is refused by this error (an error
         // names the order, and the change is the only thing that was asked of it); a cancel is just dropped.
         if (which == Change::Cancel) o.pending_cancel = false;
-        else if (o.pending_amend && !o.pending_cancel) clear_pending_amend(o);
+        else if (o.pending_amend && !o.pending_cancel && u.refusal_certain) clear_pending_amend(o);
         changed(o);
     }
     const QString id = o.broker;
@@ -1218,7 +1227,7 @@ void OrderService::on_update(const QString& broker_id, const market::OrderUpdate
     const bool live_next = next == OrderState::Working || next == OrderState::PartiallyFilled || next == OrderState::Submitting;
     // An error that ends the order while a change to it is pending is the broker refusing the change.
     if (pending_state(cur) && from_error && next == OrderState::Rejected) {
-        undo_pending(*o, u.message, Change::Unspecified);
+        undo_pending(*o, u.message, Change::Unspecified, true);  // only an explicit rejection is Rejected
         return;
     }
     // An error alone doesn't end an order the broker has acknowledged (it has a permanent reference): the order's own
@@ -1289,7 +1298,7 @@ void OrderService::on_update(const QString& broker_id, const market::OrderUpdate
     // A replacement the broker never took leaves the order it was to replace as it was: the change is undone (plan A3;
     // review B3). In replace mode (Alpaca) the old order is PendingReplace with no pending_amend, so the test is the state.
     if (next == OrderState::Rejected && !o->replaces.isEmpty()) {
-        if (auto* old = find(o->replaces); old && old->state == OrderState::PendingReplace) undo_pending(*old, u.message, Change::Amend);
+        if (auto* old = find(o->replaces); old && old->state == OrderState::PendingReplace) undo_pending(*old, u.message, Change::Amend, true);
     }
     o->message = u.message.isEmpty() ? o->message : u.message;
     o->state = next;

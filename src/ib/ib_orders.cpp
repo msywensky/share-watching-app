@@ -626,6 +626,9 @@ void IbOrderRouter::on_error(const ibproto::ErrorMsg& e) {
         u.warning_only = true;
         u.change_refused = true;
         if (refuses_change(e.code)) u.refused = market::OrderUpdate::Refused::Cancel;
+        // What says the change failed: IB's own refusals, a 201, and the price and size rules (110, 111). Anything else
+        // only says something is wrong with the order, and an amend may still land.
+        u.refusal_certain = refuses_change(e.code) || e.code == 110 || e.code == 111 || cls == ibproto::ErrorClass::OrderRejected;
     } else if (cls == ibproto::ErrorClass::OrderRejected) {
         u.state = OrderState::Rejected;  // 201 before IB acknowledged the order: it didn't get in
     } else {

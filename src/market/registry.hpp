@@ -150,6 +150,9 @@ public:
 
 private:
     store::UserStore& user_;
+    // A fetch's answer can arrive after the cache is gone (an IB instance released while a lookup was pending, the
+    // completion queued to the GUI thread): it holds this weakly and drops itself once the cache has been destroyed.
+    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
     base::InflightMerger<QString, std::optional<Row>> merger_;
 };
 

@@ -16,10 +16,11 @@ using swa::orders::Issue;
 
 namespace {
 
-market::OrderUpdate refusal(TradeRig& rig, const QString& ref, bool cancel = false) {
+market::OrderUpdate refusal(TradeRig& rig, const QString& ref, bool cancel = false, bool certain = true) {
     auto u = update_for(rig, ref, OrderState::Unknown, "error");
     u.warning_only = true;
     u.change_refused = true;
+    u.refusal_certain = certain;
     if (cancel) u.refused = market::OrderUpdate::Refused::Cancel;
     u.message = "refused (test)";
     return u;
@@ -1037,4 +1038,81 @@ TEST_CASE("the journal keeps what remains as the broker reports it, for diagnosi
         }
     }
     CHECK(reported);
+}
+
+// ================================================================ round 3
+TEST_CASE("an error that isn't a known refusal stops the wait for an amend but keeps it in the netting", "[trading][amend][netting]") {
+    TradeRig rig;
+    const QString ref = closing_order(rig, 300, 100);
+    demo::DemoBroker::Faults hold;
+    hold.hold_dispatch = true;
+    rig.broker->set_faults(hold);
+    REQUIRE(rig.send(*rig.svc->amend_draft(ref, 200, 31.10)).sent);
+    REQUIRE(rig.order(ref).state == OrderState::PendingReplace);
+    publish(rig, refusal(rig, ref, false, false));  // some error on the acknowledged order: nothing says the amend failed
+    CHECK(rig.order(ref).state == OrderState::Working);
+    CHECK(rig.order(ref).pending_amend.has_value());
+    CHECK(free_to_close(rig) == 100);  // the amend may still land: 200 counts
+    CHECK(has(rig.issues(*rig.svc->amend_draft(ref, 150, 31.00)), "order.amend.pending", Issue::Refusal));
+    publish(rig, refusal(rig, ref, false, true));  // a known refusal releases it
+    CHECK_FALSE(rig.order(ref).pending_amend.has_value());
+    CHECK(free_to_close(rig) == 200);
+}
+
+TEST_CASE("a fill the order status reported before its execution is held back until the execution arrives", "[trading][positions]") {
+    TradeRig rig;
+    rig.broker->set_position("DEMO1", 10, 25);
+    rig.wait_position("DEMO1", 10);
+    const auto first = rig.send(rig.place(TradeRig::stock(), Side::Sell, 6, 31.00));
+    REQUIRE(first.sent);
+    auto done = update_for(rig, first.order_ref, OrderState::Filled);
+    done.filled = 6;  // orderStatus says Filled; no execDetails yet
+    publish(rig, done);
+    REQUIRE(rig.order(first.order_ref).state == OrderState::Filled);
+    CHECK(free_to_close(rig) == 4);  // the fill is not in the list yet, as far as anyone knows
+    auto x = exec_for("s1", rig.order(first.order_ref).broker_order_id, rig.order(first.order_ref).perm_ref, 6, 1);
+    x.side = Side::Sell;  // received long before the list's as-of time
+    rig.hub.publish(market::ExecutionsTopic{"demo"}, x);
+    spin(50);
+    CHECK(rig.order(first.order_ref).filled() == 6);
+    CHECK(free_to_close(rig) == 10);  // the execution is in, and the list is past it: no double count
+}
+
+TEST_CASE("two fills of one order: a list that has only the first is as of before the second", "[trading][positions]") {
+    TradeRig rig;
+    rig.broker->set_position("DEMO1", 100, 25);
+    rig.wait_position("DEMO1", 100);
+    const auto first = rig.send(rig.place(TradeRig::stock(), Side::Sell, 100, 31.00));
+    REQUIRE(first.sent);
+    const QString id = rig.order(first.order_ref).broker_order_id, perm = rig.order(first.order_ref).perm_ref;
+    const Millis t1 = QDateTime::currentMSecsSinceEpoch() + 100, t2 = t1 + 50;
+    auto x1 = exec_for("f1", id, perm, 40, t1);
+    auto x2 = exec_for("f2", id, perm, 60, t2);
+    x1.side = x2.side = Side::Sell;
+    rig.hub.publish(market::ExecutionsTopic{"demo"}, x1);
+    rig.hub.publish(market::ExecutionsTopic{"demo"}, x2);
+    auto done = update_for(rig, first.order_ref, OrderState::Filled);
+    done.filled = 100;
+    publish(rig, done);
+    REQUIRE(rig.order(first.order_ref).state == OrderState::Filled);
+    // IB's position message for the first fill: 60 left. As of before the second fill.
+    market::PositionList list;
+    list.complete = true;
+    list.generation = rig.broker->connection_generation();
+    list.time = t2 - 1;
+    market::Position p;
+    p.account = "DEMO001";
+    p.symbol = "DEMO1";
+    p.qty = 60;
+    list.positions.push_back(p);
+    rig.hub.publish(market::PositionsTopic{"demo"}, list);
+    rig.spin_until([&] { return rig.svc->position("demo", "DEMO001", "DEMO1") == std::optional<double>(60); });
+    CHECK(free_to_close(rig) == 0);  // the real position is 0: a sell of 60 must not pass as a covered close
+    CHECK(has(rig.issues(rig.place(TradeRig::stock(), Side::Sell, 60, 32.00)), "close.over", Issue::Refusal));
+    // A later list (the second fill's message): released.
+    list.time = t2 + 1;
+    list.positions.front().qty = 40;  // (something else changed the position; nothing is held now)
+    rig.hub.publish(market::PositionsTopic{"demo"}, list);
+    rig.spin_until([&] { return rig.svc->position("demo", "DEMO001", "DEMO1") == std::optional<double>(40); });
+    CHECK(free_to_close(rig) == 40);
 }

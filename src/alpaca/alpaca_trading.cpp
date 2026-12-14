@@ -647,6 +647,7 @@ TradeEvent map_trade_event(const QJsonObject& frame, const QString& account, Mil
                                             reason.isEmpty() ? (event == "order_cancel_rejected" ? "Alpaca refused the cancel." : "Alpaca refused the change.") : reason);
         u.warning_only = true;
         u.change_refused = true;
+        u.refusal_certain = true;  // Alpaca's own rejection of the change
         u.refused = event == "order_cancel_rejected" ? market::OrderUpdate::Refused::Cancel : market::OrderUpdate::Refused::Unspecified;
         out.update = u;
         return out;
@@ -1039,6 +1040,7 @@ void AlpacaOrderRouter::amend(const market::OrderOp& op, std::function<void(mark
                                                     "error", e.message.isEmpty() ? tr("Alpaca refused the change.") : e.message);
                 u.warning_only = true;
                 u.change_refused = true;
+                u.refusal_certain = true;  // a definite answer: the change is refused
                 publish_update(u);
                 // The replacement order was created for this change; Alpaca never took it, so it is rejected too.
                 TradeOrder none;
@@ -1096,6 +1098,7 @@ void AlpacaOrderRouter::cancel(const market::OrderOp& op, std::function<void(mar
                                                     e.message.isEmpty() ? tr("Alpaca refused the cancel.") : e.message);
                 u.warning_only = true;
                 u.change_refused = true;
+                u.refusal_certain = true;  // a definite answer: the change is refused
                 u.refused = market::OrderUpdate::Refused::Cancel;
                 publish_update(u);
             }

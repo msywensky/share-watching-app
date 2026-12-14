@@ -175,6 +175,7 @@ void IbAccount::subscribe_all(ibproto::Connection& c) {
         const quint64 conn = client_.connections();
         if (!active_ || subscribed_conn_ == conn) return;
         subscribed_conn_ = conn;
+        positions_generation_ = client_.connection_generation();
         positions_.clear();
         pnl_single_.clear();
         execs_.clear();
@@ -240,6 +241,9 @@ void IbAccount::resync_positions() {
         positions_.clear();
         held_execs_.clear();
         loaded_ = false;
+        // Read here, with the clearing, under the same lock: a list published before this point can't carry the new
+        // generation (the epoch was counted before this callback), and the one after it is the new request's.
+        positions_generation_ = client_.connection_generation();
     }
     client_.post([singles](ibproto::Connection& c) {
         for (int id : singles) c.send(ibproto::encode_cancel_pnl_single(id));
@@ -282,16 +286,19 @@ void IbAccount::publish_now() {
             const Millis t = now_ms();
             list.time = t;
             for (auto it = held_execs_.begin(); it != held_execs_.end();) {
-                if (t - it->second > kExecHoldCapMs) {
+                auto& q = it->second;
+                while (!q.empty() && t - q.front().received > kExecHoldCapMs) q.pop_front();  // the cap
+                if (q.empty()) {
                     it = held_execs_.erase(it);
                     continue;
                 }
-                list.time = std::min(list.time, it->second - 1);
+                list.time = std::min(list.time, q.front().received - 1);
                 held = true;
                 ++it;
             }
         }
-        list.generation = client_.connection_generation();  // the order router's: a list is only used on its own connection
+        // The order router's generation the positions were requested under: a list is only used on its own connection.
+        list.generation = positions_generation_;
         for (const auto& s : summaries_) summaries.push_back(s);
     }
     std::sort(list.positions.begin(), list.positions.end(), [](const auto& a, const auto& b) {
@@ -421,8 +428,24 @@ void IbAccount::on_position(const ibproto::Position& p) {
         std::lock_guard l(m_);
         if (!active_) return;
         loaded = loaded_;
-        held_execs_.erase(key);  // a position message after the execution: the list can be as of now again
         auto it = positions_.find(key);
+        // What this message says the position changed by takes the fills it reflects off the hold, oldest first. A message
+        // for an earlier fill leaves the later ones held (a fill of 40 then one of 60: the position message for the first
+        // doesn't release the second).
+        if (auto h = held_execs_.find(key); h != held_execs_.end()) {
+            double change = p.quantity - (it != positions_.end() ? it->second.pos.qty : 0.0);
+            auto& q = h->second;
+            while (!q.empty() && std::abs(change) > 1e-9 && (change > 0) == (q.front().qty > 0)) {
+                if (std::abs(change) + 1e-9 >= std::abs(q.front().qty)) {
+                    change -= q.front().qty;
+                    q.pop_front();
+                } else {
+                    q.front().qty -= change;
+                    change = 0;
+                }
+            }
+            if (q.empty()) held_execs_.erase(h);
+        }
         if (p.quantity == 0) {  // closed: IB sends the position once more with no quantity
             if (it != positions_.end()) {
                 changed = true;
@@ -587,14 +610,22 @@ void IbAccount::on_execution(const ibproto::Execution& e) {
         if (e.req_id == -1) {  // a live report, not an answer to reqExecutions
             live_exec_at_[e.contract.con_id] = now_ms();
             x->received = now_ms();
-            // The position it changes isn't in the list until IB's position message for this account and contract.
-            held_execs_.emplace(Key{e.account, e.contract.con_id}, x->received);
         }
         // IB's correction: the same id up to the last period, with a higher suffix. It replaces the one it corrects.
         const QString prefix = exec_prefix(x->exec_id);
         if (auto seen = exec_latest_.constFind(prefix); seen != exec_latest_.cend() && *seen != x->exec_id) {
             if (x->exec_id.mid(prefix.size()) < seen->mid(prefix.size())) return;  // an older version, after its correction
             x->corrects = *seen;
+        }
+        if (x->received > 0) {
+            // The position it changes isn't in the list until IB's position message for this account and contract: the
+            // quantity not yet reflected is held (a correction, or the same report again, holds only the difference).
+            const auto signed_qty = [](const market::Execution& v) { return v.side == market::Side::Buy ? v.qty : -v.qty; };
+            double prior = 0;
+            const QString replaced = !x->corrects.isEmpty() ? x->corrects : x->exec_id;
+            if (auto old = execs_.constFind(replaced); old != execs_.cend()) prior = signed_qty(*old);
+            const double delta = signed_qty(*x) - prior;
+            if (std::abs(delta) > 1e-9) held_execs_[Key{e.account, e.contract.con_id}].push_back({x->received, delta});
         }
         exec_latest_.insert(prefix, x->exec_id);
         if (early_commissions_.contains(x->exec_id)) x->commission = early_commissions_.take(x->exec_id);
