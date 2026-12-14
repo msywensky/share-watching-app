@@ -85,6 +85,12 @@ public:
     bool live() const { return live_on_; }
     bool live_effective() const { return live_on_ && !muted_; }
     bool load_pending() const { return load_pending_; }  // restored while hidden, history not loaded yet
+    // The dock workspace the window lives in (MainWindow passes its dock manager). The window holds live demand while it
+    // is visible in it, so it keeps streaming while the main window shows the Trade history view, and releases it in a
+    // background tab or when closed. Without a workspace (tests, a window of its own) it is plain visibility.
+    void set_workspace(QWidget* workspace);
+    bool shown_in_workspace() const;
+    bool holds_live_demand() const { return live_demand_.active(); }
 
     QJsonObject state() const;
     void restore(const QJsonObject& o);
@@ -220,6 +226,8 @@ private:
     QToolButton* draw_btn_;
     QLabel* status_;
     hub::Subscription live_demand_;
+    QPair<InstrumentId, int> demand_key_{0, 0};  // what live_demand_ asks for: kept while unchanged
+    QPointer<QWidget> workspace_;
     hub::Subscription feed_sub_;
     hub::Subscription muted_sub_;
     QStringList muted_names_;  // switched off in the Live symbols panel

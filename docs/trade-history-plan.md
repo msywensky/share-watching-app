@@ -1,6 +1,6 @@
 # Plan: Trade history and performance page
 
-Status: **H0 done; H1 to H3 built (not yet merged); H4 to H8 not started.** Written 2026-12-13 and checked against `main` at `60c7a96`. On 2026-12-13 the owner
+Status: **H0 done; H1 to H4 built (not yet merged); H5 to H8 not started.** Written 2026-12-13 and checked against `main` at `60c7a96`. On 2026-12-13 the owner
 answered D1 to D9 and set the year buttons. On 2026-12-14 the plan was reviewed against the mockup and re-checked against
 `main` at `9d9e726` (code references updated), and the owner answered D10 to D17. The same day the chart trade overlays
 (0016, [`chart-trade-overlays-plan.md`](chart-trade-overlays-plan.md)) amended H1, H2 and H3, marked "(0016)" below. It
@@ -512,7 +512,7 @@ Agent: ui-dev. Review: code-reviewer. This phase changes how the main window hol
 1. The stack, the two actions, the shortcuts, and `--trade-history` at start-up, as in "The view switch".
 2. The chart demand rule: `isVisibleTo` the workspace, and keep an unchanged subscription.
 3. The `TradeHistoryPanel` frame: the filter bar layout, the scroll area, the splitter, `state()`/`restore()`, and
-   `set_active` on show and hide.
+   a service lease held from show to hide (0016).
 4. The ADS checks listed in "The view switch".
 5. Tests (`tests/app/test_trades_ui.cpp`, `[trades][ui]`, offscreen):
    - "the Charts and Trade history switch shows one view at a time, from the toolbar, the View menu and the shortcuts"

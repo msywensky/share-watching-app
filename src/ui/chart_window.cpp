@@ -879,15 +879,30 @@ void ChartWindow::open_series() {
     Q_EMIT title_changed(title());
 }
 
+void ChartWindow::set_workspace(QWidget* workspace) {
+    workspace_ = workspace;
+    update_live_demand();
+}
+
+bool ChartWindow::shown_in_workspace() const {
+    // Qt walks up from this window and stops below the workspace: hiding the workspace itself (the Trade history view)
+    // leaves the answer unchanged, a hidden tab or a closed window doesn't, and a floating window counts while it is shown.
+    return workspace_ ? isVisibleTo(workspace_) && window()->isVisible() : isVisible();
+}
+
 void ChartWindow::update_live_demand() {
-    if (!ctx_.hub || !in_.valid() || !live_effective() || !isVisible()) {
+    if (!ctx_.hub || !in_.valid() || !live_effective() || !shown_in_workspace()) {
         live_demand_.reset();  // off, switched off in Live symbols, or hidden: no demand
+        demand_key_ = {0, 0};
         return;
     }
     // Chart windows have priority Chart (design §5.3); intraday charts also want finished minute bars.
     const int channels = hub::TradesChannel | hub::SessionBarChannel | (interval_intraday(iv_) ? hub::FinalBarsChannel : 0);
+    // An unchanged demand keeps its subscription, so showing and hiding the Trade history view doesn't drop and re-add it.
+    if (live_demand_.active() && demand_key_ == qMakePair(in_.id, channels)) return;
     live_demand_ = ctx_.hub->subscribe(hub::TradeTopic{in_.id}, this, [](const hub::TradeEvent&) {}, hub::Throttle::latest(1000),
                                        hub::ChartDemand, channels);
+    demand_key_ = qMakePair(in_.id, channels);
 }
 
 void ChartWindow::showEvent(QShowEvent* e) {

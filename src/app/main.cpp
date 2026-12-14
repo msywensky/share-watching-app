@@ -599,6 +599,8 @@ int main(int argc, char** argv) {
         }
     }
     if (cli.isSet(chain_opt)) win->open_option_chain();
+    // The screenshot smoke test's start on the Trade history view. Charts restored behind it load when first shown.
+    if (cli.isSet(history_opt)) win->show_view(ui::MainWindow::View::TradeHistory);
     if (cli.isSet(type_opt)) {
         if (auto* w = win->active_window()) {
             if (auto t = chart::chart_type_from(cli.value(type_opt))) w->set_chart_type(*t);
