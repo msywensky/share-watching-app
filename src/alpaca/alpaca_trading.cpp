@@ -727,8 +727,11 @@ void AlpacaOrderRouter::resolve(const Instrument& in, std::function<void(market:
         done(c);
         return;
     }
+    // An option row without a size is not used: rows the chain cached before it stored the full detail carry no size,
+    // status or penny flag, and would refuse every order as non-standard and price on the wrong ladder. It is looked up
+    // again, and the answer replaces it.
     if (cache_)
-        if (auto row = cache_->get(kId, code, kContractMaxAgeMs)) {
+        if (auto row = cache_->get(kId, code, kContractMaxAgeMs); row && (!option || row->detail.contains("size"))) {
             done(contract_from(*row, option, QDate::currentDate()));
             return;
         }
@@ -748,14 +751,7 @@ void AlpacaOrderRouter::resolve(const Instrument& in, std::function<void(market:
                 row.symbol = code;
                 row.ref = o->asset_id;
                 row.tradable = o->tradable;
-                QJsonObject d{{"status", o->status},
-                              {"expiry", o->contract.instrument.expiry.toString(Qt::ISODate)},
-                              {"multiplier", o->contract.instrument.multiplier},
-                              {"penny", o->penny},
-                              {"adjusted", o->adjusted()},
-                              {"exchange", "USOPT"}};
-                if (std::isfinite(o->size)) d.insert("size", o->size);
-                row.detail = d;
+                row.detail = option_contract_detail(*o);
                 answer(row);
             });
         } else {

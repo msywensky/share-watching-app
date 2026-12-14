@@ -176,13 +176,11 @@ void AlpacaOptionChainProvider::contracts(const Instrument& underlying, const QD
                               std::lock_guard l(acc->first);
                               for (const auto& c : acc->second) {
                                   r.contracts.push_back(c.contract);
-                                  rows.push_back({kId, c.contract.instrument.code, c.asset_id, c.tradable,
-                                                  QJsonObject{{"root", c.contract.instrument.option_root}, {"underlying", c.underlying},
-                                                              {"standard", c.standard()}},
-                                                  0});
+                                  rows.push_back({kId, c.contract.instrument.code, c.asset_id, c.tradable, option_contract_detail(c), 0});
                               }
                           }
-                          // Alpaca's asset ids (needed for orders later) go to broker_contract, a cache.
+                          // Alpaca's asset ids and contract facts go to broker_contract, a cache the order router reads:
+                          // the same detail the router stores, so a ticket opened from the chain needs no lookup.
                           if (user && !rows.isEmpty()) market::BrokerContractCache(*user).put_many(rows);
                           done(r);
                       });
