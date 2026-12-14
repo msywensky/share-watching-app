@@ -1,6 +1,6 @@
 # Plan: Trade history and performance page
 
-Status: **H0 done; H1 to H8 not started.** Written 2026-12-13 and checked against `main` at `60c7a96`. On 2026-12-13 the owner
+Status: **H0 done; H1 built (not yet merged); H2 to H8 not started.** Written 2026-12-13 and checked against `main` at `60c7a96`. On 2026-12-13 the owner
 answered D1 to D9 and set the year buttons. On 2026-12-14 the plan was reviewed against the mockup and re-checked against
 `main` at `9d9e726` (code references updated), and the owner answered D10 to D17. The same day the chart trade overlays
 (0016, [`chart-trade-overlays-plan.md`](chart-trade-overlays-plan.md)) amended H1, H2 and H3, marked "(0016)" below. It
@@ -211,8 +211,8 @@ per-contract and per-share rates from `Setting` rows, or none),
 `QVector<FillRow> OrderJournal::read_fills(qint64 after_id, int limit)`:
 - Follows the rule for reading a store (RUNTIME_MODEL §3): `flush()`, then take `user_.mutex()`, never the other way round.
 - Reads `order_event` rows with `id > after_id AND source IN ('execution', 'commission')`, `ORDER BY id LIMIT limit`. For
-  each order it takes `broker`, `paper` and the request's `instrument.multiplier` from the order's first `place` op
-  (correlated lookups on the `order_op_ref` index). The range scan on `id` is the rowid, so no new index is expected.
+  each order it takes `broker`, `paper` and the request's `instrument.multiplier` from the order's first op that isn't a
+  cancel, by rowid (a replacement's first op is the replace, an amend; correlated lookups on the `order_op_ref` index). The range scan on `id` is the rowid, so no new index is expected.
   Check this once with `EXPLAIN QUERY PLAN` and record the result in 0015.
 - Sets `FillRow::broker` from the op, or else from an `ext:<broker>:<id>` ref. A row with neither is returned with an
   empty broker, and the engine logs and skips it.

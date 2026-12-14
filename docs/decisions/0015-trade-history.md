@@ -93,7 +93,8 @@ The full tables are in the plan ("Definitions"); these are the rules the tests h
 ## Design decisions
 
 - **Read path.** `OrderJournal::read_fills(after_id, limit)` in `swa_trading` reads execution and commission rows above an
-  event-id watermark, in chunks, with the broker, paper flag and multiplier from the order's first `place` op (or the
+  event-id watermark, in chunks, with the broker, paper flag and multiplier from the order's first op that isn't a cancel, by rowid (a replacement's
+  first op is the replace) (or the
   broker from an outside order's `ext:<broker>:<id>` ref). It follows the store rule: `flush()`, then the store lock. Chunks
   stay short because `record_op` waits on the store writer before an order is sent. No migration; `user_version` stays 3.
   Not `OrderService::executions_of`: it holds the current year only, misses outside orders' earlier executions, and
@@ -126,6 +127,12 @@ The charts show the same trades, so three phases gain what they need:
 
 ## To be measured (recorded here as each phase measures it)
 
-- H1: `EXPLAIN QUERY PLAN` of the fill read (no new index is expected).
+- **H1 (measured): the fill read's query plan.** With the bundled SQLite (3.54.1) and the user store's schema at
+  `user_version` 3, `EXPLAIN QUERY PLAN` of `fill_read_sql()` gives:
+  `SEARCH e USING INTEGER PRIMARY KEY (rowid>?)`; `SEARCH o USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN`; a correlated
+  scalar subquery `SEARCH p USING INDEX order_op_ref (order_ref=?)` (the index holds each order's ops in rowid order, so
+  nothing is sorted). No new index. Written plainly (`e.source IN (...)`), the planner chose the `UNIQUE (source, exec_id)` index instead and
+  then sorted every fill for each chunk, so the filter is written `+e.source IN (...)` to keep it off that index. A test
+  (`[trades][journal]`, "chunks that cover every row once") checks the plan.
 - H3: the longest chunk under the store lock, and the rebuild time for 50,000 fills; whether the rebuild moves to a worker
   (about 30 ms threshold).

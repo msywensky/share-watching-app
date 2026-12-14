@@ -444,6 +444,65 @@ std::optional<OrderJournal::Current> OrderJournal::current(const QString& order_
     return c;
 }
 
+QString broker_of_outside_ref(const QString& order_ref) {
+    if (!order_ref.startsWith("ext:")) return {};
+    const int end = order_ref.indexOf(':', 4);
+    return end > 4 ? order_ref.mid(4, end - 4) : QString();
+}
+
+QString fill_read_sql() {
+    // The order's first op that isn't a cancel, in the order it was written (rowid, not the clock, which can step back), gives
+    // the broker, the paper flag and the multiplier: a cancel's request is not the order's. A replacement's first op is the
+    // replace (an amend), which carries the complete request. The id range is a rowid range scan, in id order with no
+    // sort: the unary + keeps the planner off the (source, exec_id) index, which would read every fill and sort it for each
+    // chunk. The op lookup uses the order_op_ref index. The plan is recorded in decision 0015 and checked by a test.
+    return "SELECT e.id, e.source, e.order_ref, e.exec_id, e.qty, e.price, e.commission, e.at, e.account, e.perm_ref, "
+           "e.broker_order_id, e.corrects, json_extract(e.raw_json, '$.symbol'), json_extract(e.raw_json, '$.side'), "
+           "json_extract(e.raw_json, '$.cum_qty'), o.broker, o.paper, json_extract(o.payload_json, '$.request.instrument.multiplier') "
+           "FROM order_event e LEFT JOIN order_op o ON o.rowid = (SELECT p.rowid FROM order_op p WHERE p.order_ref = e.order_ref "
+           "AND p.kind <> 'cancel' ORDER BY p.rowid LIMIT 1) "
+           "WHERE e.id > ?1 AND +e.source IN ('execution', 'commission') ORDER BY e.id LIMIT ?2";
+}
+
+QVector<FillRow> OrderJournal::read_fills(qint64 after_id, int limit) {
+    QVector<FillRow> out;
+    if (limit <= 0) return out;
+    flush();  // the store rule (RUNTIME_MODEL.md §3): flush first, then the lock, never the other way round
+    std::lock_guard lock(user_.mutex());
+    auto s = user_.db().prepare(fill_read_sql());
+    s.bind(1, after_id).bind(2, limit);
+    while (s.step()) {
+        FillRow r;
+        r.id = s.i64(0);
+        r.source = s.text(1);
+        r.order_ref = s.text(2);
+        r.exec_id = s.text(3);
+        if (r.source == "execution") {
+            r.qty = s.f64(4);
+            r.price = s.f64(5);
+        } else if (!s.is_null(6)) {
+            r.commission = s.f64(6);
+        }
+        r.time = s.i64(7);
+        r.account = s.text(8);
+        if (!s.is_null(9)) r.perm_ref = s.text(9);
+        if (!s.is_null(10)) r.broker_order_id = s.text(10);
+        if (!s.is_null(11)) r.corrects = s.text(11);
+        if (!s.is_null(12)) r.symbol = s.text(12);
+        r.side = s.text(13) == "SELL" ? market::Side::Sell : market::Side::Buy;
+        if (!s.is_null(14) && s.f64(14) > 0) r.cum_qty = s.f64(14);
+        if (!s.is_null(15)) {
+            r.broker = s.text(15);
+            r.paper = paper_from_name(s.text(16));
+            if (!s.is_null(17) && std::isfinite(s.f64(17)) && s.f64(17) > 0) r.multiplier = s.f64(17);
+        } else {
+            r.broker = broker_of_outside_ref(r.order_ref);
+        }
+        out.push_back(std::move(r));
+    }
+    return out;
+}
+
 int OrderJournal::op_count(const QString& order_ref) {
     flush();
     std::lock_guard lock(user_.mutex());
