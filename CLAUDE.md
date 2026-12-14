@@ -10,6 +10,7 @@ Share Watching App (SWA) is a Qt 6 / C++20 desktop charting app being rebuilt ar
 - **Phase state** (what is built, merged, and still waiting on the owner's checks): `docs/STATUS.md`. Update it in the
   same change whenever a phase changes state.
 - **Phase scope** (what each phase must do; the source of truth for that work): `docs/ib-alpaca-trading-plan.md`.
+  The trade history page has its own phases, H0 to H8: `docs/trade-history-plan.md` (decisions in `docs/decisions/0015-…`).
   Recorded decisions: `docs/decisions/0009-…`.
 
 EODHD, the gap filler and FX are gone. Alpaca provides stock history, live streams, symbols (with the Nasdaq Trader
