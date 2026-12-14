@@ -208,6 +208,10 @@ public:
     // and minus the closing fills newer than the position list (the broker's positions lag its executions).
     double available_to_close(const QString& broker, const QString& account, const QString& symbol,
                               const QString& exclude_ref = {}) const;
+    // Whether an order opens or closes a position (Alpaca plan A4, item 2), as confirm() pins it into the request: a close
+    // is an order against a complete position on the other side that fits in what is free to close (the covered-close rule);
+    // anything else opens. An amend keeps its order's.
+    market::PositionEffect position_effect(const Draft& d) const;
     std::optional<market::MarketQuote> quote(const Instrument& in) const;
     // The price an order is estimated at (its cost, before a fill): the executable side at any age, else the mid or the
     // last. The ticket shows it; validation uses the same rule.
@@ -290,6 +294,22 @@ private:
     std::optional<Issue> account_refusal(const QString& broker_id, const QString& account, bool for_cancel) const;
     void remember_account(const QString& broker, const QString& account);
     QVector<Issue> validate_order(const Draft& d, const QSet<QString>& acks) const;
+    // The covered-close rule's inputs for an order: whether it is against a complete position on the other side, how much
+    // is held and still free to close, and how much the order would close (an amend: its new total less what has filled).
+    struct CloseCheck {
+        bool against{false};
+        double held{0}, available{0}, need{0};
+        bool fits() const;
+    };
+    CloseCheck close_check(const QString& broker_id, const QString& account, const market::OrderRequest& r, const TrackedOrder* target) const;
+    // Decision 9 (A4; every broker): a warning to acknowledge for an option sold to open without cover (a call needs the
+    // shares, a put the cash), and for a stock sell that would leave a short call uncovered. Cover is netted against the
+    // short calls and puts held and the working orders that use it.
+    void cover_issues(QVector<Issue>& out, const QString& broker_id, const QString& account, const market::OrderRequest& r,
+                      const TrackedOrder* target) const;
+    // Gives the router the app's orders not ended on it (IOrderRouter::watch_orders): when it is added, and before each
+    // reconcile the service asks for.
+    void watch_open_orders(Broker& b) const;
     SubmitResult send(const Draft& d, const QJsonObject& acks, const QByteArray& hash, quint64 generation,
                       market::PaperFlag paper);
 

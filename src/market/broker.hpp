@@ -9,6 +9,7 @@
 #include <QPair>
 #include <QSet>
 #include <QString>
+#include <QStringList>
 #include <QVector>
 
 #include <cstdint>
@@ -23,6 +24,10 @@ namespace swa::market {
 enum class Side : std::uint8_t { Buy, Sell };
 enum class OrderType : std::uint8_t { Limit, Market };
 enum class Tif : std::uint8_t { Day };
+// Whether an order opens or closes a position (Alpaca's position_intent, with the side). Decided by OrderService at the
+// confirmation from the complete positions, net of the open closing orders, and pinned by the confirmation's hash. Unset
+// on an order from outside the app, or one journaled before A4.
+enum class PositionEffect : std::uint8_t { Unset, Open, Close };
 using PaperFlag = hub::BrokerPaper;  // Paper, Live, Unknown; Unknown always refuses trading
 
 inline size_t qHash(OrderType t, size_t seed = 0) { return ::qHash(int(t), seed); }
@@ -58,6 +63,10 @@ struct BrokerCapabilities {
     bool multi_leg{false};
     bool reports_commission{false};
     bool modify_keeps_id{true};  // IB: true (same id re-sent); Alpaca: false (replace makes a new order)
+    // The broker takes an open-or-close intent with each option order (Alpaca's position_intent). The order service then
+    // never guesses one: an option order is refused while the positions aren't loaded, or are older than a fill on that
+    // contract (Alpaca plan, decision 7).
+    bool position_intent{false};
 };
 
 struct Position {
@@ -183,6 +192,7 @@ struct OrderRequest {
     double limit_price{kNaN};
     Tif tif{Tif::Day};
     QString order_ref;        // the app's UUID for the order, stable across amends
+    PositionEffect effect{PositionEffect::Unset};  // open or close; an amend keeps the original's
 };
 
 struct OrderPreview {
@@ -339,6 +349,15 @@ public:
     virtual void dispatch(const OrderOp& op, std::function<void(DispatchResult)> done) = 0;
     // Open orders, completed orders (where supported) and executions, published on the topics; then `done`.
     virtual void reconcile(std::function<void(ReconcileResult)> done) = 0;
+    // The app's orders that OrderService holds as not ended on this broker (working, pending, or Unknown and unresolved;
+    // not those still being sent), given when the router is added and before each reconcile the service asks for. A
+    // router whose reconcile reads can miss an order that ended while it was disconnected (Alpaca's closed orders are read
+    // by submit time) looks each missing one up. Default: unused.
+    struct WatchedOrder {
+        QString order_ref, account;
+        bool unknown{false};  // the service holds it as Unknown: a lookup that finds nothing changes nothing
+    };
+    virtual void watch_orders(const QVector<WatchedOrder>& orders) { (void)orders; }
 };
 
 }  // namespace swa::market

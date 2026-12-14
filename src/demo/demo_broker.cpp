@@ -62,6 +62,7 @@ market::BrokerCapabilities DemoBroker::capabilities() const {
     c.preview = !opts_.replace_mode;
     c.fractional_shares = false;
     c.options = true;
+    c.position_intent = opts_.position_intent;
     c.reports_commission = !opts_.replace_mode;
     c.modify_keeps_id = !opts_.replace_mode;
     return c;

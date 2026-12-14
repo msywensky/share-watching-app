@@ -34,6 +34,7 @@ public:
         double cash{100000};
         int fill_interval_ms{500};   // how often working limit orders are checked against the market (0 = only on tick())
         QString client_id;           // an API client id, as IB has (tests): each order is reported with the one it was placed as
+        bool position_intent{false}; // tests: report that option orders carry an open-or-close intent (as Alpaca's do)
     };
     struct Faults {
         bool drop_acks{false};       // no status after a place, amend or cancel (the order stays unacknowledged)
@@ -70,6 +71,9 @@ public:
     QString client_id() const override { return opts_.client_id; }
     void dispatch(const market::OrderOp& op, std::function<void(market::DispatchResult)> done) override;
     void reconcile(std::function<void(market::ReconcileResult)> done) override;
+    void watch_orders(const QVector<WatchedOrder>& orders) override { watched_ = orders; ++watch_calls_; }
+    const QVector<WatchedOrder>& watched() const { return watched_; }  // tests: the last list the order service gave
+    int watch_calls() const { return watch_calls_; }
 
     // Tests and the demo.
     void tick();                                   // checks working limit orders against the market now
@@ -83,6 +87,8 @@ public:
     QString last_broker_order_id() const { return last_id_; }
 
 private:
+    QVector<WatchedOrder> watched_;
+    int watch_calls_{0};
     struct Order {
         QString id, order_ref, account;
         QString client_id;  // the client it was placed as (IB reports that one, whoever asks)

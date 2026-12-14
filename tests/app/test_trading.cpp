@@ -1433,3 +1433,189 @@ TEST_CASE("an Unknown order from outside the app isn't counted as the app's, and
     REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Unknown; }, 2000));
     CHECK(rig.svc->unknown_count() == 1);
 }
+
+// ================================================================ Alpaca plan A4: open or close, and uncovered shorts
+namespace {
+
+// Demo options on the root DEMO1 (the demo resolves any OCC code; 100 shares a contract).
+Instrument call_10() { return TradeRig::option("DEMO1260116C00010000"); }
+Instrument call_12() { return TradeRig::option("DEMO1260116C00012000"); }
+Instrument put_500() { return TradeRig::option("DEMO1260116P00500000"); }
+
+void hold_option(TradeRig& rig, const Instrument& in, double qty) {
+    rig.broker->set_position(in.code, qty, 1.00, 100, true);
+    rig.wait_position(in.code, qty);
+}
+
+}  // namespace
+
+TEST_CASE("an order opens or closes as the covered-close rule says, decided at confirmation and kept", "[trading][options][effect]") {
+    TradeRig rig;
+    using market::PositionEffect;
+    auto effect_of = [&](const swa::orders::Draft& d) { return rig.svc->position_effect(d); };
+    SECTION("flat, or adding to the same side, opens; against a position it closes; beyond it is refused") {
+        CHECK(effect_of(rig.place(call_10(), Side::Buy, 1, 9.00)) == PositionEffect::Open);
+        hold_option(rig, call_10(), 2);
+        CHECK(effect_of(rig.place(call_10(), Side::Buy, 1, 9.00)) == PositionEffect::Open);
+        CHECK(effect_of(rig.place(call_10(), Side::Sell, 2, 11.00)) == PositionEffect::Close);
+        const auto over = rig.place(call_10(), Side::Sell, 3, 11.00);
+        CHECK(effect_of(over) == PositionEffect::Open);
+        CHECK(has(rig.issues(over), "close.over", Issue::Refusal));  // never through zero (decision 7)
+    }
+    SECTION("the confirmation pins it; the order and its journal keep it") {
+        hold_option(rig, call_10(), 2);
+        QVector<Issue> list;
+        const auto c = rig.svc->confirm(rig.place(call_10(), Side::Sell, 1, 11.00), {}, &list);
+        REQUIRE(c);
+        CHECK(c->draft.request.effect == PositionEffect::Close);
+        const auto r = rig.svc->submit(*c);
+        REQUIRE(r.sent);
+        CHECK(rig.order(r.order_ref).request.effect == PositionEffect::Close);
+        rig.restart();
+        CHECK(rig.order(r.order_ref).request.effect == PositionEffect::Close);
+    }
+    SECTION("a change between confirmation and send that turns an open into a close refuses the send") {
+        const auto c = rig.svc->confirm(rig.place(call_10(), Side::Buy, 1, 9.00), {});
+        REQUIRE(c);
+        CHECK(c->draft.request.effect == PositionEffect::Open);
+        hold_option(rig, call_10(), -1);  // now a buy of 1 would close the short
+        const auto r = rig.svc->submit(*c);
+        CHECK_FALSE(r.sent);
+        CHECK(r.message.contains("opens or closes"));
+        CHECK(rig.broker->dispatched() == 0);
+    }
+    SECTION("an amend keeps its order's open or close") {
+        const auto placed = rig.send(rig.place(call_10(), Side::Buy, 1, 9.00));
+        REQUIRE(placed.sent);
+        hold_option(rig, call_10(), -5);  // would make a new buy a close; the order stays an open
+        const auto d = rig.svc->amend_draft(placed.order_ref, 1, 9.10);
+        REQUIRE(d);
+        CHECK(effect_of(*d) == PositionEffect::Open);
+    }
+}
+
+TEST_CASE("an uncovered short is a warning to acknowledge, netted against what already uses the cover", "[trading][options][cover]") {
+    TradeRig rig;
+    SECTION("a call covered by shares sends without a warning; one without them warns") {
+        rig.broker->set_position("DEMO1", 200, 25);
+        rig.wait_position("DEMO1", 200);
+        CHECK_FALSE(has(rig.issues(rig.place(call_10(), Side::Sell, 2, 11.00)), "cover.call", Issue::Warning));
+        const auto three = rig.place(call_10(), Side::Sell, 3, 11.00);
+        CHECK(has(rig.issues(three), "cover.call", Issue::Warning));
+        CHECK_FALSE(rig.send(three).sent);                   // not acknowledged: nothing sent
+        CHECK(rig.send(three, {"cover.call"}).sent);         // acknowledged: sent
+    }
+    SECTION("shares already covering a short call, or in a working sale, aren't cover") {
+        rig.broker->set_position("DEMO1", 200, 25);
+        rig.wait_position("DEMO1", 200);
+        hold_option(rig, call_12(), -1);
+        CHECK(has(rig.issues(rig.place(call_10(), Side::Sell, 2, 11.00)), "cover.call", Issue::Warning));
+        CHECK_FALSE(has(rig.issues(rig.place(call_10(), Side::Sell, 1, 11.00)), "cover.call", Issue::Warning));
+        REQUIRE(rig.send(rig.place(TradeRig::stock(), Side::Sell, 50, 31.00)).sent);  // above the bid: works
+        CHECK(has(rig.issues(rig.place(call_10(), Side::Sell, 1, 11.00)), "cover.call", Issue::Warning));
+    }
+    SECTION("a stock sale that would leave a short call uncovered warns") {
+        rig.broker->set_position("DEMO1", 100, 25);
+        rig.wait_position("DEMO1", 100);
+        hold_option(rig, call_12(), -1);
+        CHECK(has(rig.issues(rig.place(TradeRig::stock(), Side::Sell, 50, 31.00)), "cover.stock", Issue::Warning));
+        rig.broker->set_position("DEMO1", 150, 25);
+        rig.wait_position("DEMO1", 150);
+        CHECK_FALSE(has(rig.issues(rig.place(TradeRig::stock(), Side::Sell, 50, 31.00)), "cover.stock", Issue::Warning));
+    }
+    SECTION("a put is secured by cash, less what secures the short puts held and those being sold") {
+        // The demo account's cash is 100,000: a 500 put needs 50,000 a contract.
+        CHECK_FALSE(has(rig.issues(rig.place(put_500(), Side::Sell, 2, 11.00)), "cover.put", Issue::Warning));
+        CHECK(has(rig.issues(rig.place(put_500(), Side::Sell, 3, 11.00)), "cover.put", Issue::Warning));
+        hold_option(rig, put_500(), -1);
+        CHECK(has(rig.issues(rig.place(put_500(), Side::Sell, 2, 11.00)), "cover.put", Issue::Warning));
+        CHECK_FALSE(has(rig.issues(rig.place(put_500(), Side::Sell, 1, 11.00)), "cover.put", Issue::Warning));
+    }
+    SECTION("selling a long option to close needs no cover") {
+        hold_option(rig, call_10(), 2);
+        const auto list = rig.issues(rig.place(call_10(), Side::Sell, 2, 11.00));
+        CHECK_FALSE(has(list, "cover.call", Issue::Warning));
+        CHECK_FALSE(has(list, "cover.unknown", Issue::Warning));
+    }
+    SECTION("without the positions or the cash, the warning says the cover couldn't be checked") {
+        rig.broker->publish_positions_incomplete();
+        rig.wait_positions_incomplete();
+        const auto list = rig.issues(rig.place(call_10(), Side::Sell, 1, 11.00));
+        CHECK(has(list, "cover.unknown", Issue::Warning));
+        CHECK(rig.svc->position_effect(rig.place(call_10(), Side::Sell, 1, 11.00)) == market::PositionEffect::Open);
+    }
+    SECTION("a short put with no cash read warns that it couldn't be checked") {
+        market::AccountSummary none;
+        none.broker = "demo";
+        none.account = "DEMO001";
+        rig.hub.publish(market::AccountSummaryTopic{"demo", "DEMO001"}, none);
+        CHECK(has(rig.issues(rig.place(put_500(), Side::Sell, 1, 11.00)), "cover.unknown", Issue::Warning));
+    }
+}
+
+TEST_CASE("review fixes: outside option orders, an amended close, and the intent never guessed", "[trading][options][cover]") {
+    SECTION("a working option sale placed outside the app uses the cover too") {
+        TradeRig rig;
+        rig.broker->set_position("DEMO1", 200, 25);
+        rig.wait_position("DEMO1", 200);
+        market::OrderUpdate u;
+        u.handle = {"demo", {}, "950"};
+        u.state = OrderState::Working;
+        u.account = "DEMO001";
+        u.perm_ref = "p950";
+        u.app_owned = false;
+        u.details = market::OrderDetails{"DEMO1260116C00012000", Side::Sell, 2, market::OrderType::Limit, 11.0, market::Tif::Day};
+        rig.hub.publish(market::OrdersTopic{"demo"}, u);
+        REQUIRE(rig.spin_until([&] { return rig.svc->order("ext:demo:p950") != nullptr; }));
+        CHECK(has(rig.issues(rig.place(call_10(), Side::Sell, 1, 11.00)), "cover.call", Issue::Warning));
+    }
+    SECTION("an amend of a close whose position has gone is checked for cover") {
+        TradeRig rig;
+        hold_option(rig, call_10(), 2);
+        const auto placed = rig.send(rig.place(call_10(), Side::Sell, 2, 11.00));
+        REQUIRE(placed.sent);
+        REQUIRE(rig.order(placed.order_ref).request.effect == market::PositionEffect::Close);
+        rig.broker->set_position(call_10().code, 0, 1.00, 100, true);  // sold elsewhere
+        rig.wait_position(call_10().code, 0);
+        const auto d = rig.svc->amend_draft(placed.order_ref, 2, 11.10);
+        REQUIRE(d);
+        CHECK(has(rig.issues(*d), "cover.call", Issue::Warning));
+    }
+    SECTION("a broker that takes an intent gets no new option order while the positions aren't loaded") {
+        demo::DemoBroker::Options o;
+        o.position_intent = true;
+        TradeRig rig(o);
+        rig.broker->publish_positions_incomplete();
+        rig.wait_positions_incomplete();
+        CHECK(has(rig.issues(rig.place(call_10(), Side::Buy, 1, 9.00)), "intent.positions", Issue::Refusal));
+        CHECK_FALSE(has(rig.issues(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00)), "intent.positions", Issue::Refusal));
+    }
+    SECTION("without that, the open or close isn't re-checked at the send for a stock order") {
+        TradeRig rig;
+        const auto c = rig.svc->confirm(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00), {});
+        REQUIRE(c);
+        rig.broker->set_position("DEMO1", -20, 25);
+        rig.wait_position("DEMO1", -20);
+        CHECK(rig.svc->submit(*c).sent);
+    }
+}
+
+TEST_CASE("the router is given the app's open orders, but not those still being sent", "[trading][reconcile]") {
+    TradeRig rig;
+    CHECK(rig.broker->watch_calls() >= 1);  // when it was added: the journal's orders
+    const auto working = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(working.sent);
+    demo::DemoBroker::Faults hold;
+    hold.hold_dispatch = true;
+    rig.broker->set_faults(hold);
+    const auto sending = rig.send(rig.place(TradeRig::stock(), Side::Buy, 5, 9.00));
+    REQUIRE(sending.sent);
+    REQUIRE(rig.order(sending.order_ref).state == OrderState::Submitting);
+    const int before = rig.broker->watch_calls();
+    rig.svc->reconcile("demo");
+    CHECK(rig.broker->watch_calls() == before + 1);
+    QStringList refs;
+    for (const auto& w : rig.broker->watched()) refs << w.order_ref;
+    CHECK(refs.contains(working.order_ref));
+    CHECK_FALSE(refs.contains(sending.order_ref));
+}

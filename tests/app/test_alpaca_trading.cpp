@@ -460,7 +460,8 @@ TEST_CASE("an op from no current connection is refused and nothing is sent", "[a
     hub::DataHub hub;
     alp_trading::AlpacaAccount account(rest, hub);
     alp_trading::AlpacaOrderRouter router(account, rest, hub, nullptr, std::make_unique<FakeHttp>());
-    CHECK_FALSE(router.capabilities().options);
+    CHECK(router.capabilities().options);  // single-leg options from A4
+    CHECK_FALSE(router.capabilities().multi_leg);
     CHECK_FALSE(router.capabilities().modify_keeps_id);
     // The account has not been read: trading is blocked, whatever the op says.
     CHECK_FALSE(router.trading_blocked().isEmpty());
@@ -785,24 +786,47 @@ struct FakeOrderBook {
         if (method == "DELETE" && path.startsWith("/v2/orders/")) return cancel(path.mid(11));
         if (method != "GET") return http(404, "{}");
         if (path == "/v2/account") return http(200, kAccountJson);
-        if (path == "/v2/positions") return http(200, "[]");
+        if (path == "/v2/positions") return http(200, positions_body);
         if (path == "/v2/assets/AAPL") return http(200, kAssetJson);
+        if (path == QString("/v2/options/contracts/") + kOCC) return http(200, kOptionJson);
         if (path == "/v2/orders:by_client_order_id") {
+            if (lookup_status) return http(lookup_status, "{}");
             for (const auto& [id, o] : orders)
                 if (o.value("client_order_id").toString() == q.queryItemValue("client_order_id")) return http(200, json(o));
             return http(404, R"({"code":40410000,"message":"order not found"})");
         }
         if (path == "/v2/orders") {
             const bool open = q.queryItemValue("status") == "open";
+            // As Alpaca reads closed orders: by submit time, after `after` (an order with no submitted_at always shows).
+            const QDateTime after = QDateTime::fromString(q.queryItemValue("after", QUrl::FullyDecoded), Qt::ISODate);
             QJsonArray out;
             for (const auto& [id, o] : orders) {
                 const QString s = o.value("status").toString();
                 const bool is_open = s == "new" || s == "partially_filled" || s == "accepted" || s == "pending_cancel";
-                if (is_open == open) out.append(o);
+                if (is_open != open) continue;
+                const QDateTime submitted = QDateTime::fromString(o.value("submitted_at").toString(), Qt::ISODate);
+                if (!open && after.isValid() && submitted.isValid() && submitted < after) continue;
+                out.append(o);
             }
             return http(200, QJsonDocument(out).toJson(QJsonDocument::Compact));
         }
-        if (path == "/v2/account/activities/FILL") return http(200, QJsonDocument(activities).toJson(QJsonDocument::Compact));
+        if (path == "/v2/account/activities/FILL") {
+            // Oldest first, a page at a time, the next page after the id given as its token (direction=asc).
+            ++fill_reads;
+            const int size = q.hasQueryItem("page_size") ? q.queryItemValue("page_size").toInt() : 100;
+            const QString token = q.queryItemValue("page_token");
+            QJsonArray out;
+            bool started = token.isEmpty();
+            for (const auto& v : activities) {
+                if (!started) {
+                    started = v.toObject().value("id").toString() == token;
+                    continue;
+                }
+                if (out.size() >= size) break;
+                out.append(v);
+            }
+            return http(200, QJsonDocument(out).toJson(QJsonDocument::Compact));
+        }
         return http(404, "{}");
     }
 
@@ -850,11 +874,11 @@ struct FakeOrderBook {
     }
 
     static QJsonObject record(const QString& id, const QString& cid, const QString& status, double qty, double filled, double avg,
-                              double limit, const QString& side, const QString& type) {
+                              double limit, const QString& side, const QString& type, const QString& symbol = "AAPL") {
         QJsonObject o{{"id", id},
                       {"client_order_id", cid},
-                      {"symbol", "AAPL"},
-                      {"asset_class", "us_equity"},
+                      {"symbol", symbol},
+                      {"asset_class", symbol.size() > 15 ? "us_option" : "us_equity"},
                       {"side", side},
                       {"type", type},
                       {"order_type", type},
@@ -873,7 +897,9 @@ struct FakeOrderBook {
     QJsonObject last;
     QJsonArray activities;
     std::map<QString, QJsonObject> orders;  // by broker id, in id order
-    int seq{0}, execs{0}, posts{0}, patches{0}, deletes{0};
+    int seq{0}, execs{0}, posts{0}, patches{0}, deletes{0}, fill_reads{0};
+    int lookup_status{0};  // nonzero: every lookup by client order id answers with it
+    QByteArray positions_body{"[]"};  // what /v2/positions answers
     QWebSocketServer server;
     QWebSocket* socket{nullptr};
 
@@ -888,8 +914,10 @@ private:
         if (take_trick() == Trick::Refuse) return http(422, refusal);
         const QString id = QStringLiteral("ord-%1").arg(++seq);
         ++posts;
-        const QJsonObject o = record(id, b.value("client_order_id").toString(), "new", b.value("qty").toString().toDouble(), 0, 0,
-                                     b.value("limit_price").toString().toDouble(), b.value("side").toString(), b.value("type").toString());
+        QJsonObject o = record(id, b.value("client_order_id").toString(), "new", b.value("qty").toString().toDouble(), 0, 0,
+                               b.value("limit_price").toString().toDouble(), b.value("side").toString(), b.value("type").toString(),
+                               b.value("symbol").toString("AAPL"));
+        if (b.contains("position_intent")) o["position_intent"] = b.value("position_intent");
         orders[id] = o;
         event("new", o);
         if (lost_reply_) {
@@ -906,8 +934,10 @@ private:
         const QString id = QStringLiteral("ord-%1").arg(++seq);
         ++patches;
         QJsonObject old = orders[old_id];
-        const QJsonObject n = record(id, b.value("client_order_id").toString(), "new", b.value("qty").toString().toDouble(), 0, 0,
-                                     b.value("limit_price").toString().toDouble(), old.value("side").toString(), old.value("type").toString());
+        QJsonObject n = record(id, b.value("client_order_id").toString(), "new", b.value("qty").toString().toDouble(), 0, 0,
+                               b.value("limit_price").toString().toDouble(), old.value("side").toString(), old.value("type").toString(),
+                               old.value("symbol").toString());
+        if (old.contains("position_intent")) n["position_intent"] = old.value("position_intent");  // a replacement keeps it
         QJsonObject n2 = n;
         n2["replaces"] = old_id;
         old["status"] = "replaced";
@@ -1268,8 +1298,206 @@ TEST_CASE("the Alpaca router passes the broker conformance suite over its fake",
     t.stock.kind = InstrumentKind::Stock;
     t.stock.exchange = "NASDAQ";
     t.working_price = 150.00;
+    t.option = option_instrument(kOCC);
+    t.option_working_price = 2.00;
     t.fill = [&rig](const QString& id, const QString&, double qty, double price) { rig.book.fill(id, qty, price); };
     swa_test::broker_conformance(t);
+}
+
+// ================================================================ A4: single-leg options
+namespace {
+
+market::OrderOp option_op(OrderRig& rig, market::Side side, market::PositionEffect effect, double qty = 1, double price = 2.00) {
+    auto op = place_op(rig, qty, price);
+    op.request.instrument = option_instrument(kOCC);
+    op.request.side = side;
+    op.request.effect = effect;
+    return op;
+}
+
+}  // namespace
+
+TEST_CASE("an option order's position intent comes from its side and the open or close decided for it", "[alpaca][trading][options]") {
+    using market::PositionEffect;
+    using market::Side;
+    market::OrderRequest r;
+    r.instrument = option_instrument(kOCC);
+    auto intent = [&](Side side, PositionEffect e) {
+        r.side = side;
+        r.effect = e;
+        return alp_trading::position_intent(r);
+    };
+    CHECK(intent(Side::Buy, PositionEffect::Open) == "buy_to_open");
+    CHECK(intent(Side::Sell, PositionEffect::Open) == "sell_to_open");
+    CHECK(intent(Side::Buy, PositionEffect::Close) == "buy_to_close");
+    CHECK(intent(Side::Sell, PositionEffect::Close) == "sell_to_close");
+    CHECK(intent(Side::Buy, PositionEffect::Unset).isEmpty());  // none decided: refused at the write
+    r.instrument = stock_instrument("AAPL");
+    CHECK(intent(Side::Buy, PositionEffect::Open).isEmpty());   // a stock order carries none
+}
+
+TEST_CASE("an option order is posted by its OCC symbol with its position intent; a stock order without one", "[alpaca][trading][options]") {
+    OrderRig rig;
+    rig.open();
+    swa_test::conformance::Recorder rec(rig.hub, alpaca::kId);
+    const auto op = option_op(rig, market::Side::Sell, market::PositionEffect::Close);
+    REQUIRE(dispatch_now(rig, op).sent);
+    REQUIRE(swa_test::conformance::wait([&] { return rec.state(op.request.order_ref) == market::OrderState::Working; }));
+    const auto body = QJsonDocument::fromJson(rig.lane_shared->all().last().body).object();
+    CHECK(body.value("symbol").toString() == kOCC);
+    CHECK(body.value("position_intent").toString() == "sell_to_close");
+    CHECK(body.value("qty").toString() == "1");
+    CHECK(body.value("time_in_force").toString() == "day");
+
+    REQUIRE(dispatch_now(rig, place_op(rig, 1, 150.00)).sent);
+    CHECK_FALSE(QJsonDocument::fromJson(rig.lane_shared->all().last().body).object().contains("position_intent"));
+}
+
+TEST_CASE("an option order with no open or close decided is refused at the write, and nothing is sent", "[alpaca][trading][options]") {
+    OrderRig rig;
+    rig.open();
+    const auto r = dispatch_now(rig, option_op(rig, market::Side::Buy, market::PositionEffect::Unset));
+    CHECK_FALSE(r.sent);
+    CHECK(r.message.contains("opens or closes"));
+    CHECK(rig.book.posts == 0);
+}
+
+TEST_CASE("a live option market order needs the OPRA feed; paper takes the indicative feed", "[alpaca][trading][options][quotes]") {
+    CHECK(alp_trading::market_order_feed_ok("opra", false, true));
+    CHECK_FALSE(alp_trading::market_order_feed_ok("indicative", false, true));
+    CHECK_FALSE(alp_trading::market_order_feed_ok("sip", false, true));  // a stock feed is not an option feed
+    CHECK(alp_trading::market_order_feed_ok("indicative", true, true));
+
+    OrderRig rig("basic");  // Basic reads the indicative option feed
+    rig.open();
+    auto op = option_op(rig, market::Side::Buy, market::PositionEffect::Open);
+    op.request.type = market::OrderType::Market;
+    op.request.limit_price = kNaN;
+    op.paper = market::PaperFlag::Live;
+    const auto r = dispatch_now(rig, op);
+    CHECK_FALSE(r.sent);
+    CHECK(r.message.contains("OPRA"));
+    CHECK(rig.book.posts == 0);
+}
+
+TEST_CASE("an order that ended while the stream was down, and that the closed read misses, is looked up", "[alpaca][trading][reconcile]") {
+    OrderRig rig;
+    rig.open();
+    swa_test::conformance::Recorder rec(rig.hub, alpaca::kId);
+    const auto op = place_op(rig, 1, 150.00);
+    REQUIRE(dispatch_now(rig, op).sent);
+    REQUIRE(swa_test::conformance::wait([&] { return rec.state(op.request.order_ref) == market::OrderState::Working; }));
+    const QString id = rec.broker_id_of(op.request.order_ref);
+    // Alpaca cancelled it while no event reached the app, and it was submitted before the window the closed read covers.
+    auto& o = rig.book.orders[id];
+    o["status"] = "canceled";
+    o["submitted_at"] = "2020-01-02T15:00:00Z";
+    std::optional<market::ReconcileResult> r;
+    rig.router->reconcile([&](market::ReconcileResult res) { r = res; });
+    REQUIRE(swa_test::conformance::wait([&] { return r.has_value(); }));
+    CHECK(r->ok);
+    CHECK(r->sources.contains("order lookups"));
+    CHECK(rec.state(op.request.order_ref) == market::OrderState::Cancelled);
+    CHECK(rig.rest_shared->count_path("/v2/orders:by_client_order_id") == 1);
+
+    SECTION("the order service's open orders are looked up after a restart too") {
+        // A new router (a restart) has published nothing: the service gives it the journal's open refs.
+        rig.router->watch_orders({{op.request.order_ref, "PA1234567", false}});
+        std::optional<market::ReconcileResult> again;
+        rig.router->reconcile([&](market::ReconcileResult res) { again = res; });
+        REQUIRE(swa_test::conformance::wait([&] { return again.has_value(); }));
+        CHECK(rig.rest_shared->count_path("/v2/orders:by_client_order_id") == 2);
+    }
+}
+
+TEST_CASE("review fixes: lookups that fail, find nothing new, belong elsewhere, or find fills", "[alpaca][trading][reconcile]") {
+    OrderRig rig;
+    rig.open();
+    swa_test::conformance::Recorder rec(rig.hub, alpaca::kId);
+    const auto op = place_op(rig, 1, 150.00);
+    REQUIRE(dispatch_now(rig, op).sent);
+    REQUIRE(swa_test::conformance::wait([&] { return rec.state(op.request.order_ref) == market::OrderState::Working; }));
+    const QString id = rec.broker_id_of(op.request.order_ref);
+    auto& o = rig.book.orders[id];
+    o["submitted_at"] = "2020-01-02T15:00:00Z";  // outside the closed read's window
+    auto run = [&] {
+        std::optional<market::ReconcileResult> r;
+        rig.router->reconcile([&](market::ReconcileResult res) { r = res; });
+        REQUIRE(swa_test::conformance::wait([&] { return r.has_value(); }));
+        return *r;
+    };
+    auto unknowns = [&] {
+        int n = 0;
+        for (const auto& u : rec.updates)
+            if (u.handle.order_ref == op.request.order_ref && u.state == market::OrderState::Unknown) ++n;
+        return n;
+    };
+    SECTION("a failed lookup doesn't fail the pass, and the order keeps its state") {
+        o["status"] = "canceled";
+        rig.book.lookup_status = 503;
+        const auto r = run();
+        CHECK(r.ok);
+        CHECK(r.sources.contains("order lookups (1 failed)"));
+        CHECK(rec.state(op.request.order_ref) == market::OrderState::Working);
+        CHECK(unknowns() == 0);
+    }
+    SECTION("not found: Unknown once; an order already Unknown isn't published again") {
+        o["status"] = "canceled";
+        rig.book.lookup_status = 404;
+        run();
+        CHECK(unknowns() == 1);
+        rig.router->watch_orders({{op.request.order_ref, "PA1234567", true}});
+        run();
+        CHECK(unknowns() == 1);
+    }
+    SECTION("another account's order isn't looked up") {
+        o["status"] = "canceled";
+        rig.router->watch_orders({{op.request.order_ref, "PA0000000", false}});
+        const int before = rig.rest_shared->count_path("/v2/orders:by_client_order_id");
+        run();
+        CHECK(rig.rest_shared->count_path("/v2/orders:by_client_order_id") == before);
+    }
+    SECTION("a fill of an order found only by its lookup takes the order's ref") {
+        o["status"] = "filled";
+        o["filled_qty"] = "1";
+        rig.book.activities.append(QJsonObject{{"id", "act-lk"}, {"activity_type", "FILL"}, {"order_id", id}, {"symbol", "AAPL"},
+                                               {"side", "buy"}, {"qty", "1"}, {"cum_qty", "1"}, {"price", "150"},
+                                               {"transaction_time", kOrderTs}});
+        REQUIRE(run().ok);
+        REQUIRE_FALSE(rec.execs.empty());
+        CHECK(rec.execs.back().order_ref == op.request.order_ref);
+    }
+}
+
+TEST_CASE("a full page of fills that ends without an id fails the read rather than stop early", "[alpaca][trading][reconcile]") {
+    OrderRig rig;
+    rig.open();
+    for (int i = 1; i <= 100; ++i)
+        rig.book.activities.append(QJsonObject{{"id", i == 100 ? QString() : QString("act-%1").arg(i, 4, 10, QChar('0'))},
+                                               {"activity_type", "FILL"}, {"order_id", QString("outside-%1").arg(i)}, {"symbol", "AAPL"},
+                                               {"side", "buy"}, {"qty", "1"}, {"cum_qty", "1"}, {"price", "150"}, {"transaction_time", kOrderTs}});
+    std::optional<market::ReconcileResult> r;
+    rig.router->reconcile([&](market::ReconcileResult res) { r = res; });
+    REQUIRE(swa_test::conformance::wait([&] { return r.has_value(); }, 6000));
+    CHECK_FALSE(r->ok);
+    CHECK(r->message.contains("without an id"));
+}
+
+TEST_CASE("the fills read takes every page, not only the first hundred", "[alpaca][trading][reconcile]") {
+    OrderRig rig;
+    rig.open();
+    swa_test::conformance::Recorder rec(rig.hub, alpaca::kId);
+    for (int i = 1; i <= 250; ++i)
+        rig.book.activities.append(QJsonObject{{"id", QString("act-%1").arg(i, 4, 10, QChar('0'))}, {"activity_type", "FILL"},
+                                               {"order_id", QString("outside-%1").arg(i)}, {"symbol", "AAPL"}, {"side", "buy"},
+                                               {"qty", "1"}, {"cum_qty", "1"}, {"price", "150"}, {"transaction_time", kOrderTs}});
+    const int reads_before = rig.book.fill_reads;
+    std::optional<market::ReconcileResult> r;
+    rig.router->reconcile([&](market::ReconcileResult res) { r = res; });
+    REQUIRE(swa_test::conformance::wait([&] { return r.has_value(); }, 6000));
+    CHECK(r->ok);
+    CHECK(rig.book.fill_reads - reads_before == 3);  // 100 + 100 + 50
+    CHECK(rec.execs.size() == 250);
 }
 
 TEST_CASE("a status outside the table is Unknown, visible, never guessed; done_for_day is Unknown and labelled", "[alpaca][trading][orders]") {
@@ -1522,6 +1750,33 @@ TEST_CASE("an unclear amend whose replacement Alpaca never made is Rejected; the
     REQUIRE(swa_test::conformance::wait([&] { return rec.state(amend.request.order_ref) == market::OrderState::Rejected; }));
     CHECK(rec.state(op.request.order_ref) != market::OrderState::Replaced);
     CHECK(rig.book.patches == 0);
+}
+
+TEST_CASE("a position list that doesn't show a fill yet keeps its earlier time, and is read again until it does", "[alpaca][trading][account]") {
+    // Seen on paper (2026-12-14): 10 puts bought, and the read right after the fill still showed none, stamped after the
+    // fill. A sale of them looked like an opening, with "short put not secured by cash".
+    OrderRig rig;
+    rig.open();
+    swa_test::conformance::Recorder rec(rig.hub, alpaca::kId);
+    std::vector<market::PositionList> lists;
+    QObject ctx;
+    auto sub = rig.hub.subscribe(market::PositionsTopic{alpaca::kId}, &ctx, [&](const market::PositionList& l) { lists.push_back(l); });
+    const auto op = place_op(rig, 2, 150.25);
+    REQUIRE(dispatch_now(rig, op).sent);
+    REQUIRE(swa_test::conformance::wait([&] { return rec.state(op.request.order_ref) == market::OrderState::Working; }));
+    const Millis before_fill = now_ms();
+    const int reads = rig.rest_shared->count_path("/v2/positions");
+    rig.book.fill("ord-1", 1, 150.25);  // Alpaca's positions still say nothing is held
+    REQUIRE(swa_test::conformance::wait([&] { return rig.rest_shared->count_path("/v2/positions") >= reads + 2; }, 4000));
+    REQUIRE_FALSE(lists.empty());
+    CHECK(lists.back().complete);
+    CHECK(lists.back().time < before_fill);  // the fill still counts as not in the positions
+    rig.book.positions_body = R"([{"symbol":"AAPL","asset_class":"us_equity","qty":"1","side":"long","avg_entry_price":"150.25"}])";
+    REQUIRE(swa_test::conformance::wait([&] { return !lists.empty() && lists.back().time >= before_fill; }, 4000));
+    CHECK(rig.account->held("AAPL") == std::optional<double>(1.0));
+    const int settled = rig.rest_shared->count_path("/v2/positions");
+    swa_test::spin(1500);
+    CHECK(rig.rest_shared->count_path("/v2/positions") == settled);  // no more reads once it shows
 }
 
 TEST_CASE("a fill reloads the positions, as the account does on reconnect", "[alpaca][trading][account]") {

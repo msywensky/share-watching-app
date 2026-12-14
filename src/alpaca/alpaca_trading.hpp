@@ -25,6 +25,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <vector>
 #include <optional>
 
 #include "alpaca/alpaca.hpp"
@@ -173,6 +174,13 @@ public:
     std::optional<QVector<market::Position>> complete_positions() const { return positions_; }
     // Signed quantity held of a symbol in the complete list (0 when absent); nullopt when the list is not complete.
     std::optional<double> held(const QString& symbol) const;
+    // A fill the app received (signed: a sell is negative). The list is "as of" a time after it only once a read shows
+    // the position moved by it: Alpaca's positions can lag its fill event, and a read already under way when the fill
+    // came returns the position before it. Until then the list keeps its earlier time, so the order service still counts
+    // the fill as not in the positions, and the account reads again every second, for up to kSettleTries reads.
+    void expect_fill(const QString& symbol, double signed_qty);
+    static constexpr int kSettleTries = 10;
+    static constexpr int kSettleMs = 1000;
 
 private:
     void publish();
@@ -188,6 +196,11 @@ private:
     std::optional<QVector<market::Position>> positions_;
     bool reading_{false};
     bool again_{false};
+    // GUI thread. as_of_: when the read the list is trusted as of was sent (PositionList::time). expected_: the position
+    // each fill not yet seen in a read should leave, by symbol. settle_tries_: reads since the first unseen fill.
+    Millis as_of_{0};
+    QHash<QString, double> expected_;
+    int settle_tries_{0};
 };
 
 // ---------------------------------------------------------------- orders (phase A3)
@@ -239,6 +252,8 @@ public:
     bool status_gates_trading() const override { return false; }
     void dispatch(const market::OrderOp& op, std::function<void(market::DispatchResult)> done) override;
     void reconcile(std::function<void(market::ReconcileResult)> done) override;
+    // The order service's app orders not yet ended: replaces the set the next reconcile looks up when its reads miss one.
+    void watch_orders(const QVector<WatchedOrder>& orders) override;
     // The trade-updates connection. Reconcile starts it too; it's idempotent.
     void start_stream();
     bool listening() const { return listening_; }
@@ -259,6 +274,11 @@ private:
     QString write_gate();                        // why an order write must wait: account gates, then the trade-updates stream
     void on_stream_state(AlpacaTradeStream::State s, const QString& message);
     void reconcile_reads(std::function<void(market::ReconcileResult)> done);
+    // GET the FILL activities since `after`, oldest first, page after page into `acc`; then `done`.
+    static constexpr int kFillsPageSize = 100;   // Alpaca's largest page
+    static constexpr int kFillsMaxPages = 100;   // past this a reconcile fails (writes wait) rather than read on
+    void read_fills(const QString& after, const QString& page_token, std::shared_ptr<std::vector<market::Execution>> acc, int pages,
+                    std::function<void(bool ok, const QString& message)> done);
 
     AlpacaAccount& account_;
     AlpacaRest& rest_;
@@ -274,12 +294,26 @@ private:
     Millis last_reconcile_{0};                                      // GUI thread; 0 = never
     QSet<QString> seen_execs_;                                      // execution ids already published from trade updates
     QHash<QString, double> filled_hw_;                              // highest cumulative fill published per broker order id
+    // GUI thread: the app's orders not yet ended, by order ref, as last published or as the order service last gave them
+    // (watch_orders). A reconcile looks up those of this account that its order reads don't return. `touched` is when the
+    // router last published the order (0 = given by the service): a lookup's "not found" is dropped for an order
+    // published after its pass started, and for one already Unknown.
+    struct Watched {
+        QString account;
+        bool unknown{false};
+        Millis touched{0};
+    };
+    QHash<QString, Watched> open_refs_;
     // Liveness token: reply callbacks hold a weak_ptr and return once the router is gone (a reply can outlive it in the lane or scheduler).
     std::shared_ptr<int> alive_{std::make_shared<int>(0)};
 };
 
-// Whether a market order may go out on an account with this feed: a live account needs the SIP feed, which is fresh and
-// not delayed (plan A2, item 4). Paper accepts any feed. The ticket's market orders check it (phase A3).
-bool market_order_feed_ok(const QString& feed, bool paper);
+// Whether a market order may go out on an account with this feed: a live account needs a real-time feed, SIP for a stock
+// (plan A2, item 4) and OPRA for an option (A4, item 3; Basic's indicative feed is not the NBBO). Paper accepts any feed.
+// Checked at the write (phase A3).
+bool market_order_feed_ok(const QString& feed, bool paper, bool option = false);
+// Alpaca's position_intent for an option order, from its side and the open or close the order service decided (A4,
+// item 2): empty for a stock, or for an option with none decided (such an order is refused at the write).
+QString position_intent(const market::OrderRequest& r);
 
 }  // namespace swa::alpaca::trading

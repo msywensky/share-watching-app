@@ -45,10 +45,14 @@ needs them.
 8. **Errors by code.** Only a 4xx with a parseable body and a documented code is a refusal. A 429 is never a refusal.
    Messages are shown to the owner and never matched on. *(A0 for the mapping; used from A3)*
 
-9. **Uncovered short options are refused in the app.** A sell to open a call without 100 shares per contract, or a put
-   without the cash to secure it, is refused before it is sent. The check uses the complete position list and the
-   account's cash; if either is not loaded, the order is refused. All other approval, funding and expiry checks are
-   Alpaca's. *(A4)*
+9. **Uncovered short options are a warning in the app** (amended by the owner on 2026-12-14; it was a refusal). A sell
+   to open a call without 100 shares per contract, or a put without the cash to secure it, shows a warning that must be
+   acknowledged before the order is sent. So does a stock sell that would leave a short call uncovered. The cover is
+   netted: shares less those already covering short calls and in working stock sells; cash less what already secures
+   short puts and working sell-to-open puts (not `options_buying_power`). If the positions or the cash aren't loaded, the
+   warning says that cover could not be checked. It is a generic order-service check, shown for every broker (IB
+   and the demo too). All other approval, funding and
+   expiry checks are Alpaca's. *(A4)*
 
 10. **Broker-originated orders show as outside orders.** An order with `origin: broker` (expiry, margin call) is shown as
     outside the app, with its `broker_reason`. *(A3)*
@@ -249,3 +253,88 @@ corrected, and those corrections are recorded here because they change what the 
 **The test count** after these changes: `[alpaca][trading]` has 54 cases, and the trading suite (`[trading]`) passes
 with the new OrderService cases. The owner's paper checks are unchanged: none has been run.
 
+## Phase A4 as built (single-leg options on paper; no owner check yet)
+
+Built against the fakes (the fake order book, the scripted TWS and the demo broker). Nothing here has touched a real
+Alpaca account. The plan's A4 section was brought up to date first (2026-12-14), with the owner's decisions 6 to 9.
+
+- **Open or close (item 2).** `market::OrderRequest` carries a `PositionEffect` (Unset, Open, Close). `OrderService` decides
+  it in `confirm` with the covered-close rule (`position_effect`, through `close_check`): an order against a complete
+  position on the other side that fits in `available_to_close` closes, anything else opens. The hash pins it, and
+  `submit` refuses the op if it would be decided otherwise then ("Whether the order opens or closes a position changed
+  since you confirmed"). An amend keeps its order's, because Alpaca's PATCH takes no intent. The journal writes it in the
+  request JSON when decided; older payloads read back as unset. It is decided for every broker; only Alpaca sends it.
+- **The router (items 1 to 3).** `capabilities().options` is true. `place_body` adds `position_intent` for an option
+  (`buy_to_open`, `sell_to_open`, `buy_to_close`, `sell_to_close`). An option op with no intent is refused at the write,
+  so Alpaca never infers one for the app. A live option market order needs the `opra` feed (`market_order_feed_ok` with
+  `option`); Basic's `indicative` feed refuses it at the write. Paper takes either.
+- **Decision 7 (no crossing)** needed no new code: `validate_order`'s covered-close refusal (`close.over`) already refuses an
+  order that would take a position through zero, for every router.
+- **Decision 9 (item 4), as the owner amended it.** `OrderService::cover_issues`, for every broker, gives warnings to
+  acknowledge (the ticket's existing "Acknowledge" box):
+  - `cover.call`: a call sold to open needs 100 shares a contract from the shares held, less those covering short calls
+    held, calls being sold to open, and working stock sales.
+  - `cover.stock`: a stock sale that would leave fewer shares than the short calls (held and being sold) need.
+  - `cover.put`: a put sold to open needs strike × 100 a contract from the account's cash (`AccountSummary::cash`), less
+    what secures the short puts held and the puts being sold to open. Not `options_buying_power`.
+  - `cover.unknown`: the positions aren't complete (a short option), or the cash isn't read (a short put). A stock sale
+    with incomplete positions gets only the existing positions notice.
+
+  An option's root is its underlying. Open orders count as in the covered-close netting (working, pending, or Unknown and
+  unresolved), at the larger of their quantity and an unconfirmed amend's, less what has filled, plus what any order filled
+  after the position list's time. Outside orders count: an outside order carries only its code, so an OCC code makes it
+  an option, and an outside option sale (no intent) counts as an opening, which can only add a warning. Whether an order
+  closes is decided afresh for the check, not from an amended order's pinned intent.
+- **Carried from A3, fixed.** (1) The closed-orders read goes by submit time. The router now keeps `open_refs_`, the app's
+  orders not yet ended, from what it publishes and from `IOrderRouter::watch_orders`, which the order service calls
+  with its open app orders before each reconcile. Any of them that neither order read returns is looked up by client
+  order id in the same pass (source `order lookups`); a failed lookup fails the pass, so writes keep waiting. (2) The
+  fills read takes every page (`read_fills`: `direction=asc`, 100 a page, the next after the last id). Past 100 pages the
+  reconcile fails rather than read on.
+- **Item 8 (entry points)** was already built (review M7). **Item 1's exception stays open:** option positions still
+  show a multiplier of 100 (minor 6); the account has no access to the contract cache, and non-standard contracts are
+  refused, so it is display only.
+- **Conformance (item 9).** `broker_conformance.hpp` gains an option case: resolve (tradable, standard, multiplier 100),
+  place to open, amend the price (kept or replaced, as the capabilities say), cancel. It runs on the demo broker in both
+  amend models, IB over the scripted TWS, and Alpaca over the fake book.
+- **Review fixes** (code review and trading-safety review of the first build, 2026-12-14; nothing was blocking):
+  - **The intent is never guessed** (decision 7). A broker whose capabilities say `position_intent` (Alpaca) gets no new
+    option order while its positions aren't loaded (`intent.positions`), or while a fill on the contract is newer than
+    the position list (`intent.fill`). The first build guessed an open there, so selling calls just bought, before the
+    positions reloaded, could have gone as `sell_to_open`. The plan's "positions not complete" rule is changed back.
+  - **Outside option orders** now count in the cover sums (above); they were left out because their kind stays Stock.
+  - **An amended close** whose position has gone is checked for cover (it skipped the check on its pinned intent).
+  - **The open-or-close check at the send** applies to option orders only; it refused IB and demo stock orders for no
+    reason.
+  - **Lookups:** the order service gives the router its open orders when the router is added, so the router's own first
+    reconcile after a restart covers the journal's orders. Orders still being sent are left out, and a "not found" is
+    dropped for an order published since the pass began (it could mark a just-sent order Unknown). An order already
+    Unknown isn't published again, and only the current account's orders are looked up. A failed lookup no longer fails
+    the pass, so one order can't hold every write back; the order keeps its state and the next reconcile looks again.
+    A fill of an order found only by its lookup takes the order's ref (the fills now wait for the lookups).
+  - **Fills paging:** a full page that ends without an id fails the read instead of ending it early; the cap's message
+    says "at least".
+  - **Not changed** (minor, noted): a cash change after the send doesn't re-check `cover.put` (a warning only; Alpaca
+    checks); an acknowledgement is kept per code when the quantity grows; a pending Alpaca replace counts twice
+    (conservative); pre-A4 and outside sales count as openings; a class share whose OCC root differs from its ticker
+    (BRK.B, BRKB) shows no shares held.
+- **Owner's first paper trial (2026-12-14), two fixes.** 10 puts bought, then sold to close 30 s later: the ticket
+  showed "short put not secured by cash" first. The sale itself went as a close (journal: `effect` close, filled).
+  - **A position read that predates a fill.** The account stamped each list with the time it arrived, and the order
+    service takes a list stamped after a fill to include it. A read already under way when the fill came, or Alpaca's
+    positions lagging its fill event, gave a list without the puts stamped after the fill: the sale looked like an
+    opening, and the `intent.fill` refusal didn't hold. Now the list is stamped with the time its read was sent, and a
+    list that doesn't show every fill received keeps its earlier time (`AlpacaAccount::expect_fill`); the account reads
+    again every second until one does (at most 10, then it takes the list and logs a warning). Until then the order
+    service counts the fill as not in the positions: an option order is refused (`intent.fill`) and the covered-close
+    netting holds the fill back.
+  - **The ticket's quantity after a send.** The ticket kept Sell 10 after the close was sent, which would then open a
+    short, so the warning read as if about the order just sent. After a new order is sent the quantity is cleared to 0;
+    a modification keeps its fields. The duplicate guard still catches the same order entered again.
+- **Tests.** `[trading][options]` (open/close and the cover warnings, on the demo broker, plus the review cases),
+  `[trading][reconcile]` (the watch list), `[alpaca][trading][options]` and `[alpaca][trading][reconcile]` (the router,
+  plus failed, repeated, other-account and fill-bearing lookups and a page without an id), and the conformance cases.
+  `swa_tests`: 489 of 490 pass; the failure is the order ticket's width test, which fails on `main` too.
+- **Not done in A4.** The owner's paper exit (plan A4), after A3's paper exit. Still open 10 to 13 are measured then. The
+  A3 safety review's item 2 (a cancel refused while the router is blocked) and M6 (a `done_for_day` order can't be
+  cancelled from the ticket) still wait for the owner.

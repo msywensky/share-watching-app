@@ -1520,6 +1520,10 @@ void OrderTicket::on_submit() {
         return;
     }
     last_ref_ = res.order_ref;
+    // A new order's quantity doesn't carry over: the ticket stays on the same contract and side, and the same quantity
+    // again is usually another order (after a close, an opening; checked against what was just sent, not what's held).
+    // The next order needs a quantity entered. A modification keeps its fields: it names the order's new total.
+    if (d.kind == market::OrderOp::Place) qty_->setValue(0);  // a field change: clears the old outcome first
     transient_ = d.kind == market::OrderOp::Amend ? QString("Modification sent. Follow it in the Orders panel.")
                                                   : QString("Order sent. Follow it in the Orders panel.");
     transient_kind_ = Kind::Ok;
