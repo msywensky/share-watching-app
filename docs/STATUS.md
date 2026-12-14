@@ -3,6 +3,7 @@
 Where each phase of the IB and Alpaca rebuild stands, what is still open, and which checks belong to the owner.
 
 - **Scope** of each phase: [`ib-alpaca-trading-plan.md`](ib-alpaca-trading-plan.md). The plan says what a phase must do.
+- **Trade history** phases H0 to H8: [`trade-history-plan.md`](trade-history-plan.md) (decisions in 0015).
 - **Decisions** and deviations: [`decisions/`](decisions/) (0009 records the phase outcomes "as built").
 - **State** of each phase: this file. Update the row in the same change that changes the state.
 
@@ -26,6 +27,15 @@ checked against a live broker, unless the row says so.
 | Alpaca A1 | Alpaca account and positions, read-only; Settings → Trading switches the 30 s refresh | Built against the fake server | — | Exit: on the owner's paper account, positions match Alpaca's dashboard on Windows, Linux and macOS (owner) |
 | Alpaca A2 | Alpaca contracts for the ticket: stock and standard option lookups by symbol, refusals with reasons, tick rules. No order is sent | Built against the fake server | — | Exit: on paper, the ticket opens for an AAPL stock and an AAPL option, and refusals show their reasons (owner). Tick values are unmeasured (plan, Still open 7) |
 | Alpaca A3 | Alpaca stock orders on paper: place, amend (replace), cancel, the trade-updates stream, reconcile, lookup after an unclear answer, outside orders. Live market orders need the SIP feed | Built against the fake order book | — | Exit: on the owner's paper account, the sequence in 0013 "Phase A3 as built" (buy, amend, cancel, market in regular hours, sell to close, restart with an order open, kill during a POST) on Windows, Linux and macOS (owner). Fills are counted by cumulative quantity, in the router and in the order service (the FILL activity's `cum_qty` field is unmeasured: plan, Still open 3). The code review and the safety review are applied; what stays open is in 0013 ("Review fixes") |
+| Trade history H0 | Decisions and documents: the plan, decision 0015, the owner's mockup | Done | — | none |
+| Trade history H1 | Journal fill read (`OrderJournal::read_fills`), read-only | Not started | — | — |
+| Trade history H2 | Trade engine (`swa_trades`): round trips, statistics, calendar grid, fee estimates | Not started | — | — |
+| Trade history H3 | `TradeHistoryService`, wiring, CLI options, measurements | Not started | — | — |
+| Trade history H4 | Charts / Trade history view switch (charts keep streaming) and the page frame | Not started | — | — |
+| Trade history H5 | Filters, KPI cards, day table, fee-rate settings | Not started | — | — |
+| Trade history H6 | P&L calendar | Not started | — | — |
+| Trade history H7 | Charts (QPainter) | Not started | — | — |
+| Trade history H8 | Hardening, documents and the owner's paper check | Not started | — | — |
 
 PR numbers are for `msywensky/share-watching-app`. Dates are the merge dates on `main`.
 
