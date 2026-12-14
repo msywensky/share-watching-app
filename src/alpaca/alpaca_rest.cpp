@@ -375,6 +375,17 @@ OptionContractInfo parse_option_contract(const QByteArray& body, bool* ok) {
     return x;
 }
 
+QJsonObject option_contract_detail(const OptionContractInfo& c) {
+    QJsonObject d{{"status", c.status},
+                  {"expiry", c.contract.instrument.expiry.toString(Qt::ISODate)},
+                  {"multiplier", c.contract.instrument.multiplier},
+                  {"penny", c.penny},
+                  {"adjusted", c.adjusted()},
+                  {"exchange", "USOPT"}};
+    if (std::isfinite(c.size)) d.insert("size", c.size);
+    return d;
+}
+
 OptionSnapshotsPage parse_option_snapshots(const QByteArray& body) {
     OptionSnapshotsPage p;
     const auto doc = QJsonDocument::fromJson(body);

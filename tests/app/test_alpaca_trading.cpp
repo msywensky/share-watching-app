@@ -5,6 +5,7 @@
 #include "test_support.hpp"
 #include "broker_conformance.hpp"
 
+#include "alpaca/alpaca_providers.hpp"
 #include "alpaca/alpaca_trading.hpp"
 
 #include <QUrlQuery>
@@ -690,6 +691,54 @@ TEST_CASE("concurrent lookups of one symbol share one request", "[alpaca][tradin
     for (int i = 0; i < 3; ++i) rig.router->resolve(stock_instrument("AAPL"), [&](market::BrokerContract c) { answered += c.tradable ? 1 : 0; });
     CHECK(wait_until([&] { return answered == 3; }));
     CHECK(rig.shared->count_path("/v2/assets/AAPL") == 1);
+}
+
+TEST_CASE("a chain's cached contract is complete: its ticket resolves from the cache, standard and with its ladder", "[alpaca][trading][contracts]") {
+    // The list endpoint answers the chain; any single-contract lookup is counted (there should be none).
+    RouterRig rig([](const market::HttpRequest& r) {
+        if (r.url.path() == "/v2/options/contracts")
+            return http(200, QByteArray(R"({"option_contracts":[)") +
+                                 QByteArray(kOptionJson).replace("\"ppind\":false", "\"ppind\":true") + R"(],"next_page_token":null})");
+        return answer_contracts(r, kAssetJson, kOptionJson);
+    });
+    market::MarketCalendar cal(*rig.stores.market, SWA_TEST_TZDATA);
+    alpaca::AlpacaOptionChainProvider chain(*rig.rest, cal, rig.stores.user.get());
+    Instrument aapl = stock_instrument("AAPL");
+    std::optional<market::ChainContracts> got;
+    chain.contracts(aapl, QDate(2026, 12, 18), "AAPL", 1, [&](market::ChainContracts c) { got = c; });
+    REQUIRE(wait_until([&] { return got.has_value(); }, 3000));
+    REQUIRE(got->contracts.size() == 1);
+    REQUIRE(wait_until([&] { return rig.stores.user->broker_contract("alpaca", kOCC).has_value(); }, 3000));
+
+    const auto row = rig.stores.user->broker_contract("alpaca", kOCC);
+    CHECK(row->detail.value("size").toDouble() == 100);
+    CHECK(row->detail.value("status").toString() == "active");
+    CHECK(row->detail.value("penny").toBool());
+
+    const auto c = resolve_now(*rig.router, option_instrument(kOCC));
+    CHECK(c.tradable);
+    CHECK(c.standard);
+    CHECK(c.message.isEmpty());
+    CHECK(c.ladder.increment_at(2.5) == Catch::Approx(0.01));  // the penny flag came through the cache
+    CHECK(rig.shared->count_path(QString("/v2/options/contracts/") + kOCC) == 0);
+}
+
+TEST_CASE("an option row cached without its size is looked up again, not refused as non-standard", "[alpaca][trading][contracts]") {
+    RouterRig rig([](const market::HttpRequest& r) { return answer_contracts(r, kAssetJson, kOptionJson); });
+    // The shape the chain cached before it stored the full detail: no size, status or penny flag.
+    rig.stores.user->put_broker_contracts({{"alpaca", kOCC, "a1b2c3d4-0000-4000-8000-000000000001", true,
+                                            QJsonObject{{"root", "AAPL"}, {"underlying", "AAPL"}, {"standard", true}}, 0}});
+    REQUIRE(wait_until([&] { return rig.stores.user->broker_contract("alpaca", kOCC).has_value(); }, 3000));
+
+    const auto c = resolve_now(*rig.router, option_instrument(kOCC));
+    CHECK(c.tradable);
+    CHECK(c.standard);
+    CHECK(c.message.isEmpty());
+    CHECK(rig.shared->count_path(QString("/v2/options/contracts/") + kOCC) == 1);
+    // The answer replaced the partial row: the next lookup is served from the cache.
+    REQUIRE(wait_until([&] { return rig.stores.user->broker_contract("alpaca", kOCC)->detail.contains("size"); }, 3000));
+    CHECK(resolve_now(*rig.router, option_instrument(kOCC)).tradable);
+    CHECK(rig.shared->count_path(QString("/v2/options/contracts/") + kOCC) == 1);
 }
 
 TEST_CASE("a market order on a live account needs the SIP feed; paper accepts any feed", "[alpaca][trading][quotes]") {

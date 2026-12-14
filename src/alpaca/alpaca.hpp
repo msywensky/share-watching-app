@@ -21,6 +21,7 @@
 #include <QByteArray>
 #include <QDate>
 #include <QHash>
+#include <QJsonObject>
 #include <QString>
 #include <QStringList>
 #include <QUrlQuery>
@@ -171,6 +172,10 @@ struct OptionContractsPage {
 OptionContractsPage parse_option_contracts(const QByteArray& body);
 // /v2/options/contracts/{symbol}: one contract record. `ok` is false when the body is not a contract.
 OptionContractInfo parse_option_contract(const QByteArray& body, bool* ok);
+// The broker_contract detail for an option: the raw facts the order router reads (status, expiry, multiplier, penny,
+// adjusted, exchange, and size when Alpaca gives it). The chain and the router store this one shape, so a contract the
+// chain cached is as complete as one the router looked up.
+QJsonObject option_contract_detail(const OptionContractInfo& c);
 
 // /v1beta1/options/snapshots: latest quote and trade, the day's volume, and Alpaca's own IV and
 // greeks (used only for the cross-check).

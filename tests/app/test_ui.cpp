@@ -1519,6 +1519,59 @@ TEST_CASE("a chart's New chart opens its symbol in its link colour, as a tab or 
     mw.hide();
 }
 
+TEST_CASE("every chart area of a layout preset shows its New chart +", "[ui][integration]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market);
+    history::HistoryService hist(*s.market, cal, master, hub);
+    history::QuoteService quotes(hub, cal);
+    indicators::IndicatorHost host(hist, master, cal, SWA_TEST_TZDATA);
+    QTemporaryDir tmp;
+    scripting::BuildService builds(tmp.path() + "/sdk", tmp.path() + "/builds");
+    ui::AppContext ctx;
+    ctx.hub = &hub;
+    ctx.market = s.market.get();
+    ctx.user = s.user.get();
+    ctx.calendar = &cal;
+    ctx.master = &master;
+    ctx.history = &hist;
+    ctx.quotes = &quotes;
+    ctx.indicators = &host;
+    ctx.builds = &builds;
+    struct FlushDeletes {
+        ~FlushDeletes() { QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete); }
+    } flush_after;
+    auto owner = std::make_unique<ui::MainWindow>(ctx);
+    struct FlushFirst {
+        std::unique_ptr<ui::MainWindow>& w;
+        ~FlushFirst() {
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            w.reset();
+        }
+    } flush_first{owner};
+    ui::MainWindow& mw = *owner;
+    mw.restore_workspace("no-such-workspace");
+    mw.show();
+    // Each preset builds new dock areas; the + of every one that holds a chart is shown, the
+    // last area built included (its chart is current from the start, so ADS reports no change).
+    for (const QString p : {"2 side by side", "2 stacked", "2x2", "1+2", "1+3", "2x3", "2x4", "1"}) {
+        mw.apply_layout_preset(p);
+        spin(50);
+        for (auto* w : mw.chart_windows()) {
+            auto* dock = mw.chart_dock(w);
+            REQUIRE(dock);
+            auto* area = dock->dockAreaWidget();
+            REQUIRE(area);
+            auto* plus = area->titleBar()->findChild<QToolButton*>("newChartButton");
+            INFO("preset " << p.toStdString() << ", chart " << w->id().toStdString());
+            REQUIRE(plus);
+            CHECK_FALSE(plus->isHidden());
+        }
+    }
+    mw.hide();
+}
+
 TEST_CASE("the main window opens up to 20 chart windows", "[ui][integration]") {
     TempStores s;
     hub::DataHub hub;
