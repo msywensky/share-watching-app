@@ -155,5 +155,17 @@ The charts show the same trades, so three phases gain what they need:
   prices, a conflict on Cboe's own page). Not confirmed, because the pages failed (404) or their specification cells were
   empty in the fetched text: NDX, NDXP, VIX, VIXW and DJX. They stay on the list as the owner set it (D17); the H8 paper
   check compares one settlement. Cboe also lists SPXO, an AM-settled weekly SPX root, which is not on the owner's list.
-- H3: the longest chunk under the store lock, and the rebuild time for 50,000 fills; whether the rebuild moves to a worker
-  (about 30 ms threshold).
+- **H3 (measured): the read and the rebuild over 50,000 fill rows** (the hidden `[perf][trades]` test: 12,500 option round
+  trips on one IB account, two executions and two commissions each; Apple M-series, Release, the bundled SQLite; 2026-12-14).
+  The longest chunk under the store lock was **4 ms** (5,000 rows, 11 reads), so `record_op` waits at most that long. The
+  rebuild took **36 to 42 ms** (normalise 24 ms, `build_trades` 8 ms, the account list 1 ms), after `normalise` stopped
+  asking the environment for every row (it memoises the instrument, the broker's fee terms, the paper flag, the OCC parse
+  and the trading date by hour). One selection's results took 4 ms and a month grid under 1 ms; the first show, read and
+  rebuild together, about 85 ms.
+- **H3 decision: the rebuild moves to a worker from 5,000 rows.** Above the 30 ms threshold at 50,000 rows, so a rebuild of
+  5,000 rows or more runs on the worker pool over a copy of the rows. Its `Env` has the GUI-thread functions (`paper_of`,
+  `reports_commission`, `fee_rate`) resolved before it starts; the instrument lookups go through a cache shared under a
+  mutex. The previous result stays shown until the new one lands, an older generation's result is dropped, and the
+  service's destructor waits for a running rebuild. The GUI thread's part of a rebuild over 50,000 rows was about 1 ms.
+  Below 5,000 rows a rebuild runs at once (a few ms), so a test or a small journal sees it synchronously. The selection
+  results stay on the GUI thread (4 ms), cached per selection until the next rebuild.

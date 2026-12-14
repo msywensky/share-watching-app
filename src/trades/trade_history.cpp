@@ -1,0 +1,447 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "trades/trade_history.hpp"
+
+#include <QDateTime>
+#include <QElapsedTimer>
+#include <QPointer>
+#include <QTimeZone>
+#include <QtConcurrent/QtConcurrentRun>
+
+#include <algorithm>
+#include <cmath>
+#include <mutex>
+#include <random>
+
+#include "market/symbology.hpp"
+#include "trading/journal.hpp"
+
+namespace swa::trades {
+
+// ================================================================ sources
+QVector<orders::FillRow> JournalFillSource::read(qint64 after_id, int limit) { return journal_.read_fills(after_id, limit); }
+
+SyntheticFillSource::SyntheticFillSource(const Env& env, quint32 seed) {
+    // mt19937's raw outputs are fixed by the standard, unlike its distributions, so every platform gets the same fills.
+    std::mt19937 rng(seed);
+    auto u = [&rng] { return double(rng() >> 8) / double(1u << 24); };  // [0, 1)
+    auto pick = [&u](int n) { return std::min(n - 1, int(u() * n)); };
+    auto tick = [](double p) { return std::max(0.05, std::round(p * 20) / 20); };
+    const Millis now = env.now ? env.now() : now_ms();
+    const QDate today = env.trading_date ? env.trading_date(now) : QDate::currentDate();
+    auto at = [&env](const QDate& d, int minute) {
+        if (env.ny_time) return env.ny_time(d, minute);
+        return QDateTime(d, QTime(0, 0), QTimeZone::UTC).toMSecsSinceEpoch() + (qint64(minute) + 5 * 60) * 60000;
+    };
+    qint64 id = 0;
+    int order = 0;
+    auto add = [&](const QString& symbol, market::Side side, double qty, double price, Millis t, double commission, double mult) {
+        orders::FillRow r;
+        r.id = ++id;
+        r.source = "execution";
+        r.order_ref = QString("synthetic-%1").arg(++order);
+        r.exec_id = QString("synthetic-x%1").arg(r.id);
+        r.qty = qty;
+        r.price = price;
+        r.time = t;
+        r.account = "DEMO001";
+        r.symbol = symbol;
+        r.side = side;
+        r.broker = "demo";
+        r.paper = market::PaperFlag::Paper;
+        r.multiplier = mult;
+        rows_.push_back(r);
+        orders::FillRow c;
+        c.id = ++id;
+        c.source = "commission";
+        c.order_ref = r.order_ref;
+        c.exec_id = r.exec_id;
+        c.commission = std::round(commission * 100) / 100;
+        c.time = t;
+        c.account = r.account;
+        c.broker = r.broker;
+        c.paper = r.paper;
+        c.multiplier = mult;
+        rows_.push_back(c);
+    };
+    struct Root {
+        const char* root;
+        double price;
+        bool dailies;  // expiries every day
+    };
+    static const Root roots[] = {{"SPY", 580, true},  {"QQQ", 495, true},  {"IWM", 220, true},  {"AAPL", 230, false},
+                                 {"TSLA", 250, false}, {"NVDA", 140, false}, {"AMD", 160, false}, {"META", 590, false}};
+    struct Stock {
+        const char* code;
+        double price;
+    };
+    static const Stock stocks[] = {{"DEMO1", 152.40}, {"DEMO2", 418.00}, {"DEMOETF", 265.00}};
+    const auto opp = [](market::Side s) { return s == market::Side::Buy ? market::Side::Sell : market::Side::Buy; };
+
+    for (QDate day(today.year() - 2, 1, 1); day <= today; day = day.addDays(1)) {
+        if (day.dayOfWeek() > 5 || (env.holiday && env.holiday(day))) continue;
+        const double r = u();
+        const int count = r < 0.15 ? 0 : r < 0.40 ? 1 : r < 0.70 ? 2 : r < 0.90 ? 3 : 4;
+        int cursor = 9 * 60 + 35 + pick(20);
+        const int close_minute = env.early_close ? env.early_close(day).value_or(16 * 60) : 16 * 60;
+        for (int k = 0; k < count && cursor < close_minute - 40; ++k) {
+            const bool win = u() < 0.64;
+            const double size = 0.1 + u() * (win ? 0.7 : 0.6);  // the move, as a share of the entry
+            const int hold = 2 + pick(90);
+            const int close_at = std::min(close_minute - 5, cursor + hold);
+            const Millis t_open = at(day, cursor), t_close = at(day, close_at);
+            if (t_close >= now) break;
+            if (u() < 0.8) {
+                const Root& rt = roots[pick(int(std::size(roots)))];
+                const double strike = std::round(rt.price * (1 + (u() - 0.5) * 0.04));
+                const QChar right = u() < 0.6 ? QChar('C') : QChar('P');
+                QDate expiry = day;
+                if (!(rt.dailies && u() < 0.5)) {
+                    expiry = day.addDays(1);
+                    while (expiry.dayOfWeek() != 5) expiry = expiry.addDays(1);
+                }
+                const market::symbology::Occ occ{rt.root, expiry, right, strike};
+                const QString sym = market::symbology::occ_compact(occ);
+                const bool is_long = u() < 0.7;
+                const market::Side open_side = is_long ? market::Side::Buy : market::Side::Sell;
+                const double entry = tick(0.4 + u() * 4.6);
+                const double qty = 1 + pick(10);
+                const bool gain_up = is_long == win;  // a long wins when the price rises, a short when it falls
+                const double exit = tick(entry * (gain_up ? 1 + size : 1 - size));
+                // Some trades scale in or out in two fills.
+                if (qty >= 2 && u() < 0.2) {
+                    const double first = std::floor(qty / 2);
+                    add(sym, open_side, first, entry, t_open, 0.65 * first, 100);
+                    add(sym, open_side, qty - first, tick(entry + (u() - 0.5) * 0.3), t_open + (2 + pick(6)) * 60000,
+                        0.65 * (qty - first), 100);
+                } else {
+                    add(sym, open_side, qty, entry, t_open, 0.65 * qty, 100);
+                }
+                // A few 0DTE longs are left to expire (D3).
+                if (expiry == day && is_long && !win && u() < 0.25) {
+                    cursor = close_at + 5 + pick(55);
+                    continue;
+                }
+                if (qty >= 2 && u() < 0.25) {
+                    const double first = std::ceil(qty / 2);
+                    add(sym, opp(open_side), first, tick(exit + (u() - 0.5) * 0.2), t_close - 60000, 0.65 * first, 100);
+                    add(sym, opp(open_side), qty - first, exit, t_close, 0.65 * (qty - first), 100);
+                } else {
+                    add(sym, opp(open_side), qty, exit, t_close, 0.65 * qty, 100);
+                }
+            } else {
+                const Stock& st = stocks[pick(int(std::size(stocks)))];
+                const double entry = std::round(st.price * (1 + (u() - 0.5) * 0.06) * 100) / 100;
+                const double qty = 10 * (1 + pick(20));
+                const double move = (win ? 1 : -1) * (0.002 + u() * 0.013);
+                const double exit = std::round(entry * (1 + move) * 100) / 100;
+                const double fee = std::max(1.0, 0.005 * qty);
+                add(st.code, market::Side::Buy, qty, entry, t_open, fee, 1);
+                add(st.code, market::Side::Sell, qty, exit, t_close, fee, 1);
+            }
+            cursor = close_at + 5 + pick(55);
+        }
+    }
+}
+
+QVector<orders::FillRow> SyntheticFillSource::read(qint64 after_id, int limit) {
+    QVector<orders::FillRow> out;
+    auto it = std::upper_bound(rows_.cbegin(), rows_.cend(), after_id, [](qint64 id, const orders::FillRow& r) { return id < r.id; });
+    for (; it != rows_.cend() && out.size() < limit; ++it) out.push_back(*it);
+    return out;
+}
+
+// ================================================================ service
+struct TradeHistoryService::InstrumentCache {
+    std::mutex m;
+    QHash<QString, std::optional<InstrumentInfo>> map;
+};
+
+TradeHistoryService::TradeHistoryService(std::unique_ptr<FillSource> source, Env env, hub::DataHub* hub, QObject* parent)
+    : QObject(parent), source_(std::move(source)), env_(std::move(env)), hub_(hub), instruments_(std::make_shared<InstrumentCache>()) {
+    setProperty("swaLiveUser", "Trade history");
+    clock_.setSingleShot(true);
+    connect(&clock_, &QTimer::timeout, this, &TradeHistoryService::on_clock);
+}
+
+TradeHistoryService::~TradeHistoryService() {
+    // A worker's Env reaches the calendar and the stores, which main.cpp destroys after this service.
+    for (auto& f : work_) f.waitForFinished();
+}
+
+void TradeHistoryService::set_env(Env env) {
+    env_ = std::move(env);
+    instruments_ = std::make_shared<InstrumentCache>();
+    if (loaded_) rebuild();
+}
+
+void TradeHistoryService::set_include_demo(bool on) {
+    if (include_demo_ == on) return;
+    include_demo_ = on;
+    if (loaded_) rebuild();
+}
+
+QDate TradeHistoryService::today() const {
+    const Millis now = env_.now ? env_.now() : now_ms();
+    return env_.trading_date ? env_.trading_date(now) : QDateTime::fromMSecsSinceEpoch(now, QTimeZone::UTC).date();
+}
+
+void TradeHistoryService::set_active(bool on) {
+    if (active_ == on) return;
+    active_ = on;
+    if (!on) {
+        position_subs_.clear();
+        watched_brokers_.clear();
+        return;
+    }
+    if (!loaded_ || dirty_) schedule_read();
+    else if (stale_) rebuild();
+    watch_positions();
+}
+
+void TradeHistoryService::on_executions_changed() {
+    dirty_ = true;
+    if (active_) schedule_read();
+}
+
+void TradeHistoryService::refresh() {
+    instruments_ = std::make_shared<InstrumentCache>();
+    rows_.clear();
+    watermark_ = 0;
+    loaded_ = false;
+    dirty_ = true;
+    if (active_) schedule_read();
+}
+
+void TradeHistoryService::reload_settings() {
+    if (!loaded_) return;
+    if (active_) rebuild();
+    else stale_ = true;
+}
+
+void TradeHistoryService::schedule_read() {
+    // One read per event-loop turn, however many signals asked for it.
+    if (read_scheduled_) return;
+    read_scheduled_ = true;
+    QPointer<TradeHistoryService> self(this);
+    QTimer::singleShot(0, this, [self] {
+        if (self) self->read_step();
+    });
+}
+
+void TradeHistoryService::read_step() {
+    read_scheduled_ = false;
+    if (!reading_) {
+        reading_ = true;
+        dirty_ = false;  // what is written from here on arrives in this read or sets it again
+        Q_EMIT reading_changed(true);
+    }
+    QElapsedTimer clock;
+    clock.start();
+    const auto part = source_->read(watermark_, chunk_);
+    longest_read_ms_ = std::max(longest_read_ms_, clock.elapsed());
+    ++reads_;
+    if (!part.isEmpty()) {
+        rows_ += part;
+        watermark_ = part.back().id;
+    }
+    // A full chunk: there may be more. The next one runs on the next turn, so the app stays responsive between chunks.
+    if (part.size() >= chunk_) {
+        schedule_read();
+        return;
+    }
+    reading_ = false;
+    loaded_ = true;
+    Q_EMIT reading_changed(false);
+    rebuild();
+    // An execution signalled while this read ran, and not covered by it, asks again.
+    if (dirty_ && active_) schedule_read();
+}
+
+TradeHistoryService::Built TradeHistoryService::compute(const QVector<orders::FillRow>& rows, const Env& env, bool include_demo,
+                                                        quint64 generation) {
+    QElapsedTimer clock;
+    clock.start();
+    Built b;
+    b.generation = generation;
+    b.normalised = normalise(rows, env);
+    b.trades = build_trades(b.normalised.fills, env);
+    b.accounts = trades::accounts(b.normalised.fills, include_demo);
+    b.ms = clock.elapsed();
+    return b;
+}
+
+Env TradeHistoryService::rebuild_env() {
+    Env e = env_;
+    // GUI-thread functions, resolved here for every broker and account the rows name.
+    QHash<QString, market::PaperFlag> paper;
+    QHash<QString, bool> reports;
+    QHash<QString, FeeRate> rates;
+    const orders::FillRow* last = nullptr;
+    for (const auto& r : rows_) {
+        if (r.broker.isEmpty() || r.source != "execution") continue;
+        if (last && last->broker == r.broker && last->account == r.account) continue;  // rows repeat the same few accounts
+        last = &r;
+        const QString key = r.broker + "/" + r.account;
+        if (!paper.contains(key)) paper.insert(key, env_.paper_of ? env_.paper_of(r.broker, r.account) : market::PaperFlag::Unknown);
+        if (!reports.contains(r.broker)) {
+            reports.insert(r.broker, env_.reports_commission ? env_.reports_commission(r.broker) : true);
+            rates.insert(r.broker, env_.fee_rate ? env_.fee_rate(r.broker) : FeeRate{});
+        }
+    }
+    e.paper_of = [paper](const QString& b, const QString& a) { return paper.value(b + "/" + a, market::PaperFlag::Unknown); };
+    e.reports_commission = [reports](const QString& b) { return reports.value(b, true); };
+    e.fee_rate = [rates](const QString& b) { return rates.value(b); };
+    if (env_.instrument)
+        e.instrument = [cache = instruments_, lookup = env_.instrument](const QString& symbol) -> std::optional<InstrumentInfo> {
+            {
+                std::lock_guard lock(cache->m);
+                auto it = cache->map.constFind(symbol);
+                if (it != cache->map.constEnd()) return *it;
+            }
+            const auto info = lookup(symbol);  // outside the lock: it reads the store
+            std::lock_guard lock(cache->m);
+            cache->map.insert(symbol, info);
+            return info;
+        };
+    return e;
+}
+
+void TradeHistoryService::rebuild() {
+    ++generation_;
+    stale_ = false;
+    const Env env = rebuild_env();
+    if (rows_.size() < worker_rows_) {
+        apply(compute(rows_, env, include_demo_, generation_));
+        return;
+    }
+    // A large journal: the work runs on a worker over a copy, and the result returns to this thread. A result from an older
+    // generation is dropped; the previous result stays shown meanwhile.
+    work_.erase(std::remove_if(work_.begin(), work_.end(), [](const QFuture<Built>& f) { return f.isFinished(); }), work_.end());
+    auto future = QtConcurrent::run([rows = rows_, env, demo = include_demo_, gen = generation_] { return compute(rows, env, demo, gen); });
+    work_.push_back(future);
+    future.then(this, [this](Built b) {
+        work_.erase(std::remove_if(work_.begin(), work_.end(), [](const QFuture<Built>& f) { return f.isFinished(); }), work_.end());
+        if (b.generation == generation_) apply(std::move(b));
+    });
+}
+
+void TradeHistoryService::apply(Built b) {
+    built_ = true;
+    normalised_ = std::move(b.normalised);
+    trades_ = std::move(b.trades);
+    accounts_ = std::move(b.accounts);
+    last_rebuild_ms_ = b.ms;
+    cache_.clear();
+    log_new_skips();
+    if (active_) watch_positions();
+    arm_clock();
+    Q_EMIT changed();
+}
+
+void TradeHistoryService::log_new_skips() {
+    QStringList other, dups;
+    int no_broker = 0, malformed = 0;
+    for (const auto& s : normalised_.skipped) {
+        if (logged_.contains(s.id)) continue;
+        logged_.insert(s.id);
+        switch (s.reason) {
+        case Skipped::Reason::OtherInstrument: other << s.symbol; break;
+        case Skipped::Reason::NoBroker: ++no_broker; break;
+        case Skipped::Reason::Malformed: ++malformed; break;
+        }
+    }
+    for (qint64 id : normalised_.duplicates)
+        if (!logged_.contains(id)) {
+            logged_.insert(id);
+            dups << QString::number(id);
+        }
+    if (!other.isEmpty()) {
+        other.removeDuplicates();
+        qInfo().noquote() << "Trade history: skipped" << other.size()
+                          << "symbol(s) that are neither a US stock or ETF the master knows nor an option (D15):" << other.mid(0, 20).join(", ");
+    }
+    if (no_broker) qInfo().noquote() << "Trade history: skipped" << no_broker << "execution(s) whose broker the journal doesn't name";
+    if (malformed) qInfo().noquote() << "Trade history: skipped" << malformed << "unreadable execution row(s)";
+    if (!dups.isEmpty())
+        qInfo().noquote() << "Trade history: counted" << dups.size() << "execution(s) once that repeat another under a second id (events"
+                          << dups.mid(0, 20).join(", ") + ")";
+}
+
+void TradeHistoryService::arm_clock() {
+    // The next regular close today (options expiring today close, D3), else the next New York midnight (YTD and the date).
+    const Millis now = env_.now ? env_.now() : now_ms();
+    const QDate d = today();
+    auto ny = [this](const QDate& date, int minute) {
+        if (env_.ny_time) return env_.ny_time(date, minute);
+        return QDateTime(date, QTime(0, 0), QTimeZone::UTC).toMSecsSinceEpoch() + (qint64(minute) + 5 * 60) * 60000;
+    };
+    const int close_min = env_.early_close ? env_.early_close(d).value_or(16 * 60) : 16 * 60;
+    const Millis close_t = ny(d, close_min);
+    next_clock_ = now < close_t ? close_t : ny(d.addDays(1), 0);
+    clock_.start(int(std::clamp<Millis>(next_clock_ - now + 1000, 1000, 24LL * 3600 * 1000)));
+}
+
+void TradeHistoryService::on_clock() {
+    instruments_ = std::make_shared<InstrumentCache>();  // the master refreshes daily
+    if (loaded_) {
+        if (active_) rebuild();
+        else stale_ = true;
+    }
+    arm_clock();
+}
+
+void TradeHistoryService::watch_positions() {
+    if (!hub_) return;
+    QSet<QString> brokers;
+    for (const auto& a : accounts_) brokers.insert(a.broker);
+    for (const auto& b : brokers) {
+        if (watched_brokers_.contains(b)) continue;
+        watched_brokers_.insert(b);
+        position_subs_.push_back(hub_->subscribe(market::PositionsTopic{b}, this, [this](const market::PositionList&) {
+            Q_EMIT completeness_changed();
+        }));
+    }
+}
+
+Completeness TradeHistoryService::completeness(const QString& broker, const QString& account) const {
+    QHash<QString, market::PositionList> lists;
+    if (hub_)
+        if (auto l = hub_->last(market::PositionsTopic{broker})) lists.insert(broker, *l);
+    // A complete list speaks for the accounts of the broker's current login only.
+    auto on_login = [this](const QString& b, const QString& a) {
+        return !env_.paper_of || env_.paper_of(b, a) != market::PaperFlag::Unknown;
+    };
+    return trades::completeness(trades_.open, lists, normalised_.skipped.size(), on_login, broker, account);
+}
+
+namespace {
+QString selection_key(const Selection& s) {
+    return QStringList{s.from.toString(Qt::ISODate), s.to.toString(Qt::ISODate), QString::number(s.month), s.broker, s.account,
+                       s.underlying, QString::number(int(s.kind))}
+        .join(QChar(0x1f));
+}
+}  // namespace
+
+const TradeHistoryService::Results& TradeHistoryService::results(const Selection& s) const {
+    const QString key = selection_key(s);
+    auto it = cache_.constFind(key);
+    if (it != cache_.constEnd()) return *it;
+    Results r;
+    r.summary = summarise(trades_.closed, s);
+    r.curve = cumulative(trades_.closed, s);
+    r.tickers = by_ticker(trades_.closed, s);
+    r.calls_puts = trades::calls_puts(trades_.closed, s);
+    r.underlyings = underlyings(trades_.closed, s);
+    r.latest_month = latest_month(trades_.closed, s);
+    return *cache_.insert(key, r);
+}
+
+MonthGrid TradeHistoryService::month_grid(const Selection& s, int year, int month) const {
+    return trades::month_grid(trades_.closed, s, year, month, env_);
+}
+
+QVector<Trade> TradeHistoryService::closing_between(const Selection& s, const QDate& from, const QDate& to) const {
+    return trades::closing_between(trades_.closed, s, from, to);
+}
+
+}  // namespace swa::trades

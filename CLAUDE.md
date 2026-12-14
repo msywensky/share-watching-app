@@ -89,7 +89,8 @@ build\bin\ShareWatchingApp.exe --demo --symbol DEMO1 --interval 5m --indicators 
 build\bin\ShareWatchingApp.exe --build-indicators --demo   # build and load every indicator script, then exit
 ```
 
-Other options: `--ib` / `--ib-port <port>` (use TWS or IB Gateway on this computer for stock history and live data, cache `market-ib.db`),
+Trade history: `--trade-history` (start on the Trade history view), `--demo --demo-trade-history` (about three years of
+synthetic fills, never stored; refused without `--demo`). Other options: `--ib` / `--ib-port <port>` (use TWS or IB Gateway on this computer for stock history and live data, cache `market-ib.db`),
 `--option-chain` (open the Option Chain window), `--data-dir`, `--layout 2x2`, `--chart-type`, `--fresh-workspace`, `--prebuilt-indicators`
 (no compiler), `--screenshot-delay`. `--screenshot` is the standard smoke test for UI changes. Log:
 `bin/logs/swa.log` (keys redacted by `base::redact()`). Trading is off until switched on per account in Settings →
@@ -115,7 +116,7 @@ Two halves:
    | L2 | `swa_store` (SQLite: market cache db and user db, `PRAGMA user_version` migrations) |
    | L3 / L3.5 | `swa_market` (provider interfaces, US calendars, instrument master, symbology, `RequestScheduler`, `ResourceAllocator`, `SnapshotRotator`, `FeedThread`, `BrokerRegistry`, `msgpack`, Nasdaq symbol files), `swa_demo` (synthetic provider, load generator), `swa_alpaca` (REST + MessagePack stream); `swa_ibproto` (IB wire protocol, Qt only) and `swa_ib` (IB adapters), decision 0010 |
    | L4 | `swa_history` (`HistoryService`, `LiveBarBuilder`, `QuoteService`, transforms), `swa_options` (`OptionChainService`) |
-   | L5–L6 | `swa_indicators`, `swa_scripting`, `swa_portfolio`, `swa_trading` (`OrderJournal`, `OrderService`; namespace `swa::orders`), `swa_trades` (the trade history: round trips and statistics over the journal's fills, read-only; above `swa_trading`, which never links it; decision 0015), `swa_chart` |
+   | L5–L6 | `swa_indicators`, `swa_scripting`, `swa_portfolio`, `swa_trading` (`OrderJournal`, `OrderService`; namespace `swa::orders`), `swa_trades` (the trade history: round trips and statistics over the journal's fills, and `TradeHistoryService`, read-only; above `swa_trading`, which never links it; decision 0015), `swa_chart` |
    | L7 | `swa_ui` (main window, ADS docks, panels, dialogs, chart windows, script editor) |
    | L8 | `swa_app_lib` (`app/live.*`) + `app/main.cpp`: the composition root |
 

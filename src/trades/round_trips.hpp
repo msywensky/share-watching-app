@@ -41,6 +41,9 @@ struct FeeRate {
     std::optional<double> per_contract, per_share;
 };
 
+// TradeHistoryService may rebuild on a worker thread. It calls paper_of, reports_commission and fee_rate on the GUI thread
+// only (it resolves them for every broker and account before the worker starts); every other function must be safe to
+// call from any thread (the calendar and the stores lock their own state).
 struct Env {
     // The New York calendar date of a time (MarketCalendar::trading_date("US", t)).
     std::function<QDate(Millis)> trading_date;

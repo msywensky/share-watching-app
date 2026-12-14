@@ -33,7 +33,7 @@ checked against a live broker, unless the row says so.
 | Trade history H0 | Decisions and documents: the plan, decision 0015, the owner's mockup | Done | — | none |
 | Trade history H1 | Journal fill read (`OrderJournal::read_fills`), read-only | Built (not yet merged) | — | Code review and trading-safety review; CI on Linux, macOS and Windows |
 | Trade history H2 | Trade engine (`swa_trades`): round trips, statistics, calendar grid, fee estimates | Built (not yet merged) | — | Code review; CI on Linux, macOS and Windows. NDX, NDXP, VIX, VIXW and DJX settlement styles not confirmed on Cboe's pages (0015) |
-| Trade history H3 | `TradeHistoryService`, wiring, CLI options, measurements | Not started | — | — |
+| Trade history H3 | `TradeHistoryService`, wiring, CLI options, measurements | Built (not yet merged) | — | Code review; CI on Linux, macOS and Windows. `--trade-history` is parsed; it switches the view from H4 |
 | Trade history H4 | Charts / Trade history view switch (charts keep streaming) and the page frame | Not started | — | — |
 | Trade history H5 | Filters, KPI cards, day table, fee-rate settings | Not started | — | — |
 | Trade history H6 | P&L calendar | Not started | — | — |

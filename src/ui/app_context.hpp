@@ -40,6 +40,9 @@ class BrokerPortfolioService;
 namespace orders {
 class OrderService;
 }
+namespace trades {
+class TradeHistoryService;
+}
 namespace scripting {
 class ScriptRegistry;
 class BuildService;
@@ -80,6 +83,9 @@ struct AppContext {
     // Trading (Phase 8): the order service, and the main window's ticket (one at a time). Trading entry points
     // show only when the service has a router (trading_available() in ui/order_ticket.hpp).
     orders::OrderService* orders{nullptr};
+    // The trade history (docs/trade-history-plan.md): fills from the journal paired into trades, read-only. The page calls
+    // its set_active on show and hide; null where it isn't built.
+    trades::TradeHistoryService* trade_history{nullptr};
     std::function<void(const TicketRequest&)> open_ticket;
     std::function<void(const QString& page)> open_settings;  // "trading": Settings → Trading
     bool demo{false};

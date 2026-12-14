@@ -20,7 +20,7 @@ add_executable(swa_tests
   test_ib_measure.cpp
   test_trading.cpp test_trading_fixes.cpp test_trading_ui.cpp test_broker_conformance.cpp test_ib_orders.cpp test_trading_bench.cpp
   test_ib_support.hpp
-  test_trades.cpp test_trades_engine.cpp trades_rig.hpp
+  test_trades.cpp test_trades_engine.cpp test_trades_service.cpp trades_rig.hpp
   test_perf.cpp)
 target_compile_definitions(swa_tests PRIVATE QT_NO_KEYWORDS SWA_TEST_MODULE_SUFFIX="${CMAKE_SHARED_MODULE_SUFFIX}")
 target_link_libraries(swa_tests PRIVATE swa_app_lib swa_ib swa_ibproto swa_trades swa_catch2_nomain)

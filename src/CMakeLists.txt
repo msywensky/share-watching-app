@@ -111,7 +111,8 @@ swa_module(swa_trading SOURCES trading/journal.cpp trading/journal.hpp trading/o
   DEPS swa_market)
 # L6, above the order path: the trade history (docs/trade-history-plan.md, decision 0015). It reads the journal through
 # swa_trading; nothing on the order path links it, so no order check can read its results.
-swa_module(swa_trades SOURCES trades/round_trips.cpp trades/round_trips.hpp DEPS swa_trading)
+swa_module(swa_trades SOURCES trades/round_trips.cpp trades/round_trips.hpp trades/trade_history.cpp trades/trade_history.hpp
+  DEPS swa_trading)
 swa_module(swa_chart SOURCES chart/chart_types.cpp chart/chart_view.cpp chart/chart_types.hpp chart/chart_view.hpp
   DEPS swa_history Qt6::Widgets)
 # L7
@@ -122,7 +123,7 @@ swa_module(swa_ui SOURCES ui/dialogs.cpp ui/panels.cpp ui/chart_window.cpp ui/sc
 # L8: composition root
 add_library(swa_app_lib STATIC app/live.cpp app/live.hpp)
 target_include_directories(swa_app_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(swa_app_lib PUBLIC swa_ui swa_demo swa_alpaca swa_ib)
+target_link_libraries(swa_app_lib PUBLIC swa_ui swa_demo swa_alpaca swa_ib swa_trades)
 
 add_executable(swa app/main.cpp)
 target_link_libraries(swa PRIVATE swa_app_lib)

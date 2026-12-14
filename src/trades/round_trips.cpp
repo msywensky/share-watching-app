@@ -68,6 +68,62 @@ Normalised normalise(const QVector<orders::FillRow>& in_rows, const Env& env) {
         }
     }
 
+    // The environment is asked once per symbol, broker and account: in the app these read the stores.
+    QHash<QString, std::optional<InstrumentInfo>> instruments;
+    auto instrument = [&](const QString& symbol) -> std::optional<InstrumentInfo> {
+        if (!env.instrument) return std::nullopt;
+        auto it = instruments.constFind(symbol);
+        if (it == instruments.constEnd()) it = instruments.insert(symbol, env.instrument(symbol));
+        return *it;
+    };
+    QHash<QString, bool> reports;
+    auto reports_commission = [&](const QString& broker) {
+        if (!env.reports_commission) return true;
+        auto it = reports.constFind(broker);
+        if (it == reports.constEnd()) it = reports.insert(broker, env.reports_commission(broker));
+        return *it;
+    };
+    QHash<QString, FeeRate> rates;
+    auto fee_rate = [&](const QString& broker) {
+        if (!env.fee_rate) return FeeRate{};
+        auto it = rates.constFind(broker);
+        if (it == rates.constEnd()) it = rates.insert(broker, env.fee_rate(broker));
+        return *it;
+    };
+    auto paper_of = [&](const QString& broker, const QString& account) {
+        const QString key = broker + "/" + account;
+        auto it = paper_by_account.constFind(key);
+        if (it != paper_by_account.constEnd()) return *it;
+        const auto p = env.paper_of ? env.paper_of(broker, account) : market::PaperFlag::Unknown;
+        paper_by_account.insert(key, p);
+        return p;
+    };
+
+    // A symbol's OCC parse, and a time's trading day: fills repeat both, and the date of a time depends only on its UTC hour
+    // (New York's offset from UTC is a whole number of hours).
+    struct Parsed {
+        std::optional<market::symbology::Occ> occ;
+        QString compact;
+    };
+    QHash<QString, Parsed> parsed;
+    auto parse = [&](const QString& symbol) -> const Parsed& {
+        auto it = parsed.constFind(symbol);
+        if (it == parsed.constEnd()) {
+            Parsed p;
+            p.occ = market::symbology::parse_occ(symbol);
+            if (p.occ) p.compact = market::symbology::occ_compact(*p.occ);
+            it = parsed.insert(symbol, p);
+        }
+        return *it;
+    };
+    QHash<qint64, QDate> dates;
+    auto date_of = [&](Millis t) {
+        const qint64 hour = t >= 0 ? t / 3600000 : (t - 3599999) / 3600000;
+        auto it = dates.constFind(hour);
+        if (it == dates.constEnd()) it = dates.insert(hour, fill_date(hour * 3600000, env));
+        return *it;
+    };
+
     QSet<QString> seen;  // the duplicate guard's keys
     for (const auto* rp : rows) {
         const auto& r = *rp;
@@ -100,23 +156,24 @@ Normalised normalise(const QVector<orders::FillRow>& in_rows, const Env& env) {
         // D15: an OCC option, or a symbol the master knows as a US stock or ETF. Nothing else.
         std::optional<InstrumentInfo> info;
         bool own_root = false;
-        if (auto occ = market::symbology::parse_occ(r.symbol)) {
+        const Parsed& p = parse(r.symbol);
+        if (const auto& occ = p.occ) {
             f.option = true;
-            f.symbol = market::symbology::occ_compact(*occ);
+            f.symbol = p.compact;
             f.root = occ->root;
             f.expiry = occ->expiry;
             f.right = occ->right;
             f.strike = occ->strike;
-            if (env.instrument) info = env.instrument(f.symbol);
+            info = instrument(f.symbol);
             // A root ending in a digit is an adjusted class (AAPL1 under AAPL), unless the master knows the root itself as a
             // stock or ETF (DEMO1): then it is its own underlying.
-            if (!f.root.isEmpty() && f.root.back().isDigit() && env.instrument) {
-                const auto r = env.instrument(f.root);
+            if (!f.root.isEmpty() && f.root.back().isDigit()) {
+                const auto r = instrument(f.root);
                 own_root = r && (r->kind == InstrumentKind::Stock || r->kind == InstrumentKind::Etf);
             }
             f.underlying = info && !info->underlying.isEmpty() ? info->underlying : own_root ? f.root : root_underlying(f.root);
         } else {
-            if (env.instrument) info = env.instrument(r.symbol);
+            info = instrument(r.symbol);
             if (!info || info->kind == InstrumentKind::Option) {
                 skip(Skipped::Reason::OtherInstrument);
                 continue;
@@ -138,10 +195,10 @@ Normalised normalise(const QVector<orders::FillRow>& in_rows, const Env& env) {
         if (auto c = commissions.constFind(r.exec_id); c != commissions.constEnd()) {
             f.fee = *c;
             f.fee_state = FeeState::Reported;
-        } else if (!env.reports_commission || env.reports_commission(f.broker)) {
+        } else if (reports_commission(f.broker)) {
             f.fee_state = FeeState::Pending;
         } else {
-            const FeeRate rate = env.fee_rate ? env.fee_rate(f.broker) : FeeRate{};
+            const FeeRate rate = fee_rate(f.broker);
             const auto per = f.option ? rate.per_contract : rate.per_share;
             if (per && std::isfinite(*per) && *per >= 0) {
                 f.fee = *per * f.qty;
@@ -151,10 +208,8 @@ Normalised normalise(const QVector<orders::FillRow>& in_rows, const Env& env) {
             }
         }
         // Paper: the op's, else another op's for the same account, else the broker's login, else Unknown.
-        f.paper = r.paper;
-        if (f.paper == market::PaperFlag::Unknown) f.paper = paper_by_account.value(f.broker + "/" + f.account, market::PaperFlag::Unknown);
-        if (f.paper == market::PaperFlag::Unknown && env.paper_of) f.paper = env.paper_of(f.broker, f.account);
-        f.date = fill_date(f.time, env);
+        f.paper = r.paper != market::PaperFlag::Unknown ? r.paper : paper_of(f.broker, f.account);
+        f.date = date_of(f.time);
         // Multiplier: the order's request, else the master, else 100 for an option (assumed), else 1 for a stock.
         bool from_op = false;
         if (r.multiplier > 0) {
