@@ -33,6 +33,9 @@ bool is_notice(int code, ibproto::ErrorClass cls) {
 
 // IB refusing a cancel or modify: the order is as it was (161 not cancellable, 10147 / 10148 / 10149 about the order id).
 bool refuses_change(int code) { return code == 161 || code == 10147 || code == 10148 || code == 10149; }
+// IB's answers that say a modify was not made: can't modify a filled order (104), the modify doesn't match the order (105),
+// no such order (135), and the price and size rules (110, 111).
+bool refuses_modify(int code) { return code == 104 || code == 105 || code == 135 || code == 110 || code == 111; }
 
 }  // namespace
 
@@ -626,6 +629,9 @@ void IbOrderRouter::on_error(const ibproto::ErrorMsg& e) {
         u.warning_only = true;
         u.change_refused = true;
         if (refuses_change(e.code)) u.refused = market::OrderUpdate::Refused::Cancel;
+        // What says the change failed: IB's cancel refusals and its modify refusals. Anything else, a 201 included (it can
+        // come from a later check, not the modify), only says something is wrong with the order, and an amend may still land.
+        u.refusal_certain = refuses_change(e.code) || refuses_modify(e.code);
     } else if (cls == ibproto::ErrorClass::OrderRejected) {
         u.state = OrderState::Rejected;  // 201 before IB acknowledged the order: it didn't get in
     } else {

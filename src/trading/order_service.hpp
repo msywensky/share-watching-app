@@ -281,7 +281,7 @@ private:
     // change is dropped, and the order shows what is still pending, else what it was (journaled). A restored pending
     // state keeps its acknowledgement timer running.
     enum class Change { Unspecified, Amend, Cancel };
-    void undo_pending(TrackedOrder& o, const QString& message, Change which);
+    void undo_pending(TrackedOrder& o, const QString& message, Change which, bool certain);
     market::OrderState settled_state(const TrackedOrder& o) const;  // pending cancel, else pending amend, else before_change
     void clear_pending_amend(TrackedOrder& o);
     void restore_pending(TrackedOrder& o, const QString& message);

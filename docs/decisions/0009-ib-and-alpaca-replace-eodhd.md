@@ -641,6 +641,23 @@ outgoing hook (so the rate limit stays out of the protocol layer) and `raise_nex
   list is incomplete until positionEnd (the held positions can have changed during the outage). A position list is used only on the router's own connection
   generation (`IbClient::connection_generation()` is both the router's generation and the list's). The heartbeat goes
   in the orders lane and its timeout starts when it is written.
+- **Round 3 (final safety review)**:
+  - *Several fills of one order.* `IbAccount` keeps, per account and contract, the live executions whose position message hasn't
+    come (receipt time and signed quantity, oldest first), not one time. Each position message takes the change in the position
+    off them, oldest first; the list's as-of time stays before the oldest left, and the hold ends only when nothing is left
+    (the 15 s cap still ends it). A sell of 100 that fills 40 then 60 is not released by the message for the 40.
+  - *A lookup pending when an instance is released.* `BrokerContractCache::resolve` hands the fetch a completion that holds a
+    lifetime token weakly: after the cache is destroyed (an IB instance released while the event loop runs, with the failed
+    lookups queued to the GUI thread) it does nothing, and the merged callers are never called.
+  - *Status before execution.* A closing order out of the working netting (Filled, Cancelled) still holds back what its status
+    says filled and its executions haven't yet shown, until they arrive.
+  - *An error that isn't a known refusal* (`OrderUpdate::refusal_certain`: 161, 10147-10149, 110, 111, 201) on an acknowledged order with an
+    amend pending stops the wait but keeps the amend in the netting (and blocks a second amend) until details match it, a certain refusal arrives (IB 104, 105, 135, 110, 111 for a modify; a 201 after the acknowledgement is not certain), or the order ends.
+  - *Resync.* `IbAccount` takes the connection generation for a position list when it clears and re-requests, under the same lock,
+    so an old complete list can't be published under the new generation.
+  - *Inactive and Unknown.* Inactive maps to Unknown, and an order can stay Unknown until the reconciliation shows its state or the
+    owner uses Mark resolved; a resolved order stays out of the netting (the owner has said what became of it), so Mark resolved is
+    never a way to keep a close covered.
 - **A live market order's own quote age** (`OrderService::Limits::market_quote_max_age_s`, setting
   `trading_market_quote_max_age_s`, default 5, clamped 1-15, a field in Settings → Trading): the strict check on the
   price of a live market order uses it, not the portfolio's display freshness (`portfolio_mark_freshness_s`, up to

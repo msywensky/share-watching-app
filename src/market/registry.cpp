@@ -132,8 +132,9 @@ void BrokerContractCache::resolve(const QString& broker, const QString& symbol, 
         return;
     }
     const QString key = broker + '\x1f' + symbol.toUpper();
-    merger_.request(key, std::move(done), [this, fetch](std::function<void(std::optional<Row>)> complete) {
-        fetch([this, complete](std::optional<Row> row) {
+    merger_.request(key, std::move(done), [this, fetch, alive = std::weak_ptr<bool>(alive_)](std::function<void(std::optional<Row>)> complete) {
+        fetch([this, complete, alive](std::optional<Row> row) {
+            if (alive.expired()) return;  // the cache is gone: nothing to store, nobody left to tell
             if (row) put(*row);
             complete(row);
         });

@@ -663,6 +663,30 @@ TEST_CASE("a live execution holds the list's as-of time back until the position 
     REQUIRE(wait_for([&] { return rig.positions_time >= received; }));
 }
 
+TEST_CASE("two live fills: the position message for the first leaves the second held until its own message", "[ib][account][positions]") {
+    AccountRig rig;
+    REQUIRE(wait_for([&] { return rig.positions_complete && !rig.executions.isEmpty(); }));
+    const auto received_of = [&](const QByteArray& id) -> Millis {
+        for (const auto& e : rig.executions)
+            if (e.exec_id == id) return e.received;
+        return 0;
+    };
+    // TESTA is long 10. A sell of 10 fills in two parts.
+    rig.server.send_frame(exec_frame("-1", "DU0000001", kStock, "0020.01.01", "SLD", 4, 152));
+    rig.server.send_frame(exec_frame("-1", "DU0000001", kStock, "0021.01.01", "SLD", 6, 152));
+    REQUIRE(wait_for([&] { return received_of("0020.01.01") > 0 && received_of("0021.01.01") > 0; }));
+    const Millis second = received_of("0021.01.01");
+    // The position message for the first fill: 6 left.
+    rig.server.send_frame(position_frame("DU0000001", kStock, 6, 151));
+    REQUIRE(wait_for([&] { return rig.position("TESTA") && rig.position("TESTA")->qty == 6; }));
+    CHECK(rig.positions_time < second);  // still as of before the second fill
+    CHECK(rig.positions_time >= received_of("0020.01.01") - 1);
+    // The message for the second: closed. Released.
+    rig.server.send_frame(position_frame("DU0000001", kStock, 0, 0));
+    REQUIRE(wait_for([&] { return rig.position("TESTA") == nullptr; }));
+    CHECK(rig.positions_time >= second);
+}
+
 TEST_CASE("another contract's position message does not release a fill", "[ib][account][positions]") {
     AccountRig rig;
     REQUIRE(wait_for([&] { return rig.positions_complete && !rig.executions.isEmpty(); }));
