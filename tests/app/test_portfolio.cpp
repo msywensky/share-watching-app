@@ -4,6 +4,22 @@
 // updates (mid or last, fresh, never delayed, signed), the All view's totals and currencies, and the Portfolio panel.
 // Synthetic only: a scripted account source ("tb"), made-up accounts, symbols and prices.
 #include "test_support.hpp"
+
+#include <QAction>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QHeaderView>
+#include <QListWidget>
+#include <QMenu>
+#include <QStandardItemModel>
+#include <QTabWidget>
+#include <QTableView>
+#include <QTimer>
+#include <QToolButton>
+
+#include <functional>
+
+#include "ui/column_chooser.hpp"
 #include "ui/portfolio_panel.hpp"
 
 namespace {
@@ -335,21 +351,14 @@ TEST_CASE("the All view sums the accounts' summaries, including every account's 
     CHECK(*v.net_liquidation == Approx(50000));
 }
 
-TEST_CASE("accounts in different currencies show mixed currencies instead of a total, and no cross-currency ratio", "[portfolio]") {
+TEST_CASE("accounts in different currencies show mixed currencies instead of a total", "[portfolio]") {
     PortfolioRig rig;
     rig.summaries({summary("DU0000001", 100000, "USD"), summary("DU0000002", 50000, "EUR")});
-    auto eur = stock("DU0000002", "TESTE", 10, 10);
-    eur.currency = "EUR";
-    eur.market_value = 100;
-    auto usd = stock("DU0000001", "TESTA", 10, 100);
-    usd.market_value = 1000;
-    rig.positions({usd, eur});
     const auto v = rig.svc.summary();
     CHECK(v.mixed_currencies);
     CHECK_FALSE(v.net_liquidation);
-    CHECK_FALSE(rig.svc.pct_of_net_liq(*rig.row("TESTA")));  // All view: no total to divide by
     rig.svc.set_selected("tb/DU0000001");
-    CHECK(*rig.svc.pct_of_net_liq(*rig.row("TESTA")) == Approx(1.0));
+    CHECK(*rig.svc.summary().net_liquidation == Approx(100000));  // one account: its own currency, no mix
 }
 
 // Merging by exec id, corrections and commissions are the order service's (test_trading); the portfolio shows what it holds.
@@ -429,7 +438,6 @@ TEST_CASE("the Portfolio panel shows the broker's positions, summary and fills, 
     CHECK(m->cell_text(ra, "Unrealised") == "95.00");
     CHECK(m->cell_text(ra, "Day P&L") == "12.00");
     CHECK(m->cell_text(ra, "Realised") == QString::fromUtf8("\xE2\x80\x94"));  // not reported
-    CHECK(m->cell_text(ra, "% of net liq") == "0.73%");                         // of the All total, 150,000
     CHECK(m->cell_text(ra, "Account") == base::mask_account("DU0000001"));
     const int rc = 1;
     CHECK(m->cell_text(rc, "Type") == "Call");
@@ -479,10 +487,12 @@ TEST_CASE("the Portfolio panel shows the broker's positions, summary and fills, 
     rig.fills.push_back(e);
     Q_EMIT rig.svc.executions_changed();
     spin(30);
-    REQUIRE(panel.transactions()->rowCount() == 1);
-    CHECK(panel.transactions()->item(0, 2)->text() == "TESTA 18 Dec 26 200 C");
-    CHECK(panel.transactions()->item(0, 3)->text() == "Buy");
-    CHECK(panel.transactions()->item(0, 6)->text() == QString::fromUtf8("\xE2\x80\x94"));
+    auto* tm = panel.transactions_model();
+    REQUIRE(tm->rowCount() == 1);
+    CHECK(tm->cell_text(0, "Symbol") == "TESTA 18 Dec 26 200 C");
+    CHECK(tm->cell_text(0, "Side") == "Buy");
+    CHECK(tm->cell_text(0, "Commission") == QString::fromUtf8("\xE2\x80\x94"));
+    CHECK(tm->data(tm->index(0, 6), Qt::ToolTipRole).toString() == "Not reported by the broker");
 
     // Hidden: no live demand.
     panel.hide();
@@ -503,4 +513,367 @@ TEST_CASE("the Portfolio panel says when the broker is configured but not connec
     CHECK(label->text().startsWith("Not connected"));
     rig.connect_accounts({"DU0000001"});
     CHECK_FALSE(label->isVisibleTo(&panel));
+}
+
+namespace {
+
+// A portfolio panel over two accounts, one position each.
+struct ColumnsRig {
+    PortfolioRig rig;
+    ui::AppContext ctx;
+    ColumnsRig() {
+        ctx.user = rig.stores.user.get();
+        ctx.market = rig.stores.market.get();
+        ctx.master = &rig.master;
+        ctx.hub = &rig.hub;
+        ctx.portfolio = &rig.svc;
+        rig.positions({stock("DU0000001", "TESTA", 10, 100.5), stock("DU0000002", "TESTB", -5, 50)});
+        rig.summaries({summary("DU0000001", 100000), summary("DU0000002", 50000)});
+    }
+};
+
+QAction* find_action(QMenu& m, const QString& text) {
+    for (auto* a : m.actions())
+        if (a->text().startsWith(text)) return a;
+    return nullptr;
+}
+
+// Runs `act` once the modal "Columns" dialog is up, then closes it with `accept`.
+void with_columns_dialog(bool accept, const std::function<void(QListWidget*)>& act) {
+    QTimer::singleShot(0, [accept, act] {
+        QDialog* d = nullptr;
+        for (auto* w : QApplication::topLevelWidgets())
+            if (w->objectName() == "columnsDialog") d = qobject_cast<QDialog*>(w);
+        if (!d) {
+            FAIL_CHECK("the Columns dialog is not open");
+            return;
+        }
+        act(d->findChild<QListWidget*>("columnsList"));
+        if (accept) d->accept();
+        else d->reject();
+    });
+}
+
+}  // namespace
+
+TEST_CASE("the Positions columns can be hidden and moved from the header menu, and the choice is kept by name", "[portfolio][ui][columns]") {
+    ColumnsRig f;
+    QStringList kept_order;
+    {
+        ui::PortfolioPanel panel(f.ctx);
+        panel.resize(1000, 400);
+        panel.show();
+        auto* cols = panel.positions_columns();
+        auto* table = panel.findChild<QTableView*>("portfolioPositions");
+        REQUIRE(table);
+        CHECK_FALSE(ui::PositionsModel::all_columns().contains("% of net liq"));
+        CHECK(cols->shown() == ui::PositionsModel::all_columns());  // every column to start with
+        const int description = ui::PositionsModel::all_columns().indexOf("Description");
+
+        // The right-click menu lists every column in order, ticked when shown; clicking one hides it.
+        auto menu = cols->make_menu(&panel);
+        auto* act = find_action(*menu, "Description");
+        REQUIRE(act);
+        CHECK(act->isCheckable());
+        CHECK(act->isChecked());
+        act->trigger();
+        CHECK_FALSE(cols->is_shown("Description"));
+        CHECK(table->isColumnHidden(description));
+        CHECK(table->model()->columnCount() == ui::PositionsModel::all_columns().size());  // hidden in the header, not removed
+
+        // A menu made now shows it unticked; ticking it brings it back in its place.
+        menu = cols->make_menu(&panel);
+        act = find_action(*menu, "Description");
+        REQUIRE(act);
+        CHECK_FALSE(act->isChecked());
+        act->trigger();
+        CHECK_FALSE(table->isColumnHidden(description));
+        CHECK(cols->order() == ui::PositionsModel::all_columns());
+
+        // Hidden and moved: kept for the next panel.
+        cols->set_shown("Realised", false);
+        cols->set_shown("Description", false);
+        QStringList order = cols->order();
+        order.move(order.indexOf("Qty"), 0);
+        cols->set_layout(order, cols->shown());
+        CHECK(table->horizontalHeader()->logicalIndex(0) == ui::PositionsModel::all_columns().indexOf("Qty"));
+        CHECK(cols->order().first() == "Qty");
+        kept_order = cols->order();
+        // The service's list changing rebuilds the table's rows and leaves the layout alone.
+        f.rig.positions({stock("DU0000001", "TESTC", 1, 10)});
+        spin(30);
+        CHECK(table->isColumnHidden(description));
+        CHECK(cols->order() == kept_order);
+    }
+    {
+        ui::PortfolioPanel panel(f.ctx);
+        auto* cols = panel.positions_columns();
+        CHECK(cols->order() == kept_order);
+        CHECK_FALSE(cols->is_shown("Realised"));
+        CHECK_FALSE(cols->is_shown("Description"));
+        CHECK(cols->is_shown("Symbol"));
+        // Reset columns: the default order, every column.
+        auto menu = cols->make_menu(&panel);
+        auto* reset = find_action(*menu, "Reset columns");
+        REQUIRE(reset);
+        reset->trigger();
+        CHECK(cols->order() == ui::PositionsModel::all_columns());
+        CHECK(cols->shown() == ui::PositionsModel::all_columns());
+    }
+    {
+        ui::PortfolioPanel panel(f.ctx);  // and the reset is kept too
+        CHECK(panel.positions_columns()->order() == ui::PositionsModel::all_columns());
+    }
+}
+
+TEST_CASE("the Account column follows the view and never overwrites the user's choice", "[portfolio][ui][columns]") {
+    ColumnsRig f;
+    {
+        ui::PortfolioPanel panel(f.ctx);
+        panel.resize(1000, 400);
+        panel.show();
+        auto* table = panel.findChild<QTableView*>("portfolioPositions");
+        REQUIRE(table);
+        auto* cols = panel.positions_columns();
+        auto* combo = panel.account_combo();
+        REQUIRE(combo->count() == 3);
+        CHECK_FALSE(table->isColumnHidden(0));  // All view
+        combo->setCurrentIndex(1);
+        Q_EMIT combo->activated(1);
+        spin(20);
+        CHECK(table->isColumnHidden(0));
+        CHECK(panel.transactions()->isColumnHidden(1));
+        CHECK(cols->is_shown("Account"));  // the view hid it, not the user
+        // The menu says so.
+        auto menu = cols->make_menu(&panel);
+        CHECK(find_action(*menu, "Account (All view only)"));
+        // Back to All: it is back, without the user having done anything.
+        combo->setCurrentIndex(0);
+        Q_EMIT combo->activated(0);
+        spin(20);
+        CHECK_FALSE(table->isColumnHidden(0));
+        // The user can hide it in the All view too, and then the single view doesn't show it either way.
+        cols->set_shown("Account", false);
+        CHECK(table->isColumnHidden(0));
+    }
+    ui::PortfolioPanel next(f.ctx);
+    CHECK_FALSE(next.positions_columns()->is_shown("Account"));
+}
+
+TEST_CASE("the last column can't be hidden, and a column that depends on the view doesn't count", "[portfolio][ui][columns]") {
+    ColumnsRig f;
+    ui::PortfolioPanel panel(f.ctx);
+    auto* cols = panel.positions_columns();
+    for (const auto& n : ui::PositionsModel::all_columns())
+        if (n != "Symbol" && n != "Account") CHECK(cols->set_shown(n, false));
+    CHECK(cols->shown() == QStringList({"Account", "Symbol"}));
+    CHECK_FALSE(cols->can_hide("Symbol"));  // Account is only there in the All view
+    CHECK_FALSE(cols->set_shown("Symbol", false));
+    CHECK(cols->is_shown("Symbol"));
+    auto menu = cols->make_menu(&panel);
+    CHECK_FALSE(find_action(*menu, "Symbol")->isEnabled());
+    CHECK(find_action(*menu, "Account")->isEnabled());
+    // set_layout with nothing but the view's column is refused as well.
+    cols->set_layout(cols->order(), {"Account"});
+    CHECK(cols->is_shown("Symbol"));
+}
+
+TEST_CASE("the Transactions tab has its own columns, kept apart from the Positions tab", "[portfolio][ui][columns]") {
+    ColumnsRig f;
+    market::Execution e;
+    e.account = "DU0000001";
+    e.exec_id = "0001";
+    e.symbol = "TESTA";
+    e.qty = 3;
+    e.price = 101.25;
+    e.time = f.rig.now;
+    f.rig.fills.push_back(e);
+    {
+        ui::PortfolioPanel panel(f.ctx);
+        panel.resize(1000, 400);
+        panel.show();
+        Q_EMIT f.rig.svc.executions_changed();
+        spin(30);
+        auto* cols = panel.transactions_columns();
+        auto* table = panel.transactions();
+        CHECK(cols->shown() == ui::TransactionsModel::all_columns());
+        CHECK(panel.transactions_model()->cell_text(0, "Price") == "101.25");
+        cols->set_shown("Commission", false);
+        CHECK(table->isColumnHidden(ui::TransactionsModel::all_columns().indexOf("Commission")));
+        QStringList order = cols->order();
+        order.move(order.indexOf("Side"), 0);
+        cols->set_layout(order, cols->shown());
+        CHECK(table->horizontalHeader()->logicalIndex(0) == ui::TransactionsModel::all_columns().indexOf("Side"));
+        // Nothing changed on the Positions tab.
+        CHECK(panel.positions_columns()->shown() == ui::PositionsModel::all_columns());
+        // New rows don't bring a hidden column back.
+        Q_EMIT f.rig.svc.executions_changed();
+        spin(30);
+        CHECK_FALSE(cols->is_shown("Commission"));
+        CHECK(table->isColumnHidden(ui::TransactionsModel::all_columns().indexOf("Commission")));
+    }
+    ui::PortfolioPanel next(f.ctx);
+    CHECK(next.transactions_columns()->order().first() == "Side");
+    CHECK_FALSE(next.transactions_columns()->is_shown("Commission"));
+    CHECK(next.positions_columns()->shown() == ui::PositionsModel::all_columns());
+}
+
+TEST_CASE("the Portfolio panel has a button for the columns of the tab that is showing", "[portfolio][ui][columns]") {
+    ColumnsRig f;
+    ui::PortfolioPanel panel(f.ctx);
+    panel.resize(1000, 400);
+    panel.show();
+    auto* btn = panel.findChild<QToolButton*>("portfolioColumns");
+    REQUIRE(btn);
+    CHECK(btn->toolTip().contains("columns"));
+    auto* tabs = panel.findChild<QTabWidget*>();
+    REQUIRE(tabs);
+    CHECK(tabs->cornerWidget(Qt::TopRightCorner) == btn);
+}
+
+TEST_CASE("the Columns dialog changes the order and the columns together, and Cancel changes nothing", "[portfolio][ui][columns]") {
+    ColumnsRig f;
+    ui::PortfolioPanel panel(f.ctx);
+    auto* cols = panel.positions_columns();
+    const QStringList before = cols->order();
+
+    with_columns_dialog(false, [&](QListWidget* list) {
+        REQUIRE(list);
+        CHECK(list->count() == before.size());
+        CHECK(list->item(0)->text().startsWith("Account (All view only)"));
+        list->item(1)->setCheckState(Qt::Unchecked);
+    });
+    cols->edit();
+    CHECK(cols->order() == before);
+    CHECK(cols->shown() == before);
+
+    with_columns_dialog(true, [&](QListWidget* list) {
+        // Symbol off, Last moved to the top.
+        const int symbol = before.indexOf("Symbol"), last = before.indexOf("Last");
+        list->item(symbol)->setCheckState(Qt::Unchecked);
+        list->insertItem(0, list->takeItem(last));
+    });
+    cols->edit();
+    CHECK(cols->order().first() == "Last");
+    CHECK_FALSE(cols->is_shown("Symbol"));
+    CHECK(cols->is_shown("Last"));
+
+    // With nothing ticked but the view's own column, OK is disabled: the layout can't end up empty.
+    with_columns_dialog(false, [&](QListWidget* list) {
+        auto* d = list->window();
+        auto* ok = d->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok);
+        for (int i = 0; i < list->count(); ++i)
+            if (!list->item(i)->text().startsWith("Account")) list->item(i)->setCheckState(Qt::Unchecked);
+        CHECK_FALSE(ok->isEnabled());
+        list->item(0)->setCheckState(Qt::Checked);
+        for (int i = 0; i < list->count(); ++i)
+            if (list->item(i)->text() == "Qty") list->item(i)->setCheckState(Qt::Checked);
+        CHECK(ok->isEnabled());
+        // Restore defaults: the default order, every column.
+        d->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::RestoreDefaults)->click();
+        CHECK(list->item(0)->text().startsWith("Account"));
+        CHECK(list->item(1)->text() == "Symbol");
+        CHECK(list->item(1)->checkState() == Qt::Checked);
+    });
+    cols->edit();
+    CHECK(cols->is_shown("Qty"));
+    CHECK_FALSE(cols->is_shown("Symbol"));  // it was cancelled: still the earlier layout
+}
+
+TEST_CASE("a saved column layout is read by name: new columns go after the one before them, removed ones go away", "[ui][columns]") {
+    swa_test::TempStores stores;
+    QStandardItemModel model(0, 4);
+    model.setHorizontalHeaderLabels({"A", "B", "C", "D"});
+    const QString key = "test_layout";
+
+    // A layout from a version that had X (now gone) and no D (new), with a width and a hidden column.
+    stores.user->set_setting(key, QString::fromUtf8(R"({"order":["C","A","X","B"],"hidden":["B","Y"],"widths":{"A":150,"Z":5}})"));
+    {
+        QTableView view;
+        view.setModel(&model);
+        ui::ColumnChooser cols(&view, stores.user.get(), key);
+        CHECK(cols.order() == QStringList({"C", "D", "A", "B"}));  // D goes after C, the column before it in the default order
+        CHECK(cols.shown() == QStringList({"C", "D", "A"}));
+        CHECK(view.horizontalHeader()->sectionSize(0) == 150);
+        CHECK(cols.has_width("A"));
+        CHECK_FALSE(cols.has_width("C"));
+    }
+    // A column that starts hidden stays hidden until the user ticks it, and then stays shown.
+    stores.user->set_setting(key, QString::fromUtf8(R"({"order":["A","B","C"],"hidden":[]})"));
+    {
+        QTableView view;
+        view.setModel(&model);
+        ui::ColumnChooser::Options o;
+        o.default_hidden = {"D"};
+        ui::ColumnChooser cols(&view, stores.user.get(), key, o);
+        CHECK_FALSE(cols.is_shown("D"));  // new to this layout, and hidden by default
+        CHECK(cols.set_shown("D", true));
+    }
+    {
+        QTableView view;
+        view.setModel(&model);
+        ui::ColumnChooser::Options o;
+        o.default_hidden = {"D"};
+        ui::ColumnChooser cols(&view, stores.user.get(), key, o);
+        CHECK(cols.is_shown("D"));  // the user's choice is kept
+    }
+    // Garbage, or a layout that shows nothing, is no layout.
+    for (const char* bad : {"not json", R"({"order":["A","B","C","D"],"hidden":["A","B","C","D"]})", ""}) {
+        stores.user->set_setting(key, QString::fromUtf8(bad));
+        QTableView view;
+        view.setModel(&model);
+        ui::ColumnChooser cols(&view, stores.user.get(), key);
+        CHECK(cols.order() == QStringList({"A", "B", "C", "D"}));
+        CHECK(cols.shown() == QStringList({"A", "B", "C", "D"}));
+    }
+    // No store: it still works, and keeps nothing.
+    {
+        QTableView view;
+        view.setModel(&model);
+        ui::ColumnChooser cols(&view, nullptr, key);
+        CHECK(cols.set_shown("B", false));
+        CHECK(cols.shown() == QStringList({"A", "C", "D"}));
+    }
+}
+
+TEST_CASE("a width the user sets is kept, and sizing to contents never counts as the user's", "[ui][columns]") {
+    swa_test::TempStores stores;
+    QStandardItemModel model(2, 3);
+    model.setHorizontalHeaderLabels({"A", "B", "C"});
+    model.setItem(0, 1, new QStandardItem("a long value that needs room in its column"));
+    const QString key = "test_layout_widths";
+    {
+        QTableView view;
+        view.setModel(&model);
+        view.resize(600, 200);
+        view.show();
+        ui::ColumnChooser::Options o;
+        o.fit_to_contents = true;
+        ui::ColumnChooser cols(&view, stores.user.get(), key, o);
+        cols.refit();
+        CHECK(view.horizontalHeader()->sectionSize(1) > view.horizontalHeader()->sectionSize(0));  // fitted to its contents
+        CHECK_FALSE(cols.has_width("B"));                                                          // and not the user's
+        view.horizontalHeader()->resizeSection(0, 222);                                            // the user drags an edge
+        CHECK(cols.has_width("A"));
+        cols.refit();
+        CHECK(view.horizontalHeader()->sectionSize(0) == 222);  // not fitted again
+        for (int i = 0; i < 150 && !stores.user->setting(key).toString().contains("222"); ++i) spin(20);  // saved once it settles
+        CHECK(stores.user->setting(key).toString().contains("222"));
+        CHECK_FALSE(stores.user->setting(key).toString().contains("\"B\":"));  // only the user's widths
+    }
+    {
+        QTableView view;
+        view.setModel(&model);
+        ui::ColumnChooser cols(&view, stores.user.get(), key);
+        CHECK(view.horizontalHeader()->sectionSize(0) == 222);
+        // A hidden column's width is kept and comes back with it.
+        view.horizontalHeader()->resizeSection(2, 333);
+        CHECK(cols.set_shown("C", false));
+        CHECK(cols.set_shown("C", true));
+        CHECK(view.horizontalHeader()->sectionSize(2) == 333);
+        // Reset forgets widths.
+        cols.reset();
+        CHECK_FALSE(cols.has_width("A"));
+        CHECK(view.horizontalHeader()->sectionSize(0) == view.horizontalHeader()->defaultSectionSize());
+    }
 }

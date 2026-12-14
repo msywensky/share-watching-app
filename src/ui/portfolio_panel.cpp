@@ -13,7 +13,7 @@
 #include <QStyledItemDelegate>
 #include <QTabWidget>
 #include <QTableView>
-#include <QTableWidget>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 #include <cmath>
@@ -22,6 +22,7 @@
 #include "market/market.hpp"
 #include "market/symbology.hpp"
 #include "portfolio/portfolio.hpp"
+#include "ui/column_chooser.hpp"
 #include "ui/link_button.hpp"
 #include "ui/order_ticket.hpp"
 #include "ui/panels.hpp"
@@ -92,7 +93,7 @@ public:
 // ================================================================ PositionsModel
 const QStringList& PositionsModel::all_columns() {
     static const QStringList c = {"Account", "Symbol", "Description", "Type", "Expiry", "Strike", "Qty", "Available", "Avg cost", "Last",
-                                  "Mkt value", "Unrealised", "Unrealised %", "Day P&L", "Realised", "% of net liq"};
+                                  "Mkt value", "Unrealised", "Unrealised %", "Day P&L", "Realised"};
     return c;
 }
 
@@ -159,10 +160,6 @@ QString PositionsModel::cell_text(int r, const QString& col) const {
     }
     if (col == "Day P&L") return money(p.day_pnl);
     if (col == "Realised") return money(p.realised);
-    if (col == "% of net liq") {
-        const auto v = svc_ ? svc_->pct_of_net_liq(*row) : std::nullopt;
-        return v ? QLocale(QLocale::English).toString(*v, 'f', 2) + "%" : kDash;
-    }
     return {};
 }
 
@@ -179,8 +176,7 @@ QString PositionsModel::tool_tip(int r, const QString& col) const {
         return "The broker's value.";
     }
     if (col == "Day P&L" && !row->pos.day_pnl) return "Not reported by the broker for this position (brokers may report day P&L for a limited number of positions).";
-    if ((col == "Realised" && !row->pos.realised) || (col == "% of net liq" && cell_text(r, col) == kDash))
-        return "Not reported, or in another currency than the view's net liquidation.";
+    if (col == "Realised" && !row->pos.realised) return "Not reported by the broker for this position.";
     return {};
 }
 
@@ -208,6 +204,58 @@ QVariant PositionsModel::data(const QModelIndex& idx, int role) const {
             return {};
         }
         case kLiveRole: return (col == "Last" || col == "Mkt value" || col == "Unrealised" || col == "Unrealised %") && row->live();
+        default: return {};
+    }
+}
+
+// ================================================================ TransactionsModel
+const QStringList& TransactionsModel::all_columns() {
+    static const QStringList c = {"Time", "Account", "Symbol", "Side", "Qty", "Price", "Commission"};
+    return c;
+}
+
+int TransactionsModel::columnCount(const QModelIndex& parent) const { return parent.isValid() ? 0 : int(all_columns().size()); }
+
+QVariant TransactionsModel::headerData(int section, Qt::Orientation o, int role) const {
+    if (o == Qt::Horizontal && role == Qt::DisplayRole && section >= 0 && section < all_columns().size()) return all_columns()[section];
+    return {};
+}
+
+void TransactionsModel::set_executions(const QVector<market::Execution>& list) {
+    beginResetModel();
+    rows_ = list;
+    endResetModel();
+}
+
+QString TransactionsModel::cell_text(int r, const QString& col) const {
+    if (r < 0 || r >= int(rows_.size())) return {};
+    const auto& e = rows_[r];
+    if (col == "Time") return QDateTime::fromMSecsSinceEpoch(e.time).toString("yyyy-MM-dd HH:mm:ss");
+    if (col == "Account") return base::mask_account(e.account);
+    if (col == "Symbol") {
+        if (auto occ = market::symbology::parse_occ(e.symbol)) return market::symbology::occ_display(*occ);
+        return e.symbol;
+    }
+    if (col == "Side") return e.side == market::Side::Buy ? "Buy" : "Sell";
+    if (col == "Qty") return quantity(e.qty);
+    if (col == "Price") return price(e.price);
+    if (col == "Commission") return e.commission ? money(e.commission) : kDash;
+    return {};
+}
+
+QVariant TransactionsModel::data(const QModelIndex& idx, int role) const {
+    if (!idx.isValid() || idx.row() >= int(rows_.size()) || idx.column() >= all_columns().size()) return {};
+    const QString& col = all_columns()[idx.column()];
+    switch (role) {
+        case Qt::DisplayRole: return cell_text(idx.row(), col);
+        case Qt::TextAlignmentRole:
+            return int((col == "Qty" || col == "Price" || col == "Commission" ? Qt::AlignRight : Qt::AlignLeft) | Qt::AlignVCenter);
+        case Qt::ForegroundRole:
+            if (col == "Side") return rows_[idx.row()].side == market::Side::Buy ? kUp : kDown;
+            return {};
+        case Qt::ToolTipRole:
+            if (col == "Commission" && !rows_[idx.row()].commission) return "Not reported by the broker";
+            return {};
         default: return {};
     }
 }
@@ -268,7 +316,9 @@ PortfolioPanel::PortfolioPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
     table_->verticalHeader()->hide();
     table_->setWordWrap(false);
     table_->setContextMenuPolicy(Qt::CustomContextMenu);
-    remember_columns(table_->horizontalHeader(), ctx_.user, "portfolio_columns");
+    ColumnChooser::Options position_options;
+    position_options.view_dependent = {{"Account", "All view only"}};
+    position_cols_ = new ColumnChooser(table_, ctx_.user, "portfolio_positions_layout", position_options);
     connect(table_, &QTableView::customContextMenuRequested, this, &PortfolioPanel::context_menu);
     connect(table_, &QTableView::doubleClicked, this, [this](const QModelIndex& i) {
         if (const auto* r = model_->row(i.row()); r && r->instrument) {
@@ -277,15 +327,30 @@ PortfolioPanel::PortfolioPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
         }
     });
     tabs_->addTab(table_, "Positions");
-    transactions_ = new QTableWidget(page);
+    transactions_ = new QTableView(page);
     transactions_->setObjectName("portfolioTransactions");
-    transactions_->setColumnCount(7);
-    transactions_->setHorizontalHeaderLabels({"Time", "Account", "Symbol", "Side", "Qty", "Price", "Commission"});
-    transactions_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    txn_model_ = new TransactionsModel(this);
+    transactions_->setModel(txn_model_);
     transactions_->setSelectionBehavior(QAbstractItemView::SelectRows);
     transactions_->verticalHeader()->hide();
+    transactions_->setWordWrap(false);
     transactions_->setToolTip("The executions the broker reports (how many days back depends on the broker)");
+    ColumnChooser::Options transaction_options;
+    transaction_options.view_dependent = {{"Account", "All view only"}};
+    transaction_options.fit_to_contents = true;
+    transaction_cols_ = new ColumnChooser(transactions_, ctx_.user, "portfolio_transactions_layout", transaction_options);
     tabs_->addTab(transactions_, "Transactions");
+    // The columns of the tab that is showing, from the end of the tab bar (the header's right-click menu does the same).
+    columns_btn_ = new QToolButton(tabs_);
+    columns_btn_->setObjectName("portfolioColumns");
+    columns_btn_->setText(QString::fromUtf8("\xE2\x9A\x99"));  // ⚙
+    columns_btn_->setAutoRaise(true);
+    columns_btn_->setToolTip("Choose the columns of this tab");
+    tabs_->setCornerWidget(columns_btn_, Qt::TopRightCorner);
+    connect(columns_btn_, &QToolButton::clicked, this, [this] {
+        auto* cols = tabs_->currentWidget() == transactions_ ? transaction_cols_ : position_cols_;
+        cols->show_menu(columns_btn_->mapToGlobal(QPoint(0, columns_btn_->height())));
+    });
     pv->addWidget(tabs_, 1);
     pages_->addWidget(page);
 
@@ -305,11 +370,7 @@ PortfolioPanel::PortfolioPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
             apply_view();
         });
         connect(svc_, &portfolio::BrokerPortfolioService::row_changed, model_, &PositionsModel::on_row_changed);
-        connect(svc_, &portfolio::BrokerPortfolioService::summary_changed, this, [this] {
-            refresh_summary();
-            const int last = model_->columnCount() - 1;  // % of net liq follows the summary
-            for (int r = 0; r < model_->rowCount(); ++r) model_->mark_changed(r, last, last);
-        });
+        connect(svc_, &portfolio::BrokerPortfolioService::summary_changed, this, [this] { refresh_summary(); });
         connect(svc_, &portfolio::BrokerPortfolioService::executions_changed, this, [this] { refresh_transactions(); });
     }
     set_link_group(0);
@@ -352,9 +413,10 @@ void PortfolioPanel::refresh_accounts() {
 }
 
 void PortfolioPanel::apply_view() {
-    // The Account column only in the All view.
-    table_->setColumnHidden(0, !(svc_ && svc_->all_view()));
-    transactions_->setColumnHidden(1, !(svc_ && svc_->all_view()));
+    // The Account column only in the All view (the user's choice of columns is kept apart from this).
+    const bool all = svc_ && svc_->all_view();
+    position_cols_->set_forced_hidden("Account", !all);
+    transaction_cols_->set_forced_hidden("Account", !all);
 }
 
 QString PortfolioPanel::summary_text(const QString& field) const {
@@ -393,26 +455,8 @@ void PortfolioPanel::refresh_summary() {
 }
 
 void PortfolioPanel::refresh_transactions() {
-    transactions_->setRowCount(0);
-    if (!svc_) return;
-    const auto list = svc_->executions();
-    transactions_->setRowCount(int(list.size()));
-    for (int r = 0; r < int(list.size()); ++r) {
-        const auto& e = list[r];
-        QString in = e.symbol;
-        if (auto occ = market::symbology::parse_occ(e.symbol)) in = market::symbology::occ_display(*occ);
-        const QStringList cells = {QDateTime::fromMSecsSinceEpoch(e.time).toString("yyyy-MM-dd HH:mm:ss"), base::mask_account(e.account), in,
-                                   e.side == market::Side::Buy ? "Buy" : "Sell", quantity(e.qty), price(e.price),
-                                   e.commission ? money(e.commission) : kDash};
-        for (int c = 0; c < cells.size(); ++c) {
-            auto* item = new QTableWidgetItem(cells[c]);
-            if (c >= 4) item->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-            if (c == 6 && !e.commission) item->setToolTip("Not reported by the broker");
-            if (c == 3) item->setForeground(e.side == market::Side::Buy ? kUp : kDown);
-            transactions_->setItem(r, c, item);
-        }
-    }
-    transactions_->resizeColumnsToContents();
+    txn_model_->set_executions(svc_ ? svc_->executions() : QVector<market::Execution>());
+    transaction_cols_->refit();
 }
 
 Instrument PortfolioPanel::chart_target(const Instrument& in) const {

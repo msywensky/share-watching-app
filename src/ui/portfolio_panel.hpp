@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // swa_ui: the Portfolio panel (docs/ib-alpaca-trading-plan.md, Phase 7). Everything comes from
 // portfolio::BrokerPortfolioService (AppContext::portfolio): an account selector (All / each, with a PAPER or LIVE
-// badge), the summary of the selected view, the Positions table (on ui::LiveTableModel, movable columns) and the
-// Transactions tab (the executions the broker returns). Live marks are a small blue dot after the value. While the
-// panel is hidden it holds no live demand. Without a connected broker it says how to connect one.
+// badge), the summary of the selected view, the Positions table (on ui::LiveTableModel) and the Transactions tab (the
+// executions the broker returns). Each table's columns are the user's to show, hide and order (ui::ColumnChooser: the
+// header's right-click menu, the ⚙ button at the end of the tab bar, dragging a header). Live marks are a small blue
+// dot after the value. While the panel is hidden it holds no live demand. Without a connected broker it says how to
+// connect one.
 #pragma once
 
+#include <QAbstractTableModel>
 #include <QJsonObject>
 #include <QLabel>
 #include <QStringList>
@@ -14,14 +17,15 @@
 #include <vector>
 
 #include "base/types.hpp"
+#include "market/broker.hpp"
 #include "ui/app_context.hpp"
 #include "ui/live_table_model.hpp"
 
 class QComboBox;
 class QStackedWidget;
 class QTableView;
-class QTableWidget;
 class QTabWidget;
+class QToolButton;
 
 namespace swa::portfolio {
 class BrokerPortfolioService;
@@ -30,6 +34,7 @@ struct PositionRow;
 
 namespace swa::ui {
 
+class ColumnChooser;
 class LinkButton;
 
 class PositionsModel : public LiveTableModel {
@@ -55,6 +60,25 @@ private:
     std::vector<int> rows_;  // service row indices in the view
 };
 
+// The executions the broker reports, one row each, newest first as the service gives them.
+class TransactionsModel : public QAbstractTableModel {
+    Q_OBJECT
+public:
+    static const QStringList& all_columns();  // Time, Account, Symbol, Side, Qty, Price, Commission; Account shows in the All view only
+
+    explicit TransactionsModel(QObject* parent = nullptr) : QAbstractTableModel(parent) {}
+    int rowCount(const QModelIndex& parent = {}) const override { return parent.isValid() ? 0 : int(rows_.size()); }
+    int columnCount(const QModelIndex& parent = {}) const override;
+    QVariant data(const QModelIndex& idx, int role) const override;
+    QVariant headerData(int section, Qt::Orientation o, int role) const override;
+
+    void set_executions(const QVector<market::Execution>& list);
+    QString cell_text(int r, const QString& col) const;  // also for tests
+
+private:
+    QVector<market::Execution> rows_;
+};
+
 class PortfolioPanel : public QWidget {
     Q_OBJECT
 public:
@@ -70,7 +94,10 @@ public:
     PositionsModel* positions_model() const { return model_; }
     QComboBox* account_combo() const { return accounts_; }
     QString summary_text(const QString& field) const;  // "Net liq", "Cash", ...
-    QTableWidget* transactions() const { return transactions_; }
+    QTableView* transactions() const { return transactions_; }
+    TransactionsModel* transactions_model() const { return txn_model_; }
+    ColumnChooser* positions_columns() const { return position_cols_; }
+    ColumnChooser* transactions_columns() const { return transaction_cols_; }
 
 Q_SIGNALS:
     void open_symbol(swa::Instrument in, bool new_window);
@@ -100,7 +127,11 @@ private:
     QTabWidget* tabs_{nullptr};
     QTableView* table_{nullptr};
     PositionsModel* model_{nullptr};
-    QTableWidget* transactions_{nullptr};
+    TransactionsModel* txn_model_{nullptr};
+    QTableView* transactions_{nullptr};
+    ColumnChooser* position_cols_{nullptr};
+    ColumnChooser* transaction_cols_{nullptr};
+    QToolButton* columns_btn_{nullptr};
     QString wanted_account_;  // restored selection, applied once the account appears
 };
 

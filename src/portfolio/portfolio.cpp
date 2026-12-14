@@ -256,26 +256,6 @@ SummaryView BrokerPortfolioService::summary() const {
     return v;
 }
 
-std::optional<double> BrokerPortfolioService::pct_of_net_liq(const PositionRow& r) const {
-    const auto mv = r.market_value();
-    if (!mv) return std::nullopt;
-    // Of the view's net liquidation: the account's own, or the All total when it is in one currency.
-    std::optional<double> nl;
-    QString currency;
-    if (selected_.isEmpty()) {
-        const SummaryView v = summary();
-        if (v.mixed_currencies) return std::nullopt;
-        nl = v.net_liquidation;
-        currency = v.currency;
-    } else if (auto s = account_summary(r.broker, r.pos.account)) {
-        nl = s->net_liquidation;
-        currency = s->currency;
-    }
-    if (!nl || *nl == 0) return std::nullopt;
-    if (!currency.isEmpty() && !r.pos.currency.isEmpty() && currency != r.pos.currency) return std::nullopt;  // no cross-currency ratios
-    return *mv / *nl * 100.0;
-}
-
 QVector<market::Execution> BrokerPortfolioService::executions() const {
     QVector<market::Execution> out;
     if (!executions_source_) return out;
