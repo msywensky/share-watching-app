@@ -552,7 +552,7 @@ TEST_CASE("a selection covers one account only", "[trades][engine]") {
     none.from = a;
     none.to = b;
     CHECK(trades::summarise(t.closed, none).trades == 0);
-    const auto accounts = trades::accounts(r.normalised().fills, false);
+    const auto accounts = trades::accounts(r.normalised().fills, r.env().is_demo);
     REQUIRE(accounts.size() == 2);
     CHECK(accounts[0].account == "L1");  // live first
     CHECK(accounts[0].paper == market::PaperFlag::Live);
@@ -566,8 +566,8 @@ TEST_CASE("the demo broker's accounts are listed only when asked for", "[trades]
     r.exec("demo", "DEMO001", "AAPL", Side::Buy, 1, 1, r.ny(2026, 10, 15, 10, 0));
     r.buy("AAPL", 1, 1, r.ny(2026, 10, 15, 10, 0));
     const auto fills = r.normalised().fills;
-    CHECK(trades::accounts(fills, false).size() == 1);
-    CHECK(trades::accounts(fills, true).size() == 2);
+    CHECK(trades::accounts(fills, r.env().is_demo).size() == 1);
+    CHECK(trades::accounts(fills).size() == 2);
 }
 
 TEST_CASE("a month's grid has Monday-to-Friday columns and 4 or 5 rows", "[trades][engine]") {
@@ -812,4 +812,49 @@ TEST_CASE("an option whose root is a stock ending in a digit counts under that s
     REQUIRE(adj);
     CHECK(adj->underlying == "AAPL");
     CHECK(adj->multiplier_assumed);
+}
+
+TEST_CASE("an option closed by the estimate at expiry that the broker still lists isn't a difference", "[trades][engine]") {
+    TradesRig r;
+    add_v6(r);  // BUY 3, left to expire on 2026-10-16
+    const auto t = r.build();  // today 2026-10-19
+    REQUIRE(t.closed.size() == 1);
+    REQUIRE(t.closed[0].expired);
+    market::PositionList list;
+    list.complete = true;
+    market::Position p;
+    p.account = "DU1";
+    p.symbol = "AAPL  261016C00260000";  // the broker's OCC form, before its overnight expiry processing
+    p.kind = InstrumentKind::Option;
+    p.qty = 3;
+    list.positions.push_back(p);
+    CHECK(trades::completeness(t.open, {{"ib", list}}, 0, {}, {}, {}, t.closed).differences.isEmpty());
+    // Without the closed trades it would differ; a different quantity still does.
+    CHECK(trades::completeness(t.open, {{"ib", list}}, 0).differences.size() == 1);
+    list.positions[0].qty = 5;
+    CHECK(trades::completeness(t.open, {{"ib", list}}, 0, {}, {}, {}, t.closed).differences.size() == 1);
+}
+
+TEST_CASE("a trade's fee state follows the Fees column's order, and a cash-settled root counts under its index", "[trades][engine]") {
+    // A trade whose opening fee was reported and whose closing fill has none and no rate (a broker whose reporting changed
+    // between runs, as the demo's replace mode can): the Fees column says not reported, not reported-in-full.
+    TradesRig r;
+    r.buy("AAPL", 10, 100, r.ny(2026, 10, 15, 10, 0), 1.00);
+    r.sell("AAPL", 10, 101, r.ny(2026, 10, 15, 11, 0), 1.00);
+    auto n = r.normalised();
+    REQUIRE(n.fills.size() == 2);
+    n.fills[0].fee_state = trades::FeeState::Reported;
+    n.fills[1].fee_state = trades::FeeState::NotReported;
+    const auto t = trades::build_trades(n.fills, r.env());
+    REQUIRE(t.closed.size() == 1);
+    CHECK(t.closed[0].fee_state == trades::FeeState::NotReported);
+    CHECK_FALSE(t.closed[0].fees_complete);
+    // SPXW, unknown to the master, counts under SPX.
+    TradesRig s;
+    s.buy("SPXW261016C05800000", 1, 4.00, s.ny(2026, 10, 15, 10, 0), 1.00);
+    s.sell("SPXW261016C05800000", 1, 5.00, s.ny(2026, 10, 15, 11, 0), 1.00);
+    const auto ts = s.build();
+    REQUIRE(ts.closed.size() == 1);
+    CHECK(ts.closed[0].underlying == "SPX");
+    CHECK(ts.closed[0].root == "SPXW");
 }

@@ -6,6 +6,9 @@
 #include <QElapsedTimer>
 #include <QUuid>
 
+#include "alpaca/alpaca.hpp"
+#include "demo/demo.hpp"
+#include "ib/ib.hpp"
 #include "trades/trade_history.hpp"
 #include "trading/journal.hpp"
 
@@ -263,17 +266,67 @@ TEST_CASE("a large history rebuilds on a worker and shows the previous result un
     r.svc->on_executions_changed();
     REQUIRE(wait_until([&] { return r.svc->trades().closed.size() == 2 && !r.svc->rebuilding(); }, 4000));
     CHECK(changes == 2);
-    // Two rebuilds in one turn: the result stays as it was until the newer one lands, and the older one is dropped.
+    // Three rebuilds in one turn: one worker runs at a time, the result stays as it was until the newest lands, and the
+    // first worker's result is dropped; the two asked for meanwhile become one.
     const auto gen = r.svc->generation();
     r.svc->reload_settings();
     r.svc->reload_settings();
+    r.svc->reload_settings();
     CHECK(r.svc->rebuilding());
-    CHECK(r.svc->generation() == gen + 2);
+    CHECK(r.svc->generation() == gen + 3);
     CHECK(changes == 2);
     CHECK(r.svc->trades().closed.size() == 2);
-    REQUIRE(wait_until([&] { return !r.svc->rebuilding(); }, 4000));
-    spin(20);
+    REQUIRE(wait_until([&] { return !r.svc->rebuilding() && changes == 3; }, 4000));
+    spin(30);
     CHECK(changes == 3);
+    CHECK_FALSE(r.svc->rebuilding());
+}
+
+TEST_CASE("a symbol the master learns later becomes a trade", "[trades][service]") {
+    ServiceRig r;
+    r.fill("ORCL", market::Side::Buy, 10, 100, r.ny(2026, 10, 15, 10));
+    r.fill("ORCL", market::Side::Sell, 10, 101, r.ny(2026, 10, 15, 11));
+    r.svc->set_active(true);
+    REQUIRE(r.settle());
+    CHECK(r.svc->trades().closed.isEmpty());
+    CHECK(r.svc->skipped() == 2);  // not yet a US stock the master knows (D15)
+    r.master.insert("ORCL", {InstrumentKind::Stock, 1, {}});
+    r.svc->on_instruments_changed();
+    CHECK(r.svc->trades().closed.size() == 1);
+    CHECK(r.svc->skipped() == 0);
+}
+
+TEST_CASE("a fill on a Sunday evening counts in YTD at once, on the Monday it lands on", "[trades][service]") {
+    ServiceRig r;
+    r.now = r.ny(2026, 5, 31, 21, 30);  // Sunday 31 May, IB's overnight session
+    r.make();
+    r.fill("AAPL", market::Side::Buy, 100, 200, r.ny(2026, 5, 29, 15, 0));
+    r.fill("AAPL", market::Side::Sell, 100, 201, r.ny(2026, 5, 31, 21, 0));
+    r.svc->set_active(true);
+    REQUIRE(r.settle());
+    REQUIRE(r.svc->trades().closed.size() == 1);
+    CHECK(r.svc->trades().closed[0].close_date == QDate(2026, 6, 1));
+    CHECK(r.svc->today() == QDate(2026, 5, 31));
+    CHECK(r.svc->through() == QDate(2026, 6, 1));
+    const auto tf = r.svc->timeframes();
+    CHECK(tf[0].to == QDate(2026, 6, 1));
+    CHECK(trades::months(tf[0], r.svc->through()).size() == 6);  // June is in the month box
+    auto sel = TradesRig::selection(tf[0].from, tf[0].to);
+    CHECK(r.svc->results(sel).summary.trades == 1);
+    // A results copy stays valid across a rebuild.
+    const auto kept = r.svc->results(sel);
+    r.svc->reload_settings();
+    CHECK(kept.summary.trades == 1);
+}
+
+TEST_CASE("each broker's entry says whether it reports commissions and whether its data is synthetic", "[trades][service]") {
+    // The trade history prices fills of brokers not connected this run from these (D6).
+    CHECK(swa::ib::registry_entry().reports_commission);
+    CHECK_FALSE(swa::alpaca::registry_entry().reports_commission);
+    CHECK(swa::demo::registry_entry().reports_commission);
+    CHECK(swa::demo::registry_entry().synthetic);
+    CHECK_FALSE(swa::ib::registry_entry().synthetic);
+    CHECK_FALSE(swa::alpaca::registry_entry().synthetic);
 }
 
 TEST_CASE("the trade history's read and rebuild over 50,000 fill rows (measurement)", "[.][perf][trades]") {
@@ -345,7 +398,7 @@ TEST_CASE("the trade history's read and rebuild over 50,000 fill rows (measureme
     const auto built = trades::build_trades(n.fills, r.env());
     const qint64 build_ms = t.elapsed();
     t.restart();
-    const auto acc = trades::accounts(n.fills, false);
+    const auto acc = trades::accounts(n.fills, r.env().is_demo);
     const qint64 acc_ms = t.elapsed();
     std::printf("normalise %lld ms, build_trades %lld ms, accounts %lld ms\n", (long long)norm_ms, (long long)build_ms, (long long)acc_ms);
     CHECK(built.closed.size() == r.svc->trades().closed.size());

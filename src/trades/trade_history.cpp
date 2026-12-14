@@ -165,7 +165,7 @@ TradeHistoryService::TradeHistoryService(std::unique_ptr<FillSource> source, Env
 
 TradeHistoryService::~TradeHistoryService() {
     // A worker's Env reaches the calendar and the stores, which main.cpp destroys after this service.
-    for (auto& f : work_) f.waitForFinished();
+    if (work_.isValid()) work_.waitForFinished();
 }
 
 void TradeHistoryService::set_env(Env env) {
@@ -183,6 +183,25 @@ void TradeHistoryService::set_include_demo(bool on) {
 QDate TradeHistoryService::today() const {
     const Millis now = env_.now ? env_.now() : now_ms();
     return env_.trading_date ? env_.trading_date(now) : QDateTime::fromMSecsSinceEpoch(now, QTimeZone::UTC).date();
+}
+
+QDate TradeHistoryService::through() const {
+    const QDate d = today();
+    const QDate lands = fill_date(env_.now ? env_.now() : now_ms(), env_);
+    return lands.isValid() && lands > d && lands.year() == d.year() ? lands : d;
+}
+
+QVector<Timeframe> TradeHistoryService::timeframes() const {
+    auto out = trades::timeframes(today());
+    if (!out.isEmpty() && out[0].ytd) out[0].to = through();
+    return out;
+}
+
+void TradeHistoryService::on_instruments_changed() {
+    instruments_ = std::make_shared<InstrumentCache>();
+    if (!loaded_) return;
+    if (active_) rebuild();
+    else stale_ = true;
 }
 
 void TradeHistoryService::set_active(bool on) {
@@ -265,7 +284,7 @@ TradeHistoryService::Built TradeHistoryService::compute(const QVector<orders::Fi
     b.generation = generation;
     b.normalised = normalise(rows, env);
     b.trades = build_trades(b.normalised.fills, env);
-    b.accounts = trades::accounts(b.normalised.fills, include_demo);
+    b.accounts = trades::accounts(b.normalised.fills, include_demo ? std::function<bool(const QString&)>{} : env.is_demo);
     b.ms = clock.elapsed();
     return b;
 }
@@ -309,24 +328,30 @@ Env TradeHistoryService::rebuild_env() {
 void TradeHistoryService::rebuild() {
     ++generation_;
     stale_ = false;
-    const Env env = rebuild_env();
     if (rows_.size() < worker_rows_) {
-        apply(compute(rows_, env, include_demo_, generation_));
+        apply(compute(rows_, rebuild_env(), include_demo_, generation_));
         return;
     }
-    // A large journal: the work runs on a worker over a copy, and the result returns to this thread. A result from an older
-    // generation is dropped; the previous result stays shown meanwhile.
-    work_.erase(std::remove_if(work_.begin(), work_.end(), [](const QFuture<Built>& f) { return f.isFinished(); }), work_.end());
-    auto future = QtConcurrent::run([rows = rows_, env, demo = include_demo_, gen = generation_] { return compute(rows, env, demo, gen); });
-    work_.push_back(future);
-    future.then(this, [this](Built b) {
-        work_.erase(std::remove_if(work_.begin(), work_.end(), [](const QFuture<Built>& f) { return f.isFinished(); }), work_.end());
+    // A large journal: the work runs on a worker over a copy, and the result returns to this thread. The previous result
+    // stays shown meanwhile. One worker at a time: a rebuild asked for while one runs starts when it lands.
+    if (!worker_busy_) start_worker();
+}
+
+void TradeHistoryService::start_worker() {
+    worker_busy_ = true;
+    work_ = QtConcurrent::run([rows = rows_, env = rebuild_env(), demo = include_demo_, gen = generation_] {
+        return compute(rows, env, demo, gen);
+    });
+    work_.then(this, [this](Built b) {
+        worker_busy_ = false;
         if (b.generation == generation_) apply(std::move(b));
+        else if (applied_generation_ != generation_) start_worker();  // the rows or settings moved on meanwhile
     });
 }
 
 void TradeHistoryService::apply(Built b) {
     built_ = true;
+    applied_generation_ = b.generation;
     normalised_ = std::move(b.normalised);
     trades_ = std::move(b.trades);
     accounts_ = std::move(b.accounts);
@@ -411,7 +436,10 @@ Completeness TradeHistoryService::completeness(const QString& broker, const QStr
     auto on_login = [this](const QString& b, const QString& a) {
         return !env_.paper_of || env_.paper_of(b, a) != market::PaperFlag::Unknown;
     };
-    return trades::completeness(trades_.open, lists, normalised_.skipped.size(), on_login, broker, account);
+    int skipped = 0;  // this account's, and those no broker is known for
+    for (const auto& s : normalised_.skipped)
+        if (s.broker.isEmpty() || (s.broker == broker && s.account == account)) ++skipped;
+    return trades::completeness(trades_.open, lists, skipped, on_login, broker, account, trades_.closed);
 }
 
 namespace {
@@ -422,7 +450,7 @@ QString selection_key(const Selection& s) {
 }
 }  // namespace
 
-const TradeHistoryService::Results& TradeHistoryService::results(const Selection& s) const {
+TradeHistoryService::Results TradeHistoryService::results(const Selection& s) const {
     const QString key = selection_key(s);
     auto it = cache_.constFind(key);
     if (it != cache_.constEnd()) return *it;

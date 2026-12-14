@@ -105,6 +105,11 @@ struct BrokerEntry {
     QString market_db_file;
     // How to connect this broker for accounts and trading, for panels that have none yet ("" = says nothing).
     QString connect_hint;
+    // Whether its executions come with a commission (IOrderRouter::Capabilities::reports_commission), known without a
+    // connection: the trade history reads earlier runs' fills of a broker that isn't connected now.
+    bool reports_commission{true};
+    // Synthetic data (the demo): its accounts are listed in the trade history only in --demo.
+    bool synthetic{false};
     bool provides(Feature f) const { return (features & f) != 0; }
 };
 

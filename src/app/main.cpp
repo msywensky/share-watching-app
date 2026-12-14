@@ -361,7 +361,8 @@ int main(int argc, char** argv) {
         return info;
     };
     history_env.paper_of = [&orders](const QString& broker, const QString& account) { return orders.paper_of(broker, account); };
-    // A broker's router says whether it reports commissions. Without one this run, a fee rate set for it means it doesn't.
+    // Whether a broker reports commissions: its router when it has one this run, else its registry entry (the journal holds
+    // earlier runs' fills of brokers that aren't connected now).
     auto fee_setting = [&user](const QString& key) -> std::optional<double> {
         const QString text = user->setting(key).toString().trimmed();
         bool ok = false;
@@ -372,9 +373,14 @@ int main(int argc, char** argv) {
     history_env.fee_rate = [fee_setting](const QString& broker) {
         return trades::FeeRate{fee_setting("trade_history_fee_per_contract." + broker), fee_setting("trade_history_fee_per_share." + broker)};
     };
-    history_env.reports_commission = [&orders, fee_setting](const QString& broker) {
+    history_env.reports_commission = [&orders, &registry](const QString& broker) {
         if (auto* r = orders.router(broker)) return r->capabilities().reports_commission;
-        return !fee_setting("trade_history_fee_per_contract." + broker) && !fee_setting("trade_history_fee_per_share." + broker);
+        if (const auto* e = registry.entry(broker)) return e->reports_commission;
+        return true;  // an unknown broker: its fees show as pending rather than as estimated from nothing
+    };
+    history_env.is_demo = [&registry](const QString& broker) {
+        const auto* e = registry.entry(broker);
+        return e && e->synthetic;
     };
     history_env.holiday = [](const QDate& d) { return market::UsCalendar::holiday(d); };
     history_env.early_close = [](const QDate& d) { return market::UsCalendar::early_close(d); };
@@ -406,6 +412,9 @@ int main(int argc, char** argv) {
     trade_history.set_include_demo(demo);
     QObject::connect(&orders, &orders::OrderService::executions_changed, &trade_history,
                      &trades::TradeHistoryService::on_executions_changed);
+    // A symbol the master didn't know yet (a fresh cache before the symbol lists load) may be a stock now (D15).
+    QObject::connect(&master, &market::InstrumentMaster::master_updated, &trade_history,
+                     &trades::TradeHistoryService::on_instruments_changed);
     if (trade_history.synthetic()) qInfo().noquote() << "Trade history: synthetic fills (--demo-trade-history), not the journal's";
 
     // Settings → Trading switches reach the accounts: an account's refresh runs only while its trading is on. An account's

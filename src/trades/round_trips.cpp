@@ -21,8 +21,10 @@ namespace {
 constexpr double kQtyEps = 1e-9;
 constexpr int kRegularClose = 16 * 60;
 
-// An adjusted option class ends its root in a digit (AAPL1): its underlying is the root without it.
+// An option's underlying when the master doesn't know the contract: a cash-settled root's index (SPXW under SPX, D17), else
+// the root, without the digit an adjusted class ends in (AAPL1 under AAPL).
 QString root_underlying(QString root) {
+    if (auto cs = cash_settled(root)) return cs->index;
     while (!root.isEmpty() && root.back().isDigit()) root.chop(1);
     return root;
 }
@@ -396,10 +398,12 @@ private:
             }
         }
         t.fees_complete = !pending && !not_reported;
-        t.fee_state = pending                       ? FeeState::Pending
-                      : not_reported && !any_known  ? FeeState::NotReported
-                      : estimated                   ? FeeState::Estimated
-                                                    : FeeState::Reported;
+        (void)any_known;
+        // The order the Fees column shows (D14): pending, else not reported, else estimated, else reported.
+        t.fee_state = pending        ? FeeState::Pending
+                      : not_reported ? FeeState::NotReported
+                      : estimated    ? FeeState::Estimated
+                                     : FeeState::Reported;
     }
 
     void finish(Millis time, const QDate& date) {
@@ -738,10 +742,15 @@ std::optional<int> latest_month(const QVector<Trade>& closed, Selection s) {
 }
 
 // ---------------------------------------------------------------- accounts, underlyings, completeness
-QVector<Account> accounts(const QVector<Fill>& fills, bool include_demo) {
+QVector<Account> accounts(const QVector<Fill>& fills, const std::function<bool(const QString&)>& hidden) {
     QHash<QString, Account> map;
+    QHash<QString, bool> hide;
     for (const auto& f : fills) {
-        if (f.broker == "demo" && !include_demo) continue;
+        if (hidden) {
+            auto it = hide.constFind(f.broker);
+            if (it == hide.constEnd()) it = hide.insert(f.broker, hidden(f.broker));
+            if (*it) continue;
+        }
         auto& a = map[f.broker + "/" + f.account];
         a.broker = f.broker;
         a.account = f.account;
@@ -778,7 +787,7 @@ QStringList underlyings(const QVector<Trade>& closed, Selection s) {
 
 Completeness completeness(const QVector<Trade>& open, const QHash<QString, market::PositionList>& positions, int skipped,
                           const std::function<bool(const QString&, const QString&)>& on_login, const QString& broker,
-                          const QString& account) {
+                          const QString& account, const QVector<Trade>& closed) {
     Completeness c;
     c.skipped = skipped;
     auto wanted = [&](const QString& b, const QString& a) {
@@ -820,8 +829,22 @@ Completeness completeness(const QVector<Trade>& open, const QHash<QString, marke
             d.broker_qty += p.qty;
         }
     }
-    for (const auto& d : rows)
-        if (std::abs(d.journal - d.broker_qty) > 1e-6) c.differences.push_back(d);
+    // Options the estimate closed at expiry: the broker may list them until its overnight processing.
+    QHash<QString, double> expired;  // key -> the quantity that was open at expiry, signed
+    for (const auto& t : closed)
+        if (t.expired) {
+            double at_expiry = 0;
+            for (const auto& l : t.legs)
+                if (l.fill_id == 0) at_expiry += l.qty;  // the estimate's closing leg
+            expired[key(t.broker, t.account, t.symbol)] += t.is_long ? at_expiry : -at_expiry;
+        }
+    for (auto it = rows.constBegin(); it != rows.constEnd(); ++it) {
+        const Difference& d = *it;
+        if (std::abs(d.journal - d.broker_qty) <= 1e-6) continue;
+        auto e = expired.constFind(it.key());
+        if (e != expired.constEnd() && std::abs(d.journal + *e - d.broker_qty) <= 1e-6) continue;
+        c.differences.push_back(d);
+    }
     c.not_compared = QStringList(not_compared.begin(), not_compared.end());
     c.not_compared.sort();
     return c;

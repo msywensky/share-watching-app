@@ -68,7 +68,7 @@ public:
     // From this many rows a rebuild runs on a worker thread, and the previous result stays shown until it is done (decision
     // 0015, H3 measurement). Below it a rebuild is immediate.
     void set_worker_rows(int rows) { worker_rows_ = std::max(0, rows); }
-    void set_include_demo(bool on);  // the demo broker's accounts are listed only in --demo (D2)
+    void set_include_demo(bool on);  // the demo broker's accounts (Env::is_demo) are listed only in --demo (D2)
     bool synthetic() const { return source_->synthetic(); }
 
     // The page calls it on show and hide. Nothing is read before the first show; while hidden, new executions only mark
@@ -81,6 +81,8 @@ public:
     void refresh();
     // After the Settings dialog closes: the fee rates may have changed (D6).
     void reload_settings();
+    // InstrumentMaster::master_updated: forget the master's answers (a symbol it didn't know may be known now) and rebuild.
+    void on_instruments_changed();
     // The clock's timer: at the regular close (expiring options close, D3) and at New York midnight (YTD moves). Public so a
     // test can drive it with its own clock.
     void on_clock();
@@ -88,16 +90,20 @@ public:
 
     bool loaded() const { return built_; }     // the first read's trades are built (they stay shown through a refresh)
     bool reading() const { return reading_; }  // a read is in progress
-    bool rebuilding() const { return !work_.empty(); }  // a worker is rebuilding
+    bool rebuilding() const { return worker_busy_; }  // a worker is rebuilding
     quint64 generation() const { return generation_; }
     QDate today() const;  // New York
-    QVector<Timeframe> timeframes() const { return trades::timeframes(today()); }
+    // The last date a fill made now lands on: today, or the next trading day after the close on a weekend or holiday
+    // evening (D16), within today's year. YTD runs to it, and the month box lists its month.
+    QDate through() const;
+    QVector<Timeframe> timeframes() const;
     const QVector<Fill>& fills() const { return normalised_.fills; }
     const Trades& trades() const { return trades_; }
     const QVector<Account>& accounts() const { return accounts_; }
     int skipped() const { return normalised_.skipped.size(); }
     int row_count() const { return rows_.size(); }
-    // The journal's open positions against the broker's complete list, for one account (D5).
+    // The journal's open positions against the broker's complete list, for one account (D5). Its skipped count is that
+    // account's, plus rows no broker can be named for.
     Completeness completeness(const QString& broker, const QString& account) const;
 
     // What the page shows for one selection: computed once per selection and kept until the next rebuild.
@@ -109,7 +115,7 @@ public:
         QStringList underlyings;
         std::optional<int> latest_month;
     };
-    const Results& results(const Selection& s) const;
+    Results results(const Selection& s) const;  // a copy (implicitly shared): safe to keep across a rebuild
     MonthGrid month_grid(const Selection& s, int year, int month) const;
     QVector<Trade> closing_between(const Selection& s, const QDate& from, const QDate& to) const;
 
@@ -133,6 +139,7 @@ private:
         qint64 ms{0};
     };
     static Built compute(const QVector<orders::FillRow>& rows, const Env& env, bool include_demo, quint64 generation);
+    void start_worker();
     // The Env a rebuild uses: the GUI-thread functions resolved now, the instrument lookups through a cache kept between
     // rebuilds.
     Env rebuild_env();
@@ -161,11 +168,14 @@ private:
     // loaded_: every row has been read once since the start or the last refresh; built_: a result has been applied.
     bool active_{false}, dirty_{false}, loaded_{false}, built_{false}, reading_{false}, read_scheduled_{false}, stale_{false};
     QSet<qint64> logged_;  // skipped and duplicate rows already logged
-    // The master's answers by symbol, kept between rebuilds (cleared by refresh, set_env and the clock). A worker fills it,
-    // so it is shared and locked.
+    // The master's answers by symbol, kept between rebuilds (cleared by refresh, set_env, the clock and a master update). A
+    // worker fills it, so it is shared and locked.
     struct InstrumentCache;
     std::shared_ptr<InstrumentCache> instruments_;
-    std::vector<QFuture<Built>> work_;  // rebuilds running on a worker; the destructor waits for them
+    // One rebuild on a worker at a time: one asked for meanwhile starts when it lands (its result is then dropped).
+    QFuture<Built> work_;
+    bool worker_busy_{false};
+    quint64 applied_generation_{0};
     QTimer clock_;
     Millis next_clock_{0};
     std::vector<hub::Subscription> position_subs_;

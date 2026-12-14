@@ -123,6 +123,17 @@ The full tables are in the plan ("Definitions"); these are the rules the tests h
 - **Completeness** compares only accounts the broker's current login holds (`paper_of` is not Unknown): a complete list
   speaks for its own login's accounts, not for an account the journal knows from another login.
 - **A selection without an account selects nothing** (D2): the engine has no "all accounts" path to misuse.
+- **SPXW counts under SPX.** An option the master doesn't know counts under its cash-settled root's index (SPXW under SPX,
+  NDXP under NDX, RUTW under RUT, VIXW under VIX), else under its root without the adjusted digit (H3 review).
+- **An expired option the broker still lists** isn't a completeness difference: the journal closes it by the estimate at
+  the regular close, and brokers keep listing it until their overnight expiry processing (over a weekend for a Friday
+  expiry). A different quantity still is.
+- **A fill on a weekend or holiday evening counts at once** (D16): YTD runs to the date such a fill lands on (the next
+  trading day, within the year), not only to today, so a Sunday-evening trade isn't missing until midnight.
+- **Commissions of a broker not connected this run.** Whether a broker reports commissions comes from its router when it
+  has one, else from its registry entry (`BrokerEntry::reports_commission`: IB yes, Alpaca no, the demo yes), so earlier
+  runs' Alpaca fills show "—" or an estimate, never "pending". The demo's accounts are known by `BrokerEntry::synthetic`,
+  not by its id.
 
 ## Amended by 0016 (chart trade overlays, 2026-12-14)
 
@@ -166,6 +177,7 @@ The charts show the same trades, so three phases gain what they need:
   5,000 rows or more runs on the worker pool over a copy of the rows. Its `Env` has the GUI-thread functions (`paper_of`,
   `reports_commission`, `fee_rate`) resolved before it starts; the instrument lookups go through a cache shared under a
   mutex. The previous result stays shown until the new one lands, an older generation's result is dropped, and the
-  service's destructor waits for a running rebuild. The GUI thread's part of a rebuild over 50,000 rows was about 1 ms.
+  service's destructor waits for a running rebuild. One worker runs at a time: rebuilds asked for while it runs become one,
+  started when it lands (H3 review: a burst of fills no longer queues a rebuild per event-loop turn). The GUI thread's part of a rebuild over 50,000 rows was about 1 ms.
   Below 5,000 rows a rebuild runs at once (a few ms), so a test or a small journal sees it synchronously. The selection
   results stay on the GUI thread (4 ms), cached per selection until the next rebuild.

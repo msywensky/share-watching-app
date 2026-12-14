@@ -60,6 +60,7 @@ struct TradesRig {
             return *it;
         };
         e.now = [this] { return now; };
+        e.is_demo = [](const QString& b) { return b == "demo"; };
         return e;
     }
 

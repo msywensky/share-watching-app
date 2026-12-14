@@ -61,6 +61,8 @@ struct Env {
     // A symbol's regular-session close on a date, from the history cache only (D3, D17); nullopt when not cached.
     std::function<std::optional<double>(const QString& symbol, const QDate&)> close_on;
     std::function<Millis()> now;
+    // A broker of synthetic data (the demo, BrokerEntry::synthetic): its accounts are listed only in --demo (D2).
+    std::function<bool(const QString& broker)> is_demo;
 };
 
 // ---------------------------------------------------------------- fills
@@ -317,8 +319,9 @@ struct Account {
     market::PaperFlag paper{market::PaperFlag::Unknown};
     QString key() const { return broker + "/" + account; }
 };
-// Every account with a fill: live first, then paper, then unknown. The demo broker's accounts only with include_demo (D2).
-QVector<Account> accounts(const QVector<Fill>& fills, bool include_demo);
+// Every account with a fill: live first, then paper, then unknown. `hidden` leaves out a broker's accounts (the demo's
+// outside --demo, D2).
+QVector<Account> accounts(const QVector<Fill>& fills, const std::function<bool(const QString& broker)>& hidden = {});
 // The account to start on (D2): the saved one if listed, else the first live, else the first paper, else the first.
 std::optional<Account> default_account(const QVector<Account>& list, const QString& saved_key);
 // The underlyings of the selection's trades (ignoring its underlying filter), sorted.
@@ -337,9 +340,10 @@ struct Completeness {
 // The journal's open stock and option positions against each broker's complete position list, per (broker, account,
 // symbol). A list that isn't complete is not compared, positions in other instruments are ignored, and so is an account
 // `on_login` says the broker's current login doesn't hold (its list can't speak for it; unset: every account). With an
-// account, that account only.
+// account, that account only. `closed`: an option the journal closed by the estimate at expiry (D3, D17) that the broker
+// still lists isn't a difference: brokers keep an expired contract until their overnight expiry processing.
 Completeness completeness(const QVector<Trade>& open, const QHash<QString, market::PositionList>& positions, int skipped,
                           const std::function<bool(const QString& broker, const QString& account)>& on_login = {},
-                          const QString& broker = {}, const QString& account = {});
+                          const QString& broker = {}, const QString& account = {}, const QVector<Trade>& closed = {});
 
 }  // namespace swa::trades

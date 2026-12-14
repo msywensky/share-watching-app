@@ -176,6 +176,7 @@ market::BrokerEntry registry_entry() {
     e.name = "Interactive Brokers";
     e.features = market::History | market::Live | market::OptionChain | market::Account | market::Orders;
     e.default_rank = 0;  // wins over Alpaca when configured
+    e.reports_commission = true;
     e.market_db_file = store::kIbMarketDbFile;
     e.connect_hint = QObject::tr("Interactive Brokers: turn on “Connect at start” in Settings → Brokers, with TWS or IB Gateway running.");
     e.fields = {
