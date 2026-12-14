@@ -78,6 +78,7 @@ public:
     // The box keeps decimals() at 4 for a sub-cent tier so any tick can be typed, but shows the precision of the tier at
     // this price, adding digits only when the value needs them (10.035 shows "10.035"): the text never hides the value.
     QString textFromValue(double v) const override;
+    Q_SIGNAL void user_edited();  // typed into or stepped (arrows, keys, wheel), even if the value didn't change
     bool can_step(int dir) const { return stepEnabled() & (dir > 0 ? StepUpEnabled : StepDownEnabled); }  // for the ticket's arrows
 
 protected:
@@ -158,7 +159,7 @@ public:
     QLabel* bid_value() const { return bid_val_; }
     QLabel* mid_value() const { return mid_val_; }
     QLabel* ask_value() const { return ask_val_; }
-    QLabel* position_label() const { return position_; }
+    QPushButton* position_button() const { return position_; }  // the pill: a click fills Quantity
     QLabel* notional_label() const { return notional_; }
     QLabel* max_notional_label() const { return max_notional_lbl_; }
     QLabel* status_label() const { return status_; }
@@ -196,10 +197,14 @@ private:
     void watch_quote();
     void refresh_quote();
     void refresh_position();
+    double position_quantity() const;  // what a click on the position pill fills in; 0 when it fills nothing
     void refresh_notional();
     void refresh_qty_buttons();
     void refresh_badge();
-    void set_price(int which);  // 0 bid, 1 mid, 2 ask
+    void toggle_follow(int which);  // 0 bid, 1 mid, 2 ask: on, the limit price follows that side of the quote
+    void release_follow();          // all of Bid/Mid/Ask off
+    void follow_price();            // puts the limit at the followed price, if one is on and the order is a limit order
+    void set_price(int which);      // 0 bid, 1 mid, 2 ask
     void set_side(market::Side s);
     void set_transient(const QString& text, Kind kind);  // an outcome of an action; stays until the next field change
     void update_status();
@@ -222,6 +227,7 @@ private:
     quint64 resolve_seq_{0};
     quint64 preview_seq_{0};  // a preview answer for an older draft is dropped
     bool loading_{false};
+    bool following_{false};  // the limit box is being set by the followed price, not by the owner
     bool account_lost_{false};  // the chosen account left the list: nothing is chosen until the owner picks one
     QSet<QString> acks_;
     QVector<orders::Issue> issues_;
@@ -251,7 +257,7 @@ private:
     QComboBox* account_{nullptr};
     QPushButton* buy_{nullptr};
     QPushButton* sell_{nullptr};
-    QLabel* position_{nullptr};
+    QPushButton* position_{nullptr};
     QDoubleSpinBox* qty_{nullptr};
     QVector<QPushButton*> qty_buttons_;
     QComboBox* type_{nullptr};

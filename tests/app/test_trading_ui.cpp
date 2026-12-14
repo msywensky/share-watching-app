@@ -335,7 +335,7 @@ TEST_CASE("a demo order goes from the ticket through preview and confirmation to
     u.open(ui::TicketRequest::Side::Buy, 3);
     CHECK(u.ticket->limit_box()->value() == Catch::Approx(10.05));  // no price given: a buy starts at the ask
     CHECK(u.ticket->preview_button()->isVisible());
-    CHECK(u.ticket->position_label()->text().contains("opens"));
+    CHECK(u.ticket->position_button()->text().contains("opens"));
     // The checks come from OrderService, with passes listed.
     const auto& issues = u.ticket->issues();
     CHECK(std::any_of(issues.begin(), issues.end(), [](const orders::Issue& i) { return i.level == orders::Issue::Pass; }));
@@ -370,7 +370,7 @@ TEST_CASE("a demo order goes from the ticket through preview and confirmation to
         u.ctx.open_ticket(r);
         REQUIRE(wait_for([&] { return u.ticket->contract_resolved(); }));
         spin(20);
-        CHECK(u.ticket->position_label()->text().contains("closes"));
+        CHECK(u.ticket->position_button()->text().contains("closes"));
         CHECK(u.ticket->limit_box()->value() == Catch::Approx(10.00));  // a sell starts at the bid
         u.submit(true);
         REQUIRE(wait_for([&] { return u.svc->orders().size() == 2; }));
@@ -922,8 +922,8 @@ TEST_CASE("the side is a Buy/Sell segmented control and the action button is nam
     CHECK((u.ticket->submit_button()->styleSheet().contains("#d6453f", Qt::CaseInsensitive) ||
            u.ticket->submit_button()->styleSheet().contains("#c5221f", Qt::CaseInsensitive)));
     CHECK(u.ticket->draft().request.side == market::Side::Sell);
-    CHECK(u.ticket->position_label()->text().contains("opens"));
-    CHECK(u.ticket->position_label()->text().startsWith("Pos: 0"));
+    CHECK(u.ticket->position_button()->text().contains("opens"));
+    CHECK(u.ticket->position_button()->text().startsWith("Pos: 0"));
 }
 
 TEST_CASE("the limit field and its Bid/Mid/Ask buttons are disabled for a Market order, and its arrows step", "[trading][ui]") {
@@ -1126,8 +1126,8 @@ TEST_CASE("an option's name keeps its strike and C/P in the header: it shrinks, 
 TEST_CASE("the position pill fits its longest wording", "[trading][ui]") {
     TradeUi u;
     u.open(ui::TicketRequest::Side::Sell, 5);
-    const QFontMetrics fm(u.ticket->position_label()->font());
-    CHECK(u.ticket->position_label()->minimumWidth() >= fm.horizontalAdvance("(closes and reverses)"));
+    const QFontMetrics fm(u.ticket->position_button()->font());
+    CHECK(u.ticket->position_button()->minimumWidth() >= fm.horizontalAdvance("(closes and reverses)"));
 }
 
 TEST_CASE("Submit's tooltip on a disabled button is delivered as a tooltip event", "[trading][ui]") {
@@ -1666,4 +1666,54 @@ TEST_CASE("after a new order is sent the ticket's quantity is cleared; a modific
     CHECK(u.ticket->quantity_box()->value() == 0);
     CHECK(u.ticket->status_text().contains("Order sent"));
     CHECK_FALSE(u.ticket->submit_button()->isEnabled());  // nothing to send until a quantity is entered
+}
+
+TEST_CASE("Bid/Mid/Ask are toggles: the limit price follows the one that is on until the price is changed by hand", "[trading][ui]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Buy, 1, 9.50);
+    auto* limit = u.ticket->limit_box();
+    CHECK_FALSE(u.ticket->bid_button()->isChecked());
+    u.ticket->bid_button()->click();
+    CHECK(u.ticket->bid_button()->isChecked());
+    CHECK(limit->value() == Catch::Approx(10.00));
+    u.bid = 10.20;
+    u.ask = 10.30;
+    REQUIRE(wait_for([&] { return limit->value() == Catch::Approx(10.20); }, 3000));  // the ticket's own timer
+
+    u.ticket->ask_button()->click();  // one at a time
+    CHECK_FALSE(u.ticket->bid_button()->isChecked());
+    CHECK(limit->value() == Catch::Approx(10.30));
+    u.ticket->ask_button()->click();  // off again: the price stays
+    CHECK_FALSE(u.ticket->ask_button()->isChecked());
+    CHECK(limit->value() == Catch::Approx(10.30));
+
+    u.ticket->bid_button()->click();
+    limit->stepBy(1);  // the arrows
+    CHECK_FALSE(u.ticket->bid_button()->isChecked());
+    CHECK(limit->value() == Catch::Approx(10.21));
+    u.ticket->bid_button()->click();
+    limit->setValue(9.60);
+    CHECK_FALSE(u.ticket->bid_button()->isChecked());
+    u.ticket->bid_button()->click();
+    Q_EMIT limit->findChild<QLineEdit*>()->textEdited("9.");  // typing, before the value is committed
+    CHECK_FALSE(u.ticket->bid_button()->isChecked());
+
+    u.ticket->mid_button()->click();
+    u.open(ui::TicketRequest::Side::Buy, 1, 9.50);  // a reopened ticket starts with all off
+    CHECK_FALSE(u.ticket->mid_button()->isChecked());
+    CHECK(limit->value() == Catch::Approx(9.50));
+}
+
+TEST_CASE("clicking a non-zero position fills the quantity", "[trading][ui]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Buy, 3);
+    CHECK_FALSE(u.ticket->position_button()->isEnabled());  // Pos: 0
+    u.ticket->on_confirm_dialog = [](ui::OrderConfirmDialog* d) { QTimer::singleShot(0, d, [d] { d->place_button()->click(); }); };
+    u.ticket->submit_button()->click();
+    REQUIRE(wait_for([&] { return u.only_order() && u.only_order()->state == market::OrderState::Working; }));
+    u.broker->tick();  // fills it; the pill follows with no field touched
+    REQUIRE(wait_for([&] { return u.ticket->position_button()->isEnabled(); }, 3000));
+    CHECK(u.ticket->quantity_box()->value() == 0);
+    u.ticket->position_button()->click();
+    CHECK(u.ticket->quantity_box()->value() == Catch::Approx(3));
 }
