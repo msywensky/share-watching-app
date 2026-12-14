@@ -352,7 +352,11 @@ liquidation, cash and buying power. Now `AlpacaAccount::publish` adds:
 
 Between the account's reads (every 30 s), the unrealised total follows the live marks as the position rows do
 (`BrokerPortfolioService::summary`, for every broker): the broker's total, plus each marked position's change from the
-broker's own unrealised for it. A position the broker gave no unrealised for leaves the total as reported. The
+broker's own unrealised for it. A position the broker gave no unrealised for leaves the total as reported. Only where
+the account's total is no newer than that position's values (Alpaca reads both together): IB's account P&L (reqPnL,
+about every second) is newer than its position values (every 3 minutes) and already has the move in it, so it is shown
+as IB reports it; adding the marks to it would count the move twice. IB needs no other change: it reports Day P&L,
+Unrealised and Realised for the account itself. The
 portfolio signals `summary_changed` when a mark moves, so the panel's summary refreshes with the rows.
 
 Tests: `[alpaca][trading][account]` ("the account summary carries the day's P&L and the positions' unrealised total"),

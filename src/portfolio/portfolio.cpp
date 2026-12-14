@@ -242,11 +242,17 @@ SummaryView BrokerPortfolioService::summary() const {
         }
         if (all) v.*to = sum;
     }
-    // Between the broker's updates the unrealised total follows the live marks, as the rows do.
+    // Between the broker's updates the unrealised total follows the live marks, as the rows do: each marked position's
+    // change from the broker's own value for it. Only where the account's total is no newer than that value (read
+    // together, as Alpaca's are). A broker that updates its total more often than the positions (IB's account P&L, about
+    // every second, against position values every 3 minutes) already has the move in it: adding it would count it twice.
     if (v.unrealised)
-        for (const auto& r : rows_)
-            if (in_view(r) && r.live() && r.pos.unrealised)
-                if (const auto u = r.unrealised()) *v.unrealised += *u - *r.pos.unrealised;
+        for (const auto& r : rows_) {
+            if (!in_view(r) || !r.live() || !r.pos.unrealised) continue;
+            const auto s = account_summary(r.broker, r.pos.account);
+            if (!s || s->time > r.pos.time) continue;
+            if (const auto u = r.unrealised()) *v.unrealised += *u - *r.pos.unrealised;
+        }
     return v;
 }
 

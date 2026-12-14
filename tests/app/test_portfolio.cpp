@@ -302,6 +302,24 @@ TEST_CASE("the summary's unrealised total follows the live marks between the bro
     CHECK(*rig.svc.summary().unrealised == Approx(20));
 }
 
+TEST_CASE("an account total newer than the positions' values (IB's live P&L) isn't moved by the marks again", "[portfolio]") {
+    PortfolioRig rig;
+    auto p = stock("DU0000001", "TESTA", 10, 100);
+    p.unrealised = 10;
+    p.time = rig.now - 180000;  // IB values positions about every 3 minutes
+    rig.positions({p});
+    auto s = summary("DU0000001", 100000);
+    s.unrealised = 95;  // IB's account P&L, pushed about every second: the move is in it already
+    s.time = rig.now - 500;
+    rig.summaries({s});
+    rig.svc.set_selected("tb/DU0000001");
+    rig.svc.set_live(true);
+    rig.quote(rig.id("TESTA"), 109.9, 110.1, 110, rig.now - 100);
+    REQUIRE(rig.row("TESTA")->live());
+    CHECK(*rig.row("TESTA")->unrealised() == Approx(100));  // the row is marked
+    CHECK(*rig.svc.summary().unrealised == Approx(95));     // the total is IB's own, not 95 + 90
+}
+
 TEST_CASE("the All view sums the accounts' summaries, including every account's day P&L", "[portfolio]") {
     PortfolioRig rig;
     rig.summaries({summary("DU0000001", 100000), summary("DU0000002", 50000)});

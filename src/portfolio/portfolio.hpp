@@ -14,7 +14,9 @@
 // - signed: value = qty x mark x multiplier, unrealised = (mark - avg cost) x qty x multiplier (shorts negative);
 // - a mark is used only while it is newer than the broker's own values, which replace it when they arrive;
 // - the summary's unrealised total follows the marks too: the broker's total, plus each marked position's change from
-//   the broker's own unrealised for it (a position the broker gave no unrealised for leaves the total as reported).
+//   the broker's own unrealised for it (a position the broker gave no unrealised for leaves the total as reported). Only
+//   where the account's total is no newer than the position's values: IB's account P&L is pushed about every second and
+//   already moves with the market, so it is shown as IB reports it.
 //
 // GUI thread only.
 #pragma once
