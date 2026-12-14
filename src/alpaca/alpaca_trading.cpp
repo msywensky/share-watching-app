@@ -93,10 +93,26 @@ AccountInfo parse_account(const QByteArray& json) {
     a.buying_power = num_of(o.value("buying_power"));
     a.cash = num_of(o.value("cash"));
     a.equity = num_of(o.value("equity"));
+    a.last_equity = num_of(o.value("last_equity"));
     a.options_buying_power = num_of(o.value("options_buying_power"));
     a.options_approved_level = str_of(o.value("options_approved_level"));
     a.options_trading_level = str_of(o.value("options_trading_level"));
     return a;
+}
+
+std::optional<double> day_pnl_of(const AccountInfo& a) {
+    if (!std::isfinite(a.equity) || !std::isfinite(a.last_equity)) return std::nullopt;
+    return a.equity - a.last_equity;
+}
+
+std::optional<double> unrealised_of(const std::optional<QVector<market::Position>>& positions) {
+    if (!positions) return std::nullopt;
+    double sum = 0;
+    for (const auto& p : *positions) {
+        if (!p.unrealised) return std::nullopt;
+        sum += *p.unrealised;
+    }
+    return sum;
 }
 
 QVector<market::Position> parse_positions(const QByteArray& json, const QString& account, Millis time) {
@@ -467,6 +483,8 @@ void AlpacaAccount::publish() {
         s.cash = opt_of(info_->cash);
         s.net_liquidation = opt_of(info_->equity);
         s.buying_power = opt_of(info_->buying_power);
+        s.day_pnl = day_pnl_of(*info_);
+        s.unrealised = unrealised_of(positions_);
         s.time = list.time;
         hub_.publish(market::AccountSummaryTopic{kId, info_->account_number}, s);
     }

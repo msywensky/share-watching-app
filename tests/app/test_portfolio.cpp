@@ -272,6 +272,54 @@ TEST_CASE("the portfolio filters by account and tells the broker which account t
     CHECK(rig.svc.all_view());
 }
 
+TEST_CASE("the summary's unrealised total follows the live marks between the broker's updates", "[portfolio]") {
+    PortfolioRig rig;
+    rig.summaries({summary("DU0000001", 100000)});  // the broker's unrealised total: 20
+    auto p = stock("DU0000001", "TESTA", 10, 100);
+    p.market_price = 101;
+    p.unrealised = 10;
+    p.time = rig.now - 60000;
+    auto q = stock("DU0000001", "TESTB", 5, 50);  // no unrealised from the broker: left as reported
+    q.time = rig.now - 60000;
+    rig.positions({p, q});
+    rig.svc.set_selected("tb/DU0000001");
+    CHECK(*rig.svc.summary().unrealised == Approx(20));
+    int signals = 0;
+    QObject::connect(&rig.svc, &portfolio::BrokerPortfolioService::summary_changed, [&] { ++signals; });
+    rig.svc.set_live(true);
+    rig.quote(rig.id("TESTA"), 109.9, 110.1, 110, rig.now - 1000);  // TESTA's unrealised: 10 -> 100
+    rig.quote(rig.id("TESTB"), 59.9, 60.1, 60, rig.now - 1000);
+    CHECK(signals >= 1);  // the panel refreshes the summary
+    CHECK(*rig.svc.summary().unrealised == Approx(110));
+    // The broker's newer values replace the marks: its own total again.
+    p.time = q.time = rig.now;
+    p.unrealised = 95;
+    rig.positions({p, q});
+    rig.summaries({summary("DU0000001", 100000)});
+    CHECK(*rig.svc.summary().unrealised == Approx(20));
+    rig.now += 2000;
+    rig.svc.set_live(false);
+    CHECK(*rig.svc.summary().unrealised == Approx(20));
+}
+
+TEST_CASE("an account total newer than the positions' values (IB's live P&L) isn't moved by the marks again", "[portfolio]") {
+    PortfolioRig rig;
+    auto p = stock("DU0000001", "TESTA", 10, 100);
+    p.unrealised = 10;
+    p.time = rig.now - 180000;  // IB values positions about every 3 minutes
+    rig.positions({p});
+    auto s = summary("DU0000001", 100000);
+    s.unrealised = 95;  // IB's account P&L, pushed about every second: the move is in it already
+    s.time = rig.now - 500;
+    rig.summaries({s});
+    rig.svc.set_selected("tb/DU0000001");
+    rig.svc.set_live(true);
+    rig.quote(rig.id("TESTA"), 109.9, 110.1, 110, rig.now - 100);
+    REQUIRE(rig.row("TESTA")->live());
+    CHECK(*rig.row("TESTA")->unrealised() == Approx(100));  // the row is marked
+    CHECK(*rig.svc.summary().unrealised == Approx(95));     // the total is IB's own, not 95 + 90
+}
+
 TEST_CASE("the All view sums the accounts' summaries, including every account's day P&L", "[portfolio]") {
     PortfolioRig rig;
     rig.summaries({summary("DU0000001", 100000), summary("DU0000002", 50000)});

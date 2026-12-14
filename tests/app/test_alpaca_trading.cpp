@@ -292,6 +292,46 @@ TEST_CASE("the account reads the account and positions, and publishes a complete
     CHECK(account.held("MSFT") == std::optional<double>(0.0));
 }
 
+TEST_CASE("the account summary carries the day's P&L and the positions' unrealised total", "[alpaca][trading][account]") {
+    SECTION("the figures") {
+        alp_trading::AccountInfo a;
+        a.equity = 50100;
+        a.last_equity = 49850.5;
+        CHECK(alp_trading::day_pnl_of(a) == std::optional<double>(249.5));
+        a.last_equity = kNaN;  // not reported: no figure, never 0
+        CHECK_FALSE(alp_trading::day_pnl_of(a));
+
+        CHECK_FALSE(alp_trading::unrealised_of(std::nullopt));  // positions not read
+        CHECK(alp_trading::unrealised_of(QVector<market::Position>{}) == std::optional<double>(0.0));
+        const auto list = alp_trading::parse_positions(kPositionsJson, "PA1234567", 1);
+        CHECK_FALSE(alp_trading::unrealised_of(list));  // the option position reports no unrealized_pl
+        auto all = list;
+        all[1].unrealised = -60;
+        CHECK(alp_trading::unrealised_of(all) == std::optional<double>(-15.0));  // 45 - 60
+    }
+    SECTION("published with the account") {
+        auto t = std::make_unique<FakeHttp>();
+        t->shared->handler = [](const market::HttpRequest& r) {
+            if (r.url.path() == "/v2/account")
+                return http(200, R"({"account_number":"PA1234567","status":"ACTIVE","currency":"USD","cash":"25000",)"
+                                 R"("equity":"50100.00","last_equity":"50000.00","buying_power":"50000"})");
+            if (r.url.path() == "/v2/positions")
+                return http(200, R"([{"symbol":"AAPL","asset_class":"us_equity","qty":"10","side":"long",)"
+                                 R"("avg_entry_price":"190.5","unrealized_pl":"45","unrealized_intraday_pl":"5"}])");
+            return http(404, "{}");
+        };
+        alpaca::AlpacaRest rest(paper_config(), std::move(t));
+        hub::DataHub hub;
+        alp_trading::AlpacaAccount account(rest, hub);
+        account.reload();
+        REQUIRE(wait_until([&] { return hub.last(market::AccountSummaryTopic{"alpaca", "PA1234567"}).has_value(); }));
+        const auto s = *hub.last(market::AccountSummaryTopic{"alpaca", "PA1234567"});
+        CHECK(s.day_pnl == std::optional<double>(100.0));
+        CHECK(s.unrealised == std::optional<double>(45.0));
+        CHECK_FALSE(s.realised);  // Alpaca doesn't report it
+    }
+}
+
 TEST_CASE("a failed positions read leaves the list incomplete, so nothing counts as a close", "[alpaca][trading][account]") {
     auto t = std::make_unique<FakeHttp>();
     auto shared = t->shared;

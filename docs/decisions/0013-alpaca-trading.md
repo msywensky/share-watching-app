@@ -338,3 +338,26 @@ Alpaca account. The plan's A4 section was brought up to date first (2026-12-14),
 - **Not done in A4.** The owner's paper exit (plan A4), after A3's paper exit. Still open 10 to 13 are measured then. The
   A3 safety review's item 2 (a cancel refused while the router is blocked) and M6 (a `done_for_day` order can't be
   cancelled from the ticket) still wait for the owner.
+
+## Account P&L in the portfolio summary (owner, 2026-12-14)
+
+The portfolio's summary showed no Day P&L, Unrealised or Realised for Alpaca: the account published only net
+liquidation, cash and buying power. Now `AlpacaAccount::publish` adds:
+
+- **Day P&L:** `equity` less `last_equity` (the previous close's), as Alpaca's own dashboard shows the day's change. Money
+  moved in or out today is in it too. No figure when either is missing.
+- **Unrealised:** the sum of the positions' `unrealized_pl`, only from a complete list where every position reports it
+  (a partial sum would look complete); 0 with no positions.
+- **Realised:** left empty. Alpaca reports none; working it out from the fills is the trade history plan's work.
+
+Between the account's reads (every 30 s), the unrealised total follows the live marks as the position rows do
+(`BrokerPortfolioService::summary`, for every broker): the broker's total, plus each marked position's change from the
+broker's own unrealised for it. A position the broker gave no unrealised for leaves the total as reported. Only where
+the account's total is no newer than that position's values (Alpaca reads both together): IB's account P&L (reqPnL,
+about every second) is newer than its position values (every 3 minutes) and already has the move in it, so it is shown
+as IB reports it; adding the marks to it would count the move twice. IB needs no other change: it reports Day P&L,
+Unrealised and Realised for the account itself. The
+portfolio signals `summary_changed` when a mark moves, so the panel's summary refreshes with the rows.
+
+Tests: `[alpaca][trading][account]` ("the account summary carries the day's P&L and the positions' unrealised total"),
+`[portfolio]` ("the summary's unrealised total follows the live marks between the broker's updates").
