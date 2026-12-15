@@ -288,6 +288,18 @@ TEST_CASE("the synthetic source makes the latest session's fills on the demo sym
         CHECK(open.contains("DEMO2261218C00400000"));
         for (const auto& t : svc.trades().open)
             if (t.symbol.startsWith("DEMO2")) CHECK(t.underlying == "DEMO2");
+        // Their option fills carry the underlying's price, as the order service records a live fill's (0016 C1, C2): the
+        // demo's own price at the fill.
+        int marked = 0;
+        for (const auto& f : svc.fills())
+            if (f.option && f.date == QDate(2026, 12, 14)) {
+                REQUIRE(f.underlying_px);
+                CHECK(*f.underlying_px == (f.underlying == "DEMO1" ? 100.0 : 400.0));
+                CHECK(f.underlying_basis == "last");
+                CHECK(f.underlying_at == f.time);
+                ++marked;
+            }
+        CHECK(marked == 6);  // the call's three fills, the put's two and DEMO2's call
         // The synthetic fills aren't the demo broker's: its positions are never compared with them.
         hub::DataHub hub;
         TradeHistoryService with_hub(std::make_unique<trades::SyntheticFillSource>(r.env(), 20261213, price), r.env(), &hub);

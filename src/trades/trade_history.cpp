@@ -173,19 +173,30 @@ SyntheticFillSource::SyntheticFillSource(const Env& env, quint32 seed, PriceAt p
     const double d1 = stock_px("DEMO1", open, 152.40);
     add("DEMO1", market::Side::Buy, 100, stock_px("DEMO1", when(0.10), d1), when(0.10), 1.0, 1);
     add("DEMO1", market::Side::Sell, 100, stock_px("DEMO1", when(0.30), d1), when(0.30), 1.0, 1);
+    // An option fill with the underlying's price recorded with it, as the order service records a live fill's (0016 C1):
+    // the demo's own price at the fill, basis "last", so the chart's hover card shows one.
+    auto add_option = [&](const QString& symbol, const QString& underlying, market::Side side, double qty, double px, Millis t) {
+        add(symbol, side, qty, px, t, 0.65 * qty, 100);
+        const auto p = price ? price(underlying, t) : std::nullopt;
+        if (!p || !std::isfinite(*p) || *p <= 0) return;
+        auto& r = rows_[rows_.size() - 2];  // the execution row add() just wrote, before its commission row
+        r.underlying_px = std::round(*p * 100) / 100;
+        r.underlying_basis = "last";
+        r.underlying_at = t;
+    };
     // DEMO1: a 0DTE call bought in one fill and sold in two (the chart's fan of lines).
     const QString call = option("DEMO1", d, 'C', std::round(d1));
-    add(call, market::Side::Buy, 4, 1.20, when(0.20), 0.65 * 4, 100);
-    add(call, market::Side::Sell, 2, 1.65, when(0.45), 0.65 * 2, 100);
-    add(call, market::Side::Sell, 2, 0.95, when(0.60), 0.65 * 2, 100);
+    add_option(call, "DEMO1", market::Side::Buy, 4, 1.20, when(0.20));
+    add_option(call, "DEMO1", market::Side::Sell, 2, 1.65, when(0.45));
+    add_option(call, "DEMO1", market::Side::Sell, 2, 0.95, when(0.60));
     // DEMO1: a short put (bullish: below the bars), bought back.
     const QString put = option("DEMO1", friday_after(d), 'P', std::round(d1) - 5);
-    add(put, market::Side::Sell, 2, 0.80, when(0.50), 0.65 * 2, 100);
-    add(put, market::Side::Buy, 2, 0.45, when(0.80), 0.65 * 2, 100);
+    add_option(put, "DEMO1", market::Side::Sell, 2, 0.80, when(0.50));
+    add_option(put, "DEMO1", market::Side::Buy, 2, 0.45, when(0.80));
     // DEMO2: an open stock position and an open call.
     const double d2 = stock_px("DEMO2", open, 418.00);
     add("DEMO2", market::Side::Buy, 50, stock_px("DEMO2", when(0.40), d2), when(0.40), 1.0, 1);
-    add(option("DEMO2", friday_after(d), 'C', std::round(d2 / 5) * 5), market::Side::Buy, 3, 2.10, when(0.70), 0.65 * 3, 100);
+    add_option(option("DEMO2", friday_after(d), 'C', std::round(d2 / 5) * 5), "DEMO2", market::Side::Buy, 3, 2.10, when(0.70));
 }
 
 QVector<orders::FillRow> SyntheticFillSource::read(qint64 after_id, int limit) {

@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "market/symbology.hpp"
+
 namespace swa::options {
 
 namespace {
@@ -179,9 +181,12 @@ void OptionChainService::set_underlying(const Instrument& raw) {
         std::optional<Instrument> u;
         if (in.underlying) u = master_.by_id(in.underlying);
         if (!u) {
+            // The shared root rule (0016 C2): DEMO1's options are DEMO1's, AAPL1's are AAPL's, SPXW's are SPX's.
             QString root = in.option_root;
-            while (!root.isEmpty() && root.back().isDigit()) root.chop(1);
-            if (!root.isEmpty()) u = master_.resolve(root);
+            if (root.isEmpty())
+                if (auto occ = market::symbology::parse_occ(in.code)) root = occ->root;
+            const QString und = master_.underlying_of_root(root);
+            if (!und.isEmpty()) u = master_.resolve(und);
         }
         if (!u) return;
         in = *u;

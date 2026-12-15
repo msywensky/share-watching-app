@@ -292,6 +292,33 @@ QVector<Instrument> MarketStore::options_of(InstrumentId underlying, const QDate
     return out;
 }
 
+QVector<Instrument> MarketStore::options_for_root_repair(const QStringList& roots) {
+    std::lock_guard lock(m_);
+    QVector<Instrument> out;
+    // A compact OCC symbol is the root and 15 characters (yymmdd, C or P, the strike in 8 digits): the root is what comes
+    // before them, and its last character the one just before.
+    QStringList marks;
+    for (int i = 0; i < roots.size(); ++i) marks << QString("?%1").arg(i + 1);
+    const QString in_roots = marks.isEmpty() ? QString() : QString(" OR upper(substr(symbol, 1, length(symbol) - 15)) IN (%1)").arg(marks.join(", "));
+    auto s = db_->prepare(QString("SELECT %1 FROM instrument WHERE kind = 'option' AND length(symbol) > 15 "
+                                  "AND (substr(symbol, length(symbol) - 15, 1) GLOB '[0-9]'%2)").arg(QString(kInstrumentCols), in_roots));
+    for (int i = 0; i < roots.size(); ++i) s.bind(i + 1, roots[i].toUpper());
+    while (s.step()) out.push_back(row_to_instrument(s));
+    return out;
+}
+
+void MarketStore::set_option_underlyings(const QVector<QPair<InstrumentId, InstrumentId>>& changes) {
+    if (changes.isEmpty()) return;
+    writer_->run([&](Db& db) {
+        auto s = db.prepare("UPDATE instrument SET underlying_id = ?1 WHERE id = ?2 AND kind = 'option'");
+        for (const auto& [option, underlying] : changes) {
+            if (option <= 0 || underlying <= 0) continue;
+            s.reset();
+            s.bind(1, underlying).bind(2, option).run();
+        }
+    });
+}
+
 QVector<Instrument> MarketStore::upsert_chain(const ChainKey& key, const QVector<ChainContractRow>& contracts, Millis fetched_at) {
     QVector<Instrument> out;
     out.reserve(contracts.size());

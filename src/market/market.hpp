@@ -148,6 +148,16 @@ public:
     std::optional<Instrument> by_id(InstrumentId id);
     // Upserts (an option's underlying first, when `underlying` is 0) and returns the id.
     InstrumentId ensure(const Instrument& in);
+    // An option's underlying from its OCC root by the shared rule (symbology::root_underlying, 0016 C2), with this
+    // store's stocks and ETFs: DEMO1 when the store knows DEMO1 as a stock, AAPL for AAPL1, SPX for SPXW.
+    QString underlying_of_root(const QString& root);
+    // Repairs the options ensure stored before 0016's C2, when it dropped every trailing digit of the root and knew no
+    // index (DEMO1's and DEMO21's options under a stock "DEMO", SPXW's under a stock "SPXW"): an option whose root ends in
+    // a digit or is cash-settled, stored under the stock the old rule names, is pointed at the stock the shared rule
+    // names when that differs and is stored. An option under any
+    // other underlying (a chain's, which upsert_chain wrote) is kept. Creates nothing; one transaction. Idempotent: main
+    // runs it at each start, so a row repairs once its stock is stored. Returns how many it changed.
+    int repair_option_underlyings();
     // Stores one expiry's contracts of one option root (docs/ib-alpaca-trading-plan.md, "Shared
     // components"): the underlying first, then the contracts (OCC symbol, multiplier, option_root,
     // chain_fetched_at) and their open interest, in one transaction, recording the fetch under

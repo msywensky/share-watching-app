@@ -319,6 +319,33 @@ std::optional<Instrument> InstrumentMaster::resolve(const QString& raw) {
 
 std::optional<Instrument> InstrumentMaster::by_id(InstrumentId id) { return store_.instrument(id); }
 
+QString InstrumentMaster::underlying_of_root(const QString& root) {
+    return symbology::root_underlying(root, [this](const QString& code) {
+        const auto i = store_.find(code);
+        return i && (i->kind == InstrumentKind::Stock || i->kind == InstrumentKind::Etf);
+    });
+}
+
+int InstrumentMaster::repair_option_underlyings() {
+    QVector<QPair<InstrumentId, InstrumentId>> changes;
+    for (const auto& o : store_.options_for_root_repair(symbology::cash_settled_roots())) {
+        QString root = o.option_root;
+        if (root.isEmpty())
+            if (auto occ = symbology::parse_occ(o.code)) root = occ->root;
+        QString old = root;  // what ensure gave before C2
+        while (!old.isEmpty() && old.back().isDigit()) old.chop(1);
+        const QString code = underlying_of_root(root);
+        if (code.isEmpty() || old.isEmpty() || code.compare(old, Qt::CaseInsensitive) == 0) continue;
+        const auto held = o.underlying ? store_.instrument(o.underlying) : std::nullopt;
+        if (!held || held->code.compare(old, Qt::CaseInsensitive) != 0) continue;
+        const auto u = store_.find(code);
+        if (!u || u->is_option() || u->id == o.underlying) continue;
+        changes.push_back({o.id, u->id});
+    }
+    store_.set_option_underlyings(changes);
+    return int(changes.size());
+}
+
 InstrumentId InstrumentMaster::ensure(const Instrument& in) {
     Instrument x = in;
     if (x.is_option()) {
@@ -328,9 +355,9 @@ InstrumentId InstrumentMaster::ensure(const Instrument& in) {
             QString root = x.option_root;
             if (root.isEmpty())
                 if (auto occ = symbology::parse_occ(x.code)) root = occ->root;
-            // Adjusted roots end in a digit (e.g. AAPL1): the underlying is the root without it.
-            QString und = root;
-            while (!und.isEmpty() && und.back().isDigit()) und.chop(1);
+            // The shared root rule: a cash-settled root's index, a stock whose ticker ends in a digit (DEMO1), else an
+            // adjusted class's stock (AAPL1 -> AAPL).
+            const QString und = underlying_of_root(root);
             if (!und.isEmpty()) {
                 if (auto u = store_.find(und)) {
                     x.underlying = u->id;

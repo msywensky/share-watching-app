@@ -179,6 +179,9 @@ int main(int argc, char** argv) {
     hub::DataHub hub;
     market::MarketCalendar calendar(*market_db, base::Paths::tzdata_dir());
     market::InstrumentMaster master(*market_db);
+    // Options stored before the shared root rule (0016 C2) under a stock their root doesn't name (DEMO1's under "DEMO").
+    if (const int n = master.repair_option_underlyings())
+        qInfo().noquote() << "Instrument master: re-pointed" << n << "options at the underlying their root names";
     history::HistoryService history(*market_db, calendar, master, hub);
     history::LiveBarBuilder live_bars(hub, *market_db);
     history::QuoteService quotes(hub, calendar);
@@ -332,9 +335,8 @@ int main(int argc, char** argv) {
         env.regular_session = [&calendar](const Instrument& in, Millis t) { return calendar.is_open(in.exchange, t, SessionMode::Regular); };
         env.current_instrument = [&master](const Instrument& stored) { return master.resolve(stored.code); };
         // The underlying of an outside order's option fill (0016, C1), from lookups only, so a fill never creates an
-        // instrument: the stored contract's underlying, else the OCC root's stock by H2's rule (a cash-settled root's index,
-        // the root itself, the root without its adjustment digit). An app order's contract names its underlying already.
-        // C2 moves the root rule into swa_market, shared with InstrumentMaster::ensure.
+        // instrument: the stored contract's underlying, else the stock its OCC root names by the shared rule
+        // (symbology::root_underlying, C2). An app order's contract names its underlying already.
         env.underlying_of = [&market_db](const QString& symbol) -> InstrumentId {
             if (const auto in = market_db->find(symbol); in && in->is_option() && in->underlying) return in->underlying;
             const auto occ = market::symbology::parse_occ(symbol);
@@ -343,10 +345,7 @@ int main(int argc, char** argv) {
                 const auto u = code.isEmpty() ? std::nullopt : market_db->find(code);
                 return u && !u->is_option() ? u->id : 0;
             };
-            if (const auto cs = trades::cash_settled(occ->root)) return stock(cs->index);
-            if (const InstrumentId own = stock(occ->root)) return own;
-            if (!occ->root.isEmpty() && occ->root.back().isDigit()) return stock(occ->root.chopped(1));
-            return 0;
+            return stock(market::symbology::root_underlying(occ->root, [&stock](const QString& c) { return stock(c) != 0; }));
         };
         orders.set_env(env);
         QSettings signoff(base::Paths::data_dir() + "/trading.ini", QSettings::IniFormat);

@@ -229,6 +229,109 @@ TEST_CASE("OCC option symbols round-trip between compact, padded and display for
     CHECK_FALSE(looks_like_occ("BRK.B"));
 }
 
+TEST_CASE("an option's underlying is a cash-settled root's index, a stock its root names, else the root without one digit",
+          "[market][symbology]") {
+    // 0016 C2: the one rule the instrument master, the trade engine, the chains and the order service share.
+    using market::symbology::cash_settled;
+    using market::symbology::root_underlying;
+    CHECK(root_underlying("SPXW") == "SPX");
+    CHECK(root_underlying("spxw") == "SPX");
+    CHECK(root_underlying("NDXP") == "NDX");
+    CHECK(root_underlying("AAPL") == "AAPL");
+    CHECK(root_underlying("AAPL1") == "AAPL");    // an adjusted class
+    CHECK(root_underlying("DEMO21") == "DEMO2");  // one digit only
+    CHECK(root_underlying("DEMO1") == "DEMO");    // nothing says DEMO1 is a stock
+    const auto demo_stocks = [](const QString& code) { return code == "DEMO1" || code == "DEMO2"; };
+    CHECK(root_underlying("DEMO1", demo_stocks) == "DEMO1");
+    CHECK(root_underlying("DEMO21", demo_stocks) == "DEMO2");
+    CHECK(root_underlying("AAPL1", demo_stocks) == "AAPL");
+    CHECK(root_underlying("SPXW", [](const QString&) { return true; }) == "SPX");
+    CHECK(root_underlying("").isEmpty());
+    REQUIRE(cash_settled("SPXW"));
+    CHECK_FALSE(cash_settled("SPXW")->am);
+    CHECK(cash_settled("SPX")->am);
+    CHECK_FALSE(cash_settled("AAPL"));
+}
+
+TEST_CASE("options stored under the stock the old rule named are repaired, and a chain's underlying is kept", "[market][master]") {
+    // 0016 C2. Before it, ensure dropped every trailing digit of the root and knew no index: DEMO1's and DEMO21's options
+    // went under a stock "DEMO", SPXW's under a stock "SPXW". These rows are written as it wrote them.
+    TempStores s;
+    market::InstrumentMaster master(*s.market);
+    const auto demo = s.market->upsert_instrument(stock(0, "DEMO"));
+    const auto demo1 = s.market->upsert_instrument(stock(0, "DEMO1"));
+    const auto demo2 = s.market->upsert_instrument(stock(0, "DEMO2"));
+    const auto aapl = s.market->upsert_instrument(stock(0, "AAPL"));
+    const auto abc = s.market->upsert_instrument(stock(0, "ABC"));
+    const auto qrs = s.market->upsert_instrument(stock(0, "QRS"));
+    const auto spxw_stock = s.market->upsert_instrument(stock(0, "SPXW"));
+    const auto spx = s.market->upsert_instrument(stock(0, "SPX"));
+    const auto rutw_stock = s.market->upsert_instrument(stock(0, "RUTW"));  // RUT isn't stored
+    auto option = [&](const QString& occ, InstrumentId underlying) {
+        const auto p = market::symbology::parse_occ(occ);
+        REQUIRE(p);
+        Instrument in;
+        in.code = occ;
+        in.kind = InstrumentKind::Option;
+        in.exchange = "USOPT";
+        in.underlying = underlying;
+        in.expiry = p->expiry;
+        in.strike = p->strike;
+        in.right = p->right;
+        in.multiplier = 100;
+        in.option_root = p->root;
+        return s.market->upsert_instrument(in);
+    };
+    const auto o1 = option("DEMO1261218C00100000", demo);    // wrong: DEMO1 is a stock
+    const auto o21 = option("DEMO21261218C00100000", demo);  // wrong: DEMO21 is DEMO2's class
+    const auto a1 = option("AAPL1261218C00250000", aapl);    // right: an adjusted class under its stock
+    const auto x1 = option("XYZ1261218C00050000", abc);      // a chain's underlying (upsert_chain wrote it): kept
+    const auto q12 = option("QRS12261218C00010000", qrs);    // the rule's QRS1 isn't stored: kept, and not created
+    const auto o9 = option("DEMO1261218P00090000", demo1);   // already right
+    const auto w = option("SPXW261218C05800000", spxw_stock);  // wrong: SPXW settles on SPX
+    const auto rw = option("RUTW261218C02400000", rutw_stock); // RUT isn't stored: kept
+    const int count = s.market->instrument_count();
+
+    CHECK(master.repair_option_underlyings() == 3);
+    CHECK(s.market->instrument(o1)->underlying == demo1);
+    CHECK(s.market->instrument(w)->underlying == spx);
+    CHECK(s.market->instrument(rw)->underlying == rutw_stock);
+    CHECK(s.market->instrument(o21)->underlying == demo2);
+    CHECK(s.market->instrument(a1)->underlying == aapl);
+    CHECK(s.market->instrument(x1)->underlying == abc);
+    CHECK(s.market->instrument(q12)->underlying == qrs);
+    CHECK(s.market->instrument(o9)->underlying == demo1);
+    CHECK(s.market->instrument_count() == count);  // creates nothing
+    CHECK(s.market->options_of(demo).isEmpty());
+    CHECK(s.market->options_of(demo1).size() == 2);
+    CHECK(master.resolve("DEMO1261218C00100000")->underlying == demo1);  // resolve returns the stored row
+    CHECK(master.repair_option_underlyings() == 0);                       // idempotent
+
+    // A later start repairs a row once the stock it belongs to is stored.
+    const auto qrs1 = s.market->upsert_instrument(stock(0, "QRS1"));
+    CHECK(master.repair_option_underlyings() == 1);
+    CHECK(s.market->instrument(q12)->underlying == qrs1);
+}
+
+TEST_CASE("the master stores a new option under the stock its root names", "[market][master]") {
+    // 0016 C2: ensure uses the shared rule. DEMO1 is a stock, so its options are its own; DEMO21 is DEMO2's class.
+    TempStores s;
+    market::InstrumentMaster master(*s.market);
+    const auto demo1 = master.ensure(stock(0, "DEMO1"));
+    const auto demo2 = master.ensure(stock(0, "DEMO2"));
+    CHECK(master.resolve("DEMO1261218C00100000")->underlying == demo1);
+    CHECK(master.resolve("DEMO21261218C00100000")->underlying == demo2);
+    const auto spxw = master.resolve("SPXW261218C05800000");
+    REQUIRE(spxw);
+    CHECK(master.by_id(spxw->underlying)->code == "SPX");
+    const auto a1 = master.resolve("AAPL1261218C00250000");
+    REQUIRE(a1);
+    CHECK(master.by_id(a1->underlying)->code == "AAPL");
+    CHECK_FALSE(s.market->find("DEMO"));  // no stock "DEMO"
+    CHECK(master.underlying_of_root("DEMO1") == "DEMO1");
+    CHECK(master.underlying_of_root("DEMO31") == "DEMO3");
+}
+
 TEST_CASE("stock symbols convert between canonical and IB forms without splitting on the dot", "[market][symbology]") {
     using namespace market::symbology;
     CHECK(to_ib_stock("AAPL") == "AAPL");

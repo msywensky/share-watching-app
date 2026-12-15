@@ -5,7 +5,7 @@ Where each phase of the IB and Alpaca rebuild stands, what is still open, and wh
 - **Scope** of each phase: [`ib-alpaca-trading-plan.md`](ib-alpaca-trading-plan.md). The plan says what a phase must do.
 - **Trade history** phases H0 to H8: [`trade-history-plan.md`](trade-history-plan.md) (decisions in 0015).
 - **Chart trade overlays** phases C0 to C4: [`chart-trade-overlays-plan.md`](chart-trade-overlays-plan.md) (decisions in
-  0016). H1 to H8 merged on 2026-12-15 (#70), so C1 to C4 go ahead in order.
+  0016). H1 to H8 merged on 2026-12-15 (#70), so C1 to C4 go ahead in order; C1 merged the same day (#71).
 - **Decisions** and deviations: [`decisions/`](decisions/) (0009 records the phase outcomes "as built").
 - **State** of each phase: this file. Update the row in the same change that changes the state.
 
@@ -40,8 +40,8 @@ checked against a live broker, unless the row says so.
 | Trade history H7 | Charts (QPainter) | Built; reviewed, findings fixed | #70, 2026-12-15 | Windows CI (as H1). The owner reviews the dark and light screenshots |
 | Trade history H8 | Hardening, documents and the owner's paper check | Built; reviewed, findings fixed (code-reviewer's final pass): the `[perf]` case under load, the journey, the documents | #70, 2026-12-15 | Windows CI (as H1). Owner check on IB and Alpaca paper (plan H8 item 3): each day's Net against TWS's or the account's realised P&L, the fees against the commission reports, an in-the-money SPXW expiry against its cash settlement. Then the owner's sign-off (the plan's exit) |
 | Chart trades C0 | Decisions and documents: the plan, decision 0016, the mockup, the amendments to H1 to H3 | Done | #69, 2026-12-14 | none |
-| Chart trades C1 | Record the underlying's price with each live option fill (`raw_json.underlying`); trading-safety review | Built; code review and trading-safety review applied (`feat/chart-trades-c1`) | — | CI on Linux, macOS and Windows (the phase's exit). On Windows, only "an option's name keeps its strike and C/P in the header" fails, as on `main` |
-| Chart trades C2 | `trades::for_underlying`; the recorded underlying on H2's `Fill`; one option-underlying rule for the instrument master and the engine | Not started | — | — |
+| Chart trades C1 | Record the underlying's price with each live option fill (`raw_json.underlying`); trading-safety review | Built; code review and trading-safety review applied | #71, 2026-12-15 | CI: Linux passes; on Windows only "an option's name keeps its strike and C/P in the header" fails, as on `main`. macOS is still to run: since 2026-12-14 its job is cancelled after 15 minutes without a runner on almost every run (on `main` and every branch, #70's too), so the phase's three-OS exit waits on that |
+| Chart trades C2 | `trades::for_underlying`; the recorded underlying on H2's `Fill`; one option-underlying rule for the instrument master, the engine, the chains and the order service, and the repair of options stored under the old rule's stock | Built; code review pending (`feat/chart-trades-c2`) | — | CI on the three OSes (macOS as C1) |
 | Chart trades C3 | The Trades layer: markers, lines, badges, the hover card, the Trades menu | Not started | — | — |
 | Chart trades C4 | Hardening, documents and the owner's paper check | Not started | — | — |
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "market/symbology.hpp"
 
+#include <QHash>
 #include <QLocale>
 #include <QRegularExpression>
 
@@ -105,6 +106,42 @@ Classified classify_nasdaq(const QString& symbol, NasdaqColumn column) {
     static const QRegularExpression cls(R"(^\.[A-Z]$)");
     if (cls.match(suffix).hasMatch()) return {Kind::Class, s};
     return {Kind::Other, std::nullopt};
+}
+
+namespace {
+
+const QHash<QString, CashSettlement>& cash_settled_table() {
+    // D17. PM-settled from the index's close on the expiry day; AM-settled from the expiry morning's opening prints (the
+    // close is then an approximation). Checked against Cboe's product pages in trade history H2 (decision 0015 lists what
+    // was confirmed).
+    static const QHash<QString, CashSettlement> list = {
+        {"SPXW", {"SPX", false}}, {"XSP", {"XSP", false}},  {"NDXP", {"NDX", false}}, {"RUTW", {"RUT", false}},
+        {"SPX", {"SPX", true}},   {"NDX", {"NDX", true}},   {"RUT", {"RUT", true}},   {"VIX", {"VIX", true}},
+        {"VIXW", {"VIX", true}},  {"DJX", {"DJX", true}},
+    };
+    return list;
+}
+
+}  // namespace
+
+std::optional<CashSettlement> cash_settled(const QString& root) {
+    const auto& list = cash_settled_table();
+    auto it = list.constFind(root.toUpper());
+    if (it == list.constEnd()) return std::nullopt;
+    return *it;
+}
+
+QStringList cash_settled_roots() {
+    QStringList out = cash_settled_table().keys();
+    out.sort();
+    return out;
+}
+
+QString root_underlying(const QString& root, const std::function<bool(const QString&)>& is_stock) {
+    if (const auto cs = cash_settled(root)) return cs->index;
+    if (root.isEmpty() || !root.back().isDigit()) return root;
+    if (is_stock && is_stock(root)) return root;
+    return root.chopped(1);  // one adjustment digit: DEMO21 is DEMO2's class, not a stock "DEMO"'s
 }
 
 }  // namespace swa::market::symbology
