@@ -111,6 +111,28 @@ The full rules are in the plan ("Definitions"). These are the ones the tests hol
 
 All three were built in H1 to H3 (merged 2026-12-15, #70).
 
+## As built in C1 (2026-12-15)
+
+- **Which underlying.** An app order's contract names it (`Instrument::underlying`, set when the contract came from a
+  chain). For any other order, `OrderService::Env::underlying_of` asks the instrument master (`MarketStore::find`, read
+  only; `main.cpp`). A contract the master doesn't know records nothing. The plan's `Env::underlying_mark` became this
+  lookup plus a pure rule, `orders::underlying_mark`, which `OrderService` applies to the hub's values itself: the rule
+  is tested on its own, and the service reads only the hub.
+- **Which fills.** A new live option fill: an OCC symbol, `Execution::received` set, an exec id the order doesn't hold
+  yet, and not a correction. A correction arrives after the fill it corrects, so the quote then isn't the price at the
+  fill: it records nothing. A commission arriving later writes nothing new, because the execution's row is written once
+  (`INSERT OR IGNORE`).
+- **Which price.** Nothing from a stale snapshot or a delayed feed (`FeedStatusTopic` "delayed"). Else the mid of a
+  two-sided quote (positive, not crossed, not `quote_delayed`) quoted within 5 s of the receipt, before or after it.
+  Else a positive last price traded within 5 s of it. Else nothing.
+- **The form.** `px` a JSON number above 0, `basis` `"mid"` or `"last"`, `at` the quote's time as integer UTC
+  milliseconds. `append_execution` drops a mark of any other form. `read_fills` reads the three only in that form: C1
+  tightened H1's read, so a basis other than mid or last, or no time, reads as none.
+- **What it can't change.** The mark is worked out after the order's executions are updated and is handed to the
+  journal's post by value. Nothing on the order path reads it back, and any exception while working it out records
+  nothing. A test fills two identical orders, one with a fresh quote and one with none, and compares the order state,
+  the executions and every journaled field but the mark.
+
 ## To be measured (recorded here as each phase measures it)
 
 - C4: the time to paint 2,000 marks in view (a hidden `[perf][chart]` test), and the `[perf]` run with eight charts

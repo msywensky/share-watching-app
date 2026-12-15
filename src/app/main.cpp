@@ -330,6 +330,12 @@ int main(int argc, char** argv) {
         orders::OrderService::Env env;
         env.regular_session = [&calendar](const Instrument& in, Millis t) { return calendar.is_open(in.exchange, t, SessionMode::Regular); };
         env.current_instrument = [&master](const Instrument& stored) { return master.resolve(stored.code); };
+        // The underlying of an outside order's option fill, as the master stores the contract (0016, C1): a lookup only, so
+        // a fill never creates an instrument. An app order's contract names its underlying already.
+        env.underlying_of = [&market_db](const QString& symbol) -> InstrumentId {
+            const auto in = market_db->find(symbol);
+            return in && in->is_option() ? in->underlying : 0;
+        };
         orders.set_env(env);
         QSettings signoff(base::Paths::data_dir() + "/trading.ini", QSettings::IniFormat);
         orders.set_live_signed_off(signoff.value("trading/live_signed_off", false).toBool());
