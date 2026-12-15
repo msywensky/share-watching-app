@@ -16,7 +16,7 @@ All are stacked on `main` at `713f351` (after PR #69, the overlay plan). Each ph
 | `feat/trade-history-h3` | `3ae6ab8` | H3: `TradeHistoryService`, wiring, CLI; the H2/H3 review fixes (`f5e7130`); 0016 amendment: leases, the demo's fixed session on DEMO1/DEMO2 |
 | `feat/trade-history-h4` | `28199f3` | H4: the Charts / Trade history view switch and the page frame |
 | `feat/trade-history-h5` | `bad3ef0` | H5: KPI cards, day table, completeness badge, `pnl_style`, fee estimates in Settings → Trading |
-| `feat/trade-history-h6` | the PR's head | this handoff (`82b2733`); the review and CI fixes for H1 to H5 (`b941ad0`); H6, the P&L calendar (`9cb414f`); H7, the charts (`60cfdd0`); the H6 review's fixes (`84ace07`); the page's minimum width (`7b924eb`); H8's documents (`9c27ad7`) |
+| `feat/trade-history-h6` | the PR's head | this handoff (`82b2733`); the review and CI fixes for H1 to H5 (`b941ad0`); H6, the P&L calendar (`9cb414f`); H7, the charts (`60cfdd0`); the H6 review's fixes (`84ace07`); the page's minimum width (`7b924eb`); H8's documents; the final review's fixes |
 
 The plan asks for one PR per phase. Draft PR #70, from `feat/trade-history-h6`, holds everything so it is reviewed and
 CI-tested in one place. The fixes in `b941ad0` touch H1, H2, H4 and H5 code, so the phase branches above don't have them:
@@ -63,8 +63,14 @@ On the overlay plan's amendments (recorded in 0015, 0016 and the plans):
   hide", but the code holds a lease. Reword it when the stack is merged (a squash merge rewrites it anyway).
 - **H6 (and `b941ad0`):** no correctness bug; its findings are fixed in `84ace07` (a chosen month without trades keeps
   the page; Return, Enter and Space choose a calendar cell, also on macOS; `isInFloatingContainer` for the view switch;
-  the override cleared when the page changes the selection itself; titles and accessible texts). H7 and H8 are not yet
-  reviewed: the plan's final code-reviewer pass covers them.
+  the override cleared when the page changes the selection itself; titles and accessible texts).
+- **H7, H8 (the plan's final pass):** no correctness, threading or data bug. Fixed: the ticker chart's bars were slivers
+  at the default size (value gutters only where a loss or a gain needs one; the bars keep 40% of the width); money axes
+  step by $1 at least and `money_short` shows cents below $10 (a -$1.65 expiry no longer reads "-$2", "-$2"); a one-day
+  curve range puts its point mid-plot; dots at zero are whole; texts elided in the calls vs puts chart; the "+N more"
+  tooltip caps at 15 names; `isInFloatingContainer` for Orders and the View menu's panel toggles too; the perf case
+  asserts 500 ms (CI runners) and the perf ctest entry has 600 s for three cases; the docs (a test name, the read after
+  the lease goes, what the perf case stands in for).
 
 ## Pre-existing issues found (outside this plan)
 
@@ -75,7 +81,7 @@ On the overlay plan's amendments (recorded in 0015, 0016 and the plans):
 
 ## What is left
 
-1. CI green on PR #70; code-reviewer's final pass (H7, H8).
+1. CI green on PR #70 (Windows' order-ticket width test fails on `main` too).
 2. The owner's paper check (plan H8 item 3) and sign-off. Done in H8 otherwise: the `[perf]` case under load, USER_JOURNEYS §8, RUNTIME_MODEL's status line, `orm.json`'s commit,
    traceability, STATUS. CLAUDE.md already lists the test areas and CLI options.
 

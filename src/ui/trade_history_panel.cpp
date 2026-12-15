@@ -697,12 +697,7 @@ void TradeHistoryPanel::refresh_sections() {
 
 void TradeHistoryPanel::refresh_charts(const trades::Selection& s, const trades::TradeHistoryService::Results& res) {
     // The curve's range (D11): the timeframe, or the chosen month (through today in the current one).
-    QDate from = s.from, to = s.to;
-    if (s.month > 0) {
-        from = QDate(s.from.year(), s.month, 1);
-        to = std::min(from.addMonths(1).addDays(-1), s.to);
-    }
-    curve_->set_data(res.curve, from, to, s.month > 0);
+    curve_->set_data(res.curve, s.first(), s.last(), s.month > 0);
     calls_puts_->set_data(res.calls_puts, s.kind != trades::KindFilter::Stocks);
     tickers_->set_data(res.tickers, s.underlying);
 }

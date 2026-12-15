@@ -200,7 +200,9 @@ As built in H3 (2026-12-14):
 - **Its month (D10).** The chosen month; with Whole year, the latest month with trades, or the timeframe's last when
   there are none. With a month chosen, Prev and Next move the month box (so the whole page follows); with Whole year
   they move only the calendar and the day table under it, and the cards keep the year; a new selection or a restore
-  goes back to the latest month, and so does a selection the page changes itself (a new year for YTD, an account gone).
+  goes back to the latest month, and so does a selection the page changes itself when the service changes (an account
+  gone). A new year for YTD needs no comparison: the chosen day is kept only while inside the selection, and the shown
+  month only while one of the timeframe's months.
   A chosen month without trades keeps the page (the cards and the calendar show the empty month, so Prev and Next stay
   at hand); the full-page "No closed trades" message is for a timeframe, ticker or kind with none. Prev stops at January and Next at the timeframe's last month (for YTD, the month of the
   date a fill made now lands on). The header reads "P&L calendar — October 2026" with "‹ Prev month", the month, "Next
@@ -232,9 +234,14 @@ As built in H3 (2026-12-14):
   window is narrower than the calendar.
 - **Under load (measured, macOS, 60 s):** the 5,000 messages a second load with the page shown while the service
   re-reads and rebuilds 20,000 fills every two seconds and the filters change every second: every one of 149,900 trades
-  reached its ordered consumer, in order; the GUI thread's longest gap between 10 ms ticks was 66 ms; the longest rebuild
-  (on the worker) 17 ms; the longest read chunk 1 ms. `[perf]`: "the trade history page keeps the GUI thread free under
-  the load while the service rebuilds 20,000 fills".
+  reached its ordered consumer, in order; the GUI thread's longest gap between 10 ms ticks was 66 ms (76 ms in the
+  review's run); the longest rebuild (on the worker) 17 ms. `[perf]`: "the trade history page keeps the GUI thread free
+  under the load while the service rebuilds 20,000 fills". The test asserts 500 ms, as `test_perf` does for its p99.
+- **What stands in for what in that case:** the page is shown on its own, not in a `MainWindow`; ordered `TradeTopic`
+  subscribers stand in for the charts (no `ChartWindow` or `LiveBarBuilder`); the fills come from an in-memory source,
+  so a read chunk there is a copy (about 1 ms), not `OrderJournal::read_fills` under the store lock (4 ms for 5,000 rows,
+  measured in H3). The plan's "with charts streaming" is met by the hub load and the measured GUI-thread gaps, not by
+  real chart windows.
 
 ## To be measured (recorded here as each phase measures it)
 

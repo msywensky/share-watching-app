@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
+#include <tuple>
 
 namespace swa::ui {
 
@@ -39,8 +41,10 @@ QColor faded(QColor c, double alpha) {
 }  // namespace
 
 // ================================================================ the axis
-NiceAxis nice_axis(double lo, double hi, int max_ticks) {
+NiceAxis nice_axis(double lo, double hi, int max_ticks, double min_step) {
     NiceAxis a;
+    if (!std::isfinite(lo)) lo = 0;
+    if (!std::isfinite(hi)) hi = 0;
     lo = std::min(lo, 0.0);
     hi = std::max(hi, 0.0);
     if (!(hi - lo > 1e-9)) hi = lo + 100;  // nothing but zero: a scale of 0 to 100
@@ -48,7 +52,7 @@ NiceAxis nice_axis(double lo, double hi, int max_ticks) {
     const double raw = (hi - lo) / (max_ticks - 1);
     const double mag = std::pow(10.0, std::floor(std::log10(raw)));
     const double n = raw / mag;
-    a.step = (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * mag;
+    a.step = std::max((n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * mag, min_step);
     a.lo = std::floor(lo / a.step + 1e-9) * a.step;
     a.hi = std::ceil(hi / a.step - 1e-9) * a.step;
     for (int i = 0;; ++i) {
@@ -90,7 +94,8 @@ void PnlChart::paint_empty(QPainter& p) const {
 
 QFont PnlChart::small_font() const {
     QFont f = tabular(font());
-    f.setPointSizeF(font().pointSizeF() * 0.9);
+    if (font().pointSizeF() > 0) f.setPointSizeF(font().pointSizeF() * 0.9);
+    else if (font().pixelSize() > 0) f.setPixelSize(std::max(1, int(font().pixelSize() * 0.9)));
     return f;
 }
 
@@ -111,7 +116,7 @@ void CumulativeChart::set_data(QVector<trades::CurvePoint> points, const QDate& 
         lo = std::min(lo, p.total);
         hi = std::max(hi, p.total);
     }
-    axis_ = nice_axis(lo, hi, 5);
+    axis_ = nice_axis(lo, hi, 5, 1.0);
     empty_ = points_.isEmpty() ? QString("No closed trades") : QString();
     if (points_.isEmpty()) {
         setAccessibleDescription("No closed trades");
@@ -133,8 +138,9 @@ CumulativeChart::Frame CumulativeChart::frame() const {
 }
 
 double CumulativeChart::x_of(const QDate& d, const QRectF& plot) const {
-    const qint64 span = std::max<qint64>(1, from_.daysTo(to_));
-    return plot.left() + double(from_.daysTo(d)) / span * plot.width();
+    // One slot per day of the range, each point in the middle of its day's: a one-day range isn't a line on the edge.
+    const qint64 slots = std::max<qint64>(1, from_.daysTo(to_) + 1);
+    return plot.left() + (double(from_.daysTo(d)) + 0.5) / slots * plot.width();
 }
 
 double CumulativeChart::zero_y() const {
@@ -214,7 +220,7 @@ void CumulativeChart::paintEvent(QPaintEvent*) {
         const double w = fm.horizontalAdvance(label);
         // Centred on its tick, kept inside the plot's width (clear of the money labels on the left).
         const double left = std::clamp(x - w / 2, plot.left(), std::max(plot.left(), plot.right() - w));
-        if (left < last_right + 4) continue;
+        if (left < last_right + 4) continue;  // 4 px: wider would drop "Feb" beside a "Jan" kept inside the plot
         p.setPen(style_.muted);
         p.drawText(QRectF(left - 2, plot.bottom() + 4, w + 4, fm.height()), Qt::AlignCenter, label);
         last_right = left + w;
@@ -236,12 +242,14 @@ void CumulativeChart::paintEvent(QPaintEvent*) {
         p.fillPath(area, tint);
         p.setPen(QPen(colour, 2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         p.drawPath(line);
-        if (pts.size() <= 40) {
-            p.setBrush(colour);
-            p.setPen(Qt::NoPen);
-            for (const auto& pt : pts) p.drawEllipse(pt, 2.5, 2.5);
-        }
         p.restore();
+    }
+    if (pts.size() <= 40) {  // a dot per day, in its total's colour (unclipped: one at zero is whole)
+        p.setPen(Qt::NoPen);
+        for (int i = 0; i < pts.size(); ++i) {
+            p.setBrush(style_.color(points_[i].total));
+            p.drawEllipse(pts[i], 2.5, 2.5);
+        }
     }
     // The zero line, emphasised.
     p.setPen(QPen(faded(style_.text, 0.7), 1.5));
@@ -258,7 +266,7 @@ CallsPutsChart::CallsPutsChart(QWidget* parent) : PnlChart(parent) {
 void CallsPutsChart::set_data(const trades::CallsPuts& cp, bool options_shown) {
     cp_ = cp;
     shown_ = options_shown && (cp.calls.trades > 0 || cp.puts.trades > 0);
-    axis_ = nice_axis(std::min(cp.calls.net, cp.puts.net), std::max(cp.calls.net, cp.puts.net), 3);
+    axis_ = nice_axis(std::min(cp.calls.net, cp.puts.net), std::max(cp.calls.net, cp.puts.net), 3, 1.0);
     empty_ = shown_ ? QString() : QString("No option trades");
     setAccessibleDescription(shown_ ? QString("%1: %2, %3. %4: %5, %6.")
                                           .arg(caption(0), pnl_label(0), rate_label(0), caption(1), pnl_label(1), rate_label(1))
@@ -337,10 +345,10 @@ void CallsPutsChart::paintEvent(QPaintEvent*) {
         p.fillRect(QRectF(l.left, l.rate[i].top(), l.right - l.left, l.rate[i].height()), faded(style_.muted, 0.12));
         p.fillRect(l.rate[i], style_.highlight);
         p.setPen(style_.text);
-        p.drawText(QRectF(l.right + 4, l.rate[i].top(), width() - l.right - 4, l.rate[i].height()), Qt::AlignVCenter | Qt::AlignLeft,
-                   rate_label(i));
+        const QRectF rr(l.right + 4, l.rate[i].top(), width() - l.right - 4, l.rate[i].height());
+        p.drawText(rr, Qt::AlignVCenter | Qt::AlignLeft, fm.elidedText(rate_label(i), Qt::ElideRight, rr.width()));
         p.setPen(style_.muted);
-        p.drawText(l.caption[i], Qt::AlignLeft | Qt::AlignVCenter, caption(i));
+        p.drawText(l.caption[i], Qt::AlignLeft | Qt::AlignVCenter, fm.elidedText(caption(i), Qt::ElideRight, l.caption[i].width()));
     }
     // The P&L scale's zero.
     p.setPen(QPen(faded(style_.text, 0.7), 1.5));
@@ -370,7 +378,7 @@ void TickerChart::set_data(QVector<trades::TickerRow> rows, const QString& selec
         lo = std::min(lo, rows_[i].net);
         hi = std::max(hi, rows_[i].net);
     }
-    axis_ = nice_axis(lo, hi, 3);
+    axis_ = nice_axis(lo, hi, 3, 1.0);
     empty_ = rows_.isEmpty() ? QString("No closed trades") : QString();
     QStringList desc;
     for (int i = 0; i < shown(); ++i) desc << QString("%1 %2, %3").arg(rows_[i].underlying, money(rows_[i].net), detail(i));
@@ -420,10 +428,19 @@ TickerChart::Layout TickerChart::layout() const {
     l.label_w = 48;
     for (int i = 0; i < shown(); ++i) l.label_w = std::max(l.label_w, fb.horizontalAdvance(rows_[i].underlying) + 12);
     for (int i = 0; i < shown(); ++i) l.detail_w = std::max(l.detail_w, sm.horizontalAdvance(detail(i)) + 12);
-    l.detail_w = std::min(l.detail_w, width() * 0.45);
-    const double vw = sm.horizontalAdvance("+$000.0K") + 6;  // a bar's value beyond its end
-    l.left = l.label_w + vw;
-    l.right = std::max(l.left + 20, width() - l.detail_w - vw);
+    // A bar's value goes beyond its end: room on the left only with a loss shown, on the right only with a gain.
+    bool any_loss = false, any_gain = false;
+    double vw_loss = 0, vw_gain = 0;
+    for (int i = 0; i < shown(); ++i) {
+        const double w = sm.horizontalAdvance(money_short(rows_[i].net)) + 6;
+        (rows_[i].net < 0 ? any_loss : any_gain) = true;
+        (rows_[i].net < 0 ? vw_loss : vw_gain) = std::max(rows_[i].net < 0 ? vw_loss : vw_gain, w);
+    }
+    l.left = l.label_w + (any_loss ? vw_loss : 0);
+    // The bars get at least 40% of the width; the detail column (elided) takes what is left, up to its widest text.
+    const double bars_min = width() * 0.4;
+    l.detail_w = std::clamp(width() - l.left - (any_gain ? vw_gain : 0) - bars_min, 0.0, l.detail_w);
+    l.right = std::max(l.left + 20, width() - l.detail_w - (any_gain ? vw_gain : 0));
     l.zero_x = axis_.map(0, l.left, l.right);
     return l;
 }
@@ -456,7 +473,8 @@ QString TickerChart::tooltip_at(const QPoint& pos) const {
     }
     if (i == shown() && !more_text().isEmpty()) {
         QStringList rest;
-        for (int k = shown(); k < rows_.size(); ++k) rest << rows_[k].underlying + " " + money(rows_[k].net);
+        for (int k = shown(); k < rows_.size() && rest.size() < 15; ++k) rest << rows_[k].underlying + " " + money(rows_[k].net);
+        if (const int left = int(rows_.size()) - shown() - int(rest.size()); left > 0) rest << QString::fromUtf8("… and %1 more").arg(left);
         return rest.join("\n");
     }
     return {};
@@ -494,8 +512,9 @@ void TickerChart::paintEvent(QPaintEvent*) {
         p.drawText(QRectF(left ? rects[i].left() - w - 4 : rects[i].right() + 4, band.top(), w, band.height()),
                    Qt::AlignVCenter | (left ? Qt::AlignRight : Qt::AlignLeft), v);
         p.setPen(style_.muted);
-        p.drawText(QRectF(width() - l.detail_w, band.top(), l.detail_w - 6, band.height()), Qt::AlignRight | Qt::AlignVCenter,
-                   sm.elidedText(detail(i), Qt::ElideRight, l.detail_w - 6));
+        if (l.detail_w > 12)
+            p.drawText(QRectF(width() - l.detail_w, band.top(), l.detail_w - 6, band.height()), Qt::AlignRight | Qt::AlignVCenter,
+                       sm.elidedText(detail(i), Qt::ElideRight, l.detail_w - 6));
     }
     if (!more_text().isEmpty()) {
         p.setFont(sf);

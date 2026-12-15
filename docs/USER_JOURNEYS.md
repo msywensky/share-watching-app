@@ -741,7 +741,7 @@ reads it (`RUNTIME_MODEL.md` §4.4(b)).
 | 3 | "an amend keeps the order id; the new total must exceed what has filled" (`test_trading.cpp:263`); "on a broker that replaces, an amend makes a new order and the old one is Replaced" (`:294`); "an amend the broker refuses leaves the order working, in the journal and after a restart" (`:618`); "a refused cancel puts the order back, and a warning on a working order reconciles" (`:653`); "an amend refused by Alpaca also rejects its replacement order" (`test_alpaca_trading.cpp:1365`); "a cancel the broker doesn't confirm is checked with the broker at once" (`test_trading_fixes.cpp:790`) |
 | 4 | "an error alone doesn't end an order the broker acknowledged; before the acknowledgement it does" (`test_trading_fixes.cpp:161`); "a refusal from Alpaca rejects the order at once, with its reason, and nothing is resent" (`test_alpaca_trading.cpp:986`); "an unclear answer to a place is looked up by client order id, never resent" (`:973`); "cancel all working cancels only the app's orders in the chosen account" (`test_trading.cpp:314`); "an outside order's row follows every update's details" (`:883`) |
 | 5 | "every order state has a journal key that reads back, and a label" (`test_trading_fixes.cpp:511`); "an error's Rejected gives way to the broker's own evidence, also after a restart" (`test_trading.cpp:677`); "a late status after a final one doesn't reload as Unknown" (`:738`); "the journal reports an order's state as the app holds it, also after a late status" (`:1245`) |
-| 6 | "the Charts and Trade history actions switch the view, one at a time" and "a chart keeps its live demand while the Trade history view is shown" (`tests/app/test_trades_ui.cpp`); "the page holds a service lease only while its view is shown"; "the account box lists each account with its PAPER or LIVE badge, and has no All entry"; "clicking a day selects it and lists its trades"; "the day table lists a day's trades under its title, with the open date of a trade opened on an earlier day"; "the trade history page keeps the GUI thread free under the load while the service rebuilds 20,000 fills" (`[perf]`) |
+| 6 | "the Charts and Trade history switch shows one view at a time, from the toolbar, the View menu and the shortcuts" and "a chart keeps its live demand while the Trade history view is shown" (`tests/app/test_trades_ui.cpp`); "the page holds a service lease only while its view is shown"; "the account box lists each account with its PAPER or LIVE badge, and has no All entry"; "clicking a day selects it and lists its trades"; "the day table lists a day's trades under its title, with the open date of a trade opened on an earlier day"; "the trade history page keeps the GUI thread free under the load while the service rebuilds 20,000 fills" (`[perf]`) |
 
 ---
 
@@ -795,7 +795,7 @@ sequenceDiagram
         JRN-->>SVC: FillRow list
     end
     alt 5,000 rows or more
-        SVC-)WK: build_trades over the normalised fills
+        SVC-)WK: compute(): normalise, build_trades, the account list
         WK--)SVC: Trades (by generation)
     else fewer
         SVC->>SVC: build_trades on the GUI thread
@@ -807,7 +807,7 @@ sequenceDiagram
     PG->>SVC: closing_between(day, day): the day table
     U->>PG: T6 hover a trade's cells (Contract, Fees, Net)
     U->>MW: T7 View → Charts (Ctrl+1)
-    MW->>PG: hideEvent: the lease is released, the service stops reading
+    MW->>PG: hideEvent: the lease is released; a read under way finishes, later executions only mark the service dirty
 ```
 
 ### 8.2 Steps, threads and rows
@@ -820,8 +820,7 @@ sequenceDiagram
 | T4 | Year (YTD, 2025, 2024), month, account (PAPER / LIVE badge, live first: D2), ticker, Options / Stocks / All | `TradeHistoryPanel::emit_changed` → `refresh_sections`: `results(selection)` (cached per selection until the next rebuild) | GUI | none |
 | T5 | A day, or a weekly total, on the calendar | `PnlCalendar::activate` → `show_day` / `show_week` → `refresh_day` → `closing_between` | GUI | none |
 | T6 | A trade's tooltips: the OCC symbol, Expired or Check, Gross and Fees | `DayTradesModel::tool_tip` | GUI | none |
-| T7 | View → Charts or Ctrl+1 | `show_view`; `TradeHistoryPanel::hideEvent` releases the lease (a chart's Trades layer may still hold one: 0016) | GUI | none |
+| T7 | View → Charts or Ctrl+1 | `show_view`; `TradeHistoryPanel::hideEvent` releases the lease (a chart's Trades layer may still hold one: 0016). A read already under way runs to its end and rebuilds; executions after that only mark the service dirty until a lease is held again | GUI | none |
 
 A new execution while the page is shown (`OrderService::executions_changed`) reads only the rows after the watermark; while
 hidden, it marks the service dirty for the next show.
-

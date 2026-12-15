@@ -53,7 +53,7 @@ QString money(double v) {
 
 QString money_short(double v) {
     const double a = std::fabs(v);
-    if (a < 0.5) return "$0";
+    if (a < 0.005) return "$0";
     const QString sign = v > 0 ? "+" : "-";
     auto fmt = [](double x, const char* unit) {
         QString t = QString::number(x, 'f', x < 100 ? 1 : 0);  // "+$26.4K", "+$264K"
@@ -62,6 +62,11 @@ QString money_short(double v) {
     };
     if (a >= 1e6) return sign + "$" + fmt(a / 1e6, "M");
     if (a >= 1e3) return sign + "$" + fmt(a / 1e3, "K");
+    if (a < 10) {  // cents matter here: "-$1.65", "+$2"
+        QString t = QString::number(a, 'f', 2);
+        if (t.endsWith(".00")) t.chop(3);
+        return sign + "$" + t;
+    }
     return sign + "$" + en().toString(qint64(std::llround(a)));
 }
 

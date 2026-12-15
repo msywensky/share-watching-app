@@ -10,19 +10,22 @@
 #include <QVector>
 #include <QWidget>
 
+#include <algorithm>
+
 #include "trades/round_trips.hpp"
 #include "ui/pnl_style.hpp"
 
 namespace swa::ui {
 
-// Ticks of 1, 2 or 5 times a power of ten covering [lo, hi] and zero, at most `max_ticks` of them where the range allows.
+// Ticks of 1, 2 or 5 times a power of ten covering [lo, hi] and zero, at most `max_ticks` of them where the range allows,
+// and `min_step` apart at least (money axes use $1, so a range of cents doesn't repeat "+$1" labels).
 struct NiceAxis {
     double lo{0}, hi{1}, step{1};
     QVector<double> ticks;
     // The value's position from `from` (lo) to `to` (hi) in pixels.
     double map(double v, double from, double to) const { return hi > lo ? from + (v - lo) / (hi - lo) * (to - from) : from; }
 };
-NiceAxis nice_axis(double lo, double hi, int max_ticks = 6);
+NiceAxis nice_axis(double lo, double hi, int max_ticks = 6, double min_step = 0);
 
 // Common to the three charts: the style, the "nothing to show" text, hover tooltips.
 class PnlChart : public QWidget {

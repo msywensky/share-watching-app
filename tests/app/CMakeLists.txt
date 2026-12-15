@@ -27,6 +27,7 @@ target_link_libraries(swa_tests PRIVATE swa_app_lib swa_ib swa_ibproto swa_trade
 target_compile_definitions(swa_tests PRIVATE SWA_TEST_TZDATA="${PROJECT_SOURCE_DIR}/resources/tzdata")
 add_test(NAME swa_tests COMMAND swa_tests)
 set_tests_properties(swa_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-# The [perf] load test (hidden from the default run): 60 s at 5,000 messages a second.
+# The [perf] load tests (hidden from the default run): 60 s each at 5,000 messages a second (three cases, the trade
+# history page's included).
 add_test(NAME swa_perf COMMAND swa_tests "[perf]")
-set_tests_properties(swa_perf PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;SWA_PERF_SECONDS=60" LABELS perf TIMEOUT 300)
+set_tests_properties(swa_perf PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;SWA_PERF_SECONDS=60" LABELS perf TIMEOUT 600)

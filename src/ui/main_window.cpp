@@ -205,7 +205,7 @@ void MainWindow::open_ticket(const TicketRequest& r) {
 
 void MainWindow::open_orders(int tab) {
     if (!orders_dock_) return;
-    if (!orders_dock_->isFloating()) show_view(View::Charts);
+    if (!orders_dock_->isInFloatingContainer()) show_view(View::Charts);
     if (orders_dock_->isClosed()) orders_dock_->toggleView(true);
     orders_dock_->raise();
     orders_->show_tab(OrdersModel::Tab(tab));
@@ -455,7 +455,7 @@ void MainWindow::build_menus() {
     for (auto* d : panel_docks()) {
         view->addAction(d->toggleViewAction());
         connect(d->toggleViewAction(), &QAction::triggered, this, [this, d](bool on) {
-            if (on && !d->isFloating()) show_view(View::Charts);
+            if (on && !d->isInFloatingContainer()) show_view(View::Charts);
         });
     }
     auto* all = view->addAction("Show / hide all panels", this, [this] {
