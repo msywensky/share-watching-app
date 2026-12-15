@@ -1,6 +1,6 @@
 # Plan: Trade entry and exit overlays on charts
 
-Status: **C0 done; C1 merged (#71); C2 built (to review); C3 and C4 not started.** Written 2026-12-14 and checked against `main` at `262ca7d`; brought
+Status: **C0 done; C1 merged (#71); C2 merged (#73); C3 built (#74, to review); C4 not started.** Written 2026-12-14 and checked against `main` at `262ca7d`; brought
 up to date with the merged trade history (H1 to H8, #70, `fc200dc`) on 2026-12-15. The owner answered O1 to
 O4 on 2026-12-14, then O5 to O10 the same day after reviewing the mockup
 ([`docs/mockups/chart-trade-overlays.html`](mockups/chart-trade-overlays.html)); O5 and O8 changed the proposal. The plan is

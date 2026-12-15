@@ -134,7 +134,8 @@ public:
     QPair<QString, LegendPart> legend_at(const QPoint& p) const;
 
     // Trades (decision 0016, C3). The window hands over what its Trades layer draws; the layer's visibility, z-order,
-    // opacity and `config` (TradesConfig) come with the layers. Setting it redraws the chart.
+    // opacity and `config` (TradesConfig) come with the layers. Setting it redraws the chart, unless only the cards' text
+    // changed (an open trade's mark): then only the hover pass repaints. The hovered trade stays hovered (by its id).
     void set_trade_overlay(TradeOverlay o);
     const TradeOverlay& trade_overlay() const { return trades_; }
     // The trade under a point (an index in trade_overlay().trades), from the last paint's geometry: within 8 px of a mark
@@ -219,7 +220,10 @@ private:
     void render_drawings_layer(QPainter& p, const Pane& pane, const LayerState& l);
     void render_trades_layer(QPainter& p, const Pane& pane, const LayerState& l);
     void render_trade_hover(QPainter& p);
-    void draw_trade_mark(QPainter& p, int geo, bool hovered);
+    void render_trade_card(QPainter& p, int trade, const QRect& plot);
+    void draw_trade_mark(QPainter& p, int geo);
+    QRectF trade_label_rect(int geo, bool left = false) const;  // a mark's label: right (or left) of the marker, label font
+    QStringList trade_outside_notes(int trade) const;  // "Filled 17:42 ET, outside this chart's session" (O9)
     // Fill items: an indicator-layer entry whose config holds {"fill": {centre, outlier, above, below}}.
     static bool is_fill(const LayerState& l);
     bool chart_visible() const;  // the chart layer is shown (it may be hidden; its axis still applies)
@@ -307,6 +311,9 @@ private:
     TradeOverlay trades_;
     struct MarkGeo {
         int mark{0};
+        int bar{-1};          // its display bar; -1 before the loaded bars (placed by extrapolation, not drawn)
+        bool above{false};
+        double off{0};        // px from the wick to the marker's near edge (its stack slot)
         QPointF c;            // the marker's centre
         QPointF end;          // where lines join it: the tick for a stock, the marker for an option
         double s{4};          // half-size

@@ -9,6 +9,7 @@ const QVector<ChartToolbarButton>& chart_toolbar_buttons() {
     static const QVector<ChartToolbarButton> b = {
         {"search", "Search symbols (\U0001F50D)"}, {"type", "Chart type"},       {"session", "Regular / extended hours (RTH/ETH)"},
         {"live", "Live updates"},                   {"indicators", "Indicators"}, {"drawing", "Drawing tools (✎)"},
+        {"trades", "Trades (your trades on the chart)"},
         {"layers", "Layer manager"},
         {"new_chart", "New chart (+ beside the chart's tab)"},
     };

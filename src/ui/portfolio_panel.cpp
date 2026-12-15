@@ -463,9 +463,10 @@ Instrument PortfolioPanel::chart_target(const Instrument& in) const {
     if (!in.is_option()) return in;
     if (in.underlying)
         if (auto u = ctx_.master->by_id(in.underlying)) return *u;
-    QString root = in.option_root;
-    while (!root.isEmpty() && root.back().isDigit()) root.chop(1);
-    if (auto u = ctx_.master->resolve(root)) return *u;
+    // Else the stock its root names by the shared rule (0016 C2), as the chart and the trade markers do: DEMO1's options
+    // under DEMO1, SPXW's under SPX, AAPL1's under AAPL.
+    if (!in.option_root.isEmpty())
+        if (auto u = ctx_.master->resolve(ctx_.master->underlying_of_root(in.option_root))) return *u;
     return {};
 }
 

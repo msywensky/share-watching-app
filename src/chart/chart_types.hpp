@@ -247,10 +247,13 @@ struct OpenLine {
 };
 
 // The hover card's text, built with the trade (the view adds the notes it alone knows: a fill outside the chart's bars).
+// The fill table's header and rows are columns separated by tabs: role, time, side, quantity, price, and for an option the
+// underlying at the fill.
 struct TradeCard {
     QString title;        // "SPY 582C 0DTE · Long call · Closed"
     QString account;      // "PAPER · DU•••123 · IB"
-    QStringList fills;    // one per fill
+    QString fill_header;  // "\tTime (ET)\tSide\tQty\tPrice\tSPY at fill"
+    QStringList fills;    // one per fill: "Entry\t10:02:30\tBUY\t5\t2.00\t581.12 mid"
     QStringList figures;  // hold, gross, fees and net; or what is open
     QStringList notes;
 };

@@ -715,6 +715,11 @@ ChartWindow* MainWindow::new_chart_window(const QString& symbol, const QString& 
             if (o != w && o->link_group() == g) o->set_interval(iv);
     });
     connect(w, &ChartWindow::trigger_event, this, [this](const TriggerEvent& e) { triggers_->add(e); });
+    // One account for every chart's trades (0016 O3): the one picked in any chart's Trades menu. A new chart reads the
+    // saved choice (chart_trades_account) itself.
+    connect(w, &ChartWindow::trades_account_chosen, this, [this](const QString& key) {
+        for (auto* o : charts_) o->set_trades_account(key);
+    });
     connect(dock, &ads::CDockWidget::closed, this, [this, id] {
         charts_.remove(id);
         chart_docks_.remove(id);
