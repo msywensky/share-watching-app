@@ -267,7 +267,9 @@ TEST_CASE("options stored under the stock the old rule named are repaired, and a
     const auto spxw_stock = s.market->upsert_instrument(stock(0, "SPXW"));
     const auto spx = s.market->upsert_instrument(stock(0, "SPX"));
     const auto rutw_stock = s.market->upsert_instrument(stock(0, "RUTW"));  // RUT isn't stored
-    auto option = [&](const QString& occ, InstrumentId underlying) {
+    const auto zzz = s.market->upsert_instrument(stock(0, "ZZZ"));
+    const auto zzz1 = s.market->upsert_instrument(stock(0, "ZZZ1"));  // a stock named like ZZZ's adjusted class
+    auto contract = [](const QString& occ, InstrumentId underlying) {
         const auto p = market::symbology::parse_occ(occ);
         REQUIRE(p);
         Instrument in;
@@ -280,19 +282,31 @@ TEST_CASE("options stored under the stock the old rule named are repaired, and a
         in.right = p->right;
         in.multiplier = 100;
         in.option_root = p->root;
-        return s.market->upsert_instrument(in);
+        return in;
+    };
+    auto option = [&](const QString& occ, InstrumentId underlying) { return s.market->upsert_instrument(contract(occ, underlying)); };
+    // A chain's rows: upsert_chain names their underlying.
+    auto chain = [&](const QString& occ, InstrumentId underlying) {
+        const auto in = contract(occ, underlying);
+        const auto out = s.market->upsert_chain({"demo", "", underlying, in.expiry, in.option_root}, {{in, kNaN, {}}}, 1000);
+        REQUIRE(out.size() == 1);
+        return out[0].id;
     };
     const auto o1 = option("DEMO1261218C00100000", demo);    // wrong: DEMO1 is a stock
     const auto o21 = option("DEMO21261218C00100000", demo);  // wrong: DEMO21 is DEMO2's class
     const auto a1 = option("AAPL1261218C00250000", aapl);    // right: an adjusted class under its stock
-    const auto x1 = option("XYZ1261218C00050000", abc);      // a chain's underlying (upsert_chain wrote it): kept
+    const auto x1 = chain("XYZ1261218C00050000", abc);       // a chain's underlying (an adjusted option after a merger): kept
+    const auto zc = chain("ZZZ1261218C00010000", zzz);       // a chain's adjusted class, though a stock ZZZ1 is stored: kept
+    const auto ze = option("ZZZ1261218P00010000", zzz);      // the same root, but ensure's: the rule says ZZZ1
     const auto q12 = option("QRS12261218C00010000", qrs);    // the rule's QRS1 isn't stored: kept, and not created
     const auto o9 = option("DEMO1261218P00090000", demo1);   // already right
     const auto w = option("SPXW261218C05800000", spxw_stock);  // wrong: SPXW settles on SPX
     const auto rw = option("RUTW261218C02400000", rutw_stock); // RUT isn't stored: kept
     const int count = s.market->instrument_count();
 
-    CHECK(master.repair_option_underlyings() == 3);
+    CHECK(master.repair_option_underlyings() == 4);
+    CHECK(s.market->instrument(zc)->underlying == zzz);
+    CHECK(s.market->instrument(ze)->underlying == zzz1);
     CHECK(s.market->instrument(o1)->underlying == demo1);
     CHECK(s.market->instrument(w)->underlying == spx);
     CHECK(s.market->instrument(rw)->underlying == rutw_stock);
@@ -328,6 +342,12 @@ TEST_CASE("the master stores a new option under the stock its root names", "[mar
     REQUIRE(a1);
     CHECK(master.by_id(a1->underlying)->code == "AAPL");
     CHECK_FALSE(s.market->find("DEMO"));  // no stock "DEMO"
+    // A root ending in two digits whose stocks aren't stored: never a new stock whose ticker ends in a digit (the rule
+    // would take QRS1 for a stock from then on), so it goes under QRS until QRS1 is stored and the repair moves it.
+    const auto q12 = master.resolve("QRS12261218C00010000");
+    REQUIRE(q12);
+    CHECK(master.by_id(q12->underlying)->code == "QRS");
+    CHECK_FALSE(s.market->find("QRS1"));
     CHECK(master.underlying_of_root("DEMO1") == "DEMO1");
     CHECK(master.underlying_of_root("DEMO31") == "DEMO3");
 }

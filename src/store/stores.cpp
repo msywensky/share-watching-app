@@ -295,13 +295,18 @@ QVector<Instrument> MarketStore::options_of(InstrumentId underlying, const QDate
 QVector<Instrument> MarketStore::options_for_root_repair(const QStringList& roots) {
     std::lock_guard lock(m_);
     QVector<Instrument> out;
-    // A compact OCC symbol is the root and 15 characters (yymmdd, C or P, the strike in 8 digits): the root is what comes
-    // before them, and its last character the one just before.
+    // The root: option_root, else the compact OCC symbol without its 15-character tail (yymmdd, C or P, the strike in 8
+    // digits), as ensure took it.
     QStringList marks;
     for (int i = 0; i < roots.size(); ++i) marks << QString("?%1").arg(i + 1);
-    const QString in_roots = marks.isEmpty() ? QString() : QString(" OR upper(substr(symbol, 1, length(symbol) - 15)) IN (%1)").arg(marks.join(", "));
-    auto s = db_->prepare(QString("SELECT %1 FROM instrument WHERE kind = 'option' AND length(symbol) > 15 "
-                                  "AND (substr(symbol, length(symbol) - 15, 1) GLOB '[0-9]'%2)").arg(QString(kInstrumentCols), in_roots));
+    const QString in_roots = marks.isEmpty() ? QString() : QString(" OR x.root IN (%1)").arg(marks.join(", "));
+    auto s = db_->prepare(QString("SELECT %1 FROM instrument WHERE id IN ("
+                                  "SELECT x.id FROM (SELECT id, underlying_id, upper(COALESCE(NULLIF(option_root, ''), "
+                                  "substr(symbol, 1, length(symbol) - 15))) AS root FROM instrument "
+                                  "WHERE kind = 'option' AND chain_fetched_at IS NULL AND length(symbol) > 15) x "
+                                  "JOIN instrument u ON u.id = x.underlying_id "
+                                  "WHERE (substr(x.root, -1) GLOB '[0-9]'%2) AND upper(u.symbol) = rtrim(x.root, '0123456789'))")
+                              .arg(QString(kInstrumentCols), in_roots));
     for (int i = 0; i < roots.size(); ++i) s.bind(i + 1, roots[i].toUpper());
     while (s.step()) out.push_back(row_to_instrument(s));
     return out;

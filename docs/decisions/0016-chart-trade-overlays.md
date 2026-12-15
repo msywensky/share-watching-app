@@ -164,18 +164,24 @@ All three were built in H1 to H3 (merged 2026-12-15, #70).
   alias). Its users: `InstrumentMaster::ensure` and `underlying_of_root` (the store's stocks), `normalise` (the master
   through `Env::instrument`), C1's `underlying_of` in `main.cpp` (stored stocks), `OptionChainService::set_underlying`
   (the master), and the Alpaca option stream's greeks, which hold no master: there a digit-ending root drops one digit,
-  which is right for Alpaca's adjusted classes (the demo's DEMO1 is never on Alpaca). `ensure` changed in two ways: a
-  digit-ending root that is a stored stock is its own underlying, and a cash-settled root goes under its index (SPXW
-  under SPX, before C2 under a stock "SPXW").
+  which is right for Alpaca's adjusted classes (the demo's DEMO1 is never on Alpaca). `ensure` changed in three ways: a
+  digit-ending root that is a stored stock is its own underlying; a cash-settled root goes under its index (SPXW under
+  SPX, before C2 under a stock "SPXW"); and it never creates a stock whose ticker ends in a digit (the rule would take
+  it for a stock from then on). When the rule names such a stock and it isn't stored (QRS12's QRS1), the option goes
+  under the root without its digits, as before C2, until the repair moves it.
 - **The repair.** `InstrumentMaster::repair_option_underlyings`, called by `main.cpp` at each start before any service
-  holds an instrument. It re-points an option whose root ends in a digit or is cash-settled, when it is held under the
-  stock the old `ensure` named (the root without every trailing digit) and the rule names another stock that is stored.
-  A row under any other underlying is a chain's (`upsert_chain` wrote it; an adjusted option after a merger can belong to
-  another company) and is kept. It creates nothing and writes in one transaction. The plan called it a one-time pass;
-  it runs at each start instead of as a market-store migration, because a migration would copy the whole market cache
-  for its backup (`store::migrate`) and could not repair a row whose stock is stored only later. Each start reads the
-  options whose root ends in a digit or is cash-settled (one scan of the instrument table, which no index covers); once
-  repaired, they change nothing.
+  holds an instrument. It re-points an option when four things hold: no chain wrote it (`chain_fetched_at` is NULL; only
+  `upsert_chain` sets it, and a chain names its own underlying: an adjusted option after a merger can belong to another
+  company); its root ends in a digit or is cash-settled; it is held under the stock the old `ensure` named (the root
+  without every trailing digit); and the rule names another stock that is stored. It creates nothing and writes in one
+  transaction. The plan called it a one-time pass; it runs at each start instead of as a market-store migration, because
+  a migration would copy the whole market cache for its backup (`store::migrate`) and could not repair a row whose stock
+  is stored only later. Each start runs one query (`MarketStore::options_for_root_repair`: a scan of the instrument
+  table, which no index covers) that returns only rows still under the old rule's stock, then one `find` per distinct
+  root. A repaired row isn't returned again; one the rule leaves where it is (AAPL1 under AAPL) is, and costs only its
+  root's check.
+- **For C3.** `TradeHistoryService::through()` stops at today's year (H3, for the YTD timeframe), so Today's `through`
+  is `fill_date(now)`: on Sunday 31 December evening, a fill dated 2 January would otherwise miss Today.
 - **The demo showcase.** Its option fills record the underlying's price from the demo's `price_at`, basis `"last"`, at
   the fill's time, so the smoke screenshot's cards show one.
 

@@ -3,6 +3,7 @@
 
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QHash>
 #include <QDebug>
 #include <QMetaObject>
 #include <QPointer>
@@ -328,19 +329,24 @@ QString InstrumentMaster::underlying_of_root(const QString& root) {
 
 int InstrumentMaster::repair_option_underlyings() {
     QVector<QPair<InstrumentId, InstrumentId>> changes;
+    QHash<QString, InstrumentId> stocks;  // the stock each root names, looked up once per root
+    // Only rows no chain wrote, held under the stock the old rule named (the store's query checks both).
     for (const auto& o : store_.options_for_root_repair(symbology::cash_settled_roots())) {
         QString root = o.option_root;
         if (root.isEmpty())
             if (auto occ = symbology::parse_occ(o.code)) root = occ->root;
-        QString old = root;  // what ensure gave before C2
-        while (!old.isEmpty() && old.back().isDigit()) old.chop(1);
-        const QString code = underlying_of_root(root);
-        if (code.isEmpty() || old.isEmpty() || code.compare(old, Qt::CaseInsensitive) == 0) continue;
-        const auto held = o.underlying ? store_.instrument(o.underlying) : std::nullopt;
-        if (!held || held->code.compare(old, Qt::CaseInsensitive) != 0) continue;
-        const auto u = store_.find(code);
-        if (!u || u->is_option() || u->id == o.underlying) continue;
-        changes.push_back({o.id, u->id});
+        root = root.toUpper();
+        auto it = stocks.constFind(root);
+        if (it == stocks.constEnd()) {
+            QString old = root;  // what ensure gave before C2
+            while (!old.isEmpty() && old.back().isDigit()) old.chop(1);
+            const QString code = underlying_of_root(root);
+            InstrumentId id = 0;
+            if (!code.isEmpty() && code.compare(old, Qt::CaseInsensitive) != 0)
+                if (const auto u = store_.find(code); u && !u->is_option()) id = u->id;
+            it = stocks.insert(root, id);
+        }
+        if (*it && *it != o.underlying) changes.push_back({o.id, *it});
     }
     store_.set_option_underlyings(changes);
     return int(changes.size());
@@ -357,16 +363,22 @@ InstrumentId InstrumentMaster::ensure(const Instrument& in) {
                 if (auto occ = symbology::parse_occ(x.code)) root = occ->root;
             // The shared root rule: a cash-settled root's index, a stock whose ticker ends in a digit (DEMO1), else an
             // adjusted class's stock (AAPL1 -> AAPL).
-            const QString und = underlying_of_root(root);
-            if (!und.isEmpty()) {
-                if (auto u = store_.find(und)) {
-                    x.underlying = u->id;
-                } else {
-                    Instrument st;
-                    st.code = und;
-                    st.synthetic = x.synthetic;
-                    x.underlying = store_.upsert_instrument(st);
-                }
+            QString und = underlying_of_root(root);
+            std::optional<Instrument> u = und.isEmpty() ? std::nullopt : store_.find(und);
+            // Never create a stock whose ticker ends in a digit: the rule would take it for a stock from then on (QRS12's
+            // QRS1 would hold QRS's adjusted class). Such a root goes under the stock without its digits, as before C2,
+            // until its own stock is stored and repair_option_underlyings moves it.
+            if (!u && !und.isEmpty() && und.back().isDigit()) {
+                while (!und.isEmpty() && und.back().isDigit()) und.chop(1);
+                if (!und.isEmpty()) u = store_.find(und);
+            }
+            if (u) {
+                x.underlying = u->id;
+            } else if (!und.isEmpty()) {
+                Instrument st;
+                st.code = und;
+                st.synthetic = x.synthetic;
+                x.underlying = store_.upsert_instrument(st);
             }
         }
     }

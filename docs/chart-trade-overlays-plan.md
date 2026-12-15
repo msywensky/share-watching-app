@@ -76,9 +76,10 @@ line for a position still open, and a card with the details when the pointer is 
 - option trades whose underlying is S. The underlying comes from H2's rule: the instrument master's underlying, else the
   OCC root, with the cash-settled roots mapped to their index (SPXW → SPX). An adjusted root (`AAPL1`) goes through the
   master, else counts under its stock (AAPL); a root that the master knows as a stock (the demo's `DEMO1`) is its own
-  underlying (owner, 2026-12-14). In code this is `Trade::underlying`, set by H2's `normalise`. `InstrumentMaster::ensure`
-  still drops every trailing digit when it stores an option's underlying (DEMO1's options under a stock "DEMO"), and
-  `normalise` takes the master's underlying first, so those trades would leave DEMO1's chart: C2 gives both one rule.
+  underlying (owner, 2026-12-14). In code this is `Trade::underlying`, set by H2's `normalise`. Before C2,
+  `InstrumentMaster::ensure` dropped every trailing digit when it stored an option's underlying (DEMO1's options under a
+  stock "DEMO"), and `normalise` takes the master's underlying first, so those trades would have left DEMO1's chart. C2
+  gave both one rule and repairs the rows already stored (0016, "As built in C2").
 
 **The Trades layer (O5).** Every window has exactly one. It is drawn in pane 0, in z-order with the other layers (new
 ones get z 110, above the Drawings layer's 100), at the layer's opacity. Its `config`:
@@ -331,7 +332,9 @@ Agent: infra-dev. Needs H3 (merged).
    `trades::ChartTrades for_underlying(const Trades&, const QVector<Fill>&, const QString& symbol, const QString& account_key, ChartMode, const QDate& from, const QDate& through)`.
    - The trades and fills are the service's `trades()` and `fills()`. `account_key` is `Trade::account_key()`
      (`<broker>/<account>`, the `chart_trades_account` setting). `ChartMode` is Today or All. For Today, `from` is the
-     last trading date and `through` the service's `through()`.
+     last trading date and `through` the service's `through()`. (As built: `trades::last_trading_date`. C3 passes
+     `fill_date(now)` as `through` rather than `through()`, which H3 caps at today's year for the YTD timeframe: on
+     Sunday 31 December evening, a fill dated 2 January would otherwise miss Today.)
    - It returns the account's trades (closed, open, expired) whose `Trade::underlying` is the symbol. Each has its legs
      (role, split parts, and the recorded underlying of the fill that `Leg::fill_id` names; an expiry close has none),
      its FIFO matches (`Trade::matches`), net, gross, fees state, hold and notes.
@@ -345,8 +348,8 @@ Agent: infra-dev. Needs H3 (merged).
      (`options/options.cpp`, `alpaca/alpaca_options.cpp`'s `underlying_of_root`, which gives the greeks their spot) all
      use it, so a DEMO1 option is stored and counted under DEMO1, not a stock "DEMO".
    - Contracts already stored under a wrong underlying keep it: `resolve` returns a stored row as it is, and only a chain
-     fetch (`upsert_chain`) rewrites `underlying_id`. C2 repairs them (a one-time pass over the stored options whose
-     root ends in a digit) and tests it on a store made before the fix.
+     fetch (`upsert_chain`) rewrites `underlying_id`. C2 repairs them and tests it on rows written as the old `ensure`
+     wrote them. (As built, 0016: a pass at each start, not a migration, over the options no chain wrote.)
 4. The synthetic source's showcase option fills get a recorded underlying (the demo's `price_at` at the fill), so the
    smoke screenshot's cards show one.
 5. Tests (`tests/app/test_trades.cpp`, `[trades][chart]`). H2's tests already cover the OCC root mapping (SPXW, AAPL1,
