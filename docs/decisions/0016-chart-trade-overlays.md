@@ -30,7 +30,7 @@ The plan started from a prompt written by another model. Where it disagreed with
 - **O2, option contract charts stay deferred.** Option fills are drawn on the underlying's chart. A bullish trade (long
   call, short put) goes below the bars, a bearish one (long put, short call) above.
 - **O3, one account, shared by every chart.** The Trades menu lists each account with its PAPER or LIVE badge. The choice
-  is the `Setting` `chart_trades_account` (`<broker>:<account>`). It starts on the last account chosen, else the first live
+  is the `Setting` `chart_trades_account` (`<broker>/<account>`, the form of `Trade::account_key()`). It starts on the last account chosen, else the first live
   account, else the first paper one. Demo accounts are listed only in `--demo`.
 - **O4, the underlying's price is recorded at fill time** (C1). Fills recorded before C1, or without a fresh quote, show
   "—" with the reason.
@@ -58,7 +58,8 @@ The plan started from a prompt written by another model. Where it disagreed with
 The full rules are in the plan ("Definitions"). These are the ones the tests hold to.
 
 - **Which trades:** the chosen account's trades whose stock symbol is the chart's symbol, or whose option underlying is
-  (H2's rule: the instrument master's underlying, else the OCC root, SPXW → SPX).
+  (H2's rule: the instrument master's underlying, else the OCC root, SPXW → SPX). C2 makes `InstrumentMaster::ensure`
+  follow the same rule, so the master never files a DEMO1 option under a stock "DEMO".
 - **Today:** trades with a fill dated from the last trading date through the date a fill made now lands on (0015's
   dates, D16), plus every open trade: on a weekend, fills since Friday's close (dated Monday) count too (owner,
   2026-12-14). **All:** every trade; only what falls inside the loaded bars is drawn.
@@ -81,14 +82,19 @@ The full rules are in the plan ("Definitions"). These are the ones the tests hol
   `swa_ui` from `trades::ChartTrades`. It gets colour roles, not colours, so a theme change needs no rebuild. The selection
   (`trades::for_underlying`) lives in `swa_trades`.
 - **The service is shared.** `TradeHistoryService` reads while a lease is held: by the page while it is shown, and by each
-  chart window while its Trades layer is shown and the window is visible.
+  chart window while its Trades layer is shown and the window is shown in the workspace
+  (`ChartWindow::shown_in_workspace()`, H4).
 - **Rendering.** The Trades layer draws in the cached pass, at its place in z-order, in pane 0. The highlight, the hovered
   trade's text (with Text on mouseover) and the card draw in the overlay pass. The hit geometry is recorded while
   painting, as the legend's is.
 - **Recording the underlying (C1).**
-  - `OrderService::on_execution` takes `Env::underlying_mark` for a live option fill (`Execution::received` set). It uses a
-    quote that is fresh (within 5 s of `received`), not stale, and not delayed: the mid, else the last price.
-  - `append_execution` writes it as `raw_json.underlying = {px, basis, at}`. No column; `user_version` stays 3.
+  - For a new live option fill (`Execution::received` set), `OrderService::on_execution` reads the underlying's snapshot
+    from the hub. The order's instrument names the underlying; for an outside order, `Env::underlying_of` asks the
+    instrument master, read only. It uses a quote that is fresh (within 5 s of `received`), not stale, and not delayed:
+    the mid, else the last price.
+  - `append_execution` writes it as `raw_json.underlying = {px, basis, at}`: a JSON number above 0, `"mid"` or `"last"`,
+    and the quote's time as integer epoch milliseconds. No column; `user_version` stays 3. `read_fills` reads it only
+    in that form.
   - The recording never blocks or fails the journal write, and changes no other field.
   - The trading-safety reviewer reviews C1.
 
@@ -102,6 +108,8 @@ The full rules are in the plan ("Definitions"). These are the ones the tests hol
   - Leases replace `set_active(bool)`.
   - The first read happens when the first lease is taken. With the Trades layer on by default, that is at start-up.
   - The synthetic source also makes today's fills on the demo symbols, for the chart smoke test.
+
+All three were built in H1 to H3 (merged 2026-12-15, #70).
 
 ## To be measured (recorded here as each phase measures it)
 
