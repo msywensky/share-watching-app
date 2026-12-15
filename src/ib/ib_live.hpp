@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // swa_ib: IB live stock data (docs/ib-alpaca-trading-plan.md, Phase 5 items 2 and 3).
 //
-// One market data line per granted instrument: reqMktData with generic tick 233 (RTVolume) for stocks, never a
-// regulatory snapshot. Trades come from RTVolume (TradeTopic), bid and ask from ticks 1/2 and 0/3 (QuoteTopic),
-// the session from ticks 14 open, 6 high, 7 low, 9 previous close, 8 volume and 4 last (SessionTopic). Delayed
-// ticks (66 to 76) fill the same fields and the instrument's feed status says "delayed".
+// One market data line per granted instrument: reqMktData with generic tick 375 (RT Trade Volume, tick 77) for
+// stocks, never a regulatory snapshot. Trades come from RT Trade Volume (TradeTopic), which leaves out IB's
+// unreportable trades, as IB's own bars do (RTVolume, 233, would carry them: off-price prints, decision 0009),
+// bid and ask from ticks 1/2 and 0/3 (QuoteTopic), the session from ticks 14 open, 6 high, 7 low, 9 previous
+// close, 8 volume and 4 last (SessionTopic). Delayed ticks (66 to 76) fill the same fields and the instrument's
+// feed status says "delayed".
 //
-// Charts (priority Chart or Ticket, with trades) get reqTickByTickData(AllLast) while the small tick-by-tick pool
-// has room: every trade then reaches the forming bar, and RTVolume trades of that instrument are ignored. Charted
+// Charts (priority Chart or Ticket, with trades) get reqTickByTickData(Last) while the small tick-by-tick pool
+// has room: every trade then reaches the forming bar, and RT Trade Volume trades of that instrument are ignored.
+// "Last", not "AllLast": AllLast adds combo, derivative and average-price trades, which IB's bars leave out; a
+// print IB marks unreported adds volume only. Charted
 // intraday series (FinalBars) get reqHistoricalData(keepUpToDate) with an empty end time: an update for a later
 // bar finalises the previous one (LiveBarTopic, final), a late update for a finalised bar is ignored, and an error
 // that ends the stream restarts it and has the gap fetched again.
@@ -41,7 +45,7 @@ namespace swa::ib {
 // IB tick types used here (IB's public tick-type table).
 namespace tick {
 inline constexpr int BidSize = 0, Bid = 1, Ask = 2, AskSize = 3, Last = 4, LastSize = 5, High = 6, Low = 7, Volume = 8,
-                     Close = 9, Open = 14, LastTimestamp = 45, RtVolume = 48;
+                     Close = 9, Open = 14, LastTimestamp = 45, RtTradeVolume = 77;
 inline constexpr int DelayedBid = 66, DelayedAsk = 67, DelayedLast = 68, DelayedBidSize = 69, DelayedAskSize = 70,
                      DelayedLastSize = 71, DelayedHigh = 72, DelayedLow = 73, DelayedVolume = 74, DelayedClose = 75,
                      DelayedOpen = 76, DelayedLastTimestamp = 88;
@@ -68,8 +72,8 @@ struct TickFields {
     std::uint8_t apply_size(int type, double value, Millis now);
 };
 
-// RTVolume (tick 48): "price;size;time in ms;total volume;VWAP;single trade". Price and size are empty for a
-// volume-only update.
+// RT Trade Volume (tick 77; RTVolume, tick 48, has the same form): "price;size;time in ms;total volume;VWAP;single
+// trade". Price and size are empty for a volume-only update.
 struct RtVolume {
     double price{kNaN}, size{kNaN}, total_volume{kNaN};
     Millis time{0};

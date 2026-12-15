@@ -249,7 +249,7 @@ TEST_CASE("measurements for decision 0009 against a real paper TWS or Gateway", 
     // ---------------------------------------------------------------- entitlement and the market data type
     rep.section("Market data type and entitlement");
     p.conn.send(encode_req_market_data_type(1));
-    const int aapl = p.mkt(stock("AAPL"), "233", false);
+    const int aapl = p.mkt(stock("AAPL"), "375", false);
     p.wait([&] { return p.req[aapl].md_type != 0 || p.req[aapl].refused_code(); }, 8000);
     p.pause(2000);
     const int live_type = p.req[aapl].md_type;
@@ -261,7 +261,7 @@ TEST_CASE("measurements for decision 0009 against a real paper TWS or Gateway", 
         p.conn.send(encode_req_market_data_type(3));
         const int ticks_before = p.req[aapl].ticks;
         p.pause(1500);
-        const int msft = p.mkt(stock("MSFT"), "233", false);
+        const int msft = p.mkt(stock("MSFT"), "375", false);
         p.wait([&] { return p.req[msft].md_type != 0; }, 8000);
         p.pause(regular ? 5000 : 1500);
         const bool still_flowing = p.req[aapl].ticks > ticks_before;
@@ -326,7 +326,7 @@ TEST_CASE("measurements for decision 0009 against a real paper TWS or Gateway", 
                 p.req[snap].error_text());
         const QString held = sym_of.value(open.first());
         const int tbt = p.next();
-        p.conn.send(encode_req_tick_by_tick(tbt, stock(held), "AllLast", 0, false));
+        p.conn.send(encode_req_tick_by_tick(tbt, stock(held), "Last", 0, false));
         p.pause(4000);
         rep.row("Does tick-by-tick need a free line?",
                 p.req[tbt].refused_code() == 101 ? "yes: refused with 101 while every line was in use"
@@ -357,7 +357,7 @@ TEST_CASE("measurements for decision 0009 against a real paper TWS or Gateway", 
     QString tbt_refusal;
     for (int i = 0; i < 12 && p.alive(); ++i) {
         const int id = p.next();
-        p.conn.send(encode_req_tick_by_tick(id, stock(kSymbols[i]), "AllLast", 0, false));
+        p.conn.send(encode_req_tick_by_tick(id, stock(kSymbols[i]), "Last", 0, false));
         tbts << id;
         p.pause(700);
         if (p.req[id].refused_code()) {  // 10190 is the limit; another code (no entitlement) is reported as it is
