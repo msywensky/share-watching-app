@@ -11,7 +11,9 @@
 #include <QApplication>
 #include <QGuiApplication>
 #include <QScreen>
+#include <QActionGroup>
 #include <QCloseEvent>
+#include <QStackedWidget>
 #include <QDesktopServices>
 #include <QFileInfo>
 #include <QFile>
@@ -45,10 +47,12 @@
 #include "ui/option_chain.hpp"
 #include "ui/order_ticket.hpp"
 #include "ui/orders_panel.hpp"
+#include "trades/trade_history.hpp"
 #include "trading/order_service.hpp"
 #include "ui/chart_prefs.hpp"
 #include "ui/ui_font.hpp"
 #include "ui/script_editor.hpp"
+#include "ui/trade_history_panel.hpp"
 
 namespace swa::ui {
 
@@ -78,11 +82,45 @@ MainWindow::MainWindow(AppContext& ctx, QWidget* parent) : QMainWindow(parent), 
     tb->setObjectName("workspace-toolbar");
     tb->setMovable(false);
     tb->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    // The view switch: the dock workspace, or the Trade history page in the whole window. The stack is the central widget;
+    // the dock manager, built with the stack as its parent, doesn't make itself central (ADS does that only for a
+    // QMainWindow parent), and still filters this window's events through window().
+    stack_ = new QStackedWidget(this);
+    stack_->setObjectName("views");
+    setCentralWidget(stack_);
+    if (ctx_.trade_history) {
+        auto* views = new QActionGroup(this);
+        views->setExclusive(true);
+        charts_action_ = new QAction("Charts", views);
+        charts_action_->setObjectName("view_charts");
+        charts_action_->setCheckable(true);
+        charts_action_->setChecked(true);
+        charts_action_->setShortcut(QKeySequence("Ctrl+1"));  // ⌘1 on macOS
+        charts_action_->setToolTip("The chart windows and panels (Ctrl+1)");
+        history_action_ = new QAction("Trade history", views);
+        history_action_->setObjectName("view_trade_history");
+        history_action_->setCheckable(true);
+        history_action_->setShortcut(QKeySequence("Ctrl+2"));
+        history_action_->setToolTip("Closed trades and P&L for one account (Ctrl+2)");
+        connect(charts_action_, &QAction::triggered, this, [this] { show_view(View::Charts); });
+        connect(history_action_, &QAction::triggered, this, [this] { show_view(View::TradeHistory); });
+        tb->addAction(charts_action_);
+        tb->addAction(history_action_);
+        tb->addSeparator();
+    }
     auto* save_as = tb->addAction("Save as…", this, [this] { save_workspace_as(); });
     save_as->setToolTip("Save every chart window and its layers (drawings included) as a named workspace");
     auto* load = tb->addAction("Load…", this, [this] { load_workspace_interactive(); });
     load->setToolTip("Restore every chart window and its layers from a saved workspace");
-    docks_ = new ads::CDockManager(this);
+    docks_ = new ads::CDockManager(stack_);
+    docks_->setObjectName("workspace");
+    stack_->addWidget(docks_);
+    if (ctx_.trade_history) {
+        history_ = new TradeHistoryPanel(ctx_, stack_);
+        stack_->addWidget(history_);
+        connect(history_, &TradeHistoryPanel::state_changed, this, &MainWindow::schedule_save);
+    }
+    stack_->setCurrentWidget(docks_);
     connect(docks_, &ads::CDockManager::dockAreaCreated, this, &MainWindow::add_new_chart_button);
     ads_sheet_ = docks_->styleSheet();  // the library's sheet; set_theme appends the tab colours
     if (ctx_.orders && ctx_.orders->has_router()) {
@@ -146,6 +184,18 @@ MainWindow::~MainWindow() {
     ctx_.open_settings = nullptr;
 }
 
+void MainWindow::show_view(View v) {
+    if (v == View::TradeHistory && !history_) return;
+    QWidget* page = v == View::TradeHistory ? static_cast<QWidget*>(history_) : docks_;
+    if (charts_action_) (v == View::TradeHistory ? history_action_ : charts_action_)->setChecked(true);
+    if (stack_->currentWidget() == page) return;
+    stack_->setCurrentWidget(page);
+}
+
+MainWindow::View MainWindow::view() const { return history_ && stack_->currentWidget() == history_ ? View::TradeHistory : View::Charts; }
+
+QWidget* MainWindow::workspace() const { return docks_; }
+
 void MainWindow::open_ticket(const TicketRequest& r) {
     if (!ctx_.orders) return;
     if (!ticket_) ticket_ = new OrderTicket(ctx_, this);
@@ -155,6 +205,7 @@ void MainWindow::open_ticket(const TicketRequest& r) {
 
 void MainWindow::open_orders(int tab) {
     if (!orders_dock_) return;
+    if (!orders_dock_->isInFloatingContainer()) show_view(View::Charts);
     if (orders_dock_->isClosed()) orders_dock_->toggleView(true);
     orders_dock_->raise();
     orders_->show_tab(OrdersModel::Tab(tab));
@@ -166,6 +217,7 @@ void MainWindow::open_settings(const QString& page) {
     if (d.exec() == QDialog::Accepted) {
         apply_display_settings();
         if (ticket_) ticket_->reload_settings();  // the quantity buttons
+        if (ctx_.trade_history) ctx_.trade_history->reload_settings();  // the fee estimates (D6)
     }
 }
 
@@ -283,13 +335,13 @@ void MainWindow::build_panels() {
     connect(chain_, &OptionChainPanel::link_group_chosen, this, &MainWindow::chain_colour_chosen);
     connect(chain_, &OptionChainPanel::add_to_watchlist, this, [this](const Instrument& in) {
         watchlist_->add_symbol(in);
-        if (watchlist_dock_->isClosed()) watchlist_dock_->toggleView(true);
+        show_watchlist();
         statusBar()->showMessage("Added " + in.display_name() + " to the watchlist", 4000);
     });
     connect(portfolio_, &PortfolioPanel::state_changed, this, &MainWindow::schedule_save);
     connect(portfolio_, &PortfolioPanel::add_to_watchlist, this, [this](const Instrument& in) {
         watchlist_->add_symbol(in);
-        if (watchlist_dock_->isClosed()) watchlist_dock_->toggleView(true);
+        show_watchlist();
         statusBar()->showMessage("Added " + in.display_name() + " to the watchlist", 4000);
     });
     // The Orders window: only with an order router; registered closed below the charts (View → Orders).
@@ -339,6 +391,7 @@ void MainWindow::dock_panels_default(const QVector<ads::CDockWidget*>& panels) {
 }
 
 void MainWindow::show_panels(bool on) {
+    if (on) show_view(View::Charts);
     for (auto* d : panel_docks()) d->toggleView(on);
     schedule_save();
 }
@@ -346,6 +399,7 @@ void MainWindow::show_panels(bool on) {
 void MainWindow::build_menus() {
     auto* file = menuBar()->addMenu("&File");
     new_action_ = file->addAction("New chart window", QKeySequence::New, this, [this] {
+        show_view(View::Charts);
         // From a chart with a symbol (it, or a widget in it, has focus): a chart in its colour.
         for (QWidget* f = QApplication::focusWidget(); f; f = f->parentWidget())
             if (auto* from = qobject_cast<ChartWindow*>(f)) {
@@ -388,12 +442,22 @@ void MainWindow::build_menus() {
     file->addAction("Exit", QKeySequence::Quit, this, &QWidget::close);
 
     auto* view = menuBar()->addMenu("&View");
+    if (charts_action_) {
+        view->addAction(charts_action_);
+        view->addAction(history_action_);
+        view->addSeparator();
+    }
     auto* layouts = view->addMenu("Layout presets");
     for (const QString p : {"1", "2 side by side", "2 stacked", "2x2", "1+2", "1+3", "2x3", "2x4"})
         layouts->addAction(p, this, [this, p] { apply_layout_preset(p); });
     view->addSeparator();
     // One checkable entry per panel window (ticked while it is open), plus all of them at once.
-    for (auto* d : panel_docks()) view->addAction(d->toggleViewAction());
+    for (auto* d : panel_docks()) {
+        view->addAction(d->toggleViewAction());
+        connect(d->toggleViewAction(), &QAction::triggered, this, [this, d](bool on) {
+            if (on && !d->isInFloatingContainer()) show_view(View::Charts);
+        });
+    }
     auto* all = view->addAction("Show / hide all panels", this, [this] {
         bool any_open = false;
         for (auto* d : panel_docks()) any_open = any_open || !d->isClosed();
@@ -439,6 +503,7 @@ void MainWindow::build_menus() {
     });
     ind->addAction("Script editor", this, [this] {
         script_editor();
+        if (!editor_dock_->isInFloatingContainer()) show_view(View::Charts);
         editor_dock_->toggleView(true);
         editor_dock_->raise();
     });
@@ -609,6 +674,7 @@ ChartWindow* MainWindow::new_chart_window(const QString& symbol, const QString& 
         } while (charts_.contains(id));
     }
     auto* w = new ChartWindow(ctx_, id);
+    w->set_workspace(docks_);  // it keeps streaming while the Trade history view is shown
     w->set_theme(ctx_.user->setting("theme", "dark").toString() == "dark" ? chart::Theme::dark_theme() : chart::Theme::light_theme());
     auto* dock = new ads::CDockWidget("Chart");
     dock->setObjectName(id);
@@ -665,10 +731,23 @@ ChartWindow* MainWindow::new_chart_window(const QString& symbol, const QString& 
     return w;
 }
 
+void MainWindow::show_watchlist() {
+    if (!watchlist_dock_->isClosed()) return;
+    // Opened in the dock workspace: show it. (isFloating() is false for a closed dock, and for one sharing a floating window.)
+    if (!watchlist_dock_->isInFloatingContainer()) show_view(View::Charts);
+    watchlist_dock_->toggleView(true);
+}
+
+void MainWindow::reveal_chart(const ChartWindow* w) {
+    // A chart in the dock workspace is hidden behind the Trade history view; a floating one is already on screen.
+    if (auto* d = chart_dock(w); d && !d->isInFloatingContainer()) show_view(View::Charts);
+}
+
 void MainWindow::send_to_charts(int group, const Instrument& in, bool new_window) {
     if (new_window) {  // "Open in new window": the new chart joins the panel's group
         auto* w = new_chart_window();
         if (!w) return;
+        reveal_chart(w);
         if (group > 0) w->set_link_group(group);
         if (w->set_instrument(in)) link_symbol(w, w->link_group(), in);
         return;
@@ -690,6 +769,7 @@ void MainWindow::send_to_charts(int group, const Instrument& in, bool new_window
         }
     }
     if (!first) return;  // at most 8 windows: new_chart_window has said so
+    reveal_chart(first);
     if (first->set_instrument(in)) link_symbol(first, first->link_group(), in);
 }
 
@@ -713,6 +793,7 @@ void MainWindow::chain_colour_chosen(int group) {
 
 void MainWindow::open_option_chain() {
     const ChartPrefs prefs = load_chart_prefs(*ctx_.user);
+    if (!(prefs.chain_floating && floating_supported())) show_view(View::Charts);
     if (prefs.chain_floating && floating_supported()) {
         chain_dock_->toggleView(true);
         if (!chain_dock_->isFloating()) {
@@ -865,6 +946,7 @@ void MainWindow::set_chain_height(int height) {
 }
 
 void MainWindow::apply_layout_preset(const QString& preset) {
+    show_view(View::Charts);
     static const QHash<QString, int> counts = {{"1", 1}, {"2 side by side", 2}, {"2 stacked", 2}, {"2x2", 4}, {"1+2", 3},
                                                {"1+3", 4}, {"2x3", 6}, {"2x4", 8}};
     const int n = counts.value(preset, 1);
@@ -1040,6 +1122,7 @@ ScriptEditor* MainWindow::script_editor() {
 }
 
 void MainWindow::open_script(const QString& script_id) {
+    show_view(View::Charts);
     script_editor()->open_script(script_id);
     editor_dock_->toggleView(true);
     editor_dock_->raise();
@@ -1064,11 +1147,13 @@ void MainWindow::save_workspace(const QString& name) {
                    {"orders", orders_ ? orders_->state() : QJsonObject()},
                    {"chain", chain_->state()},
                    {"geometry", QString::fromLatin1(saveGeometry().toBase64())}};
+    if (history_) ws.insert("trade_history", history_->state());
     // Workspaces never contain market data (design §3.4).
     ctx_.user->save_workspace(name, ws);
 }
 
 void MainWindow::restore_workspace(const QString& name) {
+    show_view(View::Charts);  // the dock layout is restored while it is shown
     auto ws = ctx_.user->workspace(name);
     restoring_ = true;
     for (auto* d : QList<ads::CDockWidget*>(chart_docks_.values())) d->closeDockWidget();
@@ -1145,6 +1230,7 @@ void MainWindow::restore_workspace(const QString& name) {
     portfolio_->restore(ws->value("portfolio").toObject());
     if (orders_) orders_->restore(ws->value("orders").toObject());
     chain_->restore(ws->value("chain").toObject());
+    if (history_) history_->restore(ws->value("trade_history").toObject());
     QTimer::singleShot(0, this, [this] { ensure_chain_usable(); });  // a chain restored open at an unusable size
     if (auto* w = charts_.value(ws->value("active").toString())) active_ = w;
     restoring_ = false;

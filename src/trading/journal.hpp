@@ -72,6 +72,37 @@ struct JournalOrder {
     QVector<market::Execution> executions;  // nothing a correction replaced
 };
 
+// One execution or commission row of the journal, as the trade history reads it (docs/trade-history-plan.md, H1). A read
+// copy, never written back; nothing on the order path reads it. Rows of app orders and of orders from outside the app alike.
+struct FillRow {
+    qint64 id{0};                      // order_event.id: rows come oldest first, and the reader's watermark is the last id
+    QString source;                    // "execution" or "commission"
+    QString order_ref, exec_id;        // a commission row names the execution it belongs to by exec_id
+    double qty{0}, price{0};           // executions
+    std::optional<double> commission;  // commission rows
+    Millis time{0};                    // order_event.at, UTC
+    QString account, perm_ref, broker_order_id;
+    QString corrects;                  // the exec id this execution replaces; empty for none
+    QString symbol;                    // executions only: the app's symbol (raw_json); empty on a commission row
+    market::Side side{market::Side::Buy};  // executions only (raw_json); a commission row has none
+    std::optional<double> cum_qty;     // the order's cumulative quantity after this execution, where reported
+    // From the order's first op that isn't a cancel; for an order from outside the app (no op) the broker comes from its "ext:<broker>:<id>"
+    // ref and the paper flag stays Unknown. Empty broker: neither (the reader skips the row).
+    QString broker;
+    market::PaperFlag paper{market::PaperFlag::Unknown};
+    double multiplier{0};              // the op's request.instrument.multiplier; 0 = none recorded
+    // The underlying's price recorded with a live option fill (raw_json.underlying, written from 0016's C1): its price, its
+    // basis ("mid" or "last") and the quote's time (UTC ms). Empty for a fill recorded without one.
+    std::optional<double> underlying_px;
+    QString underlying_basis;
+    Millis underlying_at{0};
+};
+
+// The broker an outside order's ref names ("ext:ib:123" -> "ib"); empty for any other ref.
+QString broker_of_outside_ref(const QString& order_ref);
+// The statement OrderJournal::read_fills runs (?1 = the watermark, ?2 = the chunk size); public for the query-plan test.
+QString fill_read_sql();
+
 class OrderJournal {
 public:
     explicit OrderJournal(store::UserStore& user);
@@ -99,6 +130,11 @@ public:
     };
     std::optional<Current> current(const QString& order_ref);
     int op_count(const QString& order_ref = {});
+    // The trade history's read (docs/trade-history-plan.md, "Read path"): the execution and commission rows with an id
+    // above `after_id`, oldest first, at most `limit` of them, every year and every broker, outside orders included. Read
+    // only: no write path changes. Flushes the writer first, then holds the store lock for this one chunk, so a caller
+    // reads a large journal in several calls and an order's journal commit (record_op) waits for one chunk at most.
+    QVector<FillRow> read_fills(qint64 after_id, int limit);
     void flush();
 
     // Tests: fail the next intent commit (as a full disk would).

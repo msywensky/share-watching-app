@@ -23,6 +23,7 @@ class CDockAreaWidget;
 
 class QLabel;
 class QAction;
+class QStackedWidget;
 class QToolButton;
 
 namespace swa::ui {
@@ -32,6 +33,7 @@ class ScriptEditor;
 class OptionChainPanel;
 class OrdersPanel;
 class OrderTicket;
+class TradeHistoryPanel;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -73,6 +75,10 @@ public:
     // Sends a symbol chosen in a panel to the charts in `group` (0: the last-focused chart; a group
     // with no chart opens a new one in it). `new_window`: a new chart, joining the group.
     void send_to_charts(int group, const Instrument& in, bool new_window);
+    // Opens the Watchlist window if closed; in the dock workspace, that view is shown.
+    void show_watchlist();
+    // Shows Charts if `w` is in the dock workspace (behind the Trade history view).
+    void reveal_chart(const ChartWindow* w);
     static constexpr QSize kChainFloatMin{720, 420};  // a floating Option Chain is at least this big
     static constexpr int kChainDockedMin = 220;       // a docked Option Chain shorter than this gets the default share
     static constexpr int kChainDockedShare = 38;      // percent of the chart column a docked chain gets by default
@@ -99,6 +105,17 @@ public:
     void open_settings(const QString& page = {});
     void save_workspace_as();           // every window and its layers, under a name
     void load_workspace_interactive();  // the reverse
+    // The two views (docs/trade-history-plan.md, "The view switch"): the dock workspace, or the Trade history page in the
+    // whole window. Charts keep streaming behind the page; the other panels release their demand as in a hidden tab. The
+    // app starts on Charts (the view isn't saved); opening something in the dock workspace switches back to it. The Trade
+    // history view exists only with a trade history service.
+    enum class View { Charts, TradeHistory };
+    void show_view(View v);
+    View view() const;
+    QAction* charts_action() const { return charts_action_; }
+    QAction* history_action() const { return history_action_; }
+    TradeHistoryPanel* trade_history() const { return history_; }
+    QWidget* workspace() const;  // the dock manager
 
 protected:
     void closeEvent(QCloseEvent* e) override;
@@ -129,6 +146,10 @@ private:
     void chain_colour_chosen(int group);
 
     AppContext& ctx_;
+    QStackedWidget* stack_{nullptr};  // the central widget: the dock workspace, then the Trade history page
+    TradeHistoryPanel* history_{nullptr};
+    QAction* charts_action_{nullptr};
+    QAction* history_action_{nullptr};
     ads::CDockManager* docks_{nullptr};
     QString ads_sheet_;  // the docking library's default stylesheet
     ads::CDockWidget* watchlist_dock_{nullptr};

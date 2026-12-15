@@ -18,10 +18,13 @@
 #include <QLineEdit>
 #include <QDialog>
 
+#include "demo/demo.hpp"
 #include "demo/demo_broker.hpp"
+#include "market/registry.hpp"
 #include "market/symbology.hpp"
 #include "options/options.hpp"
 #include "test_support.hpp"
+#include "trades/round_trips.hpp"
 #include "trading/journal.hpp"
 #include "trading/order_service.hpp"
 #include "ui/dialogs.hpp"
@@ -842,6 +845,35 @@ TEST_CASE("Settings → Trading switches accounts and keeps the limits", "[tradi
         ui::TradingPage signed_off(u.ctx);
         CHECK(signed_off.account_box("demo", "DEMO001")->isEnabled());
     }
+}
+
+TEST_CASE("Settings → Trading saves the order settings whatever the fee estimate fields hold", "[trading][ui]") {
+    // A replace-mode demo router doesn't report commissions, though its registry entry does: the router wins, so its fee
+    // rows show beside the order settings (the trade history's estimates, D6).
+    demo::DemoBroker::Options o;
+    o.replace_mode = true;
+    TradeUi u(o);
+    market::BrokerRegistry brokers;
+    brokers.add(swa::demo::registry_entry());
+    u.ctx.brokers = &brokers;
+    ui::TradingPage page(u.ctx);
+    REQUIRE(page.fee_per_contract("demo"));
+    page.fee_per_contract("demo")->setText("abc");  // refused: stays unset
+    page.fee_per_share("demo")->setText("0.005");
+    auto* box = page.account_box("demo", "DEMO001");
+    REQUIRE(box);
+    box->setChecked(false);
+    page.max_shares()->setValue(250);
+    page.save();
+    CHECK_FALSE(u.svc->account_enabled("demo", "DEMO001"));
+    CHECK(u.svc->limits().max_shares == 250);
+    CHECK(u.ctx.user->setting(trades::fee_setting_key("demo", false)).toString().isEmpty());
+    CHECK(u.ctx.user->setting(trades::fee_setting_key("demo", true)).toString() == "0.005");
+    // With the router's commissions reported (not replace mode), the registry entry agrees: no fee rows.
+    TradeUi plain;
+    plain.ctx.brokers = &brokers;
+    ui::TradingPage reported(plain.ctx);
+    CHECK_FALSE(reported.fee_per_contract("demo"));
 }
 
 TEST_CASE("the main window has an Orders window and an Unknown segment when trading is available", "[trading][ui]") {

@@ -59,8 +59,9 @@ The full rules are in the plan ("Definitions"). These are the ones the tests hol
 
 - **Which trades:** the chosen account's trades whose stock symbol is the chart's symbol, or whose option underlying is
   (H2's rule: the instrument master's underlying, else the OCC root, SPXW → SPX).
-- **Today:** trades with a fill on the current trading date (0015's date, D16), plus every open trade. **All:** every
-  trade; only what falls inside the loaded bars is drawn.
+- **Today:** trades with a fill dated from the last trading date through the date a fill made now lands on (0015's
+  dates, D16), plus every open trade: on a weekend, fills since Friday's close (dated Monday) count too (owner,
+  2026-12-14). **All:** every trade; only what falls inside the loaded bars is drawn.
 - **Marks:**
   - One per fill. A triangle for a stock, a diamond for an option.
   - Filled when opening, hollow when closing.
@@ -94,8 +95,9 @@ The full rules are in the plan ("Definitions"). These are the ones the tests hol
 ## Amendments to 0015 and the trade history plan
 
 - **H1:** `FillRow` carries the recorded underlying (`underlying_px`, `underlying_basis`, `underlying_at`).
-- **H2:** `Trade` carries `matches`, the (opening fill, closing fill, quantity, gross) pairs from FIFO lots, for closed and
-  open trades. They sum to the trade's gross.
+- **H2:** `Trade` carries `matches`, the (opening leg, closing leg, quantity, gross) pairs from FIFO lots, for closed and
+  open trades. They sum to the trade's gross. A leg names its fill; an expiry close is a leg without one. A root ending in
+  a digit that the master knows as a stock (the demo's DEMO1) is its own underlying (owner, 2026-12-14).
 - **H3:**
   - Leases replace `set_active(bool)`.
   - The first read happens when the first lease is taken. With the Trades layer on by default, that is at start-up.

@@ -176,6 +176,7 @@ market::BrokerEntry registry_entry(TransportFactory transport_factory) {
     e.name = "Alpaca";
     e.features = market::History | market::Live | market::OptionChain | market::Account | market::Orders;
     e.default_rank = 1;  // IB (rank 0) wins when configured
+    e.reports_commission = false;  // Alpaca reports no commissions (IOrderRouter capability)
     e.market_db_file = store::kAlpacaMarketDbFile;
     e.fields = {
         {"key_id", "API key ID", "PK… (paper) or AK… (live)", "Market data works with paper or live keys.", BrokerField::Kind::Text, true, {}, {}},

@@ -17,6 +17,7 @@
 #include <QSettings>
 #include <QTimer>
 
+#include <cmath>
 #include <iostream>
 
 #include "app/live.hpp"
@@ -37,6 +38,7 @@
 #include "store/stores.hpp"
 #include "trading/journal.hpp"
 #include "trading/order_service.hpp"
+#include "trades/trade_history.hpp"
 #include "ui/app_context.hpp"
 #include "ui/chart_window.hpp"
 #include "ui/main_window.hpp"
@@ -86,9 +88,17 @@ int main(int argc, char** argv) {
                                     "Do not use a C++ toolchain: built-in indicators load the modules shipped with the app "
                                     "(as on a PC without a compiler); user scripts are not built.");
     QCommandLineOption type_opt("chart-type", "Chart type key for the active window (candles, heikin_ashi, renko, ...).", "type");
+    QCommandLineOption history_opt("trade-history", "Start on the Trade history view instead of the charts.");
+    QCommandLineOption demo_history_opt("demo-trade-history",
+                                        "With --demo: the trade history shows about three years of synthetic fills (never stored) "
+                                        "instead of the journal's.");
     cli.addOptions({demo_opt, alpaca_opt, ib_opt, ib_port_opt, data_opt, shot_opt, delay_opt, exit_opt, build_opt, symbol_opt, interval_opt,
-                    layout_opt, ind_opt, fresh_opt, type_opt, prebuilt_opt, chain_opt});
+                    layout_opt, ind_opt, fresh_opt, type_opt, prebuilt_opt, chain_opt, history_opt, demo_history_opt});
     cli.process(app);
+    if (cli.isSet(demo_history_opt) && !cli.isSet(demo_opt)) {
+        std::cerr << "--demo-trade-history needs --demo: synthetic fills are shown only in demo mode." << std::endl;
+        return 2;
+    }
 
     base::Paths::init(cli.value(data_opt));
     base::init_logging(base::Paths::logs_dir());
@@ -332,6 +342,86 @@ int main(int argc, char** argv) {
         qInfo().noquote() << "Order routers:" << (orders.has_router() ? "yes" : "none") << "· live trading"
                           << (orders.live_signed_off() ? "signed off" : "not signed off");
     }
+    // The trade history (docs/trade-history-plan.md, decision 0015): the journal's fills paired into trades, read only while
+    // its page is shown. Everything it needs from outside the journal comes through trades::Env.
+    trades::Env history_env;
+    history_env.trading_date = [&calendar](Millis t) { return calendar.trading_date("US", t); };
+    history_env.ny_time = [&calendar](const QDate& d, int minute) -> Millis {
+        const auto z = calendar.zone("America/New_York");
+        const qint64 local = (d.toJulianDay() - 2440588) * 86400000LL + qint64(minute) * 60000;  // days since 1970-01-01
+        return z ? z->local_to_utc(local) : local + 5 * 3600000LL;
+    };
+    // The master's own rows only (no lookup creates an instrument): a stock or ETF it knows, and an option's underlying.
+    history_env.instrument = [&market_db](const QString& symbol) -> std::optional<trades::InstrumentInfo> {
+        auto in = market_db->find(symbol);
+        if (!in) return std::nullopt;
+        trades::InstrumentInfo info{in->kind, in->multiplier, {}};
+        if (in->is_option() && in->underlying)
+            if (auto u = market_db->instrument(in->underlying)) info.underlying = u->code;
+        return info;
+    };
+    history_env.paper_of = [&orders](const QString& broker, const QString& account) { return orders.paper_of(broker, account); };
+    // The fee estimates (D6): Settings → Trading's rates for brokers that don't report commissions.
+    history_env.fee_rate = [&user](const QString& broker) {
+        return trades::FeeRate{trades::parse_fee_rate(user->setting(trades::fee_setting_key(broker, false)).toString()),
+                               trades::parse_fee_rate(user->setting(trades::fee_setting_key(broker, true)).toString())};
+    };
+    // Whether a broker reports commissions: its router when it has one this run, else its registry entry (the journal holds
+    // earlier runs' fills of brokers that aren't connected now).
+    history_env.reports_commission = [&orders, &registry](const QString& broker) {
+        if (auto* r = orders.router(broker)) return r->capabilities().reports_commission;
+        if (const auto* e = registry.entry(broker)) return e->reports_commission;
+        return true;  // an unknown broker: its fees show as pending rather than as estimated from nothing
+    };
+    history_env.is_demo = [&registry](const QString& broker) {
+        const auto* e = registry.entry(broker);
+        return e && e->synthetic;
+    };
+    history_env.holiday = [](const QDate& d) { return market::UsCalendar::holiday(d); };
+    history_env.early_close = [](const QDate& d) { return market::UsCalendar::early_close(d); };
+    // The history cache's close, never a fetch: the daily bar, else the last regular-session minute of the day.
+    history_env.close_on = [&market_db, &calendar](const QString& symbol, const QDate& date) -> std::optional<double> {
+        auto in = market_db->find(symbol);
+        if (!in) return std::nullopt;
+        const Millis open = calendar.daily_bar_time("US", date);
+        const int close_min = market::UsCalendar::early_close(date).value_or(market::UsCalendar::kClose);
+        const Millis close = open + qint64(close_min - market::UsCalendar::kOpen) * 60000;
+        std::optional<double> minute;
+        for (const auto& [id, spec] : market_db->series_of(in->id)) {
+            if (spec.price_basis != "trades") continue;
+            if (spec.interval == SourceInterval::D1) {
+                const auto bars = market_db->read_bars(id, open, open + 1, 1);
+                if (!bars.isEmpty() && bars[0].t == open && !is_placeholder(bars[0]) && !is_provisional(bars[0])) return bars[0].c;
+            } else if (spec.interval == SourceInterval::M1 && !minute) {
+                const auto bars = market_db->read_bars(id, close - 60000, close, 1);
+                if (!bars.isEmpty() && !is_placeholder(bars[0]) && bars[0].t_end == close) minute = bars[0].c;
+            }
+        }
+        return minute;
+    };
+    history_env.now = [] { return now_ms(); };
+    std::unique_ptr<trades::FillSource> fill_source;
+    if (cli.isSet(demo_history_opt)) {
+        // The demo's own prices for the fixed fills on DEMO1 and DEMO2, so their chart markers sit on the bars (0016).
+        trades::SyntheticFillSource::PriceAt price;
+        if (auto* dm = dynamic_cast<demo::DemoMarket*>(history_inst ? history_inst->history() : nullptr))
+            price = [dm](const QString& symbol, Millis t) -> std::optional<double> {
+                const double p = dm->price_at(symbol, t);
+                if (!std::isfinite(p) || p <= 0) return std::nullopt;
+                return p;
+            };
+        fill_source = std::make_unique<trades::SyntheticFillSource>(history_env, 20261213, std::move(price));
+    }
+    else fill_source = std::make_unique<trades::JournalFillSource>(order_journal);
+    trades::TradeHistoryService trade_history(std::move(fill_source), history_env, &hub);
+    trade_history.set_include_demo(demo);
+    QObject::connect(&orders, &orders::OrderService::executions_changed, &trade_history,
+                     &trades::TradeHistoryService::on_executions_changed);
+    // A symbol the master didn't know yet (a fresh cache before the symbol lists load) may be a stock now (D15).
+    QObject::connect(&master, &market::InstrumentMaster::master_updated, &trade_history,
+                     &trades::TradeHistoryService::on_instruments_changed);
+    if (trade_history.synthetic()) qInfo().noquote() << "Trade history: synthetic fills (--demo-trade-history), not the journal's";
+
     // Settings → Trading switches reach the accounts: an account's refresh runs only while its trading is on. An account's
     // number is known after its first read, and every read publishes its positions, so the switches are applied on each
     // publish as well as when they change.
@@ -410,6 +500,7 @@ int main(int argc, char** argv) {
     ctx.broker_account = broker_account;
     ctx.portfolio = &broker_portfolio;
     ctx.orders = &orders;
+    ctx.trade_history = &trade_history;
     ctx.option_capacity = [&instances, &live_id]() -> int {
         auto it = instances.find(live_id);
         if (it == instances.end() || !it->second->live()) return -1;
@@ -503,6 +594,8 @@ int main(int argc, char** argv) {
         }
     }
     if (cli.isSet(chain_opt)) win->open_option_chain();
+    // The screenshot smoke test's start on the Trade history view. Charts restored behind it load when first shown.
+    if (cli.isSet(history_opt)) win->show_view(ui::MainWindow::View::TradeHistory);
     if (cli.isSet(type_opt)) {
         if (auto* w = win->active_window()) {
             if (auto t = chart::chart_type_from(cli.value(type_opt))) w->set_chart_type(*t);

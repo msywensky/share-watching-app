@@ -109,17 +109,22 @@ target_compile_definitions(swa_scripting PRIVATE
 swa_module(swa_portfolio SOURCES portfolio/portfolio.cpp portfolio/portfolio.hpp DEPS swa_history)
 swa_module(swa_trading SOURCES trading/journal.cpp trading/journal.hpp trading/order_service.cpp trading/order_service.hpp
   DEPS swa_market)
+# L6, above the order path: the trade history (docs/trade-history-plan.md, decision 0015). It reads the journal through
+# swa_trading; nothing on the order path links it, so no order check can read its results.
+swa_module(swa_trades SOURCES trades/round_trips.cpp trades/round_trips.hpp trades/trade_history.cpp trades/trade_history.hpp
+  DEPS swa_trading)
 swa_module(swa_chart SOURCES chart/chart_types.cpp chart/chart_view.cpp chart/chart_types.hpp chart/chart_view.hpp
   DEPS swa_history Qt6::Widgets)
 # L7
 swa_module(swa_ui SOURCES ui/dialogs.cpp ui/panels.cpp ui/chart_window.cpp ui/script_editor.cpp ui/main_window.cpp ui/live_table_model.cpp ui/live_table_model.hpp ui/ui_font.cpp ui/ui_font.hpp ui/link_button.cpp ui/link_button.hpp ui/chart_prefs.cpp ui/chart_prefs.hpp ui/option_chain.cpp ui/option_chain.hpp ui/portfolio_panel.cpp ui/portfolio_panel.hpp ui/column_chooser.cpp ui/column_chooser.hpp
   ui/order_ticket.cpp ui/order_ticket.hpp ui/orders_panel.cpp ui/orders_panel.hpp
+  ui/trade_history_panel.cpp ui/trade_history_panel.hpp ui/pnl_style.cpp ui/pnl_style.hpp ui/pnl_calendar.cpp ui/pnl_calendar.hpp ui/pnl_charts.cpp ui/pnl_charts.hpp ui/flow_layout.hpp
   ui/app_context.hpp ui/dialogs.hpp ui/panels.hpp ui/chart_window.hpp ui/script_editor.hpp ui/main_window.hpp
-  DEPS swa_chart swa_indicators swa_scripting swa_portfolio swa_trading swa_options ads::qtadvanceddocking-qt6 Qt6::Widgets)
+  DEPS swa_chart swa_indicators swa_scripting swa_portfolio swa_trading swa_trades swa_options ads::qtadvanceddocking-qt6 Qt6::Widgets)
 # L8: composition root
 add_library(swa_app_lib STATIC app/live.cpp app/live.hpp)
 target_include_directories(swa_app_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(swa_app_lib PUBLIC swa_ui swa_demo swa_alpaca swa_ib)
+target_link_libraries(swa_app_lib PUBLIC swa_ui swa_demo swa_alpaca swa_ib swa_trades)
 
 add_executable(swa app/main.cpp)
 target_link_libraries(swa PRIVATE swa_app_lib)

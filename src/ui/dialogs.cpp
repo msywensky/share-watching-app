@@ -41,6 +41,7 @@
 #include "market/market.hpp"
 #include "market/registry.hpp"
 #include "scripting/scripting.hpp"
+#include "trades/round_trips.hpp"
 #include "trading/order_service.hpp"
 #include "ui/order_ticket.hpp"
 #include "ui/ui_font.hpp"
@@ -1553,10 +1554,66 @@ TradingPage::TradingPage(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
     lf->addRow("Quantity buttons, options", qty_options_);
     lf->addRow(new QLabel("Closing an existing position, up to its size, is never blocked by these limits.", lim));
     v->addWidget(lim);
+    // Fee estimates (the trade history's D6): for each broker that doesn't report commissions. Its router says so when it
+    // is connected, else its registry entry.
+    QStringList fee_brokers;
+    if (ctx_.brokers)
+        for (const auto& e : ctx_.brokers->entries()) {
+            const auto* r = svc ? svc->router(e.id) : nullptr;
+            if (r ? !r->capabilities().reports_commission : !e.reports_commission) fee_brokers << e.id;
+        }
+    if (!fee_brokers.isEmpty()) {
+        auto* fees = new QGroupBox("Fee estimates (trade history only; orders don't use them)", this);
+        fees->setObjectName("fee_estimates");
+        auto* ff = new QFormLayout(fees);
+        auto* note = new QLabel("These brokers don't report commissions. The trade history estimates each fill's fee as the rate "
+                                "times its quantity and marks it with \"≈\". Leave a field empty for no rate: fees then show "
+                                "\"—\" and Net equals Gross.",
+                                fees);
+        note->setWordWrap(true);
+        ff->addRow(note);
+        auto make_rate = [&](const QString& broker, bool per_share) {
+            auto* e = new QLineEdit(fees);
+            e->setObjectName(trades::fee_setting_key(broker, per_share));
+            e->setPlaceholderText("no rate");
+            e->setText(ctx_.user ? ctx_.user->setting(trades::fee_setting_key(broker, per_share)).toString().trimmed() : QString());
+            e->setToolTip(per_share ? "Dollars per share, e.g. 0.005" : "Dollars per option contract, e.g. 0.65");
+            connect(e, &QLineEdit::textChanged, e, [e](const QString& t) {
+                const bool good = t.trimmed().isEmpty() || trades::parse_fee_rate(t);
+                e->setStyleSheet(good ? QString() : "border: 1px solid #c5221f;");
+            });
+            return e;
+        };
+        for (const auto& b : fee_brokers) {
+            QString name = b;
+            if (const auto* e = ctx_.brokers->entry(b)) name = e->name;
+            fee_contract_.insert(b, make_rate(b, false));
+            fee_share_.insert(b, make_rate(b, true));
+            ff->addRow(name + ", per option contract ($)", fee_contract_.value(b));
+            ff->addRow(name + ", per share ($)", fee_share_.value(b));
+        }
+        v->addWidget(fees);
+    }
     v->addStretch(1);
 }
 
 void TradingPage::save() {
+    // The fee estimates first: they don't need an order service. A value that isn't a number of zero or more is refused
+    // and the field goes back to what is stored.
+    if (auto* u = ctx_.user)
+        for (auto* map : {&fee_contract_, &fee_share_})
+            for (auto it = map->begin(); it != map->end(); ++it) {
+                const QString key = trades::fee_setting_key(it.key(), map == &fee_share_);
+                const QString t = it.value()->text().trimmed();
+                if (t.isEmpty()) {
+                    u->set_setting(key, QString());
+                } else if (const auto v = trades::parse_fee_rate(t)) {
+                    u->set_setting(key, QString::number(*v, 'g', 10));
+                    it.value()->setText(QString::number(*v, 'g', 10));
+                } else {
+                    it.value()->setText(u->setting(key).toString().trimmed());
+                }
+            }
     auto* svc = ctx_.orders;
     if (!svc) return;
     for (auto it = boxes_.begin(); it != boxes_.end(); ++it) {

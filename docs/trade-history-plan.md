@@ -1,6 +1,6 @@
 # Plan: Trade history and performance page
 
-Status: **H0 done; H1 to H8 not started.** Written 2026-12-13 and checked against `main` at `60c7a96`. On 2026-12-13 the owner
+Status: **H0 done; H1 to H8 built (not yet merged); the owner's paper check (H8 item 3) is outstanding.** Written 2026-12-13 and checked against `main` at `60c7a96`. On 2026-12-13 the owner
 answered D1 to D9 and set the year buttons. On 2026-12-14 the plan was reviewed against the mockup and re-checked against
 `main` at `9d9e726` (code references updated), and the owner answered D10 to D17. The same day the chart trade overlays
 (0016, [`chart-trade-overlays-plan.md`](chart-trade-overlays-plan.md)) amended H1, H2 and H3, marked "(0016)" below. It
@@ -211,8 +211,8 @@ per-contract and per-share rates from `Setting` rows, or none),
 `QVector<FillRow> OrderJournal::read_fills(qint64 after_id, int limit)`:
 - Follows the rule for reading a store (RUNTIME_MODEL §3): `flush()`, then take `user_.mutex()`, never the other way round.
 - Reads `order_event` rows with `id > after_id AND source IN ('execution', 'commission')`, `ORDER BY id LIMIT limit`. For
-  each order it takes `broker`, `paper` and the request's `instrument.multiplier` from the order's first `place` op
-  (correlated lookups on the `order_op_ref` index). The range scan on `id` is the rowid, so no new index is expected.
+  each order it takes `broker`, `paper` and the request's `instrument.multiplier` from the order's first op that isn't a
+  cancel, by rowid (a replacement's first op is the replace, an amend; correlated lookups on the `order_op_ref` index). The range scan on `id` is the rowid, so no new index is expected.
   Check this once with `EXPLAIN QUERY PLAN` and record the result in 0015.
 - Sets `FillRow::broker` from the op, or else from an `ext:<broker>:<id>` ref. A row with neither is returned with an
   empty broker, and the engine logs and skips it.
@@ -236,10 +236,14 @@ All functions are pure, run on value copies, and are safe to call on a worker th
   nor a US stock or ETF in `env.instrument`, logs it once, and counts it (D15). It applies the **duplicate guard**: rows with the same (broker,
   account, order key, `cum_qty` > 0, qty, price) are one fill; it keeps the lowest id and logs the ids it dropped, once.
   Multiplier: from the op, else `env.instrument`, else 100 for an OCC option (flagged `multiplier_assumed`; roots ending
-  in a digit, which are adjusted classes, are flagged as well), else 1 for a stock.
+  in a digit, which are adjusted classes, are flagged as well), else 1 for a stock. (0016) A root ending in a digit that
+  `env.instrument` knows as a stock or ETF (the demo's DEMO1) is not an adjusted class: it is its own underlying and isn't
+  flagged.
 - `build_trades(fills, env) → {closed, open}`: episodes, splits at a crossing, FIFO lots, hold, 0DTE, D3 and D17 expiry
-  closes. (0016) Each trade also carries `matches`: the (opening fill, closing fill, quantity, gross) pairs from its FIFO
-  lots, for closed and open trades, whose gross sums to the trade's gross. The chart lines follow them.
+  closes. (0016) Each trade also carries `matches`: the (opening leg, closing leg, quantity, gross) pairs from its FIFO
+  lots, for closed and open trades, whose gross sums to the trade's gross (an open trade's realised gross). The chart lines
+  follow them. A match names its legs by their index in `Trade::legs`, which carry the fill ids: an expiry close has a
+  leg (fill id 0) but no fill, and a fill through zero is a leg in each of its two trades.
 - `summarise(trades, selection)` (with average and median trade, max drawdown, largest win and loss), `month_grid(trades,
   selection, year, month)`, `cumulative(...)`, `by_ticker(...)`, `calls_puts(...)`, `timeframes(today)`,
   `months(timeframe, today)`, `accounts(fills)`, `underlyings(trades, selection)`. A selection carries an optional month
@@ -276,7 +280,8 @@ All functions are pure, run on value copies, and are safe to call on a worker th
 - **Fill source** is an interface: the journal in normal runs, or a deterministic synthetic generator for
   `--demo --demo-trade-history` (the screenshot smoke test and owner review). Synthetic fills are never written to
   `user2.db`. (0016) The synthetic source also makes today's fills on the demo symbols, so the chart smoke test shows
-  trades.
+  trades: the latest session with 15 minutes behind it gets a fixed set on DEMO1 and DEMO2 (closed and open, stock and
+  option), at `DemoMarket::price_at`'s prices.
 
 ### Runtime state (goes into `RUNTIME_MODEL.md`)
 
@@ -424,7 +429,8 @@ Agent: infra-dev. Reviews: code-reviewer and trading-safety-reviewer.
    - "the fill read sees an execution posted just before it" (the flush rule)
    - "the fill read finds earlier years' fills and leaves the order service's orders unchanged"
    - "a commission written after its execution arrives in a later read"
-   - "the fill read returns an option fill's recorded underlying price, and none for a fill without one" (0016)
+   - "the fill read returns an option fill's recorded underlying price, and none for a fill without one" (0016; the test
+     writes `raw_json.underlying` itself in SQL, since nothing writes it before C1)
 4. Documents: `orm.json` (add to the `OrderEvent` and `Execution` notes that they are read by `read_fills`. Amend the
    observation "Outside orders are runtime-only, by design": their execution and commission rows are now read, for the
    trade history only, never for order state. Update `source.checked_against_commit`). `RUNTIME_MODEL.md` §1 and §3.
@@ -506,7 +512,7 @@ Agent: ui-dev. Review: code-reviewer. This phase changes how the main window hol
 1. The stack, the two actions, the shortcuts, and `--trade-history` at start-up, as in "The view switch".
 2. The chart demand rule: `isVisibleTo` the workspace, and keep an unchanged subscription.
 3. The `TradeHistoryPanel` frame: the filter bar layout, the scroll area, the splitter, `state()`/`restore()`, and
-   `set_active` on show and hide.
+   a service lease held from show to hide (0016).
 4. The ADS checks listed in "The view switch".
 5. Tests (`tests/app/test_trades_ui.cpp`, `[trades][ui]`, offscreen):
    - "the Charts and Trade history switch shows one view at a time, from the toolbar, the View menu and the shortcuts"
@@ -606,6 +612,7 @@ Agents: qa (suites, `[perf]`, screenshot), with the dev agents fixing what qa fi
 | The journal lacks fills | Statistics look complete but aren't | Empty-state text, a tooltip, the completeness check (D5) |
 | Alpaca's two ids for one fill | The trade's P&L is counted twice | Duplicate guard and test (V7). Measure on paper (Alpaca plan, Still open 3) |
 | IB time with no zone becomes the arrival time (`ib_account.cpp:411`) | A replayed fill lands on the wrong day | Check IB's format in the paper message check. Later: journal a marker on such fills |
+| IB links a correction to the execution it corrects only within one session (`exec_latest_` in `IbAccount::on_execution`, in memory) | A correction that arrives in a later session, without its original in that session's replay, is journaled with no `corrects` link, and the page counts both fills | Found while building this plan; outside it. Later: link corrections by the execution id's prefix when the journal reads them |
 | The expiry estimate (D3) | Wrong P&L for an option that was exercised or assigned | Marked "Expired (estimated)" or "Check" |
 | The cash-settled estimate (D17) | An AM-settled option's value differs from its closing-price estimate; with no index close cached, an in-the-money option shows 0 | Marked "approximate: AM-settled" or "Check: settled in cash, value unknown"; the H8 check compares one with the settlement |
 | Skipped instruments (D15) | A future or FX trade isn't in the totals | Counted in the completeness tooltip, and logged once |

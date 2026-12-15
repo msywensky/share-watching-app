@@ -8,7 +8,8 @@
 while drawing these diagrams; ids `DEF-`, `DOC-`, `DRY-`, `PERF-`).
 
 **Scope.** Stock and ETF orders: place (limit and market), amend, cancel, rejection by the broker, and orders placed outside
-the app. Three routers implement `market::IOrderRouter`: `demo::DemoBroker`, `ib::IbOrderRouter` and
+the app; and, read-only, reviewing what was traded on the Trade history page ([§8](#8-journey-6-review-the-trade-history),
+added with the trade history's H8 at `84ace07`). Three routers implement `market::IOrderRouter`: `demo::DemoBroker`, `ib::IbOrderRouter` and
 `alpaca::trading::AlpacaOrderRouter`. Options use the same ticket and service; their entry point (the Option Chain) is not
 drawn.
 
@@ -740,6 +741,7 @@ reads it (`RUNTIME_MODEL.md` §4.4(b)).
 | 3 | "an amend keeps the order id; the new total must exceed what has filled" (`test_trading.cpp:263`); "on a broker that replaces, an amend makes a new order and the old one is Replaced" (`:294`); "an amend the broker refuses leaves the order working, in the journal and after a restart" (`:618`); "a refused cancel puts the order back, and a warning on a working order reconciles" (`:653`); "an amend refused by Alpaca also rejects its replacement order" (`test_alpaca_trading.cpp:1365`); "a cancel the broker doesn't confirm is checked with the broker at once" (`test_trading_fixes.cpp:790`) |
 | 4 | "an error alone doesn't end an order the broker acknowledged; before the acknowledgement it does" (`test_trading_fixes.cpp:161`); "a refusal from Alpaca rejects the order at once, with its reason, and nothing is resent" (`test_alpaca_trading.cpp:986`); "an unclear answer to a place is looked up by client order id, never resent" (`:973`); "cancel all working cancels only the app's orders in the chosen account" (`test_trading.cpp:314`); "an outside order's row follows every update's details" (`:883`) |
 | 5 | "every order state has a journal key that reads back, and a label" (`test_trading_fixes.cpp:511`); "an error's Rejected gives way to the broker's own evidence, also after a restart" (`test_trading.cpp:677`); "a late status after a final one doesn't reload as Unknown" (`:738`); "the journal reports an order's state as the app holds it, also after a late status" (`:1245`) |
+| 6 | "the Charts and Trade history switch shows one view at a time, from the toolbar, the View menu and the shortcuts" and "a chart keeps its live demand while the Trade history view is shown" (`tests/app/test_trades_ui.cpp`); "the page holds a service lease only while its view is shown"; "the account box lists each account with its PAPER or LIVE badge, and has no All entry"; "clicking a day selects it and lists its trades"; "the day table lists a day's trades under its title, with the open date of a trade opened on an earlier day"; "the trade history page keeps the GUI thread free under the load while the service rebuilds 20,000 fills" (`[perf]`) |
 
 ---
 
@@ -760,3 +762,65 @@ or the model corrected (last column); the journeys above cite `43f12e1`.
 | RM-8 | D6: `payload_json` is "bound by `payload_hash`". | The hash is computed at confirm over the draft (for a place, before its `order_ref` exists: `order_service.cpp:561`, `:598`), while `payload_json` carries the new `order_ref` and `replaces_ref` (`journal.cpp:171-175`). The hash can't be recomputed from the row (DOC-03) | 1 (S9) | Resolved in #54 (DOC-03) |
 | RM-9 | §1: "`app_owned = false` is written to `raw_json.outside`". | True for status events (`journal.cpp:209`). Executions of outside orders are written without it (`journal.cpp:244-247`); only the `ext:` prefix of `order_ref` marks them (DOC-04) | 4 (M4) | Resolved in #54 (DOC-04) |
 | RM-10 | §3: the feed thread runs "the router write closures … the `still_valid` check"; §2: "the router's feed thread receives a copy" of the in-flight `OrderOp`. | True for IB. Alpaca's lane runs the check and holds the op on the GUI thread (`alpaca_trading.cpp:195-216`, `:950-959`); the demo checks synchronously (`demo_broker.cpp:140-145`). §2.1's list of publish sites omits Alpaca's `publish_update`/`publish_execution` (`alpaca_trading.cpp:889`, `:891`; the A3 row covers them) | 1 (S12), 2 (§2.2) | Resolved in #54: §2 and §3 name each router's thread |
+
+---
+
+## 8. Journey 6: review the trade history
+
+Read-only: nothing here writes a store or reaches the order path (decision 0015). The page reads the journal's fills
+through `trades::TradeHistoryService`, which `main.cpp` builds over `OrderJournal::read_fills`.
+
+### 8.1 Sequence
+
+```mermaid
+sequenceDiagram
+    actor U as Owner
+    box rgb(232,240,254) GUI thread
+        participant MW as MainWindow
+        participant PG as TradeHistoryPanel
+        participant SVC as TradeHistoryService
+        participant JRN as OrderJournal
+        participant CH as ChartWindow
+    end
+    box rgb(243,232,253) Thread pool
+        participant WK as rebuild worker
+    end
+
+    U->>MW: T1 View → Trade history (Ctrl+2)
+    MW->>PG: show_view: the stack shows the page, the dock workspace is hidden
+    Note over CH: charts keep their live demand (shown in their workspace); other panels release theirs
+    PG->>SVC: T2 showEvent: lease()
+    loop T3 chunks of 5,000 rows, one per event-loop turn
+        SVC->>JRN: read_fills(after id, limit)
+        JRN-->>SVC: FillRow list
+    end
+    alt 5,000 rows or more
+        SVC-)WK: compute(): normalise, build_trades, the account list
+        WK--)SVC: Trades (by generation)
+    else fewer
+        SVC->>SVC: build_trades on the GUI thread
+    end
+    SVC-->>PG: changed(): the boxes refill, cards, calendar, charts and day table
+    U->>PG: T4 a year button, the Account box
+    PG->>SVC: results(selection), month_grid, closing_between
+    U->>PG: T5 a day on the calendar
+    PG->>SVC: closing_between(day, day): the day table
+    U->>PG: T6 hover a trade's cells (Contract, Fees, Net)
+    U->>MW: T7 View → Charts (Ctrl+1)
+    MW->>PG: hideEvent: the lease is released; a read under way finishes, later executions only mark the service dirty
+```
+
+### 8.2 Steps, threads and rows
+
+| Step | UI action | Code path | Thread | `user2.db` rows |
+|---|---|---|---|---|
+| T1 | View → Trade history, the toolbar's Trade history button or Ctrl+2 (`--trade-history` at start) | `MainWindow::show_view` (`main_window.cpp`): a `QStackedWidget` page swap; `ChartWindow::shown_in_workspace` keeps a chart's demand behind the page | GUI | none |
+| T2 | "Reading fills…" | `TradeHistoryPanel::showEvent` → `TradeHistoryService::lease` (`trade_history.{hpp,cpp}`): the first lease activates the service | GUI | none |
+| T3 | The page fills in | `read_step` → `OrderJournal::read_fills` (`journal.cpp`, under the user store's mutex after `flush()`), then `rebuild` (a worker from 5,000 rows, one at a time, the latest generation wins) | GUI; the worker for large journals | read only: `order_event` (execution, commission), `order_op` |
+| T4 | Year (YTD, 2025, 2024), month, account (PAPER / LIVE badge, live first: D2), ticker, Options / Stocks / All | `TradeHistoryPanel::emit_changed` → `refresh_sections`: `results(selection)` (cached per selection until the next rebuild) | GUI | none |
+| T5 | A day, or a weekly total, on the calendar | `PnlCalendar::activate` → `show_day` / `show_week` → `refresh_day` → `closing_between` | GUI | none |
+| T6 | A trade's tooltips: the OCC symbol, Expired or Check, Gross and Fees | `DayTradesModel::tool_tip` | GUI | none |
+| T7 | View → Charts or Ctrl+1 | `show_view`; `TradeHistoryPanel::hideEvent` releases the lease (a chart's Trades layer may still hold one: 0016). A read already under way runs to its end and rebuilds; executions after that only mark the service dirty until a lease is held again | GUI | none |
+
+A new execution while the page is shown (`OrderService::executions_changed`) reads only the rows after the watermark; while
+hidden, it marks the service dirty for the next show.

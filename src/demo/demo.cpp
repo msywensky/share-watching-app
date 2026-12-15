@@ -773,6 +773,7 @@ market::BrokerEntry registry_entry() {
     e.name = "Demo (synthetic)";
     e.features = market::History | market::Live | market::Symbols | market::OptionChain | market::Account | market::Orders;
     e.default_rank = 9;
+    e.synthetic = true;
     e.market_db_file = store::kDemoMarketDbFile;
     e.configured = [](const market::BrokerSettings&) { return true; };
     e.create = [](const market::BrokerSettings&, const market::BrokerContext& ctx) -> std::unique_ptr<market::BrokerInstance> {
