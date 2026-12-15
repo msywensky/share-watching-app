@@ -8,6 +8,7 @@
 #include <DockWidget.h>
 
 #include <QActionGroup>
+#include <QElapsedTimer>
 #include <QApplication>
 #include <QButtonGroup>
 #include <QMenuBar>
@@ -549,8 +550,7 @@ TEST_CASE("below 1100 px the chart column moves under the calendar and the cards
     CHECK(page->splitter()->orientation() == Qt::Vertical);
     CHECK(row_of(3) == 1);  // the fourth card starts the second row
     page->resize(1500, 900);
-    spin(30);
-    CHECK(page->splitter()->orientation() == Qt::Horizontal);
+    CHECK(wait_until([&] { return page->splitter()->orientation() == Qt::Horizontal; }, 2000));
     CHECK(row_of(4) == 0);
 }
 
@@ -920,11 +920,19 @@ TEST_CASE("with Whole year, Prev and Next move only the calendar; with a month c
     CHECK(r.page->calendar_month() == QPair<int, int>(2026, 9));
     CHECK(changes == 1);
     CHECK(r.text("net_value") == "$0.00");
+    // A month without trades keeps the page, so Next is still there to go back.
+    CHECK(c->isVisible());
+    CHECK_FALSE(r.page->message()->isVisible());
+    CHECK(r.page->day_header()->text() == "Trades");
+    c->next_button()->click();
+    CHECK(r.page->month_box()->currentData().toInt() == 10);
 }
 
 TEST_CASE("Prev and Next stop at January and at the timeframe's last month", "[trades][ui]") {
     PageRig r;
     add_v10(r);
+    r.buy("AAPL", 10, 100, r.ny(2025, 3, 10, 10));
+    r.sell("AAPL", 10, 101, r.ny(2025, 3, 10, 11));  // 2025's calendar starts on March
     r.show();
     auto* c = calendar(r);
     // YTD on 19 Oct 2026: October is the last month.
@@ -937,6 +945,7 @@ TEST_CASE("Prev and Next stop at January and at the timeframe's last month", "[t
     CHECK(c->next_button()->isEnabled());
     // 2025: December is its last month.
     r.page->timeframe_group()->button(1)->click();
+    CHECK(r.page->calendar_month() == QPair<int, int>(2025, 3));
     for (int i = 0; i < 12; ++i) c->next_button()->click();
     CHECK(r.page->calendar_month() == QPair<int, int>(2025, 12));
     CHECK_FALSE(c->next_button()->isEnabled());
@@ -960,12 +969,20 @@ TEST_CASE("clicking a day selects it and lists its trades", "[trades][ui]") {
     CHECK(r.page->day() == QDate(2026, 10, 12));
     CHECK(r.page->day_model()->rowCount() == 6);
     CHECK(c->model()->index(2, ui::PnlCalendarModel::kWeekColumn).data(ui::PnlCalendarModel::SelectedRole).toBool());
-    // A day outside the month does nothing; the keyboard's Enter does what a click does.
+    // A day outside the month does nothing; Return or Space on the current cell does what a click does.
     c->view()->clicked(cell(c, 0, 0).idx);
     CHECK(r.page->showing_week());
-    c->view()->activated(c->model()->index_of(QDate(2026, 10, 14)));
+    auto press = [&](int key) {
+        QKeyEvent ev(QEvent::KeyPress, key, Qt::NoModifier);
+        QCoreApplication::sendEvent(c->view(), &ev);
+    };
+    c->view()->setCurrentIndex(c->model()->index_of(QDate(2026, 10, 14)));
+    press(Qt::Key_Return);
     CHECK(r.page->day() == QDate(2026, 10, 14));
     CHECK_FALSE(r.page->showing_week());
+    c->view()->setCurrentIndex(c->model()->index_of(QDate(2026, 10, 15)));
+    press(Qt::Key_Space);
+    CHECK(r.page->day() == QDate(2026, 10, 15));
 }
 
 TEST_CASE("Thanksgiving shows as a holiday", "[trades][ui]") {
@@ -1001,6 +1018,17 @@ TEST_CASE("a weekly total that starts in the previous month lists only its days 
     CHECK(r.page->day_header()->text() == QString::fromUtf8("Trades for Oct 1 – Oct 2, 2026 (1 trade · +$20.00)"));
     CHECK(r.day_column(ui::DayTradesModel::Time) == QStringList{"Thu 10:00"});
     CHECK(week.data(ui::PnlCalendarModel::SelectedRole).toBool());
+    CHECK(c->model()->index(0, 0).data(Qt::AccessibleTextRole).toString().isEmpty());  // 28 Sep: outside the month
+    // May 2026 starts on a Friday: its first week is one day, titled as a day.
+    r.buy("AAPL", 10, 100, r.ny(2026, 5, 1, 10));
+    r.sell("AAPL", 10, 102, r.ny(2026, 5, 1, 11));
+    r.svc->on_executions_changed();
+    REQUIRE(wait_until([&] { return r.svc->row_count() == int(r.rows.size()); }, 2000));
+    r.page->month_box()->setCurrentIndex(r.page->month_box()->findData(5));
+    c->view()->clicked(c->model()->index(0, ui::PnlCalendarModel::kWeekColumn));
+    CHECK(r.page->day_header()->text() == QString::fromUtf8("Trades for Friday, May 1, 2026 (1 trade · +$20.00)"));
+    // A week without trades says so once.
+    CHECK(c->model()->index(1, ui::PnlCalendarModel::kWeekColumn).data(Qt::AccessibleTextRole).toString() == "Week of May 4: no trades");
 }
 
 // ================================================================ H7: the charts
@@ -1201,4 +1229,93 @@ TEST_CASE("each chart paints at several sizes and with no data", "[trades][ui]")
     }
     curve.set_data(year, QDate(2026, 1, 1), QDate(2026, 10, 19), false);
     paint_all();
+}
+
+// ================================================================ H8: under load
+
+// The plan's H8 perf run: the 5,000 messages a second load (test_perf.cpp) while the Trade history page is shown and the
+// service reads and rebuilds 20,000 fills (on its worker: above 5,000 rows), with the page's filters changing. The ordered
+// consumers stand for the charts' bar building: they must get every trade in order, and the GUI thread must not stall.
+// Hidden: `swa_tests "[perf]"` (ctest's swa_perf runs 60 s).
+TEST_CASE("the trade history page keeps the GUI thread free under the load while the service rebuilds 20,000 fills", "[.][perf]") {
+    const int seconds = std::max(1, qEnvironmentVariableIntValue("SWA_PERF_SECONDS") > 0 ? qEnvironmentVariableIntValue("SWA_PERF_SECONDS") : 10);
+    PageRig r;
+    // 10,000 stock round trips on 20 symbols, over the year's weekdays to 16 Oct.
+    const QStringList symbols = [] {
+        QStringList s;
+        for (int i = 0; i < 20; ++i) s << QString("S%1").arg(i, 2, 10, QChar('0'));
+        return s;
+    }();
+    for (const auto& sym : symbols) r.master.insert(sym, {InstrumentKind::Stock, 1, {}});
+    QVector<QDate> days;
+    for (QDate d(2026, 1, 2); d <= QDate(2026, 10, 16); d = d.addDays(1))
+        if (d.dayOfWeek() <= 5) days << d;
+    for (int i = 0; i < 10000; ++i) {
+        const QDate d = days[i % days.size()];
+        const QString& sym = symbols[i % symbols.size()];
+        // Two minutes long, five minutes apart: no two round trips of a symbol overlap (they would merge into one).
+        const int minute = 9 * 60 + 35 + int((i / days.size()) % 70) * 5;
+        const double px = 100 + (i % 37);
+        r.buy(sym, 10, px, r.ny(d.year(), d.month(), d.day(), minute / 60, minute % 60));
+        r.sell(sym, 10, px + ((i % 5) - 2) * 0.25, r.ny(d.year(), d.month(), d.day(), (minute + 2) / 60, (minute + 2) % 60));
+    }
+    REQUIRE(r.rows.size() == 40000);  // each fill with its commission row
+    r.show();
+    REQUIRE(wait_until([&] { return r.svc->trades().closed.size() == 10000; }, 10000));
+
+    demo::LoadGenerator::Config cfg;
+    cfg.first_id = 900000;
+    demo::LoadGenerator gen(r.hub, cfg);
+    QObject ctx;
+    std::vector<hub::Subscription> subs;
+    qint64 trades_seen = 0, out_of_order = 0;
+    QHash<InstrumentId, Millis> last_time;
+    for (int i = 0; i < cfg.symbols; ++i) {
+        const InstrumentId id = cfg.first_id + i;
+        subs.push_back(r.hub.subscribe(hub::TradeTopic{id}, &ctx, [&, id](const hub::TradeEvent& e) {
+            ++trades_seen;
+            if (e.time < last_time.value(id)) ++out_of_order;
+            last_time[id] = e.time;
+        }, hub::Throttle::ordered()));
+    }
+    // The GUI thread's longest stall: the largest gap between 10 ms timer ticks.
+    QElapsedTimer since;
+    qint64 max_gap = 0;
+    QTimer tick;
+    tick.setInterval(10);
+    QObject::connect(&tick, &QTimer::timeout, [&] {
+        if (since.isValid()) max_gap = std::max(max_gap, since.elapsed());
+        since.restart();
+    });
+    gen.start();
+    tick.start();
+    QElapsedTimer clock;
+    clock.start();
+    const int reads_before = r.svc->reads();
+    int refreshes = 0, step = 0;
+    qint64 longest_rebuild = 0;
+    while (clock.elapsed() < seconds * 1000LL) {
+        spin(50);
+        if (++step % 20 == 0) {  // about every second: change a filter, and every other time read every fill again
+            r.page->kind_group()->button(int(step % 40 == 0 ? trades::KindFilter::Stocks : trades::KindFilter::All))->click();
+            r.page->month_box()->setCurrentIndex((step / 20) % r.page->month_box()->count());
+            if (step % 40 == 0) {
+                r.svc->refresh();
+                ++refreshes;
+            }
+            longest_rebuild = std::max(longest_rebuild, r.svc->last_rebuild_ms());
+        }
+    }
+    tick.stop();
+    gen.stop();
+    wait_until([&] { return trades_seen == gen.trades(); }, 10000);
+    REQUIRE(wait_until([&] { return !r.svc->reading() && r.svc->loaded(); }, 10000));
+    WARN("trade history under load: " << seconds << " s; trades " << gen.trades() << " delivered " << trades_seen
+                                      << "; GUI thread's longest gap " << max_gap << " ms; " << refreshes << " full reads in "
+                                      << r.svc->reads() - reads_before << " chunks; longest rebuild " << longest_rebuild << " ms; longest read chunk " << r.svc->longest_read_ms()
+                                      << " ms");
+    CHECK(trades_seen == gen.trades());
+    CHECK(out_of_order == 0);
+    CHECK(max_gap < 250);
+    CHECK(r.svc->trades().closed.size() == 10000);
 }

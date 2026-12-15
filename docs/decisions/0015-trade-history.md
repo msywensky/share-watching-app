@@ -193,12 +193,16 @@ As built in H3 (2026-12-14):
 - **Calendar.** A `QTableView` over a model, one row per week holding a weekday of the month, columns MON to FRI and
   WEEKLY TOTAL; a delegate paints the day number, the net and "N trades", tinted by sign (none for no trades or a scratch
   day), "Holiday" with the closure's name in the tooltip, and a 2 px Highlight ring on the day the day table lists (on
-  the weekly total for a week). Days outside the month are blank and can't be chosen. A click, or Enter on the current
-  cell, chooses a day or a week; each cell has an accessible text ("Wednesday, October 14: +$200.00, 2 trades").
+  the weekly total for a week). Days outside the month are blank and can't be chosen. A click, or Return, Enter or Space
+  on the current cell (handled by the calendar: macOS's item views don't activate on Enter), chooses a day or a week;
+  each cell has an accessible text ("Wednesday, October 14: +$200.00, 2 trades"). A week clamped to one day of the month
+  is titled as that day.
 - **Its month (D10).** The chosen month; with Whole year, the latest month with trades, or the timeframe's last when
   there are none. With a month chosen, Prev and Next move the month box (so the whole page follows); with Whole year
   they move only the calendar and the day table under it, and the cards keep the year; a new selection or a restore
-  goes back to the latest month. Prev stops at January and Next at the timeframe's last month (for YTD, the month of the
+  goes back to the latest month, and so does a selection the page changes itself (a new year for YTD, an account gone).
+  A chosen month without trades keeps the page (the cards and the calendar show the empty month, so Prev and Next stay
+  at hand); the full-page "No closed trades" message is for a timeframe, ticker or kind with none. Prev stops at January and Next at the timeframe's last month (for YTD, the month of the
   date a fill made now lands on). The header reads "P&L calendar — October 2026" with "‹ Prev month", the month, "Next
   month ›"; under the grid, "October 2026 summary: Net P&L +$852.45 | 2 green days / 1 red day | Win ratio 66.7%" ("—"
   without green or red days).

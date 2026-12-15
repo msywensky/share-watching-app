@@ -90,6 +90,10 @@ Q_SIGNALS:
     void day_clicked(const QDate& day);
     void week_clicked(const QDate& monday);
 
+protected:
+    bool eventFilter(QObject* obj, QEvent* e) override;
+    void changeEvent(QEvent* e) override;
+
 private:
     void update_summary();
 

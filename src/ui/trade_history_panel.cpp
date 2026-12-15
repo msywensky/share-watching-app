@@ -601,12 +601,18 @@ void TradeHistoryPanel::fill_tickers() {
 }
 
 void TradeHistoryPanel::on_service_changed() {
+    const auto before = selection();
     ++building_;
     fill_timeframes();  // the date may have moved on (YTD)
     fill_accounts();
     fill_months();
     fill_tickers();
     --building_;
+    if (selection() != before) {
+        // The refill changed the selection (a new year, an account gone): it starts again on its latest month and day.
+        day_chosen_ = false;
+        cal_override_ = 0;
+    }
     update_message();
     refresh_sections();
     Q_EMIT selection_changed();
@@ -622,7 +628,11 @@ void TradeHistoryPanel::update_message() {
         text = QString("No fills recorded yet. %1").arg(kNotRecorded);
     } else {
         const auto s = selection();
-        if (svc_->results(s).summary.trades == 0) {
+        // A chosen month without trades keeps the page: its calendar and cards show the empty month, and Prev and Next
+        // stay at hand. The message is for a timeframe, ticker or kind with none.
+        trades::Selection year = s;
+        year.month = 0;
+        if (svc_->results(s).summary.trades == 0 && (s.month == 0 || svc_->results(year).summary.trades == 0)) {
             QString when;
             if (s.month > 0) {
                 when = QLocale(QLocale::English, QLocale::UnitedStates).standaloneMonthName(s.month) + " " + QString::number(s.from.year());
@@ -871,7 +881,7 @@ void TradeHistoryPanel::refresh_day() {
     for (const auto& t : list) net += t.net;
     QString title = "Trades";
     if (day_from_.isValid()) {
-        if (!week_) title = "Trades for " + en_us().toString(day_from_, "dddd, MMM d, yyyy");
+        if (!week_ || day_from_ == day_to_) title = "Trades for " + en_us().toString(day_from_, "dddd, MMM d, yyyy");
         else if (day_from_ == week_of_ && day_to_ == week_of_.addDays(4)) title = "Trades for the week of " + en_us().toString(day_from_, "MMM d, yyyy");
         else title = "Trades for " + en_us().toString(day_from_, "MMM d") + QString::fromUtf8(" – ") + en_us().toString(day_to_, "MMM d, yyyy");
         title += list.isEmpty() ? QString(" (no trades)")

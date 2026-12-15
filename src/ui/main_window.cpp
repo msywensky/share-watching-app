@@ -409,7 +409,6 @@ void MainWindow::build_menus() {
                 }
                 break;
             }
-        show_view(View::Charts);  // the new chart goes into the dock workspace
         if (auto* w = new_chart_window()) {
             SymbolSearchDialog d(ctx_, this, {}, /*allow_options=*/false);
             if (d.exec() == QDialog::Accepted && d.selected()) w->set_instrument(*d.selected());
@@ -504,7 +503,7 @@ void MainWindow::build_menus() {
     });
     ind->addAction("Script editor", this, [this] {
         script_editor();
-        if (!editor_dock_->isFloating()) show_view(View::Charts);
+        if (!editor_dock_->isInFloatingContainer()) show_view(View::Charts);
         editor_dock_->toggleView(true);
         editor_dock_->raise();
     });
@@ -734,13 +733,14 @@ ChartWindow* MainWindow::new_chart_window(const QString& symbol, const QString& 
 
 void MainWindow::show_watchlist() {
     if (!watchlist_dock_->isClosed()) return;
-    if (!watchlist_dock_->isFloating()) show_view(View::Charts);  // opened in the dock workspace: show it
+    // Opened in the dock workspace: show it. (isFloating() is false for a closed dock, and for one sharing a floating window.)
+    if (!watchlist_dock_->isInFloatingContainer()) show_view(View::Charts);
     watchlist_dock_->toggleView(true);
 }
 
 void MainWindow::reveal_chart(const ChartWindow* w) {
     // A chart in the dock workspace is hidden behind the Trade history view; a floating one is already on screen.
-    if (auto* d = chart_dock(w); d && !d->isFloating()) show_view(View::Charts);
+    if (auto* d = chart_dock(w); d && !d->isInFloatingContainer()) show_view(View::Charts);
 }
 
 void MainWindow::send_to_charts(int group, const Instrument& in, bool new_window) {

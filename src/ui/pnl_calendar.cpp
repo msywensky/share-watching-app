@@ -4,6 +4,7 @@
 #include <QApplication>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLocale>
 #include <QPainter>
@@ -81,9 +82,9 @@ QVariant PnlCalendarModel::data(const QModelIndex& idx, int role) const {
         switch (role) {
             case Qt::DisplayRole: return row.trades > 0 ? money(row.total) : QString();
             case Qt::AccessibleTextRole:
-                return QString("Week of %1: %2, %3")
-                    .arg(en_us().toString(row.monday, "MMMM d"), row.trades > 0 ? money(row.total) : QString("no trades"),
-                         trades_text(row.trades));
+                return row.trades > 0 ? QString("Week of %1: %2, %3")
+                                            .arg(en_us().toString(row.monday, "MMMM d"), money(row.total), trades_text(row.trades))
+                                      : QString("Week of %1: no trades").arg(en_us().toString(row.monday, "MMMM d"));
             case Qt::ToolTipRole:
                 return row.trades > 0 ? QString("Week of %1: %2 · list the week's trades")
                                             .arg(en_us().toString(row.monday, "MMM d"), trades_text(row.trades))
@@ -130,8 +131,10 @@ QVariant PnlCalendarModel::data(const QModelIndex& idx, int role) const {
 
 // ================================================================ delegate
 QSize PnlCalendarDelegate::sizeHint(const QStyleOptionViewItem& opt, const QModelIndex&) const {
-    const QFontMetrics fm(opt.font);
-    return {fm.horizontalAdvance("+$00,000.00") + 16, fm.height() * 3 + 18};
+    QFont bold = tabular(opt.font);  // the net is painted bold
+    bold.setBold(true);
+    const QFontMetrics fm(opt.font), fb(bold);
+    return {fb.horizontalAdvance("+$00,000.00") + 16, fm.height() * 2 + fb.height() + 18};
 }
 
 void PnlCalendarDelegate::paint(QPainter* p, const QStyleOptionViewItem& opt, const QModelIndex& idx) const {
@@ -265,7 +268,25 @@ PnlCalendar::PnlCalendar(QWidget* parent) : QWidget(parent) {
     connect(prev_, &QToolButton::clicked, this, &PnlCalendar::prev_requested);
     connect(next_, &QToolButton::clicked, this, &PnlCalendar::next_requested);
     connect(view_, &QTableView::clicked, this, &PnlCalendar::activate);
-    connect(view_, &QTableView::activated, this, &PnlCalendar::activate);  // Enter on the current cell
+    // Return, Enter or Space on the current cell chooses it: handled here, as macOS's item views don't activate on Enter.
+    view_->installEventFilter(this);
+}
+
+bool PnlCalendar::eventFilter(QObject* obj, QEvent* e) {
+    if (obj == view_ && e->type() == QEvent::KeyPress) {
+        const int key = static_cast<QKeyEvent*>(e)->key();
+        if ((key == Qt::Key_Return || key == Qt::Key_Enter || key == Qt::Key_Space) && view_->currentIndex().isValid()) {
+            activate(view_->currentIndex());
+            return true;
+        }
+    }
+    return QWidget::eventFilter(obj, e);
+}
+
+void PnlCalendar::changeEvent(QEvent* e) {
+    QWidget::changeEvent(e);
+    if (e->type() == QEvent::FontChange)
+        month_->setMinimumWidth(QFontMetrics(month_->font()).horizontalAdvance("September 2026") + 16);
 }
 
 void PnlCalendar::set_month(trades::MonthGrid g, bool can_prev, bool can_next) {
