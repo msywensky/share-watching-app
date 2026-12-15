@@ -8,8 +8,8 @@ Entity names used here are the `orm.json` names. The tables and fact types are n
 gained only the user store's version 3 (`order_op.perm_id` dropped, `stores.cpp:112-117`). Line numbers refer to `e1b08bc`
 (refreshed 2026-12-13 with the stock order entry fixes, PRs #51 to #54 and #56; `docs/USER_JOURNEYS_FINDINGS.md` DOC-06). The trade history rows (`swa_trades`, the page, the calendar and the charts: decision 0015, H1 to H8) were checked against `84ace07` on 2026-12-14. The chart overlays' C1 rows (`UnderlyingMark`, decision 0016) were checked
 against `4f4a2e3` (`feat/chart-trades-c1`, on `main` at `fc200dc`) on 2026-12-15. The C2 rows (`trades::ChartTrades`, the
-recorded underlying on `trades::Fill`, the master's root rule and repair) were written on `feat/chart-trades-c2` (on `main`
-at `16f14ea`) on 2026-12-15.
+recorded underlying on `trades::Fill`, the master's root rule and repair) were checked against `92b5936` (`feat/chart-trades-c2`, on
+`main` at `16f14ea`) on 2026-12-15.
 
 **Method and limits.** The structs, containers, locks and thread hand-offs were found by search and then read at the cited
 lines. Nothing was run against a live broker, and not every `.cpp` was read in full. Claims are marked as one of:
