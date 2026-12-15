@@ -549,6 +549,13 @@ TEST_CASE("below 1100 px the chart column moves under the calendar and the cards
     };
     CHECK(page->splitter()->orientation() == Qt::Vertical);
     CHECK(row_of(3) == 1);  // the fourth card starts the second row
+    // The filters wrap rather than hold the page wide (and, through the main window's stack, the Charts view: a stack's
+    // minimum size is its largest page's, shown or not).
+    INFO("minimum width " << page->minimumSizeHint().width());
+    CHECK(page->minimumSizeHint().width() < 600);
+    const int one_row = page->filter_bar()->height();
+    page->resize(600, 900);
+    CHECK(wait_until([&] { return page->filter_bar()->height() > one_row; }, 2000));
     page->resize(1500, 900);
     CHECK(wait_until([&] { return page->splitter()->orientation() == Qt::Horizontal; }, 2000));
     CHECK(row_of(4) == 0);

@@ -29,6 +29,7 @@
 #include "market/market.hpp"
 #include "market/registry.hpp"
 #include "trades/trade_history.hpp"
+#include "ui/flow_layout.hpp"
 #include "ui/pnl_calendar.hpp"
 #include "ui/pnl_charts.hpp"
 
@@ -206,8 +207,14 @@ TradeHistoryPanel::TradeHistoryPanel(AppContext& ctx, QWidget* parent) : QWidget
     outer->setSpacing(8);
 
     // The filter bar ------------------------------------------------------------------------------------------------
+    // The filters wrap onto a second row when narrow: their width never holds the page (or, through the main window's
+    // stack, the Charts view) wide. The badge and Refresh stay on the right.
     auto* bar = new QHBoxLayout;
     bar->setSpacing(8);
+    filters_ = new QWidget(this);
+    filters_->setObjectName("filters");
+    auto* flow = new FlowLayout(filters_, 8);
+    flow->setContentsMargins(0, 0, 0, 0);
     timeframe_bar_ = new QWidget(this);
     timeframe_bar_->setObjectName("timeframes");
     auto* tl = new QHBoxLayout(timeframe_bar_);
@@ -216,24 +223,24 @@ TradeHistoryPanel::TradeHistoryPanel(AppContext& ctx, QWidget* parent) : QWidget
     timeframes_ = new QButtonGroup(this);
     timeframes_->setExclusive(true);
     timeframe_bar_->setToolTip(kNotRecorded);
-    bar->addWidget(timeframe_bar_);
+    flow->addWidget(timeframe_bar_);
     month_ = new QComboBox(this);
     month_->setObjectName("month");
     month_->setAccessibleName("Month");
     month_->setSizeAdjustPolicy(QComboBox::AdjustToContents);
-    bar->addWidget(month_);
+    flow->addWidget(month_);
     account_ = new QComboBox(this);
     account_->setObjectName("account");
     account_->setAccessibleName("Account");
     account_->setSizeAdjustPolicy(QComboBox::AdjustToContents);
     account_->setMinimumContentsLength(14);
-    bar->addWidget(account_);
+    flow->addWidget(account_);
     ticker_ = new QComboBox(this);
     ticker_->setObjectName("ticker");
     ticker_->setAccessibleName("Ticker");
     ticker_->setSizeAdjustPolicy(QComboBox::AdjustToContents);
     ticker_->setMinimumContentsLength(10);
-    bar->addWidget(ticker_);
+    flow->addWidget(ticker_);
     auto* kind_bar = new QWidget(this);
     kind_bar->setObjectName("kinds");
     auto* kl = new QHBoxLayout(kind_bar);
@@ -252,8 +259,8 @@ TradeHistoryPanel::TradeHistoryPanel(AppContext& ctx, QWidget* parent) : QWidget
         kl->addWidget(b);
     }
     kinds_->button(int(trades::KindFilter::All))->setChecked(true);  // D1: All by default
-    bar->addWidget(kind_bar);
-    bar->addStretch(1);
+    flow->addWidget(kind_bar);
+    bar->addWidget(filters_, 1);
     completeness_ = new QLabel(this);
     completeness_->setObjectName("completeness");
     completeness_->setAccessibleName("Completeness warning");
@@ -279,7 +286,7 @@ TradeHistoryPanel::TradeHistoryPanel(AppContext& ctx, QWidget* parent) : QWidget
     scroll_->setObjectName("page");
     scroll_->setWidgetResizable(true);
     scroll_->setFrameShape(QFrame::NoFrame);
-    scroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);  // a window narrower than the calendar scrolls
     auto* content = new QWidget;
     auto* cv = new QVBoxLayout(content);
     cv->setContentsMargins(0, 0, 0, 0);

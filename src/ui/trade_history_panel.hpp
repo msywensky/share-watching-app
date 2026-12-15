@@ -85,6 +85,7 @@ public:
     QComboBox* ticker_box() const { return ticker_; }
     QButtonGroup* kind_group() const { return kinds_; }
     QToolButton* refresh_button() const { return refresh_; }
+    QWidget* filter_bar() const { return filters_; }
     QLabel* message() const { return message_; }  // "Reading fills…", the empty states
     QSplitter* splitter() const { return splitter_; }
     QWidget* kpi_row() const { return kpi_row_; }
@@ -154,6 +155,7 @@ private:
     trades::TradeHistoryService* svc_{nullptr};
     trades::TradeHistoryService::Lease lease_;  // held while the page is shown
     QButtonGroup* timeframes_{nullptr};
+    QWidget* filters_{nullptr};  // the filters, in a flow layout
     QWidget* timeframe_bar_{nullptr};
     QComboBox* month_{nullptr};
     QComboBox* account_{nullptr};
