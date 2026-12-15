@@ -107,8 +107,34 @@ void ChartView::update_metrics() {
     // The axes and text rows follow the font, so a larger interface font never clips prices or times.
     const QFontMetrics fm(font());
     line_h_ = std::max(16, fm.lineSpacing() + 2);
-    axis_w_ = std::max(72, fm.horizontalAdvance(QStringLiteral("000000.00")) + 14);
     xaxis_h_ = std::max(24, fm.height() + 10);
+    update_axis_width();
+}
+
+void ChartView::update_axis_width() {
+    // The price axis is as wide as the longest label it can show, so a $50 stock does not carry
+    // room for six-digit prices. At least four integer digits ("0000.00"); sub-pane labels
+    // ("-999999", "-999.9M") fit in that too. Above that, the series' own range decides, with
+    // room for the axis margin (compute_ranges pads the visible range by 8%), so prices that
+    // reach a fifth digit near the top of the axis are not cut off.
+    const QFontMetrics fm(font());
+    auto advance = [&](QString s) {
+        for (auto& ch : s)
+            if (ch.isDigit()) ch = QLatin1Char('0');  // the widest digit in most fonts
+        return fm.horizontalAdvance(s);
+    };
+    int widest = std::max(fm.horizontalAdvance(QStringLiteral("0000.00")), fm.horizontalAdvance(QStringLiteral("-000000")));
+    double lo = INFINITY, hi = -INFINITY;
+    for (const auto& b : bars_) {
+        if (is_placeholder(b)) continue;
+        lo = std::min(lo, b.l);
+        hi = std::max(hi, b.h);
+    }
+    if (std::isfinite(lo) && std::isfinite(hi)) {
+        const double pad = (hi - lo) * 0.1;
+        for (double v : {hi + pad, lo - pad, lo}) widest = std::max(widest, advance(format_price(v, decimals_)));
+    }
+    axis_w_ = widest + 14;
 }
 
 void ChartView::changeEvent(QEvent* e) {
@@ -171,7 +197,10 @@ void ChartView::set_series(BarSeriesPtr s, bool keep_view) {
 void ChartView::rebuild_display() {
     bars_.clear();
     times_.clear();
-    if (!series_) return;
+    if (!series_) {
+        update_axis_width();
+        return;
+    }
     QVector<BarRec> src;
     src.reserve(series_->count());
     for (int i = 0; i < series_->count(); ++i) src.push_back(series_->at(i));
@@ -203,6 +232,7 @@ void ChartView::rebuild_display() {
         if (!time_axis_ && !times_.isEmpty()) t = std::max(t, times_.back() + 1);
         times_.push_back(t);
     }
+    update_axis_width();
 }
 
 QVector<ChartView::DataGap> ChartView::data_gaps() const {
@@ -302,6 +332,7 @@ void ChartView::set_header(const QString& title, const QString& currency_label, 
     currency_label_ = currency_label;
     interval_ = iv;
     decimals_ = decimals;
+    update_axis_width();
     invalidate();
 }
 
