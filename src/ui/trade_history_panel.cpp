@@ -22,6 +22,9 @@
 #include <QToolButton>
 #include <QVBoxLayout>
 
+#include <algorithm>
+#include <cmath>
+
 #include "base/base.hpp"
 #include "market/market.hpp"
 #include "market/registry.hpp"
@@ -70,9 +73,10 @@ QString plural(int n, const char* one, const char* many) { return QString("%1 %2
 DayTradesModel::DayTradesModel(std::function<qint64(Millis)> to_local, QObject* parent)
     : QAbstractTableModel(parent), to_local_(std::move(to_local)) {}
 
-void DayTradesModel::set_trades(QVector<trades::Trade> list) {
+void DayTradesModel::set_trades(QVector<trades::Trade> list, bool week) {
     beginResetModel();
     rows_ = std::move(list);
+    week_ = week;
     endResetModel();
 }
 
@@ -97,7 +101,8 @@ QString DayTradesModel::cell_text(int row, int col) const {
     switch (col) {
         case Time: {
             const auto dt = QDateTime::fromMSecsSinceEpoch(to_local_(t.open_time), QTimeZone::UTC);
-            return en_us().toString(dt, t.open_date != t.close_date ? "d MMM HH:mm" : "HH:mm");
+            if (t.open_date != t.close_date) return en_us().toString(dt, "d MMM HH:mm");  // opened on an earlier day
+            return en_us().toString(dt, week_ ? "ddd HH:mm" : "HH:mm");
         }
         case Contract: {
             QString c = trades::contract_label(t);
@@ -446,10 +451,7 @@ QFrame* TradeHistoryPanel::card(const QString& name, const QString& title, const
     auto* value = new QLabel(box);
     value->setObjectName("kpi_" + name + "_value");
     value->setTextFormat(Qt::RichText);
-    QFont vf = tabular(font());
-    vf.setPointSizeF(font().pointSizeF() * 1.7);
-    vf.setBold(true);
-    value->setFont(vf);
+    value->setFont(value_font());
     v->addWidget(value);
     kpi_.insert(name + "_value", value);
     for (const auto& l : lines) {
@@ -464,6 +466,13 @@ QFrame* TradeHistoryPanel::card(const QString& name, const QString& title, const
     }
     v->addStretch(1);
     return box;
+}
+
+QFont TradeHistoryPanel::value_font() const {
+    QFont f = tabular(font());
+    f.setPointSizeF(font().pointSizeF() * 1.7);
+    f.setBold(true);
+    return f;
 }
 
 qint64 TradeHistoryPanel::to_local(Millis t) const {
@@ -666,7 +675,9 @@ void TradeHistoryPanel::refresh_cards(const trades::Summary& sum, trades::KindFi
     set("net_trades", "Trades " + en_us().toString(sum.trades));
     QString fees;
     if (!sum.any_fee) {
-        fees = sum.fees_complete ? "Fees " + money_abs(0) : "Fees " + dash + " (not reported)";
+        if (sum.fees_complete) fees = "Fees " + money_abs(0);
+        else if (sum.fees_pending) fees = "Fees pending";  // IB's commissions come after the fill (D14)
+        else fees = "Fees " + dash + " (not reported)";
     } else if (sum.fees_estimated > 0.005 && std::abs(sum.fees_estimated - sum.fees) < 0.005) {
         fees = "Fees " + QString::fromUtf8("≈") + money_abs(sum.fees) + " (estimated)";
     } else {
@@ -691,22 +702,29 @@ void TradeHistoryPanel::refresh_cards(const trades::Summary& sum, trades::KindFi
                           ? QString("From the peak %1 to %2, by closed trades per day")
                                 .arg(sum.dd_peak.isValid() ? en_us().toString(sum.dd_peak, "d MMM yyyy") : QString("at the start"),
                                      en_us().toString(sum.dd_trough, "d MMM yyyy"))
-                          : QString("No drawdown"));
+                          : QString("No drawdown, by closed trades per day"));
     }
-    auto extreme = [&](const char* label, const std::optional<trades::Extreme>& e) {
-        if (!e) return QString(label) + " " + dash;
-        return QString(label) + " " + m(e->net) + dot + e->contract.toHtmlEscaped() + dot + en_us().toString(e->date, "d MMM");
+    // The largest win and loss: the amount, with the contract and the day in the tooltip.
+    auto extreme = [&](const char* key, const char* label, const std::optional<trades::Extreme>& e) {
+        set(key, QString(label) + " " + (e ? m(e->net) : dash));
+        if (auto* l = kpi_.value(key))
+            l->setToolTip(e ? QString("%1, closed %2").arg(e->contract, en_us().toString(e->date, "ddd d MMM yyyy")) : QString());
     };
-    set("drawdown_win", extreme("Largest win", sum.largest_win));
-    set("drawdown_loss", extreme("Largest loss", sum.largest_loss));
+    extreme("drawdown_win", "Largest win", sum.largest_win);
+    extreme("drawdown_loss", "Largest loss", sum.largest_loss);
     // Options volume: options only (D13).
     if (kind == trades::KindFilter::Stocks || sum.option_trades == 0) {
         set("options_value", "No option trades");
         set("options_zero_dte", QString());
+        if (auto* l = kpi_.value("options_zero_dte")) l->setToolTip(QString());
     } else {
-        set("options_value", count(sum.contracts) + " contracts");
+        set("options_value", count(sum.contracts) + (std::abs(sum.contracts - 1) < 1e-9 ? " contract" : " contracts"));
         set("options_zero_dte", "0DTE " + percent(double(sum.zero_dte) / sum.option_trades, 0) +
                                     QString(" (%1 of %2)").arg(sum.zero_dte).arg(plural(sum.option_trades, "trade", "trades")));
+        if (auto* l = kpi_.value("options_zero_dte"))
+            l->setToolTip(QString("By contracts: %1 (%2 of %3 contracts)")
+                              .arg(percent(sum.contracts > 0 ? sum.zero_dte_contracts / sum.contracts : 0, 0), count(sum.zero_dte_contracts),
+                                   count(sum.contracts)));
     }
 }
 
@@ -746,8 +764,15 @@ void TradeHistoryPanel::show_day(const QDate& day) {
 }
 
 void TradeHistoryPanel::show_week(const QDate& monday) {
+    // The calendar's weekly total counts only the days in its month: the list matches it.
     day_from_ = monday;
     day_to_ = monday.addDays(4);
+    if (cal_month_ > 0) {
+        const QDate first(cal_year_, cal_month_, 1), last = first.addMonths(1).addDays(-1);
+        day_from_ = std::max(day_from_, first);
+        day_to_ = std::min(day_to_, last);
+    }
+    week_of_ = monday;
     week_ = true;
     day_chosen_ = true;
     refresh_day();
@@ -777,13 +802,14 @@ void TradeHistoryPanel::refresh_day() {
     for (const auto& t : list) net += t.net;
     QString title = "Trades";
     if (day_from_.isValid()) {
-        title = week_ ? "Trades for the week of " + en_us().toString(day_from_, "MMM d, yyyy")
-                      : "Trades for " + en_us().toString(day_from_, "dddd, MMM d, yyyy");
+        if (!week_) title = "Trades for " + en_us().toString(day_from_, "dddd, MMM d, yyyy");
+        else if (day_from_ == week_of_ && day_to_ == week_of_.addDays(4)) title = "Trades for the week of " + en_us().toString(day_from_, "MMM d, yyyy");
+        else title = "Trades for " + en_us().toString(day_from_, "MMM d") + QString::fromUtf8(" – ") + en_us().toString(day_to_, "MMM d, yyyy");
         title += list.isEmpty() ? QString(" (no trades)")
                                 : QString(" (%1%2%3)").arg(plural(list.size(), "trade", "trades"), QString::fromUtf8(" · "), money(net));
     }
     day_header_->setText(title);
-    day_model_->set_trades(list);
+    day_model_->set_trades(list, week_);
     day_view_->setVisible(!list.isEmpty());
     day_empty_->setText(list.isEmpty() ? QString("No closed trades to list.") : QString());
     day_empty_->setVisible(list.isEmpty());
@@ -814,6 +840,11 @@ void TradeHistoryPanel::apply_style() {
 
 void TradeHistoryPanel::changeEvent(QEvent* e) {
     QWidget::changeEvent(e);
+    if (e->type() == QEvent::FontChange) {
+        // The card labels set their own fonts, so they don't follow the page's: set them again.
+        for (auto it = kpi_.cbegin(); it != kpi_.cend(); ++it) it.value()->setFont(it.key().endsWith("_value") ? value_font() : tabular(font()));
+        return;
+    }
     if (e->type() != QEvent::PaletteChange) return;
     style_ = PnlStyle::from(palette());
     day_model_->set_style(style_);
@@ -823,7 +854,7 @@ void TradeHistoryPanel::changeEvent(QEvent* e) {
 
 void TradeHistoryPanel::place_cards(int columns) {
     auto* grid = static_cast<QGridLayout*>(kpi_row_->layout());
-    if (grid->columnCount() == columns && grid->count() == cards_.size() && placed_columns_ == columns) return;
+    if (placed_columns_ == columns && grid->count() == cards_.size()) return;
     for (auto* c : cards_) grid->removeWidget(c);
     for (int i = 0; i < cards_.size(); ++i) grid->addWidget(cards_[i], i / columns, i % columns);
     for (int c = 0; c < 5; ++c) grid->setColumnStretch(c, c < columns ? 1 : 0);
@@ -880,6 +911,7 @@ void TradeHistoryPanel::restore(const QJsonObject& o) {
     for (const auto& v : o["splitter"].toArray()) wide_sizes_ << v.toInt();
     if (wide_sizes_.size() == 2 && splitter_->orientation() == Qt::Horizontal) splitter_->setSizes(wide_sizes_);
     set_day_collapsed(o["day_collapsed"].toBool(false));
+    day_chosen_ = false;
     ++building_;
     if (auto* b = timeframes_->checkedButton()) {
         // fill_timeframes keeps the checked button: clear it so the restored one wins.

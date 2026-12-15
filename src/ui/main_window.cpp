@@ -335,13 +335,13 @@ void MainWindow::build_panels() {
     connect(chain_, &OptionChainPanel::link_group_chosen, this, &MainWindow::chain_colour_chosen);
     connect(chain_, &OptionChainPanel::add_to_watchlist, this, [this](const Instrument& in) {
         watchlist_->add_symbol(in);
-        if (watchlist_dock_->isClosed()) watchlist_dock_->toggleView(true);
+        show_watchlist();
         statusBar()->showMessage("Added " + in.display_name() + " to the watchlist", 4000);
     });
     connect(portfolio_, &PortfolioPanel::state_changed, this, &MainWindow::schedule_save);
     connect(portfolio_, &PortfolioPanel::add_to_watchlist, this, [this](const Instrument& in) {
         watchlist_->add_symbol(in);
-        if (watchlist_dock_->isClosed()) watchlist_dock_->toggleView(true);
+        show_watchlist();
         statusBar()->showMessage("Added " + in.display_name() + " to the watchlist", 4000);
     });
     // The Orders window: only with an order router; registered closed below the charts (View → Orders).
@@ -409,6 +409,7 @@ void MainWindow::build_menus() {
                 }
                 break;
             }
+        show_view(View::Charts);  // the new chart goes into the dock workspace
         if (auto* w = new_chart_window()) {
             SymbolSearchDialog d(ctx_, this, {}, /*allow_options=*/false);
             if (d.exec() == QDialog::Accepted && d.selected()) w->set_instrument(*d.selected());
@@ -503,6 +504,7 @@ void MainWindow::build_menus() {
     });
     ind->addAction("Script editor", this, [this] {
         script_editor();
+        if (!editor_dock_->isFloating()) show_view(View::Charts);
         editor_dock_->toggleView(true);
         editor_dock_->raise();
     });
@@ -730,10 +732,22 @@ ChartWindow* MainWindow::new_chart_window(const QString& symbol, const QString& 
     return w;
 }
 
+void MainWindow::show_watchlist() {
+    if (!watchlist_dock_->isClosed()) return;
+    if (!watchlist_dock_->isFloating()) show_view(View::Charts);  // opened in the dock workspace: show it
+    watchlist_dock_->toggleView(true);
+}
+
+void MainWindow::reveal_chart(const ChartWindow* w) {
+    // A chart in the dock workspace is hidden behind the Trade history view; a floating one is already on screen.
+    if (auto* d = chart_dock(w); d && !d->isFloating()) show_view(View::Charts);
+}
+
 void MainWindow::send_to_charts(int group, const Instrument& in, bool new_window) {
     if (new_window) {  // "Open in new window": the new chart joins the panel's group
         auto* w = new_chart_window();
         if (!w) return;
+        reveal_chart(w);
         if (group > 0) w->set_link_group(group);
         if (w->set_instrument(in)) link_symbol(w, w->link_group(), in);
         return;
@@ -755,6 +769,7 @@ void MainWindow::send_to_charts(int group, const Instrument& in, bool new_window
         }
     }
     if (!first) return;  // at most 8 windows: new_chart_window has said so
+    reveal_chart(first);
     if (first->set_instrument(in)) link_symbol(first, first->link_group(), in);
 }
 

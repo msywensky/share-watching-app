@@ -769,6 +769,15 @@ TEST_CASE("an option whose root is a stock ending in a digit counts under that s
     // AAPL1 isn't a stock: an adjusted class, under AAPL, its multiplier assumed.
     r.buy("AAPL1261016C00260000", 1, 1.00, r.ny(2026, 10, 15, 10));
     r.sell("AAPL1261016C00260000", 1, 1.10, r.ny(2026, 10, 15, 11));
+    // Multipliers from the master, without the order's: a DEMO1 option's 100 stands (DEMO1 isn't an adjusted class), an
+    // adjusted class's is flagged (its deliverable may differ). Neither says its underlying: the root decides, and an
+    // adjusted class of a stock ending in a digit drops one digit (DEMO21 -> DEMO2).
+    r.master.insert("DEMO1261016P00150000", {InstrumentKind::Option, 100, {}});
+    r.master.insert("DEMO21261016C00400000", {InstrumentKind::Option, 100, {}});
+    r.buy("DEMO1261016P00150000", 1, 2.00, r.ny(2026, 10, 15, 10));
+    r.sell("DEMO1261016P00150000", 1, 2.50, r.ny(2026, 10, 15, 11));
+    r.buy("DEMO21261016C00400000", 1, 1.00, r.ny(2026, 10, 15, 10));
+    r.sell("DEMO21261016C00400000", 1, 1.30, r.ny(2026, 10, 15, 11));
     const auto t = r.build();
     const Trade* demo = only(t.closed, "DEMO1261016C00152000");
     REQUIRE(demo);
@@ -780,6 +789,16 @@ TEST_CASE("an option whose root is a stock ending in a digit counts under that s
     REQUIRE(adj);
     CHECK(adj->underlying == "AAPL");
     CHECK(adj->multiplier_assumed);
+    const Trade* put = only(t.closed, "DEMO1261016P00150000");
+    REQUIRE(put);
+    CHECK(put->underlying == "DEMO1");
+    CHECK_FALSE(put->multiplier_assumed);
+    CHECK(put->gross == Catch::Approx(50.00));
+    const Trade* d21 = only(t.closed, "DEMO21261016C00400000");
+    REQUIRE(d21);
+    CHECK(d21->underlying == "DEMO2");
+    CHECK(d21->root == "DEMO21");
+    CHECK(d21->multiplier_assumed);
 }
 
 TEST_CASE("an option closed by the estimate at expiry that the broker still lists isn't a difference", "[trades][engine]") {

@@ -244,6 +244,7 @@ struct Summary {
     double fees{0}, fees_estimated{0};
     bool any_fee{false};       // some fill has a fee, reported or estimated
     bool fees_complete{true};  // every fill's fee is known
+    bool fees_pending{false};  // some fill's commission hasn't been reported yet (D14)
     std::optional<double> win_rate;       // W / (W + L)
     std::optional<double> profit_factor;  // Won / |Lost|; none without losses
     int days{0};                          // distinct close dates (D8)

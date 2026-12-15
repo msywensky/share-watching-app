@@ -459,8 +459,10 @@ QString fill_read_sql() {
     return "SELECT e.id, e.source, e.order_ref, e.exec_id, e.qty, e.price, e.commission, e.at, e.account, e.perm_ref, "
            "e.broker_order_id, e.corrects, json_extract(e.raw_json, '$.symbol'), json_extract(e.raw_json, '$.side'), "
            "json_extract(e.raw_json, '$.cum_qty'), o.broker, o.paper, json_extract(o.payload_json, '$.request.instrument.multiplier'), "
-           "json_extract(e.raw_json, '$.underlying.px'), json_extract(e.raw_json, '$.underlying.basis'), "
-           "json_extract(e.raw_json, '$.underlying.at') "
+           // The recorded underlying (0016): only values of the written types (a number, a text, an integer).
+           "CASE WHEN json_type(e.raw_json, '$.underlying.px') IN ('real', 'integer') THEN json_extract(e.raw_json, '$.underlying.px') END, "
+           "CASE WHEN json_type(e.raw_json, '$.underlying.basis') = 'text' THEN json_extract(e.raw_json, '$.underlying.basis') END, "
+           "CASE WHEN json_type(e.raw_json, '$.underlying.at') = 'integer' THEN json_extract(e.raw_json, '$.underlying.at') END "
            "FROM order_event e LEFT JOIN order_op o ON o.rowid = (SELECT p.rowid FROM order_op p WHERE p.order_ref = e.order_ref "
            "AND p.kind <> 'cancel' ORDER BY p.rowid LIMIT 1) "
            "WHERE e.id > ?1 AND +e.source IN ('execution', 'commission') ORDER BY e.id LIMIT ?2";

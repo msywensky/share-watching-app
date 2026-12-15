@@ -301,6 +301,7 @@ TEST_CASE("the fill read returns an option fill's recorded underlying price, and
     rig.journal.append_execution(opt, JournalRig::exec("u1", "SPY261214C00582000", market::Side::Buy, 1, 3.10, t0, "DU1", 0.65));
     rig.journal.append_execution(opt, JournalRig::exec("u2", "SPY261214C00582000", market::Side::Sell, 1, 3.40, t0 + 60000, "DU1"));
     rig.journal.append_execution(opt, JournalRig::exec("u3", "SPY261214C00582000", market::Side::Buy, 1, 3.30, t0 + 120000, "DU1"));
+    rig.journal.append_execution(opt, JournalRig::exec("u4", "SPY261214C00582000", market::Side::Sell, 1, 3.20, t0 + 180000, "DU1"));
     rig.journal.flush();
     {
         std::lock_guard lock(rig.stores.user->mutex());
@@ -311,6 +312,7 @@ TEST_CASE("the fill read returns an option fill's recorded underlying price, and
         };
         set("u1", QString(R"({"px": 581.12, "basis": "mid", "at": %1})").arg(t0 - 1200));
         set("u3", R"({"px": -1, "basis": "last", "at": 0})");  // not a price: read as none
+        set("u4", R"({"px": "581.12", "basis": 7, "at": "x"})");  // not of the written types: read as none
     }
     const auto rows = rig.read_all();
     const FillRow* u1 = find_exec(rows, "u1");
@@ -320,7 +322,7 @@ TEST_CASE("the fill read returns an option fill's recorded underlying price, and
     CHECK(u1->underlying_basis == "mid");
     CHECK(u1->underlying_at == t0 - 1200);
     CHECK(find_exec(rows, "u1", "commission")->underlying_px == std::nullopt);  // a commission row carries none
-    for (const char* id : {"u2", "u3"}) {
+    for (const char* id : {"u2", "u3", "u4"}) {
         const FillRow* r = find_exec(rows, id);
         REQUIRE(r);
         CHECK_FALSE(r->underlying_px);

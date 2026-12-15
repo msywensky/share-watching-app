@@ -581,8 +581,11 @@ Summary summarise(const QVector<Trade>& closed, const Selection& s) {
         r.fees += t.fees;
         r.fees_estimated += t.fees_estimated;
         if (!t.fees_complete) r.fees_complete = false;
-        for (const auto& l : t.legs)
-            if (l.fill_id != 0 && (l.fee_state == FeeState::Reported || l.fee_state == FeeState::Estimated)) r.any_fee = true;
+        for (const auto& l : t.legs) {
+            if (l.fill_id == 0) continue;
+            if (l.fee_state == FeeState::Reported || l.fee_state == FeeState::Estimated) r.any_fee = true;
+            if (l.fee_state == FeeState::Pending) r.fees_pending = true;
+        }
         nets.push_back(t.net);
         holds.push_back(double(t.hold()));
         if (t.win()) {

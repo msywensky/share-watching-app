@@ -361,12 +361,13 @@ int main(int argc, char** argv) {
         return info;
     };
     history_env.paper_of = [&orders](const QString& broker, const QString& account) { return orders.paper_of(broker, account); };
-    // Whether a broker reports commissions: its router when it has one this run, else its registry entry (the journal holds
-    // earlier runs' fills of brokers that aren't connected now).
+    // The fee estimates (D6): Settings → Trading's rates for brokers that don't report commissions.
     history_env.fee_rate = [&user](const QString& broker) {
         return trades::FeeRate{trades::parse_fee_rate(user->setting(trades::fee_setting_key(broker, false)).toString()),
                                trades::parse_fee_rate(user->setting(trades::fee_setting_key(broker, true)).toString())};
     };
+    // Whether a broker reports commissions: its router when it has one this run, else its registry entry (the journal holds
+    // earlier runs' fills of brokers that aren't connected now).
     history_env.reports_commission = [&orders, &registry](const QString& broker) {
         if (auto* r = orders.router(broker)) return r->capabilities().reports_commission;
         if (const auto* e = registry.entry(broker)) return e->reports_commission;

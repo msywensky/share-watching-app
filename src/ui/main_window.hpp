@@ -75,6 +75,10 @@ public:
     // Sends a symbol chosen in a panel to the charts in `group` (0: the last-focused chart; a group
     // with no chart opens a new one in it). `new_window`: a new chart, joining the group.
     void send_to_charts(int group, const Instrument& in, bool new_window);
+    // Opens the Watchlist window if closed; in the dock workspace, that view is shown.
+    void show_watchlist();
+    // Shows Charts if `w` is in the dock workspace (behind the Trade history view).
+    void reveal_chart(const ChartWindow* w);
     static constexpr QSize kChainFloatMin{720, 420};  // a floating Option Chain is at least this big
     static constexpr int kChainDockedMin = 220;       // a docked Option Chain shorter than this gets the default share
     static constexpr int kChainDockedShare = 38;      // percent of the chart column a docked chain gets by default

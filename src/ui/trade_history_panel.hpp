@@ -42,7 +42,8 @@ public:
     enum Column { Time, Contract, Side, Qty, EntryExit, Hold, Fees, Net, ColumnCount };
     // `to_local`: a UTC time as New York wall-clock milliseconds since the epoch.
     explicit DayTradesModel(std::function<qint64(Millis)> to_local, QObject* parent = nullptr);
-    void set_trades(QVector<trades::Trade> list);
+    // `week`: the rows span several days, so the Time column gives each one's day.
+    void set_trades(QVector<trades::Trade> list, bool week = false);
     void set_style(const PnlStyle& s);
     int rowCount(const QModelIndex& parent = {}) const override;
     int columnCount(const QModelIndex& parent = {}) const override;
@@ -54,6 +55,7 @@ public:
 
 private:
     QVector<trades::Trade> rows_;
+    bool week_{false};
     std::function<qint64(Millis)> to_local_;
     PnlStyle style_;
 };
@@ -131,6 +133,7 @@ private:
     QFrame* card(const QString& name, const QString& title, const QStringList& lines);
     void place_cards(int columns);  // five in a row, or a grid of three columns when narrow
     qint64 to_local(Millis t) const;
+    QFont value_font() const;  // a KPI card's figure: the page's font, larger and bold
 
     AppContext& ctx_;
     trades::TradeHistoryService* svc_{nullptr};
@@ -162,6 +165,7 @@ private:
     QLabel* day_empty_{nullptr};
     QDate day_from_, day_to_;  // the day table's range: one day, or Monday to Friday
     bool week_{false};
+    QDate week_of_;  // the week's Monday (the range may start later: the month's first day)
     bool day_chosen_{false};  // chosen on the calendar: kept while the data changes
     int cal_year_{0}, cal_month_{0};
     PnlStyle style_;

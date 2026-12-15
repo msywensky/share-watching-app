@@ -167,11 +167,17 @@ As built in H3 (2026-12-14):
 
 - **Cards.** Net P&L's lines are Won and Lost, the win rate with "(3W / 2L)" and any scratches, the profit factor, Trades
   and Fees. Fees read "≈$2.60 (estimated)" when every known fee is an estimate, "$0.00" when every fee is reported as
-  zero, "— (not reported)" with no fee at all, and add "some not reported or pending" when a trade's fees aren't complete
-  (D14). Options volume says "No option trades" for a selection without options, Stocks included (D13).
+  zero, "pending" when no fee has come yet and some is awaited (IB's commissions arrive after the fill), "— (not
+  reported)" with no fee at all, and add "some not reported or pending" when a trade's fees aren't complete (D14).
+  Options volume says "No option trades" for a selection without options, Stocks included (D13); its 0DTE line's
+  tooltip gives the share by contracts. Largest win and Largest loss show the amount; the contract and the day it closed
+  are in the tooltip. Max drawdown's tooltip names its peak and trough, or says there is none, "by closed trades per
+  day" either way (D12). The card figures follow a change of the interface font.
 - **Day table.** It starts on the latest day with trades in the calendar's month and keeps a day the calendar chose (H6)
-  while the data changes; a new selection starts again on its latest day. A trade opened on an earlier day shows its open
-  date in Time. Times are New York's.
+  while the data changes; a new selection starts again on its latest day (a restored one too). A trade opened on an
+  earlier day shows its open date in Time; a week's list shows each trade's weekday. A week lists only its days in the
+  calendar's month, as its weekly total counts them, and its title then names the range ("Oct 1 – Oct 2, 2026").
+  Times are New York's.
 - **Completeness badge.** "⚠ Positions differ" when the broker's positions don't match what the recorded fills leave open,
   else "⚠ N fills skipped" for other instruments (D15); its tooltip lists the differences and says which fills the page
   holds. Hidden when neither applies. With `--demo-trade-history` the fills aren't the demo broker's, so its positions

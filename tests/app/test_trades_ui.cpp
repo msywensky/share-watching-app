@@ -13,6 +13,7 @@
 #include <QScrollArea>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QGridLayout>
 #include <QGroupBox>
 #include <QLineEdit>
 #include <QStatusBar>
@@ -180,6 +181,10 @@ TEST_CASE("the Charts and Trade history switch shows one view at a time, from th
     r.win->show_view(View::TradeHistory);
     r.win->apply_layout_preset("2 side by side");
     CHECK(r.win->view() == View::Charts);
+    // A panel's "Open in new window" (a floating Watchlist or Portfolio) shows the new chart.
+    r.win->show_view(View::TradeHistory);
+    r.win->send_to_charts(0, r.msft, true);
+    CHECK(r.win->view() == View::Charts);
 }
 
 TEST_CASE("a chart keeps its live demand while the Trade history view is shown", "[trades][ui]") {
@@ -227,6 +232,12 @@ TEST_CASE("a chart in a background tab still releases its live demand", "[trades
 }
 
 TEST_CASE("a floating chart stays on screen and keeps its demand while the Trade history view is shown", "[trades][ui]") {
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
+    // On Linux, ADS keeps floating windows above the main window by setting WindowStaysOnTopHint when the main window's
+    // activation changes, which hides them on any platform but X11 (the app's, through XWayland). The offscreen CI
+    // platform isn't X11, so the windows vanish whatever the view.
+    if (QGuiApplication::platformName() != "xcb") SKIP("floating windows need X11 on Linux");
+#endif
     ui::MainWindow::set_floating_supported(true);
     struct Reset {
         ~Reset() { ui::MainWindow::set_floating_supported(std::nullopt); }
@@ -423,13 +434,6 @@ TEST_CASE("the page says what it is doing and when there is nothing to show", "[
     page->timeframe_group()->button(1)->click();  // 2025
     CHECK(page->message()->text().isEmpty());
     CHECK_FALSE(page->message()->isVisible());
-    // Narrow: the chart column moves under the calendar.
-    r.win->resize(900, 700);
-    spin(30);
-    CHECK(page->splitter()->orientation() == Qt::Vertical);
-    r.win->resize(1500, 900);
-    spin(30);
-    CHECK(page->splitter()->orientation() == Qt::Horizontal);
 }
 
 // ================================================================ H5: filters, KPI cards and the day table
@@ -505,15 +509,54 @@ TEST_CASE("the KPI cards show a selection's statistics", "[trades][ui]") {
     CHECK(r.text("net_profit_factor") == "Profit factor 4.38");
     CHECK(r.text("net_trades") == "Trades 6");
     CHECK(r.text("drawdown_value") == "-$151.95");
-    CHECK(r.text("drawdown_win").startsWith("Largest win +$587.00"));
-    CHECK(r.text("drawdown_win").contains("SPY 582C 16 Oct 26"));
-    CHECK(r.text("drawdown_loss").startsWith("Largest loss -$151.95"));
+    CHECK(r.text("drawdown_win") == "Largest win +$587.00");
+    CHECK(r.page->kpi("drawdown_win")->toolTip() == "SPY 582C 16 Oct 26, closed Thu 15 Oct 2026");
+    CHECK(r.text("drawdown_loss") == "Largest loss -$151.95");
+    CHECK(r.page->kpi("drawdown_loss")->toolTip().endsWith("closed Fri 16 Oct 2026"));
     // Three days with trades: +200.00, +804.40, -151.95.
     CHECK(r.text("avg_value") == "+$284.15 / day");
     CHECK(r.text("med_value") == "+$200.00 / day");
     CHECK(r.text("options_value") == "15 contracts");  // V1 10, V2 2, V6 3
-    // The values use digits of one width.
+    // By contracts: V2's 2 and V6's 3 were traded on their expiry day; V1's 10 closed the day before theirs.
+    CHECK(r.page->kpi("options_zero_dte")->toolTip() == "By contracts: 33% (5 of 15 contracts)");
+    // The values use digits of one width, larger than the page's font, and follow a change of it.
     CHECK(r.page->kpi("net_value")->font().pointSizeF() > r.page->font().pointSizeF());
+    QFont f = r.page->font();
+    f.setPointSizeF(f.pointSizeF() + 4);
+    r.page->setFont(f);
+    CHECK(r.page->kpi("net_value")->font().pointSizeF() == Catch::Approx(f.pointSizeF() * 1.7));
+    CHECK(r.page->kpi("net_trades")->font().pointSizeF() == Catch::Approx(f.pointSizeF()));
+}
+
+TEST_CASE("below 1100 px the chart column moves under the calendar and the cards wrap to three columns", "[trades][ui]") {
+    PageRig r;
+    add_v10(r);
+    auto* page = r.show(1000);
+    INFO("page width " << page->width());
+    REQUIRE(page->width() < ui::TradeHistoryPanel::kNarrowWidth);
+    auto* grid = qobject_cast<QGridLayout*>(page->kpi_row()->layout());
+    REQUIRE(grid);
+    auto row_of = [&](int card) {
+        int row = -1, col = -1, rs = 0, cs = 0;
+        grid->getItemPosition(card, &row, &col, &rs, &cs);
+        return row;
+    };
+    CHECK(page->splitter()->orientation() == Qt::Vertical);
+    CHECK(row_of(3) == 1);  // the fourth card starts the second row
+    page->resize(1500, 900);
+    spin(30);
+    CHECK(page->splitter()->orientation() == Qt::Horizontal);
+    CHECK(row_of(4) == 0);
+}
+
+TEST_CASE("the Fees card says pending while IB's commissions haven't arrived, and one contract is singular", "[trades][ui]") {
+    PageRig r;
+    r.exec("ib", "DU1", kV2, market::Side::Sell, 1, 1.50, r.ny(2026, 10, 15, 10, 18), std::nullopt, market::PaperFlag::Paper);
+    r.exec("ib", "DU1", kV2, market::Side::Buy, 1, 0.40, r.ny(2026, 10, 15, 10, 30), std::nullopt, market::PaperFlag::Paper);
+    r.show();
+    r.choose_account("ib/DU1");
+    CHECK(r.text("net_fees") == "Fees pending");
+    CHECK(r.text("options_value") == "1 contract");
 }
 
 TEST_CASE("the account box lists each account with its PAPER or LIVE badge, and has no All entry", "[trades][ui]") {
