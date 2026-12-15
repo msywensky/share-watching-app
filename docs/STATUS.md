@@ -37,7 +37,7 @@ checked against a live broker, unless the row says so.
 | Trade history H4 | Charts / Trade history view switch (charts keep streaming) and the page frame | Built (not yet merged) | — | Code review; CI on Linux, macOS and Windows. Owner check: switch back and forth while charts stream (IB or Alpaca); charts current on return, alerts kept firing |
 | Trade history H5 | Filters, KPI cards, day table, fee-rate settings | Built (not yet merged); review findings fixed | — | CI on Linux, macOS and Windows. The owner reviews the dark and light screenshots |
 | Trade history H6 | P&L calendar | Built (not yet merged) | — | Code review; CI on Linux, macOS and Windows. The owner reviews the dark and light screenshots |
-| Trade history H7 | Charts (QPainter) | Not started | — | — |
+| Trade history H7 | Charts (QPainter) | Built (not yet merged) | — | Code review; CI on Linux, macOS and Windows. The owner reviews the dark and light screenshots |
 | Trade history H8 | Hardening, documents and the owner's paper check | Not started | — | — |
 | Chart trades C0 | Decisions and documents: the plan, decision 0016, the mockup, the amendments to H1 to H3 | Done | — | none |
 | Chart trades C1 | Record the underlying's price with each live option fill (`raw_json.underlying`); trading-safety review | Not started | — | — |

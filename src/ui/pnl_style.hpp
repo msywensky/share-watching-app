@@ -28,7 +28,7 @@ struct PnlStyle {
 QString money(double v);
 // "$1,234.56" without a sign.
 QString money_abs(double v);
-// Short for chart labels: "+$26.4K", "-$1.2M", "+$850", "$0".
+// Short for chart labels: "+$26.4K", "+$10K", "-$1.2M", "+$264K", "+$850", "$0" (one decimal below 100, none at .0).
 QString money_short(double v);
 // "60.0%" from a ratio (0.6).
 QString percent(double ratio, int decimals = 1);

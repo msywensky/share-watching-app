@@ -16,7 +16,7 @@ All are stacked on `main` at `713f351` (after PR #69, the overlay plan). Each ph
 | `feat/trade-history-h3` | `3ae6ab8` | H3: `TradeHistoryService`, wiring, CLI; the H2/H3 review fixes (`f5e7130`); 0016 amendment: leases, the demo's fixed session on DEMO1/DEMO2 |
 | `feat/trade-history-h4` | `28199f3` | H4: the Charts / Trade history view switch and the page frame |
 | `feat/trade-history-h5` | `bad3ef0` | H5: KPI cards, day table, completeness badge, `pnl_style`, fee estimates in Settings → Trading |
-| `feat/trade-history-h6` | the PR's head | this handoff (`82b2733`); the review and CI fixes for H1 to H5 (`b941ad0`); H6, the P&L calendar |
+| `feat/trade-history-h6` | the PR's head | this handoff (`82b2733`); the review and CI fixes for H1 to H5 (`b941ad0`); H6, the P&L calendar (`9cb414f`); H7, the charts |
 
 The plan asks for one PR per phase. Draft PR #70, from `feat/trade-history-h6`, holds everything so it is reviewed and
 CI-tested in one place. The fixes in `b941ad0` touch H1, H2, H4 and H5 code, so the phase branches above don't have them:
@@ -55,7 +55,7 @@ On the overlay plan's amendments (recorded in 0015, 0016 and the plans):
   clamped to the calendar's month, the views switching back to Charts, "Fees pending", "1 contract", the KPI tooltips,
   the font change, the untested rules, the nits) except one: `28199f3`'s commit message ends "…and set_active on show and
   hide", but the code holds a lease. Reword it when the stack is merged (a squash merge rewrites it anyway).
-- **H6:** not yet reviewed.
+- **H6 (and `b941ad0`):** code review running when H7 was committed; H7 not yet reviewed.
 
 ## Pre-existing issues found (outside this plan)
 
@@ -66,9 +66,8 @@ On the overlay plan's amendments (recorded in 0015, 0016 and the plans):
 
 ## What is left
 
-1. code-reviewer on H6 (and `b941ad0`); CI green on PR #70.
-2. H7: the QPainter charts (`pnl_charts`: the axis helper, cumulative P&L, calls vs puts, by ticker) and their tests.
-3. H8: hardening and docs (USER_JOURNEYS, RUNTIME_MODEL's status line, `orm.json`'s commit, STATUS, CLAUDE.md); the full
+1. code-reviewer on H6 (and `b941ad0`) and H7; CI green on PR #70.
+2. H8: hardening and docs (USER_JOURNEYS, RUNTIME_MODEL's status line, `orm.json`'s commit, STATUS, CLAUDE.md); the full
    suites; the owner's paper check.
 
 ## For the chart overlays (C1 to C4)

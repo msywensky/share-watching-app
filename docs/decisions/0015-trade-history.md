@@ -203,6 +203,22 @@ As built in H3 (2026-12-14):
   month ›"; under the grid, "October 2026 summary: Net P&L +$852.45 | 2 green days / 1 red day | Win ratio 66.7%" ("—"
   without green or red days).
 
+## As built in H7 (2026-12-14)
+
+- **Axis.** Ticks of 1, 2 or 5 times a power of ten covering the range and zero (0 to 42,850 gives 0 to 50K by 10K;
+  −3,000 to 8,000 gives −5K to 10K by 5K). Money labels are compact: "+$10K", "-$2.5K", "+$26.4K", "$0".
+- **Cumulative P&L.** Straight segments from 0 at the range's start (the timeframe, or the chosen month through today:
+  D11), tinted up above zero and down below, the line in the same colours, the zero line emphasised, dots while there
+  are 40 points or fewer. Month ticks over a year, days 1, 5, 10, … over a month. The tooltip gives the date, the day's
+  net and trades, and the running total.
+- **Calls vs puts.** For each right a P&L bar from a zero line on one $ scale shared by calls and puts, and a win-rate
+  bar on 0–100% in the Highlight colour over a faint track, each with its label ("+$435", "50% win"), and the caption
+  "Calls · 2 trades · 13 contracts". "No option trades" for Stocks or a selection without options.
+- **By ticker.** Rows ranked by net, bars from a zero line (losses left, in the down colour) with their value, and "72%
+  win · 860 contracts" (or shares) on the right. At most 8 rows, then "+N more" with the rest in its tooltip. A chosen
+  ticker is highlighted; ranked below the eighth row, it takes the eighth row's place.
+- Each chart's accessible description is a text summary of what it shows.
+
 ## To be measured (recorded here as each phase measures it)
 
 - **H1 (measured): the fill read's query plan.** With the bundled SQLite (3.54.1) and the user store's schema at

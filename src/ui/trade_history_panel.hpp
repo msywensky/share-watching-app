@@ -35,6 +35,9 @@ class TradeHistoryService;
 namespace swa::ui {
 
 class PnlCalendar;
+class CumulativeChart;
+class CallsPutsChart;
+class TickerChart;
 
 // The day's trades (docs/trade-history-plan.md, "Day table"): a static model of closed trades, rebuilt when the day or
 // the data changes (not a LiveTableModel: nothing here ticks).
@@ -87,6 +90,9 @@ public:
     QWidget* kpi_row() const { return kpi_row_; }
     QFrame* calendar_section() const { return calendar_box_; }
     PnlCalendar* calendar() const { return calendar_; }
+    CumulativeChart* curve_chart() const { return curve_; }
+    CallsPutsChart* calls_puts_chart() const { return calls_puts_; }
+    TickerChart* ticker_chart() const { return tickers_; }
     QFrame* day_section() const { return day_box_; }
     QWidget* right_column() const { return right_; }
     bool day_collapsed() const { return day_collapsed_; }
@@ -135,6 +141,7 @@ private:
     void refresh_completeness();
     void refresh_day();
     void refresh_calendar(const trades::Selection& s);
+    void refresh_charts(const trades::Selection& s, const trades::TradeHistoryService::Results& res);
     // Prev (-1) or Next (+1) on the calendar: with a month chosen, the month box moves; with Whole year, only the calendar.
     void step_month(int delta);
     QVector<int> timeframe_months() const;  // the checked timeframe's months, through the date a fill made now lands on
@@ -178,6 +185,9 @@ private:
     int cal_year_{0}, cal_month_{0};
     int cal_override_{0};  // with Whole year, the month Prev and Next moved the calendar to (0: none); reset by a new selection
     PnlCalendar* calendar_{nullptr};
+    CumulativeChart* curve_{nullptr};
+    CallsPutsChart* calls_puts_{nullptr};
+    TickerChart* tickers_{nullptr};
     PnlStyle style_;
     QList<int> wide_sizes_;  // the splitter's sizes side by side (saved); unused while narrow
     // What a restore asked for, applied as the lists fill (the service may not have read yet).

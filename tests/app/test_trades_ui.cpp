@@ -8,6 +8,7 @@
 #include <DockWidget.h>
 
 #include <QActionGroup>
+#include <QApplication>
 #include <QButtonGroup>
 #include <QMenuBar>
 #include <QScrollArea>
@@ -21,6 +22,8 @@
 #include <QTextDocument>
 #include <QToolBar>
 
+#include <cmath>
+
 #include "alpaca/alpaca.hpp"
 #include "demo/demo.hpp"
 #include "ib/ib.hpp"
@@ -31,6 +34,7 @@
 #include "ui/dialogs.hpp"
 #include "ui/main_window.hpp"
 #include "ui/pnl_calendar.hpp"
+#include "ui/pnl_charts.hpp"
 #include "ui/trade_history_panel.hpp"
 
 using namespace swa_test;
@@ -997,4 +1001,204 @@ TEST_CASE("a weekly total that starts in the previous month lists only its days 
     CHECK(r.page->day_header()->text() == QString::fromUtf8("Trades for Oct 1 – Oct 2, 2026 (1 trade · +$20.00)"));
     CHECK(r.day_column(ui::DayTradesModel::Time) == QStringList{"Thu 10:00"});
     CHECK(week.data(ui::PnlCalendarModel::SelectedRole).toBool());
+}
+
+// ================================================================ H7: the charts
+
+TEST_CASE("nice ticks cover the range and include zero", "[trades][ui]") {
+    const auto a = ui::nice_axis(0, 42850);
+    CHECK(a.ticks == QVector<double>{0, 10000, 20000, 30000, 40000, 50000});
+    const auto b = ui::nice_axis(-3000, 8000);
+    CHECK(b.ticks == QVector<double>{-5000, 0, 5000, 10000});
+    for (const auto& axis : {a, b, ui::nice_axis(-151.95, 1004.40), ui::nice_axis(-80, -20), ui::nice_axis(0, 0)}) {
+        REQUIRE(axis.ticks.size() >= 2);
+        CHECK(axis.ticks.contains(0.0));
+        CHECK(axis.ticks.front() == axis.lo);
+        CHECK(axis.ticks.back() == axis.hi);
+        // 1, 2 or 5 times a power of ten.
+        const double mag = std::pow(10.0, std::floor(std::log10(axis.step)));
+        const double n = std::round(axis.step / mag);
+        CHECK((n == 1 || n == 2 || n == 5));
+    }
+    CHECK(ui::nice_axis(-80, -20).hi == 0);  // a range below zero still reaches it
+    CHECK(ui::nice_axis(-151.95, 1004.40).lo <= -151.95);
+}
+
+TEST_CASE("money axis labels are compact", "[trades][ui]") {
+    CHECK(ui::money_short(10000) == "+$10K");
+    CHECK(ui::money_short(-2500) == "-$2.5K");
+    CHECK(ui::money_short(0) == "$0");
+    CHECK(ui::money_short(26400) == "+$26.4K");
+    CHECK(ui::money_short(264000) == "+$264K");
+    CHECK(ui::money_short(-1200000) == "-$1.2M");
+    CHECK(ui::money_short(850) == "+$850");
+}
+
+TEST_CASE("the curve's points are the service's cumulative series", "[trades][ui]") {
+    PageRig r;
+    add_v10(r);
+    r.show();
+    auto* c = r.page->curve_chart();
+    REQUIRE(c);
+    const auto expected = r.svc->results(r.page->selection()).curve;
+    REQUIRE(c->series().size() == 3);
+    REQUIRE(expected.size() == 3);
+    for (int i = 0; i < 3; ++i) {
+        CHECK(c->series()[i].date == expected[i].date);
+        CHECK(c->series()[i].total == Catch::Approx(expected[i].total));
+    }
+    CHECK(c->series().back().total == Catch::Approx(852.45));  // the selection's net
+    // Geometry: left to right in date order; a higher total is higher up; the line starts at 0.
+    const auto pts = c->points();
+    REQUIRE(pts.size() == 3);
+    CHECK(pts[0].x() < pts[1].x());
+    CHECK(pts[1].x() < pts[2].x());
+    CHECK(pts[1].y() < pts[2].y());  // 1,004.40 above 852.45
+    CHECK(pts[2].y() < pts[0].y());  // 852.45 above 200.00
+    CHECK(c->origin().y() == Catch::Approx(c->zero_y()));
+    CHECK(c->origin().x() < pts[0].x());
+    // A year: month ticks, January to the month of today (YTD on 19 Oct).
+    CHECK(c->x_labels().front() == "Jan");
+    CHECK(c->x_labels().back() == "Oct");
+    CHECK(c->x_labels().size() == 10);
+    // Hover: the day's net and the running total.
+    const QString tip = c->tooltip_at(pts[1].toPoint());
+    CHECK(tip.startsWith("Thu 15 Oct 2026"));
+    CHECK(tip.contains("Day +$804.40 (3 trades)"));
+    CHECK(tip.contains("Total +$1,004.40"));
+    CHECK(c->accessibleDescription().contains("+$852.45"));
+}
+
+TEST_CASE("over a chosen month the curve starts at 0 and has day ticks", "[trades][ui]") {
+    PageRig r;
+    add_v10(r);
+    r.buy("NVDA", 10, 100, r.ny(2026, 9, 10, 10));
+    r.sell("NVDA", 10, 110, r.ny(2026, 9, 10, 11));  // September: +100.00
+    r.show();
+    auto* c = r.page->curve_chart();
+    CHECK(c->series().back().total == Catch::Approx(952.45));  // the year runs on from September
+    r.page->month_box()->setCurrentIndex(r.page->month_box()->findData(10));
+    REQUIRE(c->series().size() == 3);
+    CHECK(c->series().front().total == Catch::Approx(200.00));  // October alone, from 0 (D11)
+    CHECK(c->series().back().total == Catch::Approx(852.45));
+    CHECK(c->origin().y() == Catch::Approx(c->zero_y()));
+    // Through today (19 Oct): the day ticks stop there.
+    CHECK(c->x_labels() == QStringList{"1", "5", "10", "15"});
+    r.page->timeframe_group()->button(1)->click();  // 2025: no trades
+    CHECK_FALSE(c->empty_text().isEmpty());
+}
+
+TEST_CASE("the ticker chart follows the ranking, and a loss's bar lies left of zero", "[trades][ui]") {
+    PageRig r;
+    add_v10(r);
+    r.show();
+    auto* t = r.page->ticker_chart();
+    REQUIRE(t);
+    // SPY +587.00, QQQ +217.40, AAPL +148.05 (+300.00 and V6's -151.95), TSLA -100.00.
+    CHECK(t->labels() == QStringList{"SPY", "QQQ", "AAPL", "TSLA"});
+    const auto bars = t->bars();
+    REQUIRE(bars.size() == 4);
+    for (int i = 0; i < 3; ++i) CHECK(bars[i].left() == Catch::Approx(t->zero_x()));
+    CHECK(bars[3].right() == Catch::Approx(t->zero_x()));
+    CHECK(bars[3].left() < t->zero_x());
+    CHECK(bars[0].width() > bars[1].width());
+    CHECK(t->detail(0) == QString::fromUtf8("100% win · 10 contracts"));
+    CHECK(t->detail(3) == QString::fromUtf8("0% win · 10 shares"));
+    CHECK(t->more_text().isEmpty());
+    CHECK(t->selected_row() == -1);
+    // A chosen ticker is highlighted, not shown alone.
+    r.page->ticker_box()->setCurrentIndex(r.page->ticker_box()->findData("AAPL"));
+    CHECK(t->labels().size() == 4);
+    CHECK(t->selected_row() == 2);
+    // More than eight: "+N more", the rest in its tooltip, and a chosen one ranked below them takes the last row.
+    ui::TickerChart many;
+    QVector<trades::TickerRow> rows;
+    for (int i = 0; i < 11; ++i) {
+        trades::TickerRow row;
+        row.underlying = QString("T%1").arg(i);
+        row.net = 1000 - i * 150;
+        row.trades = 1;
+        rows << row;
+    }
+    many.set_data(rows, {});
+    many.resize(400, many.sizeHint().height());
+    CHECK(many.labels().size() == ui::TickerChart::kMaxRows);
+    CHECK(many.more_text() == "+3 more");
+    const auto mb = many.bars();
+    const QString rest = many.tooltip_at(QPoint(10, int(mb.back().bottom() + mb.back().height())));
+    CHECK(rest.contains("T8"));
+    CHECK(rest.contains("T10 -$500.00"));
+    many.set_data(rows, "T10");
+    CHECK(many.labels().back() == "T10");
+    CHECK(many.selected_row() == ui::TickerChart::kMaxRows - 1);
+    CHECK(many.more_text() == "+3 more");
+}
+
+TEST_CASE("the calls vs puts chart labels each bar, and says No option trades for stocks", "[trades][ui]") {
+    PageRig r;
+    add_v10(r);
+    r.show();
+    auto* cp = r.page->calls_puts_chart();
+    REQUIRE(cp);
+    // Calls: V1 +587.00 and V6 -151.95; puts: V2 +217.40.
+    CHECK(cp->pnl_label(0) == "+$435");
+    CHECK(cp->rate_label(0) == "50% win");
+    CHECK(cp->caption(0) == QString::fromUtf8("Calls · 2 trades · 13 contracts"));
+    CHECK(cp->pnl_label(1) == "+$217");
+    CHECK(cp->rate_label(1) == "100% win");
+    CHECK(cp->caption(1) == QString::fromUtf8("Puts · 1 trade · 2 contracts"));
+    // Separate scales: the bigger P&L has the longer bar; the win-rate bars run 0 to 100%.
+    CHECK(cp->pnl_bar(0).width() > cp->pnl_bar(1).width());
+    CHECK(cp->rate_bar(1).width() == Catch::Approx(cp->rate_bar(0).width() * 2));
+    CHECK(cp->empty_text().isEmpty());
+    r.page->kind_group()->button(int(trades::KindFilter::Stocks))->click();
+    CHECK(cp->empty_text() == "No option trades");
+    CHECK(cp->pnl_bar(0).isEmpty());
+}
+
+TEST_CASE("each chart paints at several sizes and with no data", "[trades][ui]") {
+    const ui::PnlStyle st = ui::PnlStyle::from(QApplication::palette());
+    ui::CumulativeChart curve;
+    ui::CallsPutsChart cp;
+    ui::TickerChart tickers;
+    for (ui::PnlChart* c : std::initializer_list<ui::PnlChart*>{&curve, &cp, &tickers}) c->set_style(st);
+    auto paint_all = [&] {
+        for (QSize size : {QSize(60, 40), QSize(160, 120), QSize(360, 220), QSize(900, 420)}) {
+            for (QWidget* w : std::initializer_list<QWidget*>{&curve, &cp, &tickers}) {
+                w->resize(size);
+                const QImage img = w->grab().toImage();
+                CHECK_FALSE(img.isNull());
+                CHECK(img.size() == size * img.devicePixelRatio());
+            }
+        }
+    };
+    // No data.
+    curve.set_data({}, QDate(2026, 1, 1), QDate(2026, 10, 19), false);
+    cp.set_data({}, true);
+    tickers.set_data({}, {});
+    CHECK(curve.empty_text() == "No closed trades");
+    CHECK(cp.empty_text() == "No option trades");
+    CHECK(tickers.empty_text() == "No closed trades");
+    paint_all();
+    // Data, one point and many; all losses; a range of one day.
+    curve.set_data({{QDate(2026, 10, 14), -50, -50, 1}}, QDate(2026, 10, 14), QDate(2026, 10, 14), true);
+    trades::CallsPuts losses;
+    losses.calls.trades = losses.calls.losses = 2;
+    losses.calls.net = -300;
+    losses.calls.win_rate = 0;
+    cp.set_data(losses, true);
+    trades::TickerRow row;
+    row.underlying = "AAPL";
+    row.net = -42;
+    row.trades = 1;
+    tickers.set_data({row}, "AAPL");
+    paint_all();
+    QVector<trades::CurvePoint> year;
+    double total = 0;
+    for (QDate d(2026, 1, 2); d < QDate(2026, 10, 19); d = d.addDays(1)) {
+        total += (d.day() % 3 ? 120.0 : -200.0);
+        year.push_back({d, 0, total, 1});
+    }
+    curve.set_data(year, QDate(2026, 1, 1), QDate(2026, 10, 19), false);
+    paint_all();
 }

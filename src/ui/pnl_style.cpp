@@ -56,7 +56,7 @@ QString money_short(double v) {
     if (a < 0.5) return "$0";
     const QString sign = v > 0 ? "+" : "-";
     auto fmt = [](double x, const char* unit) {
-        QString t = QString::number(x, 'f', x < 10 ? 1 : 0);
+        QString t = QString::number(x, 'f', x < 100 ? 1 : 0);  // "+$26.4K", "+$264K"
         if (t.endsWith(".0")) t.chop(2);
         return t + unit;
     };

@@ -30,6 +30,7 @@
 #include "market/registry.hpp"
 #include "trades/trade_history.hpp"
 #include "ui/pnl_calendar.hpp"
+#include "ui/pnl_charts.hpp"
 
 namespace swa::ui {
 
@@ -357,9 +358,16 @@ TradeHistoryPanel::TradeHistoryPanel(AppContext& ctx, QWidget* parent) : QWidget
     auto* rv = new QVBoxLayout(right_);
     rv->setContentsMargins(0, 0, 0, 0);
     rv->setSpacing(10);
-    rv->addWidget(section("Cumulative P&L", "curve_section", nullptr));
-    rv->addWidget(section("Calls vs puts P&L and win rate", "calls_puts_section", nullptr));
-    rv->addWidget(section("Win rate and P&L by ticker", "tickers_section", nullptr));
+    QVBoxLayout* body = nullptr;
+    rv->addWidget(section("Cumulative P&L", "curve_section", &body));
+    curve_ = new CumulativeChart;
+    body->addWidget(curve_);
+    rv->addWidget(section("Calls vs puts P&L and win rate", "calls_puts_section", &body));
+    calls_puts_ = new CallsPutsChart;
+    body->addWidget(calls_puts_);
+    rv->addWidget(section("Win rate and P&L by ticker", "tickers_section", &body));
+    tickers_ = new TickerChart;
+    body->addWidget(tickers_);
     rv->addStretch(1);
     splitter_->addWidget(left_);
     splitter_->addWidget(right_);
@@ -438,6 +446,7 @@ TradeHistoryPanel::TradeHistoryPanel(AppContext& ctx, QWidget* parent) : QWidget
     style_ = PnlStyle::from(palette());
     day_model_->set_style(style_);
     calendar_->set_style(style_);
+    for (PnlChart* c : std::initializer_list<PnlChart*>{curve_, calls_puts_, tickers_}) c->set_style(style_);
     apply_style();
     update_message();
     refresh_sections();
@@ -654,6 +663,7 @@ void TradeHistoryPanel::refresh_sections() {
     const auto s = selection();
     const auto res = svc_->results(s);
     refresh_cards(res.summary, s.kind);
+    refresh_charts(s, res);
     refresh_completeness();
     // The calendar's month (D10): the chosen month; with Whole year, where Prev and Next moved it, else the latest with
     // trades, else the timeframe's last.
@@ -666,6 +676,18 @@ void TradeHistoryPanel::refresh_sections() {
     if (cal_month_ == 0) cal_year_ = 0;
     refresh_calendar(s);
     refresh_day();
+}
+
+void TradeHistoryPanel::refresh_charts(const trades::Selection& s, const trades::TradeHistoryService::Results& res) {
+    // The curve's range (D11): the timeframe, or the chosen month (through today in the current one).
+    QDate from = s.from, to = s.to;
+    if (s.month > 0) {
+        from = QDate(s.from.year(), s.month, 1);
+        to = std::min(from.addMonths(1).addDays(-1), s.to);
+    }
+    curve_->set_data(res.curve, from, to, s.month > 0);
+    calls_puts_->set_data(res.calls_puts, s.kind != trades::KindFilter::Stocks);
+    tickers_->set_data(res.tickers, s.underlying);
 }
 
 QVector<int> TradeHistoryPanel::timeframe_months() const {
@@ -897,6 +919,7 @@ void TradeHistoryPanel::changeEvent(QEvent* e) {
     style_ = PnlStyle::from(palette());
     day_model_->set_style(style_);
     calendar_->set_style(style_);
+    for (PnlChart* c : std::initializer_list<PnlChart*>{curve_, calls_puts_, tickers_}) c->set_style(style_);
     apply_style();
     refresh_sections();
 }
