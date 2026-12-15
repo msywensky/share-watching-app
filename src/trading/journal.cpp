@@ -247,7 +247,12 @@ void OrderJournal::append_update(const QString& order_ref, const market::OrderUp
     });
 }
 
-void OrderJournal::append_execution(const QString& order_ref, const market::Execution& x, const QString& op_id) {
+void OrderJournal::append_execution(const QString& order_ref, const market::Execution& x, const QString& op_id,
+                                    const std::optional<UnderlyingMark>& underlying) {
+    // Only a mark of the form the fill read takes (0016): a finite positive price, "mid" or "last", a time.
+    const bool mark = underlying && std::isfinite(underlying->px) && underlying->px > 0 && underlying->at > 0 &&
+                      (underlying->basis == "mid" || underlying->basis == "last");
+    const UnderlyingMark u = mark ? *underlying : UnderlyingMark{};
     user_.writer().post([=](store::Db& db) {
         auto s = db.prepare(
             "INSERT OR IGNORE INTO order_event (order_ref, source, exec_id, qty, price, at, account, broker_order_id, perm_ref, "
@@ -256,6 +261,7 @@ void OrderJournal::append_execution(const QString& order_ref, const market::Exec
         raw["symbol"] = x.symbol;
         raw["side"] = x.side == market::Side::Buy ? "BUY" : "SELL";
         if (x.cum_qty > 0) raw["cum_qty"] = x.cum_qty;
+        if (mark) raw["underlying"] = QJsonObject{{"px", u.px}, {"basis", u.basis}, {"at", qint64(u.at)}};
         s.bind(1, order_ref).bind(2, x.exec_id).bind(3, x.qty).bind(4, x.price).bind(5, x.time).bind(6, x.account);
         if (x.broker_order_id.isEmpty()) s.bind_null(7);
         else s.bind(7, x.broker_order_id);
@@ -502,11 +508,16 @@ QVector<FillRow> OrderJournal::read_fills(qint64 after_id, int limit) {
         } else {
             r.broker = broker_of_outside_ref(r.order_ref);
         }
-        // The recorded underlying (0016): a positive, finite price, else nothing.
-        if (r.source == "execution" && !s.is_null(18) && std::isfinite(s.f64(18)) && s.f64(18) > 0) {
-            r.underlying_px = s.f64(18);
-            if (!s.is_null(19)) r.underlying_basis = s.text(19);
-            if (!s.is_null(20)) r.underlying_at = s.i64(20);
+        // The recorded underlying (0016): all three as C1 writes them (a finite positive price, "mid" or "last", a time),
+        // else none of them.
+        if (r.source == "execution" && !s.is_null(18) && std::isfinite(s.f64(18)) && s.f64(18) > 0 && !s.is_null(19) &&
+            !s.is_null(20) && s.i64(20) > 0) {
+            const QString basis = s.text(19);
+            if (basis == "mid" || basis == "last") {
+                r.underlying_px = s.f64(18);
+                r.underlying_basis = basis;
+                r.underlying_at = s.i64(20);
+            }
         }
         out.push_back(std::move(r));
     }

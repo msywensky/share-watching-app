@@ -30,7 +30,7 @@ The plan started from a prompt written by another model. Where it disagreed with
 - **O2, option contract charts stay deferred.** Option fills are drawn on the underlying's chart. A bullish trade (long
   call, short put) goes below the bars, a bearish one (long put, short call) above.
 - **O3, one account, shared by every chart.** The Trades menu lists each account with its PAPER or LIVE badge. The choice
-  is the `Setting` `chart_trades_account` (`<broker>:<account>`). It starts on the last account chosen, else the first live
+  is the `Setting` `chart_trades_account` (`<broker>/<account>`, the form of `Trade::account_key()`). It starts on the last account chosen, else the first live
   account, else the first paper one. Demo accounts are listed only in `--demo`.
 - **O4, the underlying's price is recorded at fill time** (C1). Fills recorded before C1, or without a fresh quote, show
   "—" with the reason.
@@ -58,7 +58,8 @@ The plan started from a prompt written by another model. Where it disagreed with
 The full rules are in the plan ("Definitions"). These are the ones the tests hold to.
 
 - **Which trades:** the chosen account's trades whose stock symbol is the chart's symbol, or whose option underlying is
-  (H2's rule: the instrument master's underlying, else the OCC root, SPXW → SPX).
+  (H2's rule: the instrument master's underlying, else the OCC root, SPXW → SPX). C2 makes `InstrumentMaster::ensure`
+  follow the same rule, so the master never files a DEMO1 option under a stock "DEMO".
 - **Today:** trades with a fill dated from the last trading date through the date a fill made now lands on (0015's
   dates, D16), plus every open trade: on a weekend, fills since Friday's close (dated Monday) count too (owner,
   2026-12-14). **All:** every trade; only what falls inside the loaded bars is drawn.
@@ -81,14 +82,19 @@ The full rules are in the plan ("Definitions"). These are the ones the tests hol
   `swa_ui` from `trades::ChartTrades`. It gets colour roles, not colours, so a theme change needs no rebuild. The selection
   (`trades::for_underlying`) lives in `swa_trades`.
 - **The service is shared.** `TradeHistoryService` reads while a lease is held: by the page while it is shown, and by each
-  chart window while its Trades layer is shown and the window is visible.
+  chart window while its Trades layer is shown and the window is shown in the workspace
+  (`ChartWindow::shown_in_workspace()`, H4).
 - **Rendering.** The Trades layer draws in the cached pass, at its place in z-order, in pane 0. The highlight, the hovered
   trade's text (with Text on mouseover) and the card draw in the overlay pass. The hit geometry is recorded while
   painting, as the legend's is.
 - **Recording the underlying (C1).**
-  - `OrderService::on_execution` takes `Env::underlying_mark` for a live option fill (`Execution::received` set). It uses a
-    quote that is fresh (within 5 s of `received`), not stale, and not delayed: the mid, else the last price.
-  - `append_execution` writes it as `raw_json.underlying = {px, basis, at}`. No column; `user_version` stays 3.
+  - For a new live option fill (`Execution::received` set), `OrderService::on_execution` reads the underlying's snapshot
+    from the hub. The order's instrument names the underlying; for an outside order, `Env::underlying_of` asks the
+    instrument master, read only. It uses a quote that is fresh (within 5 s of `received`), not stale, and not delayed:
+    the mid, else the last price.
+  - `append_execution` writes it as `raw_json.underlying = {px, basis, at}`: a JSON number above 0, `"mid"` or `"last"`,
+    and the quote's time as integer epoch milliseconds. No column; `user_version` stays 3. `read_fills` reads it only
+    in that form.
   - The recording never blocks or fails the journal write, and changes no other field.
   - The trading-safety reviewer reviews C1.
 
@@ -102,6 +108,40 @@ The full rules are in the plan ("Definitions"). These are the ones the tests hol
   - Leases replace `set_active(bool)`.
   - The first read happens when the first lease is taken. With the Trades layer on by default, that is at start-up.
   - The synthetic source also makes today's fills on the demo symbols, for the chart smoke test.
+
+All three were built in H1 to H3 (merged 2026-12-15, #70).
+
+## As built in C1 (2026-12-15)
+
+- **Which underlying.** An app order's contract names it (`Instrument::underlying`, set when the contract came from a
+  chain), when this store knows the contract: a restored order whose code this store didn't resolve has id 0, and its
+  stored underlying id is another store's. For any other order, `OrderService::Env::underlying_of` asks the instrument
+  master, with lookups only (`MarketStore::find`, `main.cpp`): the stored contract's underlying, else the stock its OCC
+  root names by H2's rule, so an outside order's opening fill on a contract the app hasn't stored yet still records.
+  When neither is known, nothing is recorded. The plan's `Env::underlying_mark` became this
+  lookup plus a pure rule, `orders::underlying_mark`, which `OrderService` applies to the hub's values itself: the rule
+  is tested on its own, and the service reads only the hub.
+- **Which fills.** A new live option fill: an OCC symbol, `Execution::received` set, an exec id the order doesn't hold
+  yet, and not a correction. A correction arrives after the fill it corrects, so the quote then isn't the price at the
+  fill: it records nothing. A commission arriving later adds only its commission row: the order already holds its
+  execution, so no mark is worked out, and the execution's row, with its mark, is written once (`INSERT OR IGNORE`).
+- **Which price.** Nothing from a stale snapshot, a delayed feed (`FeedStatusTopic` "delayed") or a delayed quote
+  (`quote_delayed`). The plan first let a delayed quote fall back to the last price; both reviews found that IB delays
+  every tick of a delayed line, and its snapshot path flags only the quote and stamps a delayed last price with the local
+  clock, so the last price can't be trusted either (the order checks treat a delayed quote the same way). Else the mid of
+  a two-sided quote (positive, not crossed) quoted within 5 s of the receipt, before or after it. Else a positive last
+  price traded within 5 s of it. Else nothing.
+- **The form.** `px` a JSON number above 0, `basis` `"mid"` or `"last"`, `at` the quote's time as integer UTC
+  milliseconds. `append_execution` drops a mark of any other form. `read_fills` reads the three only in that form: C1
+  tightened H1's read, so a basis other than mid or last, or no time, reads as none.
+- **What it can't change.** The mark is worked out after the order's executions are updated and is handed to the
+  journal's post by value. Nothing on the order path reads it back, and any exception while working it out records
+  nothing. A test fills two identical orders, one with a fresh quote and one with none, and compares the order state,
+  the executions and every journaled field but the mark, for app and outside orders; another test throws from the
+  lookup.
+- **Not done.** The window compares the local receipt time with the quote's time, which is the exchange's for Alpaca: a
+  PC clock off by more than 5 s records nothing. A correction records nothing; C2 may carry the corrected row's mark
+  over.
 
 ## To be measured (recorded here as each phase measures it)
 

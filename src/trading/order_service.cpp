@@ -143,6 +143,19 @@ bool blocks(const QVector<Issue>& issues, const QSet<QString>& acks) {
     return false;
 }
 
+std::optional<UnderlyingMark> underlying_mark(const hub::QuoteSnapshot& s, bool feed_delayed, Millis received) {
+    constexpr Millis kWindowMs = 5000;  // a quote this close to the fill's receipt counts as the price at the fill
+    // A delayed quote means a delayed line: IB's snapshot path flags only the quote, and stamps a delayed last price with
+    // the local clock, so its time can't tell (the order checks treat it the same way: OrderService::quote).
+    if (s.stale || feed_delayed || s.quote_delayed || received <= 0) return std::nullopt;
+    const auto near = [received](Millis t) { return t > 0 && qAbs(received - t) <= kWindowMs; };
+    const auto price = [](double v) { return std::isfinite(v) && v > 0; };
+    if (price(s.bid) && price(s.ask) && s.ask >= s.bid && near(s.quote_time))
+        return UnderlyingMark{(s.bid + s.ask) / 2, "mid", s.quote_time};
+    if (price(s.last) && near(s.time)) return UnderlyingMark{s.last, "last", s.time};
+    return std::nullopt;
+}
+
 // ================================================================ TrackedOrder
 double TrackedOrder::filled() const {
     // Executions are the record, and a correction replaces what it corrects (so the total can go down); the broker's
@@ -1565,12 +1578,15 @@ void OrderService::on_execution(const QString& broker_id, const market::Executio
         if (x.cum_qty <= held + kEps) return;
     }
     if (!x.corrects.isEmpty()) o->executions.erase(x.corrects);
+    // A new live fill (not a replay, a repeat or a correction) records its underlying's price with it, if it is an option
+    // (0016, C1). The mark goes into the journal row only; nothing here reads it.
+    const bool live_new = x.corrects.isEmpty() && x.received != 0 && o->executions.count(x.exec_id) == 0;
     market::Execution e = x;
     if (auto it = o->executions.find(x.exec_id); it != o->executions.end() && !e.commission) e.commission = it->second.commission;
     o->executions[x.exec_id] = e;
     if (!o->app_owned) o->request.quantity = std::max({o->request.quantity, x.cum_qty, o->filled()});
     if (o->client_id.isEmpty()) o->client_id = x.client_id;
-    journal_.append_execution(o->order_ref, e, o->last_op);
+    journal_.append_execution(o->order_ref, e, o->last_op, live_new ? underlying_mark_for(*o, x) : std::nullopt);
     // Fill evidence moves an order forward (never back from a final state; a Rejected that only an error said gives way).
     const OrderState before = o->state;
     const double filled = o->filled();
@@ -1597,6 +1613,25 @@ void OrderService::on_execution(const QString& broker_id, const market::Executio
     o->updated = std::max(o->updated, x.time);
     changed(*o);
     schedule_executions_changed();
+}
+
+std::optional<UnderlyingMark> OrderService::underlying_mark_for(const TrackedOrder& o, const market::Execution& x) const {
+    try {
+        if (!market::symbology::looks_like_occ(x.symbol) || !market::symbology::parse_occ(x.symbol)) return std::nullopt;
+        // An app order's contract names its underlying (from the chain), if this store knows the contract (a restored
+        // order whose code this store didn't resolve keeps its id 0, and its underlying id is another store's). Any other
+        // order's underlying is asked of the master.
+        const Instrument& in = o.request.instrument;
+        InstrumentId underlying = in.is_option() && in.id != 0 && in.code == x.symbol ? in.underlying : 0;
+        if (!underlying && env_.underlying_of) underlying = env_.underlying_of(x.symbol);
+        if (!underlying) return std::nullopt;
+        const auto s = hub_.last(hub::SnapshotTopic{underlying});
+        if (!s) return std::nullopt;
+        const auto f = hub_.last(hub::FeedStatusTopic{underlying});
+        return underlying_mark(*s, f && f->state == "delayed", x.received);
+    } catch (...) {
+        return std::nullopt;
+    }
 }
 
 void OrderService::reconcile(const QString& broker_id) {

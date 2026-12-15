@@ -98,6 +98,15 @@ struct FillRow {
     Millis underlying_at{0};
 };
 
+// The underlying's price at a live option fill (decision 0016, C1), written with the execution as raw_json.underlying =
+// {px, basis, at}: a positive price, "mid" or "last", and the quote's time (UTC ms). Display only: nothing on the order
+// path reads it.
+struct UnderlyingMark {
+    double px{0};
+    QString basis;  // "mid" or "last"
+    Millis at{0};
+};
+
 // The broker an outside order's ref names ("ext:ib:123" -> "ib"); empty for any other ref.
 QString broker_of_outside_ref(const QString& order_ref);
 // The statement OrderJournal::read_fills runs (?1 = the watermark, ?2 = the chunk size); public for the query-plan test.
@@ -115,7 +124,9 @@ public:
     // the order when the event arrived (order_event.op_id); empty for an order from outside the app.
     void append_update(const QString& order_ref, const market::OrderUpdate& u, const QString& op_id = {});
     // Executions merge idempotently by exec id; a commission arriving later is its own event. `op_id` as for append_update.
-    void append_execution(const QString& order_ref, const market::Execution& x, const QString& op_id = {});
+    // `underlying`: the underlying's price at a live option fill (0016), written with the execution's first row only.
+    void append_execution(const QString& order_ref, const market::Execution& x, const QString& op_id = {},
+                          const std::optional<UnderlyingMark>& underlying = std::nullopt);
     void record_preview(const market::OrderRequest& r, const market::OrderPreview& p, Millis now);
 
     // The orders to read: every order that is not yet final, and every order placed since `since`. A final order placed
