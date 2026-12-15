@@ -40,7 +40,7 @@ checked against a live broker, unless the row says so.
 | Trade history H7 | Charts (QPainter) | Built; reviewed, findings fixed | #70, 2026-12-15 | Windows CI (as H1). The owner reviews the dark and light screenshots |
 | Trade history H8 | Hardening, documents and the owner's paper check | Built; reviewed, findings fixed (code-reviewer's final pass): the `[perf]` case under load, the journey, the documents | #70, 2026-12-15 | Windows CI (as H1). Owner check on IB and Alpaca paper (plan H8 item 3): each day's Net against TWS's or the account's realised P&L, the fees against the commission reports, an in-the-money SPXW expiry against its cash settlement. Then the owner's sign-off (the plan's exit) |
 | Chart trades C0 | Decisions and documents: the plan, decision 0016, the mockup, the amendments to H1 to H3 | Done | #69, 2026-12-14 | none |
-| Chart trades C1 | Record the underlying's price with each live option fill (`raw_json.underlying`); trading-safety review | In progress (`feat/chart-trades-c1`) | — | — |
+| Chart trades C1 | Record the underlying's price with each live option fill (`raw_json.underlying`); trading-safety review | Built; code review and trading-safety review applied (`feat/chart-trades-c1`) | — | CI on Linux, macOS and Windows (the phase's exit). On Windows, only "an option's name keeps its strike and C/P in the header" fails, as on `main` |
 | Chart trades C2 | `trades::for_underlying`; the recorded underlying on H2's `Fill`; one option-underlying rule for the instrument master and the engine | Not started | — | — |
 | Chart trades C3 | The Trades layer: markers, lines, badges, the hover card, the Trades menu | Not started | — | — |
 | Chart trades C4 | Hardening, documents and the owner's paper check | Not started | — | — |

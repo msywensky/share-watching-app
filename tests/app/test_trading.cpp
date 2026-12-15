@@ -1656,6 +1656,20 @@ market::Execution call_fill(TradeRig& rig, const QString& ref, const QString& ex
     return x;
 }
 
+// A live fill of one contract by an order placed outside the app (its ref is "ext:demo:perm-<exec_id>").
+market::Execution outside_fill(const QString& exec_id, Millis t) {
+    market::Execution x;
+    x.account = "DEMO001";
+    x.exec_id = exec_id;
+    x.perm_ref = "perm-" + exec_id;
+    x.symbol = kCall;
+    x.side = Side::Buy;
+    x.qty = 1;
+    x.price = 3.10;
+    x.time = x.received = t;
+    return x;
+}
+
 // The raw_json of an execution row.
 QJsonObject execution_raw(TradeRig& rig, const QString& exec_id) {
     rig.journal->flush();
@@ -1665,12 +1679,26 @@ QJsonObject execution_raw(TradeRig& rig, const QString& exec_id) {
     return s.step() ? QJsonDocument::fromJson(s.text(0).toUtf8()).object() : QJsonObject{};
 }
 
-// A working buy of one call, from the chain (a second one is the same order again: acknowledged).
-QString working_call(TradeRig& rig) {
-    const auto r = rig.send(rig.place(chain_call(), Side::Buy, 1, 9.00), {"duplicate"});
+// The fill read's row of an execution.
+std::optional<swa::orders::FillRow> fill_row(TradeRig& rig, const QString& exec_id) {
+    for (const auto& r : rig.journal->read_fills(0, 1000))
+        if (r.exec_id == exec_id && r.source == "execution") return r;
+    return std::nullopt;
+}
+
+// A working buy of calls, from the chain (a second one is the same order again: acknowledged).
+QString working_call(TradeRig& rig, double qty = 1) {
+    const auto r = rig.send(rig.place(chain_call(), Side::Buy, qty, 9.00), {"duplicate"});
     REQUIRE(r.sent);
     REQUIRE(rig.order(r.order_ref).state == OrderState::Working);
     return r.order_ref;
+}
+
+// Sets Env::underlying_of on the service (the rest of the rig's environment kept).
+void set_underlying_of(TradeRig& rig, std::function<InstrumentId(const QString&)> fn) {
+    auto env = rig.make_env();
+    env.underlying_of = std::move(fn);
+    rig.svc->set_env(env);
 }
 
 }  // namespace
@@ -1688,17 +1716,20 @@ TEST_CASE("the underlying's mark is a fresh mid, else a fresh last price, else n
     }
     SECTION("a quote just after the fill counts, up to 5 s either side") {
         s.quote_time = t + 5000;
-        CHECK(underlying_mark(s, false, t)->basis == "mid");
+        auto m = underlying_mark(s, false, t);
+        REQUIRE(m);
+        CHECK(m->basis == "mid");
         s.quote_time = t - 5000;
-        CHECK(underlying_mark(s, false, t)->basis == "mid");
+        m = underlying_mark(s, false, t);
+        REQUIRE(m);
+        CHECK(m->basis == "mid");
         s.quote_time = s.time = t - 5001;
         CHECK_FALSE(underlying_mark(s, false, t));
     }
-    SECTION("no two-sided quote, a crossed one or a delayed one gives the last price") {
+    SECTION("no two-sided quote, a crossed one or an old one gives the last price") {
         s.time = t - 800;
         SECTION("one-sided") { s.ask = kNaN; }
         SECTION("crossed") { s.bid = 581.20; }
-        SECTION("a delayed quote") { s.quote_delayed = true; }
         SECTION("an old quote") { s.quote_time = t - 8000; }
         const auto m = underlying_mark(s, false, t);
         REQUIRE(m);
@@ -1706,11 +1737,11 @@ TEST_CASE("the underlying's mark is a fresh mid, else a fresh last price, else n
         CHECK(m->basis == "last");
         CHECK(m->at == t - 800);
     }
-    SECTION("nothing fresh enough, a stale snapshot, a delayed feed or a replay gives nothing (CV5)") {
+    SECTION("nothing fresh enough, a delayed quote, a stale snapshot or bad prices give nothing (CV5)") {
         SECTION("a quote 8 s old") { s.quote_time = s.time = t - 8000; }
-        SECTION("a delayed quote with no fresh last price") {
-            s.quote_delayed = true;
-            s.time = t - 8000;
+        SECTION("a delayed quote, even with a last price just stamped") {
+            s.quote_delayed = true;  // IB's snapshot path flags only the quote and stamps a delayed last with the local clock
+            s.time = t - 100;
         }
         SECTION("no prices") { s.bid = s.ask = s.last = kNaN; }
         SECTION("zero or negative prices") {
@@ -1728,6 +1759,12 @@ TEST_CASE("the underlying's mark is a fresh mid, else a fresh last price, else n
 
 TEST_CASE("a live option fill records its underlying's mid when the quote is fresh", "[trading][journal]") {
     TradeRig rig;
+    // The chain's contract names its underlying: the master is never asked.
+    int asked = 0;
+    set_underlying_of(rig, [&asked](const QString&) -> InstrumentId {
+        ++asked;
+        return 0;
+    });
     const QString ref = working_call(rig);
     const Millis t = QDateTime::currentMSecsSinceEpoch();
     rig.hub.publish(hub::SnapshotTopic{kUnderlying}, underlying_quote(t - 1200));
@@ -1737,14 +1774,41 @@ TEST_CASE("a live option fill records its underlying's mid when the quote is fre
     CHECK(u["px"].toDouble() == Catch::Approx(581.12));
     CHECK(u["basis"].toString() == "mid");
     CHECK(u["at"].toInteger() == t - 1200);
+    CHECK(asked == 0);
     // The trade history's fill read gives it back (H1).
-    const auto rows = rig.journal->read_fills(0, 100);
-    const auto it = std::find_if(rows.begin(), rows.end(), [](const swa::orders::FillRow& r) { return r.exec_id == "u1" && r.source == "execution"; });
-    REQUIRE(it != rows.end());
-    REQUIRE(it->underlying_px);
-    CHECK(*it->underlying_px == Catch::Approx(581.12));
-    CHECK(it->underlying_basis == "mid");
-    CHECK(it->underlying_at == t - 1200);
+    const auto row = fill_row(rig, "u1");
+    REQUIRE(row);
+    REQUIRE(row->underlying_px);
+    CHECK(*row->underlying_px == Catch::Approx(581.12));
+    CHECK(row->underlying_basis == "mid");
+    CHECK(row->underlying_at == t - 1200);
+}
+
+TEST_CASE("a whole-number underlying price is written as a JSON integer and read back", "[trading][journal]") {
+    TradeRig rig;
+    const QString ref = working_call(rig);
+    const Millis t = QDateTime::currentMSecsSinceEpoch();
+    auto s = underlying_quote(t - 300);
+    s.bid = 580;
+    s.ask = 582;  // mid 581: Qt writes it as 581, which SQLite types as an integer
+    rig.hub.publish(hub::SnapshotTopic{kUnderlying}, s);
+    rig.hub.publish(market::ExecutionsTopic{"demo"}, call_fill(rig, ref, "u1", t));
+    REQUIRE(rig.spin_until([&] { return rig.order(ref).filled() == 1; }));
+    {
+        rig.journal->flush();
+        std::lock_guard lock(rig.user->mutex());
+        auto q = rig.user->db().prepare(
+            "SELECT json_type(raw_json, '$.underlying.px'), json_type(raw_json, '$.underlying.at') FROM order_event WHERE exec_id = 'u1' "
+            "AND source = 'execution'");
+        REQUIRE(q.step());
+        CHECK(q.text(0) == "integer");
+        CHECK(q.text(1) == "integer");
+    }
+    const auto row = fill_row(rig, "u1");
+    REQUIRE(row);
+    REQUIRE(row->underlying_px);
+    CHECK(*row->underlying_px == 581.0);
+    CHECK(row->underlying_basis == "mid");
 }
 
 TEST_CASE("with no two-sided quote the last price is recorded, with its basis", "[trading][journal]") {
@@ -1776,6 +1840,11 @@ TEST_CASE("a replayed fill, a correction, a repeat, a stale or delayed quote or 
         s.stale = true;
         rig.hub.publish(hub::SnapshotTopic{kUnderlying}, s);
     }
+    SECTION("a delayed quote") {
+        auto s = underlying_quote(t - 1000);
+        s.quote_delayed = true;
+        rig.hub.publish(hub::SnapshotTopic{kUnderlying}, s);
+    }
     SECTION("a delayed feed") {
         hub::FeedStatus f;
         f.instrument = kUnderlying;
@@ -1792,7 +1861,7 @@ TEST_CASE("a replayed fill, a correction, a repeat, a stale or delayed quote or 
         x.corrects = "u1";
         unmarked = "u1b";
     }
-    SECTION("a repeat with its commission: the first row stands, and nothing is read again") {
+    SECTION("a repeat with its commission: the first row stands") {
         rig.hub.publish(market::ExecutionsTopic{"demo"}, x);
         REQUIRE(rig.spin_until([&] { return rig.order(ref).filled() == 1; }));
         const QJsonObject first = execution_raw(rig, "u1");
@@ -1832,82 +1901,137 @@ TEST_CASE("an outside order's option fill finds its underlying through the maste
     TradeRig rig;
     const Millis t = QDateTime::currentMSecsSinceEpoch();
     rig.hub.publish(hub::SnapshotTopic{kUnderlying}, underlying_quote(t - 1000));
-    auto outside = [&](const QString& exec_id) {
-        market::Execution x;
-        x.account = "DEMO001";
-        x.exec_id = exec_id;
-        x.perm_ref = "perm-" + exec_id;  // an order the app didn't place
-        x.symbol = kCall;
-        x.side = Side::Buy;
-        x.qty = 1;
-        x.price = 3.10;
-        x.time = x.received = t;
+    auto fill = [&](const market::Execution& x) {
         rig.hub.publish(market::ExecutionsTopic{"demo"}, x);
-        REQUIRE(rig.spin_until([&] { return rig.svc->order("ext:demo:perm-" + exec_id) != nullptr; }));
-        return execution_raw(rig, exec_id);
+        REQUIRE(rig.spin_until([&] {
+            const auto* o = rig.svc->order("ext:demo:perm-" + x.exec_id);
+            return o && o->executions.count(x.exec_id) == 1 && (!x.commission || o->commission());
+        }));
+        return execution_raw(rig, x.exec_id);
     };
-    SECTION("without a lookup nothing names the underlying") { CHECK_FALSE(outside("o1").contains("underlying")); }
-    SECTION("the master knows the contract") {
+    SECTION("without a lookup nothing names the underlying") { CHECK_FALSE(fill(outside_fill("o1", t)).contains("underlying")); }
+    SECTION("the master knows the contract, and is asked once per fill") {
         QStringList asked;
-        auto env = rig.make_env();
-        env.underlying_of = [&asked](const QString& symbol) -> InstrumentId {
+        set_underlying_of(rig, [&asked](const QString& symbol) -> InstrumentId {
             asked << symbol;
             return symbol == kCall ? kUnderlying : 0;
-        };
-        rig.svc->set_env(env);
-        const QJsonObject u = outside("o2")["underlying"].toObject();
+        });
+        auto x = outside_fill("o2", t);
+        const QJsonObject u = fill(x)["underlying"].toObject();
         CHECK(u["basis"].toString() == "mid");
         CHECK(u["px"].toDouble() == Catch::Approx(581.12));
         CHECK(asked == QStringList{kCall});
+        // Its commission, arriving later, is a repeat: nothing is worked out again.
+        x.commission = 0.65;
+        x.received = t + 700;
+        fill(x);
+        CHECK(asked == QStringList{kCall});
     }
     SECTION("the master doesn't know it") {
-        auto env = rig.make_env();
-        env.underlying_of = [](const QString&) -> InstrumentId { return 0; };
-        rig.svc->set_env(env);
-        CHECK_FALSE(outside("o3").contains("underlying"));
+        set_underlying_of(rig, [](const QString&) -> InstrumentId { return 0; });
+        CHECK_FALSE(fill(outside_fill("o3", t)).contains("underlying"));
+    }
+    SECTION("an exception while working it out records nothing, and the fill is journaled and applied") {
+        set_underlying_of(rig, [](const QString&) -> InstrumentId { throw std::runtime_error("lookup failed"); });
+        const QJsonObject raw = fill(outside_fill("o4", t));
+        CHECK(raw["symbol"].toString() == kCall);
+        CHECK_FALSE(raw.contains("underlying"));
+        const auto* o = rig.svc->order("ext:demo:perm-o4");
+        REQUIRE(o);
+        CHECK(o->state == OrderState::Filled);
+        CHECK(o->filled() == 1);
     }
 }
 
-TEST_CASE("recording the underlying changes no field of the execution, the order or its state", "[trading][journal]") {
-    // The same fills, of two identical orders: the first with a fresh quote (recorded), the second with none.
+TEST_CASE("a restored order whose contract this store doesn't know asks the master, not its stored underlying id",
+          "[trading][journal]") {
     TradeRig rig;
-    const QString with = working_call(rig);
-    const QString without = working_call(rig);
+    const QString ref = working_call(rig);
+    bool known = true;
+    SECTION("this store knows the contract: the order's own underlying") {
+        rig.restart();  // no master lookup: the stored ids are kept
+    }
+    SECTION("this store doesn't: the stored underlying id is another store's, and isn't used") {
+        rig.master_lookup = [](const Instrument&) -> std::optional<Instrument> { return std::nullopt; };
+        rig.restart();
+        known = false;
+    }
+    CHECK((rig.order(ref).request.instrument.id != 0) == known);
+    CHECK(rig.order(ref).request.instrument.underlying == kUnderlying);  // still carried, as the journal stored it
     const Millis t = QDateTime::currentMSecsSinceEpoch();
-    auto fill = [&](const QString& ref, const QString& id, double qty, std::optional<double> commission) {
+    rig.hub.publish(hub::SnapshotTopic{kUnderlying}, underlying_quote(t - 1000));
+    rig.hub.publish(market::ExecutionsTopic{"demo"}, call_fill(rig, ref, "r1", t));
+    REQUIRE(rig.spin_until([&] { return rig.order(ref).filled() == 1; }));
+    CHECK(execution_raw(rig, "r1").contains("underlying") == known);
+}
+
+TEST_CASE("recording the underlying changes no field of the execution, the order or its state", "[trading][journal]") {
+    // The same fills, of identical orders: one with a fresh quote (recorded), one with none.
+    TradeRig rig;
+    set_underlying_of(rig, [](const QString& symbol) -> InstrumentId { return symbol == kCall ? kUnderlying : 0; });
+    // App orders of two contracts, filled in two parts: partly filled, then filled. The fills come after both orders'
+    // statuses, so each order's last update is its fills' time.
+    const QString with = working_call(rig, 2), without = working_call(rig, 2);
+    const Millis t = QDateTime::currentMSecsSinceEpoch() + 1000;
+    auto quote = [&](bool fresh) {
+        if (fresh) rig.hub.publish(hub::SnapshotTopic{kUnderlying}, underlying_quote(t - 1000));
+        else rig.hub.clear_last(hub::SnapshotTopic{kUnderlying});
+    };
+    auto part = [&](const QString& ref, const QString& id, double cum, std::optional<double> commission) {
         auto x = call_fill(rig, ref, id, t);
-        x.qty = qty;
-        x.cum_qty = qty;
+        x.cum_qty = cum;
         x.commission = commission;
         rig.hub.publish(market::ExecutionsTopic{"demo"}, x);
+        REQUIRE(rig.spin_until([&] { return rig.order(ref).filled() == cum; }));
     };
-    rig.hub.publish(hub::SnapshotTopic{kUnderlying}, underlying_quote(t - 1000));
-    fill(with, "w1", 1, 0.65);
-    REQUIRE(rig.spin_until([&] { return rig.order(with).state == OrderState::Filled; }));
-    rig.hub.clear_last(hub::SnapshotTopic{kUnderlying});
-    fill(without, "n1", 1, 0.65);
-    REQUIRE(rig.spin_until([&] { return rig.order(without).state == OrderState::Filled; }));
+    quote(true);
+    part(with, "w1", 1, std::nullopt);
+    part(with, "w2", 2, 0.65);
+    quote(false);
+    part(without, "n1", 1, std::nullopt);
+    part(without, "n2", 2, 0.65);
     REQUIRE(execution_raw(rig, "w1").contains("underlying"));
+    REQUIRE(execution_raw(rig, "w2").contains("underlying"));
     REQUIRE_FALSE(execution_raw(rig, "n1").contains("underlying"));
+    // Outside orders of one contract each.
+    quote(true);
+    rig.hub.publish(market::ExecutionsTopic{"demo"}, outside_fill("ow", t));
+    REQUIRE(rig.spin_until([&] { return rig.svc->order("ext:demo:perm-ow") != nullptr; }));
+    quote(false);
+    rig.hub.publish(market::ExecutionsTopic{"demo"}, outside_fill("on", t));
+    REQUIRE(rig.spin_until([&] { return rig.svc->order("ext:demo:perm-on") != nullptr; }));
+    REQUIRE(execution_raw(rig, "ow").contains("underlying"));
+    REQUIRE_FALSE(execution_raw(rig, "on").contains("underlying"));
 
-    const auto& a = rig.order(with);
-    const auto& b = rig.order(without);
-    CHECK(a.state == b.state);
-    CHECK(a.filled() == b.filled());
-    CHECK(a.commission() == b.commission());
-    REQUIRE(a.executions.size() == 1);
-    REQUIRE(b.executions.size() == 1);
-    const auto& xa = a.executions.begin()->second;
-    const auto& xb = b.executions.begin()->second;
-    CHECK(xa.qty == xb.qty);
-    CHECK(xa.price == xb.price);
-    CHECK(xa.time == xb.time);
-    CHECK(xa.received == xb.received);
-    CHECK(xa.commission == xb.commission);
-    CHECK(xa.symbol == xb.symbol);
-    CHECK(xa.cum_qty == xb.cum_qty);
+    auto same_order = [&](const QString& ra, const QString& rb) {
+        INFO(ra.toStdString() << " vs " << rb.toStdString());
+        const auto& a = rig.order(ra);
+        const auto& b = rig.order(rb);
+        CHECK(a.state == b.state);
+        CHECK(a.filled() == b.filled());
+        CHECK(a.commission() == b.commission());
+        CHECK(a.updated == b.updated);
+        CHECK(a.resolved == b.resolved);
+        CHECK(a.final_from_error == b.final_from_error);
+        CHECK(a.client_id == b.client_id);
+        CHECK(a.request.quantity == b.request.quantity);
+        REQUIRE(a.executions.size() == b.executions.size());
+        for (auto ia = a.executions.begin(), ib = b.executions.begin(); ia != a.executions.end(); ++ia, ++ib) {
+            const auto& xa = ia->second;
+            const auto& xb = ib->second;
+            CHECK(xa.qty == xb.qty);
+            CHECK(xa.price == xb.price);
+            CHECK(xa.time == xb.time);
+            CHECK(xa.received == xb.received);
+            CHECK(xa.commission == xb.commission);
+            CHECK(xa.symbol == xb.symbol);
+            CHECK(xa.cum_qty == xb.cum_qty);
+        }
+    };
+    same_order(with, without);
+    same_order("ext:demo:perm-ow", "ext:demo:perm-on");
 
-    // Every journaled event of the two orders, in order, without their ids, the times of the broker's statuses and the
+    // Every journaled event of each pair, in order, without their ids, the times of the broker's statuses and the
     // recorded underlying.
     auto events = [&](const QString& ref) {
         rig.journal->flush();
@@ -1915,8 +2039,7 @@ TEST_CASE("recording the underlying changes no field of the execution, the order
         auto s = rig.user->db().prepare(
             "SELECT source, IFNULL(state, ''), IFNULL(broker_status, ''), IFNULL(filled, -1), IFNULL(qty, -1), IFNULL(price, -1), "
             "IFNULL(commission, -1), CASE WHEN source IN ('execution', 'commission') THEN at ELSE 0 END, account, "
-            "IFNULL(json_remove(raw_json, '$.underlying'), '') FROM order_event "
-            "WHERE order_ref = ?1 ORDER BY id");
+            "IFNULL(json_remove(raw_json, '$.underlying'), '') FROM order_event WHERE order_ref = ?1 ORDER BY id");
         s.bind(1, ref);
         QStringList out;
         while (s.step()) {
@@ -1927,8 +2050,9 @@ TEST_CASE("recording the underlying changes no field of the execution, the order
         return out;
     };
     const QStringList ea = events(with), eb = events(without);
-    CHECK(ea.size() >= 3);  // the status, the execution and its commission
+    CHECK(ea.size() >= 4);  // the statuses, two executions and a commission
     CHECK(ea == eb);
+    CHECK(events("ext:demo:perm-ow") == events("ext:demo:perm-on"));
     const auto ca = rig.journal->current(with), cb = rig.journal->current(without);
     REQUIRE(ca);
     REQUIRE(cb);

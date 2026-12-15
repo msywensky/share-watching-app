@@ -44,8 +44,9 @@ struct Issue {
 bool blocks(const QVector<Issue>& issues, const QSet<QString>& acks);
 
 // The underlying's price to record with a live option fill received at `received` (decision 0016, C1). Nothing from a
-// stale snapshot or a delayed feed. Else the mid of a two-sided quote (positive, not crossed, not delayed, quoted within
-// 5 s of `received`), else a positive last price traded within 5 s of it, else nothing.
+// stale snapshot, a delayed feed or a delayed quote (IB delays every tick of a delayed line, the last price too). Else the
+// mid of a two-sided quote (positive, not crossed, quoted within 5 s of `received`), else a positive last price traded
+// within 5 s of it, else nothing.
 std::optional<UnderlyingMark> underlying_mark(const hub::QuoteSnapshot& s, bool feed_delayed, Millis received);
 
 // A place, amend or cancel being prepared. For an amend, `request` is the complete order as it is to be
@@ -143,10 +144,10 @@ public:
         // An id is local to one store file, so a restored order takes this one. nullopt: this store doesn't know the
         // symbol, so the order keeps no instrument id: it can't be priced or amended. Unset: the stored one is kept.
         std::function<std::optional<Instrument>(const Instrument&)> current_instrument;
-        // An option's underlying as the instrument master stores the contract, read only (it never creates an
-        // instrument); 0 when the master doesn't know it. Asked only for a live option fill whose order doesn't name its
-        // underlying (an outside order), to record the underlying's price with the fill (0016, C1). Unset: only the
-        // order's own instrument names it.
+        // An option's underlying as the instrument master knows it, read only (it never creates an instrument): the
+        // stored contract's, else its OCC root's stock; 0 when it knows neither. Asked only for a live option fill whose
+        // order doesn't name its underlying (an outside order, or a contract this store doesn't know), to record the
+        // underlying's price with the fill (0016, C1). Unset: only the order's own instrument names it.
         std::function<InstrumentId(const QString& option_symbol)> underlying_of;
     };
     // Crash points for the crash gate (tests): returning true stops the path there, as a killed process would.

@@ -145,10 +145,12 @@ bool blocks(const QVector<Issue>& issues, const QSet<QString>& acks) {
 
 std::optional<UnderlyingMark> underlying_mark(const hub::QuoteSnapshot& s, bool feed_delayed, Millis received) {
     constexpr Millis kWindowMs = 5000;  // a quote this close to the fill's receipt counts as the price at the fill
-    if (s.stale || feed_delayed || received <= 0) return std::nullopt;
+    // A delayed quote means a delayed line: IB's snapshot path flags only the quote, and stamps a delayed last price with
+    // the local clock, so its time can't tell (the order checks treat it the same way: OrderService::quote).
+    if (s.stale || feed_delayed || s.quote_delayed || received <= 0) return std::nullopt;
     const auto near = [received](Millis t) { return t > 0 && qAbs(received - t) <= kWindowMs; };
     const auto price = [](double v) { return std::isfinite(v) && v > 0; };
-    if (!s.quote_delayed && price(s.bid) && price(s.ask) && s.ask >= s.bid && near(s.quote_time))
+    if (price(s.bid) && price(s.ask) && s.ask >= s.bid && near(s.quote_time))
         return UnderlyingMark{(s.bid + s.ask) / 2, "mid", s.quote_time};
     if (price(s.last) && near(s.time)) return UnderlyingMark{s.last, "last", s.time};
     return std::nullopt;
@@ -1616,9 +1618,11 @@ void OrderService::on_execution(const QString& broker_id, const market::Executio
 std::optional<UnderlyingMark> OrderService::underlying_mark_for(const TrackedOrder& o, const market::Execution& x) const {
     try {
         if (!market::symbology::looks_like_occ(x.symbol) || !market::symbology::parse_occ(x.symbol)) return std::nullopt;
-        // An app order's contract names its underlying (from the chain); an outside order's is asked of the master.
+        // An app order's contract names its underlying (from the chain), if this store knows the contract (a restored
+        // order whose code this store didn't resolve keeps its id 0, and its underlying id is another store's). Any other
+        // order's underlying is asked of the master.
         const Instrument& in = o.request.instrument;
-        InstrumentId underlying = in.is_option() && in.code == x.symbol ? in.underlying : 0;
+        InstrumentId underlying = in.is_option() && in.id != 0 && in.code == x.symbol ? in.underlying : 0;
         if (!underlying && env_.underlying_of) underlying = env_.underlying_of(x.symbol);
         if (!underlying) return std::nullopt;
         const auto s = hub_.last(hub::SnapshotTopic{underlying});

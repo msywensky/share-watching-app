@@ -114,24 +114,34 @@ All three were built in H1 to H3 (merged 2026-12-15, #70).
 ## As built in C1 (2026-12-15)
 
 - **Which underlying.** An app order's contract names it (`Instrument::underlying`, set when the contract came from a
-  chain). For any other order, `OrderService::Env::underlying_of` asks the instrument master (`MarketStore::find`, read
-  only; `main.cpp`). A contract the master doesn't know records nothing. The plan's `Env::underlying_mark` became this
+  chain), when this store knows the contract: a restored order whose code this store didn't resolve has id 0, and its
+  stored underlying id is another store's. For any other order, `OrderService::Env::underlying_of` asks the instrument
+  master, with lookups only (`MarketStore::find`, `main.cpp`): the stored contract's underlying, else the stock its OCC
+  root names by H2's rule, so an outside order's opening fill on a contract the app hasn't stored yet still records.
+  When neither is known, nothing is recorded. The plan's `Env::underlying_mark` became this
   lookup plus a pure rule, `orders::underlying_mark`, which `OrderService` applies to the hub's values itself: the rule
   is tested on its own, and the service reads only the hub.
 - **Which fills.** A new live option fill: an OCC symbol, `Execution::received` set, an exec id the order doesn't hold
   yet, and not a correction. A correction arrives after the fill it corrects, so the quote then isn't the price at the
-  fill: it records nothing. A commission arriving later writes nothing new, because the execution's row is written once
-  (`INSERT OR IGNORE`).
-- **Which price.** Nothing from a stale snapshot or a delayed feed (`FeedStatusTopic` "delayed"). Else the mid of a
-  two-sided quote (positive, not crossed, not `quote_delayed`) quoted within 5 s of the receipt, before or after it.
-  Else a positive last price traded within 5 s of it. Else nothing.
+  fill: it records nothing. A commission arriving later adds only its commission row: the order already holds its
+  execution, so no mark is worked out, and the execution's row, with its mark, is written once (`INSERT OR IGNORE`).
+- **Which price.** Nothing from a stale snapshot, a delayed feed (`FeedStatusTopic` "delayed") or a delayed quote
+  (`quote_delayed`). The plan first let a delayed quote fall back to the last price; both reviews found that IB delays
+  every tick of a delayed line, and its snapshot path flags only the quote and stamps a delayed last price with the local
+  clock, so the last price can't be trusted either (the order checks treat a delayed quote the same way). Else the mid of
+  a two-sided quote (positive, not crossed) quoted within 5 s of the receipt, before or after it. Else a positive last
+  price traded within 5 s of it. Else nothing.
 - **The form.** `px` a JSON number above 0, `basis` `"mid"` or `"last"`, `at` the quote's time as integer UTC
   milliseconds. `append_execution` drops a mark of any other form. `read_fills` reads the three only in that form: C1
   tightened H1's read, so a basis other than mid or last, or no time, reads as none.
 - **What it can't change.** The mark is worked out after the order's executions are updated and is handed to the
   journal's post by value. Nothing on the order path reads it back, and any exception while working it out records
   nothing. A test fills two identical orders, one with a fresh quote and one with none, and compares the order state,
-  the executions and every journaled field but the mark.
+  the executions and every journaled field but the mark, for app and outside orders; another test throws from the
+  lookup.
+- **Not done.** The window compares the local receipt time with the quote's time, which is the exchange's for Alpaca: a
+  PC clock off by more than 5 s records nothing. A correction records nothing; C2 may carry the corrected row's mark
+  over.
 
 ## To be measured (recorded here as each phase measures it)
 

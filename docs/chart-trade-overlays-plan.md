@@ -1,6 +1,6 @@
 # Plan: Trade entry and exit overlays on charts
 
-Status: **C0 done; C1 in progress; C2 to C4 not started.** Written 2026-12-14 and checked against `main` at `262ca7d`; brought
+Status: **C0 done; C1 built and reviewed (to merge); C2 to C4 not started.** Written 2026-12-14 and checked against `main` at `262ca7d`; brought
 up to date with the merged trade history (H1 to H8, #70, `fc200dc`) on 2026-12-15. The owner answered O1 to
 O4 on 2026-12-14, then O5 to O10 the same day after reviewing the mockup
 ([`docs/mockups/chart-trade-overlays.html`](mockups/chart-trade-overlays.html)); O5 and O8 changed the proposal. The plan is
@@ -18,25 +18,25 @@ a marker for each fill, a line from each opening fill to the fills that closed i
 line for a position still open, and a card with the details when the pointer is over a trade. It is read-only. One part
 (C1) adds a value to the journal's execution rows: the underlying's price when an option fills.
 
-## What the code does today (verified at `262ca7d`)
+## What the code does today (verified at `262ca7d`; line numbers refreshed at `fc200dc` with C1)
 
 | Fact | Where | What it means for this plan |
 |---|---|---|
-| Charts don't open option contracts. `set_instrument` replaces an option with its underlying. Option contract charts are deferred by the owner (IB plan, Future phases) | `ChartWindow::set_instrument`, `src/ui/chart_window.cpp:967-979`; `docs/ib-alpaca-trading-plan.md:1050` | Every chart is a stock or ETF chart. Option fills are always shown on their underlying's chart, never on a chart of the contract (O2). |
+| Charts don't open option contracts. `set_instrument` replaces an option with its underlying. Option contract charts are deferred by the owner (IB plan, Future phases) | `ChartWindow::set_instrument`, `src/ui/chart_window.cpp:913`; `docs/ib-alpaca-trading-plan.md:1050` | Every chart is a stock or ETF chart. Option fills are always shown on their underlying's chart, never on a chart of the contract (O2). |
 | The trade history is built (H1 to H8, merged 2026-12-15, #70): the fill read with the recorded underlying (H1), the engine with each trade's FIFO matches (`swa_trades`, H2), and `TradeHistoryService` with its leases (H3) | `OrderJournal::read_fills`, `src/trading/journal.cpp`; `src/trades/round_trips.hpp`; `src/trades/trade_history.hpp` | The overlays reuse H1 to H3 (O1). |
-| `swa_chart` links only `swa_history` and Qt Widgets. `swa_ui` links `swa_trading` | `src/CMakeLists.txt:112-118` | `ChartView` can't see trades. It gets a plain overlay struct, built in `swa_ui`. |
+| `swa_chart` links only `swa_history` and Qt Widgets. `swa_ui` links `swa_trading` | `src/CMakeLists.txt:116-123` | `ChartView` can't see trades. It gets a plain overlay struct, built in `swa_ui`. |
 | The chart paints its content into a cached image (`render`) and draws the legend and crosshair on top on every paint (`render_overlay`) | `ChartView::paintEvent`, `src/chart/chart_view.cpp:606-619`; `render`, `:621`; `render_overlay`, `:1640` | Markers and lines go in the cached pass, so moving the pointer doesn't redraw them. The hover highlight and the card go in the overlay pass. |
 | Trigger layers already draw markers above or below bars | `render_trigger_layer`, `chart_view.cpp:1371`; `draw_marker`, `:55` | Reuse `draw_marker` and its above or below offset. Add hollow shapes. |
 | `index_of_time` interpolates between bar times and extrapolates past both ends. Each bar has `t` and `t_end` | `chart_view.cpp:429`; `BarRec`, `src/base/types.hpp:76-78` | A fill belongs to the bar with `t ≤ time < t_end`. Interpolation is only used for marks outside the loaded bars, which the plot then clips. |
 | Renko and Kagi bars aren't on a time axis | `time_aligned()`, `src/chart/chart_types.hpp:23` | No trades on those chart types (the menu says why). |
 | Legend hit areas are recorded while painting and tested with `legend_at` | `legend_rows_`, `src/chart/chart_view.hpp:233`; `chart_view.cpp:1875` | Trade hit areas follow the same pattern. |
 | Tests assert on a render log, not on pixels | `set_render_log`, `chart_view.hpp:117-119` | Overlay tests use the log and the hit geometry. |
-| `OrderService::executions_changed` fires once per event-loop turn, however many fills arrived. `BrokerPortfolioService` only passes it on | `src/trading/order_service.hpp:230-231`; `src/app/main.cpp:317-318` | No extra 0 ms timer. The charts follow `TradeHistoryService::changed()`, which H3 drives from this signal. |
-| An option fill is journaled by `OrderService::on_execution`. `Execution::received` is the local receipt time of a live fill, and 0 for a replay | `src/trading/order_service.cpp:1528`, journal write at `:1573`; `src/market/broker.hpp:116-119` | C1 records the underlying's price here, for live fills only. |
+| `OrderService::executions_changed` fires once per event-loop turn, however many fills arrived. `BrokerPortfolioService` only passes it on | `src/trading/order_service.hpp:242`; `src/app/main.cpp:328-329` | No extra 0 ms timer. The charts follow `TradeHistoryService::changed()`, which H3 drives from this signal. |
+| An option fill is journaled by `OrderService::on_execution`. `Execution::received` is the local receipt time of a live fill, and 0 for a replay | `src/trading/order_service.cpp:1541`, journal write at `:1589` (with C1); `src/market/broker.hpp:116-119` | C1 records the underlying's price here, for live fills only. |
 | `QuoteSnapshot` has bid, ask, last, their times, `quote_delayed` and `stale` | `src/hub/hub.hpp:95-109` | C1's freshness rule uses these fields. |
 | The portfolio computes each position's unrealised P&L from live marks | `Position`, `src/market/broker.hpp:72`; `src/portfolio/portfolio.hpp:85` | An open trade's card shows the Portfolio panel's figure, not a third calculation. |
 | The chart toolbar's buttons can be hidden in Settings → Charts | `chart_toolbar_buttons()`, `src/ui/chart_prefs.cpp:8-16` | The new Trades button gets a key there. |
-| A window's layers are saved in the workspace (`state()` / `restore()`) and in setups (`layout_template.data`, per symbol and a default). The Chart and Volume layers are fixed: they can be hidden but not deleted or duplicated, and a load adds a Chart layer when the saved layers lack one. App preferences are `Setting` rows; QSettings is used only for `trading.ini` | `chart_window.cpp:1979`; `factory_setup`, `:1248`; `load_layers_json`, `:1236-1245`; layer menu, `:376`; `remove_layer`, `:1416`; `src/app/main.cpp:324` | The Trades layer is a third fixed layer, and its settings are its `config` (O5). The account is a `Setting` (O3). |
+| A window's layers are saved in the workspace (`state()` / `restore()`) and in setups (`layout_template.data`, per symbol and a default). The Chart and Volume layers are fixed: they can be hidden but not deleted or duplicated, and a load adds a Chart layer when the saved layers lack one. App preferences are `Setting` rows; QSettings is used only for `trading.ini` | `chart_window.cpp:1925`; `factory_setup`, `:1194`; `load_layers_json`, `:1150`; layer menu, `:308`; `remove_layer`, `:1360`; `src/app/main.cpp:352` | The Trades layer is a third fixed layer, and its settings are its `config` (O5). The account is a `Setting` (O3). |
 
 ## Corrections to the earlier prompt
 
@@ -179,7 +179,7 @@ synthetic bar. Renko and Kagi show nothing, and the menu greys the modes with "N
 | Wiring of `Env::underlying_of` | L8 | `src/app/main.cpp` | infra-dev |
 | Per-chart trade selection (C2) | `swa_trades` (L6) | `trades/chart_trades.{hpp,cpp}`: `ChartTrades`, `for_underlying` | infra-dev |
 | Service leases (built in H3) | `swa_trades` | `trades/trade_history.{hpp,cpp}` | — |
-| One option-underlying rule (C2), for `InstrumentMaster::ensure`, H2's `normalise` and the UI (C3) | `swa_market` (L3) | `market/symbology.{hpp,cpp}` | infra-dev; ui-dev in C3 |
+| One option-underlying rule (C2), for `InstrumentMaster::ensure`, H2's `normalise`, C1's `underlying_of` (`main.cpp`), the chain modules (C2) and the UI (C3) | `swa_market` (L3) | `market/symbology.{hpp,cpp}` | infra-dev; ui-dev in C3 |
 | The Trades layer kind, overlay data (plain, no trade logic) | `swa_chart` (L5–L6) | `chart/chart_types.{hpp,cpp}`: `LayerKind::Trades` (`"trades"` in `layer_kind_name` / `layer_kind_from`), `TradeOverlay`, `TradeMark`, `TradeLink`, `TradeBadge`, `OpenLine`, `TradeColourRole` | ui-dev |
 | Rendering, hit tests, card | `swa_chart` | `chart/chart_view.{hpp,cpp}`: `set_trade_overlay`, `render_trades_layer` (a `case` in `render`'s layer switch), `trade_at`, hover in `render_overlay` | ui-dev |
 | Builder (trades → overlay) | `swa_ui` (L7) | `ui/chart_trades.{hpp,cpp}` (pure: selection, the layer's config, portfolio rows → `TradeOverlay`) | ui-dev |
@@ -209,27 +209,35 @@ synthetic bar. Renko and Kagi show nothing, and the menu greys the modes with "N
 ### Recording the underlying price (C1)
 
 - **Which underlying.** An app order's instrument names its underlying (`Instrument::underlying`, set when the contract
-  came from a chain), so most fills need no lookup. For any other order (an outside order, a contract stored without
-  one), `OrderService::Env` gains `std::function<InstrumentId(const QString& option_symbol)> underlying_of`: the
-  underlying the instrument master stores for the contract, read only (it never creates an instrument); 0 when the master
-  doesn't know it, and then nothing is recorded. `main.cpp` builds it from `MarketStore::find`. Unset (tests): only the
-  order's own instrument is used.
+  came from a chain), so most fills need no lookup. It is used only when this store knows the contract (`id` not 0): a
+  restored order whose code this store doesn't resolve keeps another store's underlying id. For any other order (an
+  outside order, a contract stored without one), `OrderService::Env` gains
+  `std::function<InstrumentId(const QString& option_symbol)> underlying_of`: the underlying the instrument master stores
+  for the contract, else the stock its OCC root names by H2's rule (a cash-settled root's index, the root, the root
+  without its adjustment digit); 0 when it knows neither, and then nothing is recorded. `main.cpp` builds it from
+  `MarketStore::find` lookups only: it never creates an instrument. Unset (tests): only the order's own instrument is
+  used.
 - **Which fills.** In `on_execution`, a new option execution (OCC symbol; an exec id the order doesn't hold yet; not a
   correction) with `x.received != 0` (a live fill) reads `hub_.last(hub::SnapshotTopic{underlying})` and the underlying's
   `FeedStatusTopic`. A replay, a correction, a repeat (a commission arriving later), a stock fill, or any exception
   records nothing.
-- **Which price** (`underlying_mark`, a pure function, tested on its own). Nothing from a `stale` snapshot or a delayed
-  feed. Else the mid of a two-sided quote (bid and ask finite, positive, not crossed; not `quote_delayed`; `quote_time`
-  within 5 s of `x.received`), basis `mid`. Else a finite, positive last price whose `time` is within 5 s of
-  `x.received`, basis `last`. Else nothing.
+- **Which price** (`underlying_mark`, a pure function, tested on its own). Nothing from a `stale` snapshot, a delayed
+  feed or a `quote_delayed` snapshot: IB delays every tick of a delayed line, and its snapshot path flags only the quote
+  and stamps a delayed last price with the local clock (the order checks treat a delayed quote the same way). Else the
+  mid of a two-sided quote (bid and ask finite, positive, not crossed; `quote_time` within 5 s of `x.received`), basis
+  `mid`. Else a finite, positive last price whose `time` is within 5 s of `x.received`, basis `last`. Else nothing.
 - **What is written.** `append_execution` takes the mark as an optional argument and writes
   `raw_json.underlying = {px, basis, at}`: `px` a JSON number (finite, above 0), `basis` the text `"mid"` or `"last"`,
   `at` an integer, the quote's time (`quote_time` for the mid, `time` for the last) in epoch milliseconds. No column, no
   migration; `user_version` stays 3.
 - **What is read.** H1's `read_fills` already takes the three only when they have those JSON types. C1 also requires
   the basis to be `mid` or `last` and `at` above 0, else it reads none of them.
-- The recording never blocks or fails the journal write, and changes no field of the execution, the order or its state.
-  The trading-safety reviewer checks exactly that.
+- The recording never fails the journal write, and changes no field of the execution, the order or its state. The
+  trading-safety reviewer checks exactly that. It can delay the write only by the master lookups of an outside order's
+  fill (each may wait for one market-store write).
+- Not done: the 5 s window is measured on the local clock against the quote's time, which is the exchange's for Alpaca;
+  a PC clock off by more than that records nothing. A correction records nothing (C2 may carry the corrected row's mark
+  over).
 
 ### Runtime state (goes into `RUNTIME_MODEL.md`)
 
@@ -245,8 +253,8 @@ synthetic bar. Renko and Kagi show nothing, and the menu greys the modes with "N
   - Never read by the order path.
   - The service's leases go in its row.
 - §3: no new thread. C1 adds two `hub_.last` reads in `on_execution`, on the GUI thread (`DataHub::m_` is a leaf), and
-  for a fill whose order doesn't name its underlying, one `MarketStore::find` through `Env::underlying_of`, as the UI's
-  own lookups do.
+  for a fill whose order doesn't name its underlying (an outside order, or a contract this store doesn't know) up to
+  three `MarketStore::find` lookups through `Env::underlying_of`, as the UI's own lookups do.
 - §5: D12 "Trades (chart copy)", P3, allowed: a per-chart, derived, read-only copy of the service's trades.
 
 ### Store changes (`orm.json`)
@@ -296,16 +304,19 @@ Agent: infra-dev. Reviews: code-reviewer and trading-safety-reviewer.
    `on_execution`, the write in `append_execution` and the stricter read in `read_fills`, as in "Recording the underlying
    price".
 2. Tests (`tests/app/test_trading.cpp`, `[trading][journal]`):
-   - "a live option fill records its underlying's mid when the quote is fresh" (CV5)
+   - "the underlying's mark is a fresh mid, else a fresh last price, else nothing" (the rule, CV5)
+   - "a live option fill records its underlying's mid when the quote is fresh" (and the fill read gives it back)
+   - "a whole-number underlying price is written as a JSON integer and read back"
    - "with no two-sided quote the last price is recorded, with its basis"
-   - "a replayed fill, a correction, a stale or delayed quote, a quote older than 5 s or no quote records nothing, and
-     the fill is journaled as before"
+   - "a replayed fill, a correction, a repeat, a stale or delayed quote or no quote records nothing, and the fill is
+     journaled"
    - "a stock fill records nothing"
-   - "an outside order's option fill finds its underlying through the master"
-   - "recording the underlying changes no field of the execution, the order or its state" (the same events with and
-     without a mark; every other journaled field equal)
-   - "a recorded underlying is read back by the fill read" (C1's write through H1's read). H1's test
-     (`tests/app/test_trades.cpp`) adds a basis that is neither `mid` nor `last`, read as none.
+   - "an outside order's option fill finds its underlying through the master" (and an exception records nothing)
+   - "a restored order whose contract this store doesn't know asks the master, not its stored underlying id"
+   - "recording the underlying changes no field of the execution, the order or its state" (app and outside orders, with
+     and without a mark; every other journaled field equal)
+   - H1's test (`tests/app/test_trades.cpp`) adds a basis that is neither `mid` nor `last`, and a missing time, read as
+     none.
 3. Documents: `orm.json` (`Execution`, checked commit), `RUNTIME_MODEL.md` §1 and §3, `requirements-traceability.md`,
    0016 ("As built in C1").
 
@@ -325,14 +336,17 @@ Agent: infra-dev. Needs H3 (merged).
      (role, split parts, and the recorded underlying of the fill that `Leg::fill_id` names; an expiry close has none),
      its FIFO matches (`Trade::matches`), net, gross, fees state, hold and notes.
 2. `Fill` gains `underlying_px`, `underlying_basis` and `underlying_at`, which `normalise` copies from `FillRow`. H1 reads
-   them, but H2's `Fill` doesn't keep them yet.
+   them, but H2's `Fill` doesn't keep them yet. A correction takes the mark of the row it corrects (C1 records none for
+   a correction).
 3. One option-underlying rule in `swa_market` (`market/symbology`).
    - The rule: a cash-settled root's index (the D17 table moves down from `swa_trades`; `trades::cash_settled` keeps its
      interface), else the root when the master knows it as a stock or ETF, else the root without one trailing digit.
-   - `InstrumentMaster::ensure` and H2's `normalise` both use it, so a DEMO1 option is stored and counted under DEMO1,
-     not a stock "DEMO".
-   - A contract already stored under the wrong underlying is corrected when it is stored again: the upsert takes the new
-     underlying (`COALESCE(excluded.underlying_id, …)`). C2 checks whether an existing demo cache needs more than that.
+   - `InstrumentMaster::ensure`, H2's `normalise`, C1's `underlying_of` (`main.cpp`) and the chain modules
+     (`options/options.cpp`, `alpaca/alpaca_options.cpp`'s `underlying_of_root`, which gives the greeks their spot) all
+     use it, so a DEMO1 option is stored and counted under DEMO1, not a stock "DEMO".
+   - Contracts already stored under a wrong underlying keep it: `resolve` returns a stored row as it is, and only a chain
+     fetch (`upsert_chain`) rewrites `underlying_id`. C2 repairs them (a one-time pass over the stored options whose
+     root ends in a digit) and tests it on a store made before the fix.
 4. The synthetic source's showcase option fills get a recorded underlying (the demo's `price_at` at the fill), so the
    smoke screenshot's cards show one.
 5. Tests (`tests/app/test_trades.cpp`, `[trades][chart]`). H2's tests already cover the OCC root mapping (SPXW, AAPL1,
@@ -359,9 +373,9 @@ Agent: ui-dev. Review: code-reviewer.
    Settings….
 2. The overlay structs, `ChartView::set_trade_overlay`, `render_trades_layer`, `trade_at` and the hover pass, as in
    "Definitions" and "Data flow". The render log gets `trades marks N links M badges K open J` and one line per drawn mark.
-3. `ui::chart_trades` (the builder), with the card's open figures from the portfolio rows. The four other copies of the
-   root rule (`ui/chart_window.cpp`, `ui/panels.cpp`, `ui/portfolio_panel.cpp`, `options/options.cpp`) call C2's shared
-   rule, so the chart, the watchlist, the portfolio and the chain agree with the markers.
+3. `ui::chart_trades` (the builder), with the card's open figures from the portfolio rows. The three other copies of the
+   root rule in the UI (`ui/chart_window.cpp`, `ui/panels.cpp`, `ui/portfolio_panel.cpp`) call C2's shared rule, so the
+   chart, the watchlist and the portfolio agree with the markers.
 4. The Trades button (key `trades` in `chart_toolbar_buttons()`), after ✎. Its menu, and the layer's Settings…, have:
    - Off / Today / All (Off hides the layer);
    - the account, with badges, shared by every chart;
@@ -483,7 +497,7 @@ trades on SPY are not on any chart while P is chosen.
 old: records `{px 581.12, basis "mid"}`. These record nothing, and the fill is journaled unchanged:
 - the same fill as a replay (`received` 0);
 - a quote 8 s old;
-- a delayed quote with no fresh last price;
+- a delayed quote, even with a last price stamped just now (IB's snapshot path);
 - a stock fill.
 
 **CV6: Today.** At 2026-12-14 14:30, with these trades:
