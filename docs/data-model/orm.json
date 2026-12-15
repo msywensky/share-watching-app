@@ -569,7 +569,7 @@
       "uniqueness": "keyed by Name",
       "mandatory": "all",
       "storage": "workspace.name PRIMARY KEY, data, saved_at",
-      "note": "Data is the workspace JSON; each chart's layers array (chart::LayerState::to_json) can hold one layer of kind trades (decision 0016, C3), whose config is the whole TradesConfig: mode (today or all), stocks, options, lines (booleans) and text (always or hover). A chart saved without one gets the default Trades layer on load (shown, All, every switch on, text always); a second one is dropped. The chosen account isn't in it (F22)."
+      "note": "Data is the workspace JSON; each chart's layers array (chart::LayerState::to_json) can hold one layer of kind trades (decision 0016, C3), whose config is the whole TradesConfig: mode (today or all), stocks, options, lines (booleans) and text (always or hover), with an empty items array (a build from before C3 reads an unknown kind as an indicator layer, and would otherwise take the config for the earlier one-item format). A chart saved without one gets the default Trades layer on load (shown, All, every switch on, text always); a second one is dropped. The chosen account isn't in it (F22)."
     },
     {
       "id": "F25",

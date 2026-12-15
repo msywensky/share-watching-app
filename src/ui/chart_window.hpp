@@ -166,6 +166,7 @@ public:
     bool holds_trades_lease() const { return trades_lease_.held(); }
     int trades_on_symbol() const { return trades_on_symbol_; }  // the account's trades on the symbol; -1 before a read
     int trades_builds() const { return trades_builds_; }        // overlays built so far (tests)
+    QTimer* trades_clock() { return &trades_clock_; }           // the open trades' minute tick (tests)
 
 Q_SIGNALS:
     void trades_account_chosen(QString key);  // the account picked in this chart's Trades menu
@@ -265,6 +266,7 @@ private:
     QPointer<QWidget> settings_dialog_;
     // Trades (RUNTIME_MODEL.md "Chart trade overlays"): the lease, the chosen account and what the overlay was built for.
     void update_trades_lease();
+    void update_trades_button();
     void rebuild_trades(bool force = false);  // skipped while the inputs are unchanged, unless forced
     void choose_trades_account(const QString& key);
     QToolButton* trades_btn_{nullptr};
@@ -273,7 +275,8 @@ private:
     QString trades_key_;      // symbol, account, config, interval kind and service generation of the overlay shown
     int trades_on_symbol_{-1};
     int trades_builds_{0};
-    QTimer trades_refresh_;   // the Portfolio panel's rows changed: the open trades' cards, at most once a second
+    QTimer trades_refresh_;  // the Portfolio panel's rows changed: the open trades' cards, at most once a second
+    QTimer trades_clock_;    // an open trade's card is built again each minute (its time held)
 };
 
 }  // namespace swa::ui

@@ -201,6 +201,8 @@ All three were built in H1 to H3 (merged 2026-12-15, #70).
 - **The layer.** Id `trades`, z 110 (above the Drawings layer's 100). `factory_setup` has it, `load_layers_json` keeps the
   first of several and adds the default when there is none, `remove_layer` refuses it and `duplicate_layer` never copied
   it (it isn't a container). Its layer manager row has Settings…, which opens the Trades menu; no Duplicate or Delete.
+  It is saved with an empty `items` array: a build from before C3 reads an unknown kind as an indicator layer, and
+  without `items` would take its config for the earlier one-item format.
 - **The builder.** `ui::chart_trades` (`src/ui/chart_trades.{hpp,cpp}`, pure, in `swa_ui`) turns `trades::ChartTrades`
   into a `chart::TradeOverlay`:
   - A trade's id is its account, symbol, first fill and open time, so the view keeps the hovered trade across a rebuild.
@@ -215,28 +217,45 @@ All three were built in H1 to H3 (merged 2026-12-15, #70).
     the broker, account and symbol (the OCC symbol for an option) when it holds the journal's quantity; else "—" and why
     (D5).
 - **The view.**
+  - A time less than 12 hours before the first loaded bar goes on that bar, marked outside (CV1's 08:10 fill on a chart
+    of that Monday alone: a pre-market fill is at most 5.5 hours before the 09:30 bar, and the evening before ends 13.5
+    hours before it). An earlier time is placed by extrapolation, off the left edge, so older trades in All don't pile
+    up on the first bar. The view has no New York calendar, so the rule is a span, not a date.
+  - Every mark, line and tick is placed on each paint, and clipping removes what is off screen: the plan's binary
+    search for the visible range wasn't built. C4 measures 2,000 marks and adds it if the paint is too slow.
   - Labels go right of their mark, else left of it, inside the plot and clear of the other marks, the "+N" chips and the
     labels drawn; else none (the card lists every fill). The plan said only "skip one that overlaps another label"; the
     smoke screenshot showed labels over the neighbouring bars' marks.
   - Hit order: a mark within 8 px of its edge; else a line, an open line or a stock's tick within 5 px; else a badge, only
     where one is drawn (Text Always).
   - `set_trade_overlay` keeps the hovered trade by id. When only the cards change (the portfolio's mark), it repaints
-    without invalidating the cached chart.
+    without invalidating the cached chart. Otherwise it drops the last paint's hit geometry, which names the old
+    overlay's marks: nothing is found under the pointer until the next paint.
+  - A card taller than the plot shows the first fills and "… N more fills".
   - The hover pass draws the hovered trade's labels at any spacing, left of the mark at the plot's right edge.
-  - Render log lines added for the tests: `trades labels N` and `trade label <trade> leg <leg> <left|right>`.
+  - Render log lines added for the tests: `trades labels N` and `trade label <trade> leg <leg> <left|right>`; the
+    overlay log adds `card fills N of M`.
 - **The window.**
   - The lease follows H4's rule, as the live demand does: held while the layer is shown and `shown_in_workspace()`.
-  - A rebuild is skipped while the layer is hidden. Its key (symbol, account, config, intraday or daily, the service's
-    generation, loaded) is checked again when the layer is shown, so dragging the opacity or moving the layer never
-    rebuilds.
+  - A rebuild is skipped while the layer is hidden. Its key (symbol, account, config, intraday or daily, the generation
+    the service's trades are from, loaded) is checked again when the layer is shown, so dragging the opacity or moving
+    the layer never rebuilds. The generation is `applied_generation()`: from 5,000 rows the service rebuilds on a worker
+    and `generation()` moves on at once, so a key taken from it would skip the `changed()` that brings the new trades
+    (the code review found it).
   - The Portfolio panel's changes rebuild only while an open trade is shown, at most once a second (`trades_refresh_`).
+    An open trade's card is also built again each minute (`trades_clock_`), for its time held.
+  - Choosing what is already chosen in the menu changes nothing: no undo point, no unsaved setup.
   - A new window reads `chart_trades_account` when it is made; `MainWindow` passes a choice to every open chart.
 - **One root rule in the UI.** The chart's `set_instrument`, `WatchlistPanel::chart_target` and
   `PortfolioPanel::chart_target` chart an option's underlying through `InstrumentMaster::underlying_of_root`. They used
   to strip every trailing digit, which charted a stock "DEMO" for a DEMO1 option.
-- **The toolbar.** Key `trades`, after the drawing tools; Settings → Charts can hide it.
-- **Tests.** `tests/app/test_chart_trades.cpp`: the plan's 24 cases, plus the card's recorded underlying and the
-  label placement. "A new fill is drawn on the next turn" adds a journal row and calls the service's
+- **The toolbar.** Key `trades`, after the drawing tools; Settings → Charts can hide it. The label gives the mode, as the
+  mock-up: "⇅ Trades · All", "· Today" or "· Off". The mock-up's "on" look while the layer is shown isn't drawn: a
+  checkable button that only opens a menu toggles unreliably.
+- **Tests.** `tests/app/test_chart_trades.cpp`: the plan's 24 cases and nine more (the card's recorded underlying, label
+  placement, the UI's root rule, and from the review: a new overlay before its paint, a tall card, a rebuild on a
+  worker, the lease in a background tab, a closed window and behind the Trade history view, a choice already chosen,
+  and the time held). "A new fill is drawn on the next turn" adds a journal row and calls the service's
   `on_executions_changed`, as the order service's signal does, rather than filling an order at the demo broker.
 
 ## To be measured (recorded here as each phase measures it)

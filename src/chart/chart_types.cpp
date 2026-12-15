@@ -140,7 +140,9 @@ QJsonObject LayerState::to_json() const {
     QJsonObject o{{"id", id},       {"kind", layer_kind_name(kind)}, {"name", name},     {"icon", icon},
                   {"visible", visible}, {"z", z},                   {"opacity", opacity}, {"locked", locked},
                   {"pane", pane},   {"style", style}};
-    if (!items.isEmpty() || kind == LayerKind::Indicator || kind == LayerKind::Trigger) {
+    // A Trades layer writes "items" too (empty): a build from before it reads an unknown kind as an indicator layer, and
+    // without "items" its config would read as the earlier one-item format.
+    if (!items.isEmpty() || kind == LayerKind::Indicator || kind == LayerKind::Trigger || kind == LayerKind::Trades) {
         QJsonArray a;
         for (const auto& i : items) a.append(i.to_json());
         o["items"] = a;

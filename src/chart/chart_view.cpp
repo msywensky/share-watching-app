@@ -1596,6 +1596,7 @@ namespace {
 constexpr double kTradeMarkHit = 8.0;  // px beyond a marker's edge that still finds its trade (O10)
 constexpr double kTradeLineHit = 5.0;  // px from a line, an open line or a tick (O10)
 constexpr int kTradeSlots = 3;         // marks drawn on one side of a bar; the rest are a "+N" chip (CV2)
+constexpr qint64 kTradeBeforeFirstBar = 12 * 3600000LL;  // a fill this close before the first bar goes on it (CV1)
 
 double seg_distance(QPointF p, QPointF a, QPointF b) {
     const QPointF d = b - a;
@@ -1660,8 +1661,13 @@ void ChartView::set_trade_overlay(TradeOverlay o) {
     if (!hovered.isEmpty())
         for (int i = 0; i < trades_.trades.size(); ++i)
             if (trades_.trades[i].id == hovered) hover_ = i;
-    if (same) update();  // only a card changed: the cached chart and its geometry stay
-    else invalidate();
+    if (same) {
+        update();  // only a card changed: the cached chart and its geometry stay
+        return;
+    }
+    // The last paint's geometry names the old overlay's marks and trades: nothing is found until the next paint.
+    trade_geo_ = TradesGeo{};
+    invalidate();
 }
 
 QRectF ChartView::trade_label_rect(int gi, bool left) const {
@@ -1727,7 +1733,9 @@ void ChartView::render_trades_layer(QPainter& p, const Pane& pane, const LayerSt
     };
     auto end_of = [&](int i) { return bars_[i].t_end > bars_[i].t ? bars_[i].t_end : bars_[i].t + nominal; };
     // The bar whose span holds a time (CV1), else the nearer of the bars around it, measured to each one's span (O9). A time
-    // before the loaded bars has no bar: it is placed by extrapolation, so its lines come in from the left edge.
+    // less than 12 hours before the first bar goes on it (CV1: a pre-market fill on the first loaded day of an RTH chart,
+    // at most 5.5 hours before; the evening before ends 13.5 hours before). An earlier time has no bar: it is placed by
+    // extrapolation, so its lines come in from the left edge and older trades don't pile up on the first bar.
     struct Place {
         int bar{-1};
         bool outside{false};
@@ -1736,7 +1744,13 @@ void ChartView::render_trades_layer(QPainter& p, const Pane& pane, const LayerSt
     auto place = [&](Millis t) {
         Place pl;
         if (t < times_.front()) {
-            pl.x = x_of(index_of_time(t));
+            if (times_.front() - t < kTradeBeforeFirstBar) {
+                pl.bar = 0;
+                pl.outside = true;
+                pl.x = x_of(0);
+            } else {
+                pl.x = x_of(index_of_time(t));
+            }
             return pl;
         }
         int i = int(std::upper_bound(times_.begin(), times_.end(), t) - times_.begin()) - 1;
@@ -1981,6 +1995,7 @@ void ChartView::render_trades_layer(QPainter& p, const Pane& pane, const LayerSt
 QStringList ChartView::trade_outside_notes(int trade) const {
     QStringList out;
     for (const auto& mg : trade_geo_.marks) {
+        if (mg.mark < 0 || mg.mark >= trades_.marks.size()) continue;
         const TradeMark& m = trades_.marks[mg.mark];
         if (m.trade != trade || !mg.outside || m.filled_et.isEmpty()) continue;
         const QString note = QString("Filled %1 ET, outside this chart's session").arg(m.filled_et);
@@ -2010,7 +2025,7 @@ int ChartView::trade_at(const QPoint& pos) const {
     int best = -1;
     double bd = kTradeMarkHit;
     for (const auto& mg : g.marks) {
-        if (!mg.shown) continue;
+        if (!mg.shown || mg.mark < 0 || mg.mark >= trades_.marks.size()) continue;
         const double d = std::hypot(pt.x() - mg.c.x(), pt.y() - mg.c.y()) - mg.s;
         if (d <= bd) {
             bd = d;
@@ -2030,7 +2045,7 @@ int ChartView::trade_at(const QPoint& pos) const {
     for (const auto& ol : g.open_lines) near(ol.second.p1(), ol.second.p2(), ol.first);
     const double tick = std::max(4.0, spacing_ * 0.5);
     for (const auto& mg : g.marks)
-        if (mg.bar >= 0 && mg.end != mg.c)
+        if (mg.bar >= 0 && mg.end != mg.c && mg.mark >= 0 && mg.mark < trades_.marks.size())
             near(mg.end - QPointF(tick, 0), mg.end + QPointF(tick, 0), trades_.marks[mg.mark].trade);
     if (best >= 0) return best;
     if (!g.cfg.text_hover)  // a badge is found only where it is drawn
@@ -2069,6 +2084,7 @@ void ChartView::render_trade_hover(QPainter& p) {
     int labels = 0;
     for (int gi = 0; gi < g.marks.size(); ++gi) {
         const MarkGeo& mg = g.marks[gi];
+        if (mg.mark < 0 || mg.mark >= trades_.marks.size()) continue;
         const TradeMark& m = trades_.marks[mg.mark];
         if (m.trade != t || mg.bar < 0) continue;
         const QColor c = trade_colour(m.buy ? TradeColourRole::Buy : TradeColourRole::Sell);
@@ -2112,8 +2128,8 @@ void ChartView::render_trade_hover(QPainter& p) {
         badge = 1;
     }
     p.restore();
-    render_trade_card(p, t, main->plot);
     overlay_log_ << QString("hover trade %1 labels %2 badge %3").arg(t).arg(labels).arg(badge);
+    render_trade_card(p, t, main->plot);
 }
 
 void ChartView::render_trade_card(QPainter& p, int t, const QRect& plot) {
@@ -2124,9 +2140,17 @@ void ChartView::render_trade_card(QPainter& p, int t, const QRect& plot) {
     bold.setBold(true);
     const QFontMetricsF fm(font()), bm(bold);
     const double pad = 8, gap = 10, lh = fm.lineSpacing() + 1;
+    const QStringList notes = c.notes + trade_outside_notes(t);
+    // A card taller than the plot shows the first fills and says how many more there are (a scaled trade can have dozens).
+    const int fixed = 2 + (c.fill_header.isEmpty() ? 0 : 1) + c.figures.size() + notes.size();
+    const double extra = 2 * pad + (c.figures.isEmpty() ? 0 : 6) + (c.fills.isEmpty() ? 0 : 4);
+    const int fit = int((plot.height() - 8 - extra) / lh);
+    int fills = c.fills.size();
+    if (fixed + fills > fit) fills = std::clamp(fit - fixed - 1, 1, int(c.fills.size()));
+    const QString more = fills < c.fills.size() ? QString::fromUtf8("… %1 more fills").arg(c.fills.size() - fills) : QString();
     QVector<QStringList> table;
     if (!c.fill_header.isEmpty()) table << c.fill_header.split('\t');
-    for (const auto& f : c.fills) table << f.split('\t');
+    for (int i = 0; i < fills; ++i) table << c.fills[i].split('\t');
     QVector<double> col;
     for (const auto& row : table)
         for (int i = 0; i < row.size(); ++i) {
@@ -2135,11 +2159,10 @@ void ChartView::render_trade_card(QPainter& p, int t, const QRect& plot) {
         }
     double table_w = 0;
     for (double w : col) table_w += w + (w > 0 ? gap : 0);
-    const QStringList notes = c.notes + trade_outside_notes(t);
-    double w = std::max({bm.horizontalAdvance(c.title), fm.horizontalAdvance(c.account), table_w});
+    double w = std::max({bm.horizontalAdvance(c.title), fm.horizontalAdvance(c.account), table_w, fm.horizontalAdvance(more)});
     for (const auto& s : c.figures) w = std::max(w, fm.horizontalAdvance(s));
     for (const auto& s : notes) w = std::max(w, fm.horizontalAdvance(s));
-    const int lines = 2 + table.size() + c.figures.size() + notes.size();
+    const int lines = 2 + table.size() + (more.isEmpty() ? 0 : 1) + c.figures.size() + notes.size();
     const double h = lines * lh + 2 * pad + (c.figures.isEmpty() ? 0 : 6) + (table.isEmpty() ? 0 : 4);
     w += 2 * pad;
     double x = mouse_.x() + 16, y = mouse_.y() + 16;
@@ -2184,6 +2207,12 @@ void ChartView::render_trade_card(QPainter& p, int t, const QRect& plot) {
         }
         ty += lh;
     }
+    if (!more.isEmpty()) {
+        p.setPen(dim);
+        p.drawText(QPointF(x + pad, ty), more);
+        ty += lh;
+    }
+    overlay_log_ << QString("card fills %1 of %2").arg(fills).arg(c.fills.size());
     if (!c.figures.isEmpty()) {
         p.setPen(QPen(QColor(255, 255, 255, 50), 1));
         p.drawLine(QPointF(x + pad, ty - fm.ascent() + 1), QPointF(x + w - pad, ty - fm.ascent() + 1));

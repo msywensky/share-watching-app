@@ -5,6 +5,9 @@
 // geometry and the card; the window's cases run a main window over a trade history service.
 #include "trades_rig.hpp"
 
+#include <DockAreaWidget.h>
+#include <DockManager.h>
+#include <DockWidget.h>
 #include <QActionGroup>
 #include <QApplication>
 #include <QLabel>
@@ -25,6 +28,7 @@ using namespace swa_test;
 using chart::LayerKind;
 using chart::TradeColourRole;
 using chart::TradesConfig;
+using View = ui::MainWindow::View;
 
 namespace {
 
@@ -316,7 +320,7 @@ TEST_CASE("a new window has a Trades layer, shown, showing All with every switch
     CHECK(l.config == QJsonObject{{"mode", "all"}, {"stocks", true}, {"options", true}, {"lines", true}, {"text", "always"}});
     // The toolbar has its button, after the drawing tools, and Settings -> Charts can hide it.
     REQUIRE(w->toolbar_button("trades"));
-    CHECK(w->toolbar_button("trades")->text() == "Trades");
+    CHECK(w->toolbar_button("trades")->text() == QString::fromUtf8("⇅ Trades · All"));
     QStringList keys;
     for (const auto& b : ui::chart_toolbar_buttons()) keys << b.key;
     CHECK(keys.indexOf("trades") == keys.indexOf("drawing") + 1);
@@ -536,6 +540,21 @@ TEST_CASE("a fill goes on the bar whose span holds its time, on 5-minute and dai
     CHECK(marks[3].startsWith(QString("trade mark 1 leg 1 bar %1 ").arg(bar_index(1, 15, 55))));
     CHECK(marks[3].endsWith(" outside"));
 
+    // CV1 on a chart of Monday alone: the 08:10 buy goes on the 09:30 bar, marked; a fill on Friday (not loaded) isn't
+    // drawn, and no older trade piles up on the first bar.
+    ViewRig one;
+    one.set_bars(rth_bars(one.r, {QDate(2026, 12, 14)}));
+    one.r.buy("SPY", 10, 100.0, one.r.ny(2026, 12, 11, 15, 0));
+    one.r.sell("SPY", 10, 100.4, one.r.ny(2026, 12, 11, 15, 30));
+    one.r.buy("SPY", 10, 100.0, one.r.ny(2026, 12, 14, 8, 10));
+    one.r.sell("SPY", 10, 100.4, one.r.ny(2026, 12, 14, 10, 2) + 30000);
+    one.v.set_trade_overlay(one.build());
+    const QStringList first = one.paint("trade mark");
+    REQUIRE(first.size() == 2);
+    CHECK(first[0].startsWith("trade mark 1 leg 0 bar 0 triangle filled buy below"));
+    CHECK(first[0].endsWith(" outside"));
+    CHECK(first[1].startsWith(QString("trade mark 1 leg 1 bar %1 ").arg(bar_index(0, 10, 0))));
+
     // Daily: the 10:02:30 and 17:42 fills of one day both go on that day's bar (the builder places them at noon, D16).
     ViewRig d(Interval::D1, 12);
     d.set_bars(daily_bars(d.r, {QDate(2026, 12, 10), QDate(2026, 12, 11), QDate(2026, 12, 14), QDate(2026, 12, 15)}), Interval::D1);
@@ -565,7 +584,7 @@ TEST_CASE("a fill outside the chart's session goes on the nearest bar and the ca
     CHECK(v.v.hovered_trade() == 0);
     // At 4 px spacing the chart draws no labels; the hovered trade's are drawn all the same, with its badge.
     CHECK(v.last.contains("trades labels 0"));
-    CHECK(v.v.overlay_log() == QStringList{"hover trade 0 labels 2 badge 1"});
+    CHECK(v.v.overlay_log().value(0) == QString("hover trade 0 labels 2 badge 1"));
     CHECK(v.v.trade_card_rect().isValid());
 }
 
@@ -623,7 +642,7 @@ TEST_CASE("a label goes left of its mark at the plot's right edge or beside anot
     CHECK(v.last.contains("trades labels 3"));
     // Hovered, the 12:00 trade's label is drawn all the same.
     v.move(v.centre(bar_index(0, 12, 0), false).toPoint());
-    CHECK(v.v.overlay_log() == QStringList{"hover trade 1 labels 1 badge 0"});
+    CHECK(v.v.overlay_log().value(0) == QString("hover trade 1 labels 1 badge 0"));
 }
 
 TEST_CASE("a stock fill's tick is at its price and its triangle is outside the wick", "[chart][trades]") {
@@ -851,6 +870,54 @@ TEST_CASE("the card of an open trade gives its quantity, average, mark and the p
     c = card();
     CHECK(c.figures.contains(QString::fromUtf8("Mark — · Unrealised —")));
     CHECK(c.notes.contains("Unrealised not shown: the Portfolio panel has no SPY position in this account"));
+
+    // A short stock position: the panel's quantity is negative, as the journal's.
+    ViewRig sv;
+    sv.r.sell("QQQ", 30, 500.00, sv.r.ny(2026, 12, 14, 10, 0));
+    portfolio::PositionRow short_row;
+    short_row.broker = "ib";
+    short_row.pos.account = "DU1";
+    short_row.pos.symbol = "QQQ";
+    short_row.pos.qty = -30;
+    short_row.pos.avg_cost = 500.00;
+    short_row.pos.market_price = 498.00;
+    short_row.pos.unrealised = 60.00;
+    short_row.pos.time = sv.r.now;
+    auto senv = sv.env();
+    senv.position = [&](const QString& b, const QString& a, const QString& s) -> const portfolio::PositionRow* {
+        return b == "ib" && a == "DU1" && s == "QQQ" ? &short_row : nullptr;
+    };
+    auto so = sv.build("QQQ", true, {}, "ib/DU1", senv);
+    REQUIRE(so.trades.size() == 1);
+    CHECK(so.trades[0].card.title == QString::fromUtf8("QQQ · Short stock · Open"));
+    CHECK(so.trades[0].card.figures.contains(QString::fromUtf8("Mark 498.00 · Unrealised +$60.00 (Portfolio panel)")));
+    short_row.pos.qty = 30;  // the opposite side: not the same position
+    so = sv.build("QQQ", true, {}, "ib/DU1", senv);
+    CHECK(so.trades[0].card.figures.contains(QString::fromUtf8("Mark — · Unrealised —")));
+
+    // An option: the panel's row is the contract's (its OCC symbol), not the underlying's.
+    ViewRig ov;
+    ov.r.buy(kCall, 2, 3.10, ov.r.ny(2026, 12, 14, 10, 0));
+    portfolio::PositionRow opt_row;
+    opt_row.broker = "ib";
+    opt_row.pos.account = "DU1";
+    opt_row.pos.symbol = kCall;
+    opt_row.pos.qty = 2;
+    opt_row.pos.avg_cost = 3.10;
+    opt_row.pos.multiplier = 100;
+    opt_row.pos.market_price = 3.40;
+    opt_row.pos.unrealised = 60.00;
+    opt_row.pos.time = ov.r.now;
+    QStringList asked;
+    auto oenv = ov.env();
+    oenv.position = [&](const QString& b, const QString& a, const QString& s) -> const portfolio::PositionRow* {
+        asked << s;
+        return b == "ib" && a == "DU1" && s == kCall ? &opt_row : nullptr;
+    };
+    const auto oo = ov.build("SPY", true, {}, "ib/DU1", oenv);
+    REQUIRE(oo.trades.size() == 1);
+    CHECK(asked.contains(kCall));
+    CHECK(oo.trades[0].card.figures.contains(QString::fromUtf8("Mark 3.40 · Unrealised +$60.00 (Portfolio panel)")));
 }
 
 TEST_CASE("the card lists every fill with the underlying's recorded price, or — and why", "[chart][trades]") {
@@ -979,7 +1046,7 @@ TEST_CASE("with Text on mouseover, labels and badges are drawn only for the hove
     // Hover F1: its trade's four labels and its badge, in the hover pass.
     v.move(v.centre(bar_index(0, 9, 30), false).toPoint());
     CHECK(v.v.hovered_trade() == 0);
-    CHECK(v.v.overlay_log() == QStringList{"hover trade 0 labels 4 badge 1"});
+    CHECK(v.v.overlay_log().value(0) == QString("hover trade 0 labels 4 badge 1"));
     // A badge isn't found where it isn't drawn.
     v.move(QPoint(5, 5));
     CHECK(v.v.hovered_trade() == -1);
@@ -1049,6 +1116,59 @@ TEST_CASE("a hidden Trades layer draws nothing and finds no trade under the poin
     v.move(c.toPoint());
     CHECK(v.v.hovered_trade() == -1);
     CHECK(v.v.overlay_log().isEmpty());
+}
+
+TEST_CASE("a new overlay finds no trade under the pointer until it is painted", "[chart][trades]") {
+    ViewRig v(Interval::M5, 8);
+    v.set_bars(rth_bars(v.r, {QDate(2026, 12, 14)}));
+    for (int k = 0; k < 4; ++k) {
+        v.r.buy("SPY", 10, 100.2, v.r.ny(2026, 12, 14, 10 + k, 0));
+        v.r.sell("SPY", 10, 100.4, v.r.ny(2026, 12, 14, 10 + k, 30));
+    }
+    v.v.set_trade_overlay(v.build());
+    v.paint();
+    const QPointF c = v.centre(bar_index(0, 10, 0), false);
+    REQUIRE(v.v.trade_at(c.toPoint()) == 0);
+    // Fewer marks, or none, before the next paint: the old geometry names marks that are gone.
+    v.v.set_trade_overlay({});
+    CHECK(v.v.trade_at(c.toPoint()) == -1);
+    CHECK(v.v.trade_card_text(0).isEmpty());
+    QMouseEvent e(QEvent::MouseMove, QPointF(c), v.v.mapToGlobal(c), Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(&v.v, &e);
+    CHECK(v.v.hovered_trade() == -1);
+    chart::TradeOverlay one;
+    one.trades = {overlay_trade("x")};
+    one.marks = {mark(0, 0, v.r.ny(2026, 12, 14, 15, 0), true, true, false, false, 100.2)};
+    v.v.set_trade_overlay(one);
+    CHECK(v.v.trade_at(c.toPoint()) == -1);
+    v.paint();
+    CHECK(v.v.trade_at(v.centre(bar_index(0, 15, 0), false).toPoint()) == 0);
+}
+
+TEST_CASE("a card taller than the chart shows the first fills and how many more", "[chart][trades]") {
+    ViewRig v(Interval::M5, 8, 900);
+    v.v.resize(900, 300);
+    v.set_bars(rth_bars(v.r, {QDate(2026, 12, 14)}));
+    chart::TradeOverlay o;
+    o.trades = {overlay_trade("scaled", TradeColourRole::Win, true)};
+    o.trades[0].card.fill_header = "\tTime (ET)\tSide\tQty\tPrice\tSPY at fill";
+    for (int k = 0; k < 40; ++k) o.trades[0].card.fills << QString("Entry\t10:%1:00\tBUY\t1\t1.00\t—").arg(k, 2, 10, QChar('0'));
+    o.trades[0].card.figures = {"Hold 1h 00m · Net +$1.00"};
+    o.marks = {mark(0, 0, v.r.ny(2026, 12, 14, 12, 0), true, true, false, true)};
+    v.v.set_trade_overlay(o);
+    v.paint();
+    v.move(v.centre(bar_index(0, 12, 0), false).toPoint());
+    REQUIRE(v.v.hovered_trade() == 0);
+    const QStringList log = v.v.overlay_log();
+    REQUIRE(log.size() == 2);
+    const int shown = log[1].section(' ', 2, 2).toInt();
+    CHECK(shown >= 1);
+    CHECK(shown < 40);
+    CHECK(log[1] == QString("card fills %1 of 40").arg(shown));
+    const QRect plot(0, 0, v.v.width() - v.v.price_axis_width(), v.v.height() - v.v.time_axis_height());
+    CHECK(plot.contains(v.v.trade_card_rect()));
+    // The text still has every fill.
+    CHECK(v.v.trade_card_text(0).size() == 2 + 1 + 40 + 1);
 }
 
 TEST_CASE("Renko and Kagi draw no trades and the menu says why", "[chart][trades]") {
@@ -1129,6 +1249,117 @@ TEST_CASE("a new fill is drawn on the next turn", "[chart][trades]") {
     CHECK(o.open_lines.isEmpty());  // closed now: its badge instead
     CHECK(o.badges.size() == 3);
     CHECK(drawn() == before + 1);
+}
+
+TEST_CASE("a rebuild on a worker reaches the chart when it lands", "[chart][trades]") {
+    WindowRig r;
+    // An Alpaca trade: its fees are the rate's estimate, so a rate change rebuilds the service.
+    r.exec("alpaca", "PA1", "SPY", market::Side::Buy, 10, 100.0, r.ny(2026, 12, 14, 10, 0), std::nullopt, market::PaperFlag::Paper);
+    r.exec("alpaca", "PA1", "SPY", market::Side::Sell, 10, 101.0, r.ny(2026, 12, 14, 11, 0), std::nullopt, market::PaperFlag::Paper);
+    auto* w = r.start(r.spy);
+    w->set_trades_account("alpaca/PA1");
+    auto badge = [&] {
+        const auto& o = w->view()->trade_overlay();
+        return o.badges.isEmpty() ? QString() : o.badges[0].text;
+    };
+    REQUIRE(badge() == QString::fromUtf8("+$10.00 · 1h 00m"));
+    // Every lease released; the rate changes meanwhile, so the service is stale. Every rebuild now runs on a worker.
+    r.svc->set_worker_rows(0);
+    const QString id = WindowRig::trades_layer(w).id;
+    w->change([&] { w->layer(id)->visible = false; });
+    REQUIRE(r.svc->leases() == 0);
+    r.rates["alpaca"] = trades::FeeRate{std::nullopt, 0.01};
+    r.svc->reload_settings();
+    // Shown again: the lease starts the worker, and the chart is built at once from what the service holds. When the
+    // worker lands, its changed() rebuilds the chart.
+    w->change([&] { w->layer(id)->visible = true; });
+    REQUIRE(wait_until([&] { return !r.svc->rebuilding() && r.svc->applied_generation() == r.svc->generation(); }, 3000));
+    spin(10);
+    CHECK(badge() == QString::fromUtf8("≈+$9.80 · 1h 00m"));
+}
+
+TEST_CASE("a chart holds the lease while shown in the workspace: not in a background tab or closed, but behind the Trade "
+          "history view",
+          "[chart][trades]") {
+    WindowRig r;
+    auto* front = r.start(r.spy);
+    REQUIRE(front->holds_trades_lease());
+    auto* area = r.win->chart_dock(front)->dockAreaWidget();
+    REQUIRE(area);
+    auto* back = r.win->new_chart_window("CHA", {}, area, false);  // a tab in the same area: now in front
+    REQUIRE(back);
+    spin(30);
+    CHECK(back->holds_trades_lease());
+    CHECK_FALSE(front->holds_trades_lease());
+    CHECK(r.svc->leases() == 1);
+    area->setCurrentDockWidget(r.win->chart_dock(front));
+    spin(30);
+    CHECK(front->holds_trades_lease());
+    CHECK_FALSE(back->holds_trades_lease());
+    // Behind the Trade history view: kept (the page adds its own).
+    r.win->show_view(View::TradeHistory);
+    spin(30);
+    CHECK(front->holds_trades_lease());
+    CHECK(r.svc->leases() == 2);
+    r.win->show_view(View::Charts);
+    spin(30);
+    CHECK(r.svc->leases() == 1);
+    // Closed: released.
+    r.win->chart_dock(front)->toggleView(false);
+    spin(30);
+    CHECK_FALSE(front->holds_trades_lease());
+}
+
+TEST_CASE("choosing what is already chosen in the Trades menu changes nothing", "[chart][trades]") {
+    WindowRig r;
+    auto* w = r.start(r.spy);
+    REQUIRE_FALSE(w->dirty());
+    const int builds = w->trades_builds();
+    QMenu m;
+    w->fill_trades_menu(&m);
+    action(m, "All")->trigger();
+    action(m, "Always")->trigger();
+    CHECK_FALSE(w->dirty());
+    CHECK(w->trades_builds() == builds);
+    CHECK(w->toolbar_button("trades")->text() == QString::fromUtf8("⇅ Trades · All"));
+    // Filled again (as the button's menu on each show): one set of action groups, not one more each time.
+    w->fill_trades_menu(&m);
+    w->fill_trades_menu(&m);
+    CHECK(m.findChildren<QActionGroup*>(QString(), Qt::FindDirectChildrenOnly).size() == 3);
+    // A real choice: an undo point, and the button says so.
+    QMenu m2;
+    w->fill_trades_menu(&m2);
+    action(m2, "Today")->trigger();
+    CHECK(w->dirty());
+    CHECK(w->toolbar_button("trades")->text() == QString::fromUtf8("⇅ Trades · Today"));
+    QMenu m3;
+    w->fill_trades_menu(&m3);
+    action(m3, "Off")->trigger();
+    CHECK(w->toolbar_button("trades")->text() == QString::fromUtf8("⇅ Trades · Off"));
+}
+
+TEST_CASE("an open trade's card counts its time held as the clock moves", "[chart][trades]") {
+    WindowRig r;
+    auto* w = r.start(r.spy);
+    auto open_card = [&] {
+        for (const auto& t : w->view()->trade_overlay().trades)
+            if (t.open) return t.card.figures.value(0);
+        return QString();
+    };
+    // 50 SPY bought at 11:00; the rig's clock says 15:00.
+    CHECK(open_card().endsWith(QString::fromUtf8("held 4h 00m")));
+    // The window builds the card again each minute, while an open trade is shown.
+    QTimer* clock = w->trades_clock();
+    CHECK(clock->isActive());
+    CHECK(clock->interval() == 60000);
+    r.now += 5 * 60000;
+    clock->start(20);  // the next minute, sooner
+    REQUIRE(wait_until([&] { return open_card().endsWith(QString::fromUtf8("held 4h 05m")); }, 2000));
+    // No open trade shown: the clock stops.
+    QMenu m;
+    w->fill_trades_menu(&m);
+    action(m, "Off")->trigger();
+    CHECK_FALSE(clock->isActive());
 }
 
 TEST_CASE("a theme change recolours the overlay without a rebuild", "[chart][trades]") {

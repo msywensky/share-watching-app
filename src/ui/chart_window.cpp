@@ -552,6 +552,10 @@ ChartWindow::ChartWindow(AppContext& ctx, const QString& id, QWidget* parent) : 
     trades_refresh_.setSingleShot(true);
     trades_refresh_.setInterval(1000);
     connect(&trades_refresh_, &QTimer::timeout, this, [this] { rebuild_trades(true); });
+    trades_clock_.setInterval(60000);
+    connect(&trades_clock_, &QTimer::timeout, this, [this] {
+        if (shown_in_workspace()) rebuild_trades(true);
+    });
     if (ctx_.trade_history) connect(ctx_.trade_history, &trades::TradeHistoryService::changed, this, [this] { rebuild_trades(); });
     if (ctx_.portfolio) {
         auto open_cards = [this] {
@@ -704,7 +708,7 @@ void ChartWindow::build_toolbar(QWidget* bar) {
     draw_btn_->setMenu(dm);
     draw_btn_->setPopupMode(QToolButton::InstantPopup);
     h->addWidget(draw_btn_);
-    trades_btn_ = tbtn("Trades", "Your trades on this chart: which ones, the account (shared by every chart), lines and text", bar);
+    trades_btn_ = tbtn(QString::fromUtf8("⇅ Trades · All"), "Your trades on this chart: which ones, the account (shared by every chart), lines and text", bar);
     auto* trm = new QMenu(trades_btn_);
     connect(trm, &QMenu::aboutToShow, this, [this, trm] {  // filled when shown: it follows the layer and the account
         trm->clear();
@@ -1195,6 +1199,7 @@ void ChartWindow::apply_layers(bool reattach, bool refresh_panel) {
     if (reattach) attach_studies();
     update_trades_lease();
     rebuild_trades();  // a change of the Trades layer's config (opacity, z and visibility need none: the view applies them)
+    update_trades_button();
     Q_EMIT state_changed();
 }
 
@@ -1236,6 +1241,7 @@ void ChartWindow::load_layers_json(const QJsonArray& a) {
             l.id = chart::new_uid("lyr");
             l.pane = 0;
             l.style = {};
+            l.config = {};  // the item's, not the layer's
             l.items = {it};
         }
         if (l.kind == chart::LayerKind::Drawings)
@@ -2022,6 +2028,15 @@ void ChartWindow::choose_trades_account(const QString& key) {
     Q_EMIT trades_account_chosen(key);  // MainWindow passes it to every other chart (O3)
 }
 
+void ChartWindow::update_trades_button() {
+    // The mode in the label, as the mock-up: "⇅ Trades · All", "· Today", or "· Off" while the layer is hidden.
+    if (!trades_btn_) return;
+    const auto* l = trades_layer();
+    QString mode = "Off";
+    if (l && l->visible) mode = chart::TradesConfig::from_json(l->config).today ? "Today" : "All";
+    trades_btn_->setText(QString::fromUtf8("⇅ Trades · ") + mode);
+}
+
 void ChartWindow::update_trades_lease() {
     // Held while the layer is shown and the window is shown in its workspace (H4's rule, as the live demand): a chart behind
     // the Trade history view keeps it, a background tab or a closed window doesn't.
@@ -2038,16 +2053,23 @@ void ChartWindow::rebuild_trades(bool force) {
     if (!svc || !l || !in_.valid()) {
         trades_key_.clear();
         trades_on_symbol_ = -1;
+        trades_clock_.stop();
         view_->set_trade_overlay({});
         return;
     }
-    if (!l->visible) return;  // drawn again when shown: the key then tells whether anything changed meanwhile
+    if (!l->visible) {  // drawn again when shown: the key then tells whether anything changed meanwhile
+        trades_clock_.stop();
+        return;
+    }
     const QString account = trades_account();
     const chart::TradesConfig cfg = chart::TradesConfig::from_json(l->config);
     const bool intraday = interval_intraday(iv_);
-    // Unchanged inputs keep the overlay: dragging the layer's opacity or moving it changes none of them.
+    // Unchanged inputs keep the overlay: dragging the layer's opacity or moving it changes none of them. The generation is
+    // the one trades() is from: while a worker rebuilds, generation() is already the next, and the changed() that applies
+    // it must still rebuild.
     const QString key = QStringList{in_.symbol(), account, QString::fromUtf8(QJsonDocument(cfg.to_json()).toJson(QJsonDocument::Compact)),
-                                    intraday ? "intraday" : "daily", QString::number(svc->generation()), svc->loaded() ? "loaded" : "reading"}
+                                    intraday ? "intraday" : "daily", QString::number(svc->applied_generation()),
+                                    svc->loaded() ? "loaded" : "reading"}
                             .join('\n');
     if (!force && key == trades_key_) return;
     trades_key_ = key;
@@ -2086,9 +2108,17 @@ void ChartWindow::rebuild_trades(bool force) {
         return nullptr;
     };
     view_->set_trade_overlay(chart_trades(sel, cfg, e));
+    // An open trade's card says how long it has been held: once a minute it is built again (a card-only change keeps the
+    // cached chart).
+    const auto& o = view_->trade_overlay();
+    const bool open = std::any_of(o.trades.cbegin(), o.trades.cend(), [](const chart::OverlayTrade& t) { return t.open; });
+    if (!open) trades_clock_.stop();
+    else if (!trades_clock_.isActive()) trades_clock_.start();
 }
 
 void ChartWindow::fill_trades_menu(QMenu* m) {
+    // A menu filled again (the button's, on each show): its old action groups go with its old actions.
+    for (auto* g : m->findChildren<QActionGroup*>(QString(), Qt::FindDirectChildrenOnly)) delete g;
     const auto* l = trades_layer();
     if (!l) return;
     const QString lid = l->id;
@@ -2103,9 +2133,18 @@ void ChartWindow::fill_trades_menu(QMenu* m) {
     auto note = [m](const QString& text) { m->addAction(text)->setEnabled(false); };
     if (!svc) note("The trade history isn't available");
     else if (!svc->loaded()) note("Reading the trade history…");
-    else if (!account.isEmpty() && in_.valid() && trades_on_symbol_ == 0) note(QString("No %1 trades in %2").arg(in_.symbol(), masked(account)));
+    // (Counted when the overlay was last built: only while the layer is shown.)
+    else if (shown && !account.isEmpty() && in_.valid() && trades_on_symbol_ == 0)
+        note(QString("No %1 trades in %2").arg(in_.symbol(), masked(account)));
     // Off, Today or All: Off is the layer hidden (its eye), so the switches below keep their values.
     auto set_config = [this, lid](const std::function<void(chart::LayerState&, chart::TradesConfig&)>& f) {
+        // Choosing what is already chosen changes nothing: no undo point and no unsaved setup.
+        if (const auto* x = layer(lid)) {
+            chart::LayerState after = *x;
+            auto c = chart::TradesConfig::from_json(after.config);
+            f(after, c);
+            if (after.visible == x->visible && c == chart::TradesConfig::from_json(x->config)) return;
+        }
         change([this, lid, f] {
             if (auto* x = layer(lid)) {
                 auto c = chart::TradesConfig::from_json(x->config);
