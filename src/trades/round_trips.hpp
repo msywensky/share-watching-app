@@ -17,6 +17,7 @@
 #include <optional>
 
 #include "market/broker.hpp"
+#include "market/symbology.hpp"
 #include "trading/journal.hpp"
 
 namespace swa::trades {
@@ -92,6 +93,11 @@ struct Fill {
     std::optional<double> cum_qty;
     double multiplier{1};
     bool multiplier_assumed{false};  // not from the order or the master (100 assumed), or an adjusted root
+    // The underlying's price recorded with a live option fill (0016 C1), from FillRow; a correction takes the one of the
+    // row it corrects. Empty for a stock, and for a fill recorded without one.
+    std::optional<double> underlying_px;
+    QString underlying_basis;  // "mid" or "last"
+    Millis underlying_at{0};
 };
 
 struct Skipped {
@@ -186,11 +192,9 @@ struct Trades {
 Trades build_trades(const QVector<Fill>& fills, const Env& env);
 
 // Cash-settled index option roots (D17): the index that settles them and whether they settle AM. nullopt for any other root.
-struct CashSettlement {
-    QString index;
-    bool am{false};
-};
-std::optional<CashSettlement> cash_settled(const QString& root);
+// The table lives in swa_market since 0016's C2, shared with the instrument master's root rule.
+using CashSettlement = market::symbology::CashSettlement;
+inline std::optional<CashSettlement> cash_settled(const QString& root) { return market::symbology::cash_settled(root); }
 
 // "SPY 582C 0DTE", "TSLA 250C 16 Oct 26", or a stock's symbol.
 QString contract_label(const Trade& t);

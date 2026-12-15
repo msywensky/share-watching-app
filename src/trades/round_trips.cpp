@@ -21,14 +21,6 @@ namespace {
 constexpr double kQtyEps = 1e-9;
 constexpr int kRegularClose = 16 * 60;
 
-// An option's underlying when the master doesn't know the contract: a cash-settled root's index (SPXW under SPX, D17), else
-// the root, without the digit an adjusted class ends in (AAPL1 under AAPL).
-QString root_underlying(QString root) {
-    if (auto cs = cash_settled(root)) return cs->index;
-    if (!root.isEmpty() && root.back().isDigit()) root.chop(1);  // one adjustment digit: DEMO21 is DEMO2's class
-    return root;
-}
-
 QString money_key(double v) { return QString::number(v, 'f', 6); }
 
 Millis ny_time(const Env& env, const QDate& d, int minute) {
@@ -59,10 +51,21 @@ Normalised normalise(const QVector<orders::FillRow>& in_rows, const Env& env) {
 
     QSet<QString> corrected;
     QHash<QString, double> commissions;
+    // The recorded underlying (0016) by exec id. Oldest first, so a correction finds the row it corrects already here, and
+    // takes its mark when it has none of its own (C1 records none for a correction).
+    struct Mark {
+        double px{0};
+        QString basis;
+        Millis at{0};
+    };
+    QHash<QString, Mark> marks;
     QHash<QString, market::PaperFlag> paper_by_account;  // the paper flag an app order's op recorded for its account
     for (const auto* r : rows) {
         if (r->source == "execution") {
             if (!r->corrects.isEmpty()) corrected.insert(r->corrects);
+            if (r->underlying_px) marks.insert(r->exec_id, {*r->underlying_px, r->underlying_basis, r->underlying_at});
+            else if (!r->corrects.isEmpty())
+                if (auto m = marks.constFind(r->corrects); m != marks.constEnd()) marks.insert(r->exec_id, *m);
             if (r->paper != market::PaperFlag::Unknown && !r->broker.isEmpty())
                 paper_by_account.insert(r->broker + "/" + r->account, r->paper);
         } else if (r->source == "commission" && r->commission && std::isfinite(*r->commission)) {
@@ -158,6 +161,10 @@ Normalised normalise(const QVector<orders::FillRow>& in_rows, const Env& env) {
         // D15: an OCC option, or a symbol the master knows as a US stock or ETF. Nothing else.
         std::optional<InstrumentInfo> info;
         bool own_root = false;
+        const auto is_stock = [&](const QString& code) {
+            const auto i = instrument(code);
+            return i && (i->kind == InstrumentKind::Stock || i->kind == InstrumentKind::Etf);
+        };
         const Parsed& p = parse(r.symbol);
         if (const auto& occ = p.occ) {
             f.option = true;
@@ -168,12 +175,15 @@ Normalised normalise(const QVector<orders::FillRow>& in_rows, const Env& env) {
             f.strike = occ->strike;
             info = instrument(f.symbol);
             // A root ending in a digit is an adjusted class (AAPL1 under AAPL), unless the master knows the root itself as a
-            // stock or ETF (DEMO1): then it is its own underlying.
-            if (!f.root.isEmpty() && f.root.back().isDigit()) {
-                const auto r = instrument(f.root);
-                own_root = r && (r->kind == InstrumentKind::Stock || r->kind == InstrumentKind::Etf);
+            // stock or ETF (DEMO1): then it is its own underlying. The master's underlying for the contract comes first; the
+            // root rule is shared with it (market::symbology::root_underlying, 0016 C2).
+            own_root = !f.root.isEmpty() && f.root.back().isDigit() && is_stock(f.root);
+            f.underlying = info && !info->underlying.isEmpty() ? info->underlying : market::symbology::root_underlying(f.root, is_stock);
+            if (auto m = marks.constFind(r.exec_id); m != marks.constEnd()) {
+                f.underlying_px = m->px;
+                f.underlying_basis = m->basis;
+                f.underlying_at = m->at;
             }
-            f.underlying = info && !info->underlying.isEmpty() ? info->underlying : own_root ? f.root : root_underlying(f.root);
         } else {
             info = instrument(r.symbol);
             if (!info || info->kind == InstrumentKind::Option) {
@@ -232,19 +242,6 @@ Normalised normalise(const QVector<orders::FillRow>& in_rows, const Env& env) {
 }
 
 // ---------------------------------------------------------------- trades
-std::optional<CashSettlement> cash_settled(const QString& root) {
-    // D17. PM-settled from the index's close on the expiry day; AM-settled from the expiry morning's opening prints (the
-    // close is then an approximation). Checked against Cboe's product pages in H2 (decision 0015 lists what was confirmed).
-    static const QHash<QString, CashSettlement> list = {
-        {"SPXW", {"SPX", false}}, {"XSP", {"XSP", false}},  {"NDXP", {"NDX", false}}, {"RUTW", {"RUT", false}},
-        {"SPX", {"SPX", true}},   {"NDX", {"NDX", true}},   {"RUT", {"RUT", true}},   {"VIX", {"VIX", true}},
-        {"VIXW", {"VIX", true}},  {"DJX", {"DJX", true}},
-    };
-    auto it = list.constFind(root.toUpper());
-    if (it == list.constEnd()) return std::nullopt;
-    return *it;
-}
-
 namespace {
 
 struct Lot {

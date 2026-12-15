@@ -21,7 +21,9 @@
 #include <QChar>
 #include <QDate>
 #include <QString>
+#include <QStringList>
 
+#include <functional>
 #include <optional>
 
 namespace swa::market::symbology {
@@ -41,6 +43,21 @@ QString occ_padded(const Occ& o);   // "AAPL  261218C00250000" (21 characters)
 bool looks_like_occ(const QString& s);
 // "AAPL 18 Dec 26 250 C"
 QString occ_display(const Occ& o);
+
+// Cash-settled index option roots (decision 0015, D17): the index that settles them, and whether it settles from the
+// expiry morning's opening prints (AM) rather than the expiry day's close (PM). nullopt for any other root.
+struct CashSettlement {
+    QString index;
+    bool am{false};
+};
+std::optional<CashSettlement> cash_settled(const QString& root);
+QStringList cash_settled_roots();  // the table's roots, upper case
+// An option's underlying from its OCC root (decision 0016 C2: the rule the trade history set in H2, shared by the
+// instrument master, the trade engine, the chains and the order service). A cash-settled root's index (SPXW -> SPX);
+// else a root that doesn't end in a digit; else the root itself when `is_stock` says it is a stock or ETF (the demo's
+// DEMO1); else the root without one trailing digit, an adjusted class's stock (AAPL1 -> AAPL, DEMO21 -> DEMO2). Without
+// `is_stock`, no digit-ending root is taken as a stock.
+QString root_underlying(const QString& root, const std::function<bool(const QString&)>& is_stock = {});
 
 // ---------------------------------------------------------------- stocks
 // "BRK.B" -> "BRK B"; "AAPL" -> "AAPL"; nullopt for forms this unit doesn't convert.

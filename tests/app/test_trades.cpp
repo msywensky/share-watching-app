@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// The trade history (docs/trade-history-plan.md): the journal's fill read (H1). Synthetic fixtures only.
+// The trade history (docs/trade-history-plan.md): the journal's fill read (H1), and the trades a chart shows
+// (docs/chart-trade-overlays-plan.md, C2). Synthetic fixtures only.
 #include "test_support.hpp"
+#include "trades_rig.hpp"
 
 #include <QUuid>
 
+#include "market/market.hpp"
+#include "trades/chart_trades.hpp"
 #include "trading/journal.hpp"
 #include "trading/order_service.hpp"
 
@@ -334,4 +338,374 @@ TEST_CASE("the fill read returns an option fill's recorded underlying price, and
         CHECK(r->underlying_basis.isEmpty());
         CHECK(r->underlying_at == 0);
     }
+}
+
+// ================================================================ 0016 C2: the trades a chart shows
+namespace {
+
+using trades::ChartMode;
+using trades::ChartTrades;
+
+QStringList symbols_of(const ChartTrades& c) {
+    QStringList out;
+    for (const auto& t : c.trades) out << t.trade.symbol;
+    out.sort();
+    return out;
+}
+
+struct Built {
+    trades::Normalised n;
+    trades::Trades t;
+};
+Built build_chart(const TradesRig& r, const trades::Env& env) {
+    Built b;
+    b.n = trades::normalise(r.rows, env);
+    b.t = trades::build_trades(b.n.fills, env);
+    return b;
+}
+Built build_chart(const TradesRig& r) { return build_chart(r, r.env()); }
+
+ChartTrades chart_all(const Built& b, const QString& symbol, const QString& account = "ib/DU1") {
+    return trades::for_underlying(b.t, b.n.fills, symbol, account, ChartMode::All, {}, {});
+}
+
+}  // namespace
+
+TEST_CASE("an underlying's chart gets its stock trades and the option trades on it, and not another underlying's", "[trades][chart]") {
+    // CV3, on account P (ib/DU1); account L (ib/U2) also trades SPY.
+    TradesRig r;
+    r.buy("SPY", 10, 580.00, r.ny(2026, 12, 14, 9, 45));
+    r.sell("SPY", 10, 581.00, r.ny(2026, 12, 14, 10, 15));
+    r.buy("SPY261214C00582000", 1, 2.00, r.ny(2026, 12, 14, 10, 0), 0.65);
+    r.sell("SPY261214C00582000", 1, 2.50, r.ny(2026, 12, 14, 10, 30), 0.65);
+    r.buy("SPXW261214C05800000", 1, 10.00, r.ny(2026, 12, 14, 11, 0), 0.65);
+    r.sell("SPXW261214C05800000", 1, 12.00, r.ny(2026, 12, 14, 11, 30), 0.65);
+    r.buy("QQQ261214P00495000", 1, 1.00, r.ny(2026, 12, 14, 12, 0), 0.65);
+    r.sell("QQQ261214P00495000", 1, 1.50, r.ny(2026, 12, 14, 12, 30), 0.65);
+    r.buy("SPY", 5, 580.00, r.ny(2026, 12, 14, 9, 50), 0.0, "U2");
+    r.sell("SPY", 5, 579.00, r.ny(2026, 12, 14, 10, 20), 0.0, "U2");
+    r.now = r.ny(2026, 12, 14, 14, 30);
+    const auto b = build_chart(r);
+
+    const auto spy = chart_all(b, "SPY");
+    CHECK(symbols_of(spy) == QStringList{"SPY", "SPY261214C00582000"});
+    CHECK(spy.on_symbol == 2);
+    for (const auto& t : spy.trades) CHECK(t.trade.account_key() == "ib/DU1");
+    CHECK(symbols_of(chart_all(b, "SPX")) == QStringList{"SPXW261214C05800000"});
+    CHECK(symbols_of(chart_all(b, "QQQ")) == QStringList{"QQQ261214P00495000"});
+    CHECK(symbols_of(chart_all(b, "spy")) == symbols_of(spy));  // a chart's symbol in any case
+    CHECK(chart_all(b, "SPXW").trades.isEmpty());  // the root isn't a chart of its own
+    CHECK(chart_all(b, "AAPL").trades.isEmpty());
+    // In time order: the stock trade opened first.
+    REQUIRE(spy.trades.size() == 2);
+    CHECK(spy.trades[0].trade.symbol == "SPY");
+}
+
+TEST_CASE("a DEMO1 option is stored and counted under DEMO1, and a DEMO21 option under DEMO2", "[trades][chart]") {
+    // The shared root rule (0016 C2) through the instrument master and the engine, with the engine reading the store as
+    // main.cpp does: DEMO1 is a stock, so its options are its own; DEMO21 is DEMO2's class.
+    TradesRig r;
+    market::InstrumentMaster master(*r.stores.market);
+    master.ensure(stock(0, "DEMO1"));
+    master.ensure(stock(0, "DEMO2"));
+    REQUIRE(master.resolve("DEMO1261218C00100000"));
+    REQUIRE(master.resolve("DEMO21261218C00100000"));
+    CHECK_FALSE(r.stores.market->find("DEMO"));
+    auto env = r.env();
+    auto* store = r.stores.market.get();
+    env.instrument = [store](const QString& symbol) -> std::optional<trades::InstrumentInfo> {
+        auto in = store->find(symbol);
+        if (!in) return std::nullopt;
+        trades::InstrumentInfo info{in->kind, in->multiplier, {}};
+        if (in->is_option() && in->underlying)
+            if (auto u = store->instrument(in->underlying)) info.underlying = u->code;
+        return info;
+    };
+    r.buy("DEMO1261218C00100000", 1, 1.00, r.ny(2026, 12, 14, 10, 0), 0.65);
+    r.sell("DEMO1261218C00100000", 1, 1.20, r.ny(2026, 12, 14, 10, 30), 0.65);
+    r.buy("DEMO21261218C00100000", 1, 2.00, r.ny(2026, 12, 14, 11, 0), 0.65);
+    r.sell("DEMO21261218C00100000", 1, 2.20, r.ny(2026, 12, 14, 11, 30), 0.65);
+    // A contract the store doesn't hold: the root rule, with the store's stocks.
+    r.buy("DEMO1261218P00090000", 1, 0.50, r.ny(2026, 12, 14, 12, 0), 0.65);
+    r.sell("DEMO1261218P00090000", 1, 0.40, r.ny(2026, 12, 14, 12, 30), 0.65);
+    r.now = r.ny(2026, 12, 14, 14, 0);
+    const auto b = build_chart(r, env);
+    CHECK(b.n.skipped.isEmpty());
+    CHECK(symbols_of(chart_all(b, "DEMO1")) == QStringList{"DEMO1261218C00100000", "DEMO1261218P00090000"});
+    CHECK(symbols_of(chart_all(b, "DEMO2")) == QStringList{"DEMO21261218C00100000"});
+    CHECK(chart_all(b, "DEMO").trades.isEmpty());
+}
+
+TEST_CASE("a scaled trade's FIFO matches fan out from each opening fill to the fills that closed it", "[trades][chart]") {
+    // CV4, from V1.
+    TradesRig r;
+    add_v1(r);
+    const auto b = build_chart(r);
+    const auto c = chart_all(b, "SPY");
+    REQUIRE(c.trades.size() == 1);
+    const auto& v1 = c.trades[0];
+    REQUIRE(v1.legs.size() == 4);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(v1.legs[i].index == i);
+        CHECK(v1.legs[i].leg.opening == (i < 2));
+        CHECK(v1.legs[i].leg.side == (i < 2 ? market::Side::Buy : market::Side::Sell));
+        CHECK(v1.legs[i].leg.fill_id == r.rows[i * 2].id);  // each execution row is followed by its commission row
+        CHECK(v1.legs[i].date == QDate(2026, 10, 15));
+        CHECK_FALSE(v1.legs[i].part);
+        CHECK_FALSE(v1.legs[i].expiry_close);
+    }
+    const auto& m = v1.trade.matches;
+    REQUIRE(m.size() == 3);
+    auto check = [&](int i, int open_leg, int close_leg, double qty, double gross) {
+        CHECK(m[i].open_leg == open_leg);
+        CHECK(m[i].close_leg == close_leg);
+        CHECK(m[i].qty == qty);
+        CHECK(m[i].gross == Catch::Approx(gross));
+    };
+    check(0, 0, 2, 4, 400.00);  // F1 -> F3
+    check(1, 0, 3, 1, 50.00);   // F1 -> F4
+    check(2, 1, 3, 5, 150.00);  // F2 -> F4
+    CHECK(m[0].gross + m[1].gross + m[2].gross == Catch::Approx(600.00));
+    // The badge's figures: "+$587.00 · 40m".
+    CHECK(v1.trade.net == Catch::Approx(587.00));
+    CHECK(v1.trade.hold() == 40 * 60000);
+}
+
+TEST_CASE("a fill through zero is a closing part and an opening part", "[trades][chart]") {
+    // V3: SELL 5 against a long 3 closes it and opens a short 2.
+    TradesRig r;
+    const QString sym = "TSLA261016C00250000";
+    r.buy(sym, 3, 4.00, r.ny(2026, 10, 15, 10, 0), 1.95);
+    r.sell(sym, 5, 4.50, r.ny(2026, 10, 15, 10, 5), 3.25);
+    r.buy(sym, 2, 4.20, r.ny(2026, 10, 15, 10, 9), 1.30);
+    const auto b = build_chart(r);
+    const auto c = chart_all(b, "TSLA");
+    REQUIRE(c.trades.size() == 2);
+    const auto& t1 = c.trades[0];
+    const auto& t2 = c.trades[1];
+    CHECK(t1.trade.is_long);
+    CHECK_FALSE(t2.trade.is_long);
+    REQUIRE(t1.legs.size() == 2);
+    REQUIRE(t2.legs.size() == 2);
+    CHECK_FALSE(t1.legs[0].part);
+    CHECK(t1.legs[1].part);
+    CHECK_FALSE(t1.legs[1].leg.opening);
+    CHECK(t1.legs[1].leg.qty == 3);
+    CHECK(t2.legs[0].part);
+    CHECK(t2.legs[0].leg.opening);
+    CHECK(t2.legs[0].leg.qty == 2);
+    CHECK(t2.legs[0].leg.fill_id == t1.legs[1].leg.fill_id);  // the same fill
+    CHECK(t2.legs[0].leg.time == t1.legs[1].leg.time);
+    CHECK_FALSE(t2.legs[1].part);
+}
+
+TEST_CASE("an expired option's close is at the session close and marked estimated", "[trades][chart]") {
+    SECTION("V6: at 16:00") {
+        TradesRig r;
+        add_v6(r);
+        r.now = r.ny(2026, 10, 19, 9, 0);
+        const auto c = chart_all(build_chart(r), "AAPL");
+        REQUIRE(c.trades.size() == 1);
+        const auto& v6 = c.trades[0];
+        CHECK(v6.trade.expired);
+        CHECK(v6.trade.net == Catch::Approx(-151.95));
+        REQUIRE(v6.legs.size() == 2);
+        CHECK_FALSE(v6.legs[0].expiry_close);
+        const auto& close = v6.legs[1];
+        CHECK(close.expiry_close);
+        CHECK(close.leg.fill_id == 0);
+        CHECK(close.leg.time == r.ny(2026, 10, 16, 16, 0));
+        CHECK(close.date == QDate(2026, 10, 16));
+        CHECK(close.leg.price == 0);
+        CHECK_FALSE(close.leg.opening);
+        CHECK_FALSE(close.part);
+        CHECK_FALSE(close.underlying_px);
+    }
+    SECTION("on an early-close day: at 13:00") {
+        TradesRig r;
+        REQUIRE(market::UsCalendar::early_close(QDate(2026, 11, 27)) == 13 * 60);
+        r.buy("AAPL261127C00260000", 3, 0.50, r.ny(2026, 11, 27, 12, 0), 1.95);
+        r.now = r.ny(2026, 11, 27, 13, 30);
+        const auto c = chart_all(build_chart(r), "AAPL");
+        REQUIRE(c.trades.size() == 1);
+        REQUIRE(c.trades[0].legs.size() == 2);
+        CHECK(c.trades[0].legs[1].expiry_close);
+        CHECK(c.trades[0].legs[1].leg.time == r.ny(2026, 11, 27, 13, 0));
+        CHECK(c.trades[0].legs[1].date == QDate(2026, 11, 27));
+    }
+}
+
+TEST_CASE("Today keeps the trades with a fill today and every open trade", "[trades][chart]") {
+    // CV6.
+    SECTION("at 2026-12-14 14:30") {
+        TradesRig r;
+        r.buy("AAPL", 10, 200.00, r.ny(2026, 12, 11, 10, 0));  // opened and closed on Friday: All only
+        r.sell("AAPL", 10, 201.00, r.ny(2026, 12, 11, 11, 0));
+        r.buy("AAPL", 10, 202.00, r.ny(2026, 12, 11, 12, 0));  // opened Friday, closed today
+        r.sell("AAPL", 10, 203.00, r.ny(2026, 12, 14, 10, 0));
+        r.buy("AAPL261218C00260000", 1, 1.00, r.ny(2026, 12, 11, 13, 0), 0.65);  // opened Friday, still open
+        r.now = r.ny(2026, 12, 14, 14, 30);
+        const auto env = r.env();
+        const auto b = build_chart(r, env);
+        const QDate from = trades::last_trading_date(QDate(2026, 12, 14), env);
+        const QDate through = trades::fill_date(r.now, env);
+        CHECK(from == QDate(2026, 12, 14));
+        CHECK(through == QDate(2026, 12, 14));
+        const auto today = trades::for_underlying(b.t, b.n.fills, "AAPL", "ib/DU1", ChartMode::Today, from, through);
+        REQUIRE(today.trades.size() == 2);
+        CHECK(today.trades[0].trade.open_time == r.ny(2026, 12, 11, 12, 0));
+        CHECK(today.trades[0].trade.closed);
+        CHECK(today.trades[1].trade.symbol == "AAPL261218C00260000");
+        CHECK_FALSE(today.trades[1].trade.closed);
+        CHECK(today.on_symbol == 3);
+        CHECK(chart_all(b, "AAPL").trades.size() == 3);
+    }
+    SECTION("on a weekend or holiday Today starts on the last trading date") {
+        TradesRig r;
+        const auto env = r.env();
+        CHECK(trades::last_trading_date(QDate(2026, 12, 19), env) == QDate(2026, 12, 18));  // Saturday
+        CHECK(trades::last_trading_date(QDate(2026, 12, 20), env) == QDate(2026, 12, 18));  // Sunday
+        CHECK(trades::last_trading_date(QDate(2026, 12, 25), env) == QDate(2026, 12, 24));  // Christmas, a Friday
+        CHECK(trades::last_trading_date(QDate(2026, 12, 27), env) == QDate(2026, 12, 24));
+        CHECK(trades::last_trading_date(QDate(2026, 12, 28), env) == QDate(2026, 12, 28));
+    }
+    SECTION("on Sunday evening it holds the fills made since Friday's close, dated Monday") {
+        TradesRig r;
+        r.buy("AAPL", 10, 200.00, r.ny(2026, 12, 17, 10, 0));  // Thursday: All only
+        r.sell("AAPL", 10, 201.00, r.ny(2026, 12, 17, 11, 0));
+        r.buy("AAPL", 10, 200.00, r.ny(2026, 12, 20, 20, 30));  // Sunday evening: dated Monday 2026-12-21 (D16)
+        r.sell("AAPL", 10, 200.50, r.ny(2026, 12, 20, 20, 45));
+        r.now = r.ny(2026, 12, 20, 21, 0);
+        const auto env = r.env();
+        const auto b = build_chart(r, env);
+        const QDate from = trades::last_trading_date(QDate(2026, 12, 20), env);
+        const QDate through = trades::fill_date(r.now, env);
+        CHECK(from == QDate(2026, 12, 18));
+        CHECK(through == QDate(2026, 12, 21));
+        const auto today = trades::for_underlying(b.t, b.n.fills, "AAPL", "ib/DU1", ChartMode::Today, from, through);
+        REQUIRE(today.trades.size() == 1);
+        CHECK(today.trades[0].trade.close_date == QDate(2026, 12, 21));
+        CHECK(today.trades[0].legs[0].date == QDate(2026, 12, 21));
+        CHECK(chart_all(b, "AAPL").trades.size() == 2);
+    }
+}
+
+TEST_CASE("only the chosen account's trades are returned", "[trades][chart]") {
+    // V8's accounts, and the same account id at another broker, which is another account.
+    TradesRig r;
+    add_v1(r, "DU1");
+    add_v1(r, "DU2");
+    r.exec("alpaca", "DU1", kV1, market::Side::Buy, 1, 2.00, r.ny(2026, 10, 15, 9, 40));
+    r.exec("alpaca", "DU1", kV1, market::Side::Sell, 1, 2.50, r.ny(2026, 10, 15, 9, 45));
+    const auto b = build_chart(r);
+    const auto du1 = chart_all(b, "SPY", "ib/DU1");
+    const auto du2 = chart_all(b, "SPY", "ib/DU2");
+    const auto alp = chart_all(b, "SPY", "alpaca/DU1");
+    REQUIRE(du1.trades.size() == 1);
+    REQUIRE(du2.trades.size() == 1);
+    REQUIRE(alp.trades.size() == 1);
+    CHECK(du1.trades[0].trade.account == "DU1");
+    CHECK(du1.trades[0].trade.broker == "ib");
+    CHECK(du2.trades[0].trade.account == "DU2");
+    CHECK(alp.trades[0].trade.broker == "alpaca");
+    CHECK(alp.trades[0].trade.qty == 1);
+    CHECK(du1.trades[0].legs[0].leg.fill_id != du2.trades[0].legs[0].leg.fill_id);
+    CHECK(du1.on_symbol == 1);
+    CHECK(chart_all(b, "SPY", "ib/DU3").trades.isEmpty());
+    CHECK(chart_all(b, "SPY", "ib/DU3").on_symbol == 0);
+    CHECK(chart_all(b, "SPY", "").trades.isEmpty());
+    CHECK(chart_all(b, "", "ib/DU1").trades.isEmpty());
+}
+
+TEST_CASE("a leg's recorded underlying comes from its fill, and an expiry close has none", "[trades][chart]") {
+    TradesRig r;
+    {
+        auto& f = r.buy(kV6, 3, 0.50, r.ny(2026, 10, 16, 15, 0), 1.95);  // V6: expires at 16:00
+        f.underlying_px = 262.10;
+        f.underlying_basis = "mid";
+        f.underlying_at = f.time - 1200;
+    }
+    {
+        auto& f = r.buy("AAPL261218P00250000", 1, 2.00, r.ny(2026, 10, 15, 10, 0), 0.65);
+        f.underlying_px = 263.00;
+        f.underlying_basis = "last";
+        f.underlying_at = f.time;
+    }
+    r.sell("AAPL261218P00250000", 1, 2.40, r.ny(2026, 10, 15, 11, 0), 0.65);  // recorded without one
+    r.buy("AAPL", 10, 263.00, r.ny(2026, 10, 15, 12, 0));
+    r.sell("AAPL", 10, 264.00, r.ny(2026, 10, 15, 13, 0));
+    r.now = r.ny(2026, 10, 19, 9, 0);
+    const auto b = build_chart(r);
+    const auto c = chart_all(b, "AAPL");
+    REQUIRE(c.trades.size() == 3);
+    const trades::ChartTrade* v6 = nullptr;
+    const trades::ChartTrade* put = nullptr;
+    const trades::ChartTrade* shares = nullptr;
+    for (const auto& t : c.trades) (t.trade.symbol == kV6 ? v6 : t.trade.option ? put : shares) = &t;
+    REQUIRE(v6);
+    REQUIRE(put);
+    REQUIRE(shares);
+    REQUIRE(v6->legs.size() == 2);
+    REQUIRE(v6->legs[0].underlying_px);
+    CHECK(*v6->legs[0].underlying_px == 262.10);
+    CHECK(v6->legs[0].underlying_basis == "mid");
+    CHECK(v6->legs[0].underlying_at == r.ny(2026, 10, 16, 15, 0) - 1200);
+    CHECK(v6->legs[1].expiry_close);
+    CHECK_FALSE(v6->legs[1].underlying_px);
+    CHECK(v6->legs[1].underlying_basis.isEmpty());
+    CHECK(v6->legs[1].underlying_at == 0);
+    REQUIRE(put->legs.size() == 2);
+    REQUIRE(put->legs[0].underlying_px);
+    CHECK(*put->legs[0].underlying_px == 263.00);
+    CHECK(put->legs[0].underlying_basis == "last");
+    CHECK_FALSE(put->legs[1].underlying_px);
+    for (const auto& l : shares->legs) CHECK_FALSE(l.underlying_px);
+}
+
+TEST_CASE("a corrected fill keeps the underlying recorded with the fill it corrects", "[trades][chart]") {
+    // 0016 C2: C1 records nothing with a correction, so it takes the mark of the row it corrects; one of its own wins.
+    TradesRig r;
+    const QString sym = "AAPL261218P00250000";
+    {
+        auto& e = r.buy(sym, 1, 2.00, r.ny(2026, 10, 15, 10, 0), 0.65);
+        e.exec_id = "0001.01";
+        e.underlying_px = 263.00;
+        e.underlying_basis = "mid";
+        e.underlying_at = e.time;
+        r.rows.back().exec_id = "0001.01";  // its commission row
+    }
+    {
+        auto& e = r.buy(sym, 1, 2.05, r.ny(2026, 10, 15, 10, 0), 0.65);
+        e.exec_id = "0001.02";
+        e.corrects = "0001.01";
+        r.rows.back().exec_id = "0001.02";
+    }
+    {
+        auto& e = r.sell(sym, 1, 2.40, r.ny(2026, 10, 15, 11, 0), 0.65);
+        e.exec_id = "0002.01";
+        e.underlying_px = 264.00;
+        e.underlying_basis = "last";
+        e.underlying_at = e.time;
+        r.rows.back().exec_id = "0002.01";
+    }
+    {
+        auto& e = r.sell(sym, 1, 2.45, r.ny(2026, 10, 15, 11, 0), 0.65);
+        e.exec_id = "0002.02";
+        e.corrects = "0002.01";
+        e.underlying_px = 264.20;
+        e.underlying_basis = "mid";
+        e.underlying_at = e.time;
+        r.rows.back().exec_id = "0002.02";
+    }
+    const auto n = r.normalised();
+    CHECK(n.corrected == 2);
+    REQUIRE(n.fills.size() == 2);
+    CHECK(n.fills[0].price == 2.05);
+    REQUIRE(n.fills[0].underlying_px);
+    CHECK(*n.fills[0].underlying_px == 263.00);
+    CHECK(n.fills[0].underlying_basis == "mid");
+    CHECK(n.fills[0].underlying_at == r.ny(2026, 10, 15, 10, 0));
+    REQUIRE(n.fills[1].underlying_px);
+    CHECK(*n.fills[1].underlying_px == 264.20);
+    CHECK(n.fills[1].underlying_basis == "mid");
 }

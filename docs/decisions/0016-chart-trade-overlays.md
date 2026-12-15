@@ -140,8 +140,50 @@ All three were built in H1 to H3 (merged 2026-12-15, #70).
   the executions and every journaled field but the mark, for app and outside orders; another test throws from the
   lookup.
 - **Not done.** The window compares the local receipt time with the quote's time, which is the exchange's for Alpaca: a
-  PC clock off by more than 5 s records nothing. A correction records nothing; C2 may carry the corrected row's mark
+  PC clock off by more than 5 s records nothing. A correction records nothing; C2 carries the corrected row's mark
   over.
+
+## As built in C2 (2026-12-15)
+
+- **The selection.** `trades::for_underlying` (`src/trades/chart_trades.{hpp,cpp}`) is a pure function over the
+  service's `trades()` and `fills()`. Each `ChartTrade` is a copy of its `Trade` (the trade history's figures, not
+  computed again) with a `ChartLeg` per leg in `Trade::legs` order: the leg, its index (what `Trade::matches` names),
+  its trading date (D16; an expiry close's is the trade's close date), whether it is the estimated expiry close, whether
+  it is part of a fill through zero (its quantity is less than the fill's), and its fill's recorded underlying. The role
+  is the leg's side and `opening`. Trades come in opening-time order. `ChartTrades::on_symbol` counts the account's
+  trades on the symbol whatever the mode, for the menu's "No SPY trades in …". The symbol is compared without case.
+- **Today.** `trades::last_trading_date(today, env)` gives Today's first day: `today` when it is a weekday that
+  `env.holiday` doesn't name, else the weekday before. With `TradeHistoryService::today()` and `through()` it gives the
+  range: a closed trade is in Today when any of its legs is dated in it; an open trade always is.
+- **The recorded underlying on `Fill`.** `normalise` copies `FillRow::underlying_*` by exec id. A correction without a
+  mark takes the one of the row it corrects (rows are read oldest first, so that row is already seen); one with its own
+  keeps it. A leg looks its fill up by id.
+- **One root rule.** `market::symbology::root_underlying(root, is_stock)`: a cash-settled root's index; else a root
+  that doesn't end in a digit; else the root when `is_stock` says the store holds it as a stock or ETF; else the root
+  without one trailing digit. The D17 table moved with it (`symbology::cash_settled`; `trades::cash_settled` is an
+  alias). Its users: `InstrumentMaster::ensure` and `underlying_of_root` (the store's stocks), `normalise` (the master
+  through `Env::instrument`), C1's `underlying_of` in `main.cpp` (stored stocks), `OptionChainService::set_underlying`
+  (the master), and the Alpaca option stream's greeks, which hold no master: there a digit-ending root drops one digit,
+  which is right for Alpaca's adjusted classes (the demo's DEMO1 is never on Alpaca). `ensure` changed in three ways: a
+  digit-ending root that is a stored stock is its own underlying; a cash-settled root goes under its index (SPXW under
+  SPX, before C2 under a stock "SPXW"); and it never creates a stock whose ticker ends in a digit (the rule would take
+  it for a stock from then on). When the rule names such a stock and it isn't stored (QRS12's QRS1), the option goes
+  under the root without its digits, as before C2, until the repair moves it.
+- **The repair.** `InstrumentMaster::repair_option_underlyings`, called by `main.cpp` at each start before any service
+  holds an instrument. It re-points an option when four things hold: no chain wrote it (`chain_fetched_at` is NULL; only
+  `upsert_chain` sets it, and a chain names its own underlying: an adjusted option after a merger can belong to another
+  company); its root ends in a digit or is cash-settled; it is held under the stock the old `ensure` named (the root
+  without every trailing digit); and the rule names another stock that is stored. It creates nothing and writes in one
+  transaction. The plan called it a one-time pass; it runs at each start instead of as a market-store migration, because
+  a migration would copy the whole market cache for its backup (`store::migrate`) and could not repair a row whose stock
+  is stored only later. Each start runs one query (`MarketStore::options_for_root_repair`: a scan of the instrument
+  table, which no index covers) that returns only rows still under the old rule's stock, then one `find` per distinct
+  root. A repaired row isn't returned again; one the rule leaves where it is (AAPL1 under AAPL) is, and costs only its
+  root's check.
+- **For C3.** `TradeHistoryService::through()` stops at today's year (H3, for the YTD timeframe), so Today's `through`
+  is `fill_date(now)`: on Sunday 31 December evening, a fill dated 2 January would otherwise miss Today.
+- **The demo showcase.** Its option fills record the underlying's price from the demo's `price_at`, basis `"last"`, at
+  the fill's time, so the smoke screenshot's cards show one.
 
 ## To be measured (recorded here as each phase measures it)
 

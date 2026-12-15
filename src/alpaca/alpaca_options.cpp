@@ -32,10 +32,9 @@ namespace {
 double num(const Value* v) { return v ? v->to_double(kNaN) : kNaN; }
 QString text(const Value* v) { return v ? v->to_string() : QString(); }
 Millis stamp(const Value* v) { return v ? v->to_millis() : 0; }
-QString underlying_of_root(QString root) {  // adjusted roots end in a digit (AAPL1 -> AAPL)
-    while (!root.isEmpty() && root.back().isDigit()) root.chop(1);
-    return root;
-}
+// The greeks' spot symbol: the shared root rule (0016 C2) without the master, which this stream doesn't hold: an adjusted
+// class's stock (AAPL1 -> AAPL, one digit).
+QString underlying_of_root(const QString& root) { return market::symbology::root_underlying(root); }
 }  // namespace
 
 std::optional<LocalGreeks> local_greeks(double spot, double strike, double years, double rate, bool call, double mid) {

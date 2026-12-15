@@ -142,6 +142,14 @@ public:
     // Wildcard (* ?) on symbol and name, or FTS5 prefix match on words. Case-insensitive.
     QVector<Instrument> search(const QString& query, int limit, const SearchFilter& filter = {});
     QVector<Instrument> options_of(InstrumentId underlying, const QDate& expiry = {});
+    // The options InstrumentMaster::repair_option_underlyings looks at: no chain wrote them (chain_fetched_at is NULL: only
+    // upsert_chain sets it), their root (option_root, else the OCC symbol's) ends in a digit or is one of `roots`
+    // (case-insensitive), and they are held under the stock that root names without its trailing digits (what
+    // InstrumentMaster::ensure gave before 0016's C2). A row once repaired, or written by a chain, isn't returned again.
+    QVector<Instrument> options_for_root_repair(const QStringList& roots);
+    // Points stored options at other underlyings, (option, underlying) pairs, in one transaction
+    // (InstrumentMaster::repair_option_underlyings). A pair whose first id isn't an option changes nothing.
+    void set_option_underlyings(const QVector<QPair<InstrumentId, InstrumentId>>& changes);
     int instrument_count();
     // Option chains: stores one expiry's contracts of one root in a transaction (the underlying must
     // already exist), with their open interest, and records when the list was fetched for `key`.
