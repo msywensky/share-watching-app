@@ -129,6 +129,9 @@ public:
     bool reading() const { return reading_; }  // a read is in progress
     bool rebuilding() const { return worker_busy_; }  // a worker is rebuilding
     quint64 generation() const { return generation_; }
+    // The generation trades(), fills() and accounts() are from. Behind generation() while a worker rebuilds: a reader keyed
+    // on it (a chart's Trades layer) rebuilds on the changed() that applies it.
+    quint64 applied_generation() const { return applied_generation_; }
     QDate today() const;  // New York
     // The last date a fill made now lands on: today, or the next trading day after the close on a weekend or holiday
     // evening (D16), within today's year. YTD runs to it, and the month box lists its month.

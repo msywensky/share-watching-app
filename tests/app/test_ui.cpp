@@ -691,7 +691,7 @@ TEST_CASE("chart window: drawings belong to layers; setups are saved per symbol"
     const Instrument aaa = make("AAA"), bbb = make("BBB");
     ui::ChartWindow w(ctx, "chart-test");
     w.set_instrument(aaa);
-    REQUIRE(w.layers().size() == 3);  // chart, volume, drawings
+    REQUIRE(w.layers().size() == 4);  // chart, volume, drawings, trades (0016)
     CHECK(w.active_layer(chart::LayerKind::Drawings) == "drawings");
 
     // A new drawings layer becomes the target for new drawings.

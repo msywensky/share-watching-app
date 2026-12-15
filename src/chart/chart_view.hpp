@@ -133,6 +133,23 @@ public:
     enum class LegendPart { None, Text, Eye, Settings, Remove };
     QPair<QString, LegendPart> legend_at(const QPoint& p) const;
 
+    // Trades (decision 0016, C3). The window hands over what its Trades layer draws; the layer's visibility, z-order,
+    // opacity and `config` (TradesConfig) come with the layers. Setting it redraws the chart, unless only the cards' text
+    // changed (an open trade's mark): then only the hover pass repaints. The hovered trade stays hovered (by its id).
+    void set_trade_overlay(TradeOverlay o);
+    const TradeOverlay& trade_overlay() const { return trades_; }
+    // The trade under a point (an index in trade_overlay().trades), from the last paint's geometry: within 8 px of a mark
+    // or 5 px of a line. -1 when none, and always while the Trades layer is hidden.
+    int trade_at(const QPoint& p) const;
+    int hovered_trade() const { return hover_; }
+    // The hovered trade's card as drawn (title, account, fills, figures, notes), and where it was drawn (tests).
+    QStringList trade_card_text(int trade) const;
+    QRect trade_card_rect() const { return card_rect_; }
+    // What the hover pass drew last (tests): "hover trade <i> labels <n> badge <0|1>".
+    QStringList overlay_log() const { return overlay_log_; }
+    // A colour role as this theme and the chart's colours draw it.
+    QColor trade_colour(TradeColourRole r) const;
+
 Q_SIGNALS:
     // Indicator legend and plots: double-click the legend or a plotted line, or click the gear,
     // to edit settings; the eye shows/hides the indicator; the cross removes it.
@@ -201,6 +218,12 @@ private:
     void render_indicator_layer(QPainter& p, const Pane& pane, const LayerState& l, int study_pane);
     void render_trigger_layer(QPainter& p, const Pane& pane, const LayerState& l);
     void render_drawings_layer(QPainter& p, const Pane& pane, const LayerState& l);
+    void render_trades_layer(QPainter& p, const Pane& pane, const LayerState& l);
+    void render_trade_hover(QPainter& p);
+    void render_trade_card(QPainter& p, int trade, const QRect& plot);
+    void draw_trade_mark(QPainter& p, int geo);
+    QRectF trade_label_rect(int geo, bool left = false) const;  // a mark's label: right (or left) of the marker, label font
+    QStringList trade_outside_notes(int trade) const;  // "Filled 17:42 ET, outside this chart's session" (O9)
     // Fill items: an indicator-layer entry whose config holds {"fill": {centre, outlier, above, below}}.
     static bool is_fill(const LayerState& l);
     bool chart_visible() const;  // the chart layer is shown (it may be hidden; its axis still applies)
@@ -283,6 +306,45 @@ private:
     bool log_enabled_{false};
     QStringList log_;
     QElapsedTimer backfill_timer_;
+    // Trades: the overlay (a render copy, RUNTIME_MODEL.md "Chart trade overlays"), and what the last paint placed. The
+    // geometry is cleared at each paint and filled only while the layer is shown, so a hidden layer finds nothing.
+    TradeOverlay trades_;
+    struct MarkGeo {
+        int mark{0};
+        int bar{-1};          // its display bar; -1 before the loaded bars (placed by extrapolation, not drawn)
+        bool above{false};
+        double off{0};        // px from the wick to the marker's near edge (its stack slot)
+        QPointF c;            // the marker's centre
+        QPointF end;          // where lines join it: the tick for a stock, the marker for an option
+        double s{4};          // half-size
+        bool shown{false};    // drawn (in view, on a bar, and among the first three of its stack)
+        bool outside{false};  // on the nearest bar: no bar's span holds its time (O9)
+        QRectF label;         // its label's place (empty: none)
+    };
+    struct LinkGeo {
+        int trade{0};
+        QPointF a, b;
+    };
+    struct BadgeGeo {
+        int trade{0};
+        QRectF r;
+        QString text;
+        TradeColourRole role{TradeColourRole::Scratch};
+    };
+    struct TradesGeo {
+        bool shown{false};
+        double opacity{1};
+        TradesConfig cfg;
+        QVector<MarkGeo> marks;
+        QVector<int> by_mark;  // TradeOverlay::marks index -> marks index, -1 when not placed
+        QVector<LinkGeo> links;
+        QVector<BadgeGeo> badges;
+        QVector<QPair<int, QLineF>> open_lines;  // trade, line
+        QVector<QPair<double, double>> axis_tags;  // y, price
+    } trade_geo_;
+    int hover_{-1};
+    QRect card_rect_;
+    QStringList overlay_log_;
 };
 
 }  // namespace swa::chart

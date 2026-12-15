@@ -3,9 +3,11 @@
 #include "ui/link_button.hpp"
 #include "ui/chart_prefs.hpp"
 
+#include <QActionGroup>
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCursor>
 #include <QDateTimeEdit>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -26,17 +28,23 @@
 #include <QSlider>
 #include <QSplitter>
 #include <QStandardItemModel>
+#include <QTimeZone>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 
 #include <cmath>
 
+#include "base/base.hpp"
 #include "history/history.hpp"
 #include "indicators/indicators.hpp"
 #include "market/market.hpp"
+#include "market/registry.hpp"
+#include "portfolio/portfolio.hpp"
 #include "scripting/scripting.hpp"
 #include "store/stores.hpp"
+#include "trades/chart_trades.hpp"
+#include "ui/chart_trades.hpp"
 #include "ui/dialogs.hpp"
 #include "ui/flow_layout.hpp"
 #include "ui/order_ticket.hpp"
@@ -57,7 +65,7 @@ QToolButton* tbtn(const QString& text, const QString& tip, QWidget* parent, bool
 }  // namespace
 
 QStringList layer_icon_ids() {
-    return {"chart", "volume", "moving_average", "vwap", "volatility", "momentum", "levels", "volume_profile", "trigger", "drawings", "other"};
+    return {"chart", "volume", "moving_average", "vwap", "volatility", "momentum", "levels", "volume_profile", "trigger", "drawings", "trades", "other"};
 }
 
 QIcon layer_icon(const QString& id, const QColor& c) {
@@ -104,6 +112,11 @@ QIcon layer_icon(const QString& id, const QColor& c) {
         p.drawLine(2, 16, 16, 2);
         p.drawEllipse(QPointF(2, 16), 1.5, 1.5);
         p.drawEllipse(QPointF(16, 2), 1.5, 1.5);
+    } else if (id == "trades") {  // a buy below, a sell above (0016)
+        p.setBrush(c);
+        p.drawPolygon(QPolygonF{QPointF(5, 9), QPointF(1, 16), QPointF(9, 16)});
+        p.setBrush(Qt::NoBrush);
+        p.drawPolygon(QPolygonF{QPointF(13, 9), QPointF(9, 2), QPointF(17, 2)});
     } else {
         p.drawEllipse(3, 3, 12, 12);
     }
@@ -137,6 +150,7 @@ QString kind_title(chart::LayerKind k) {
         case chart::LayerKind::Indicator: return "Indicators";
         case chart::LayerKind::Trigger: return "Triggers";
         case chart::LayerKind::Drawings: return "Drawings";
+        case chart::LayerKind::Trades: return "Trades";
         case chart::LayerKind::Volume: return "Volume";
         case chart::LayerKind::Chart: return "Chart";
     }
@@ -148,6 +162,7 @@ QString kind_icon(chart::LayerKind k) {
         case chart::LayerKind::Indicator: return "moving_average";
         case chart::LayerKind::Trigger: return "trigger";
         case chart::LayerKind::Drawings: return "drawings";
+        case chart::LayerKind::Trades: return "trades";
         case chart::LayerKind::Volume: return "volume";
         case chart::LayerKind::Chart: return "chart";
     }
@@ -161,6 +176,22 @@ QString drawing_label(const chart::Drawing& d) {
     QString s = chart::draw_tool_name(d.tool);
     if (!d.text.isEmpty()) s += ": " + d.text.left(24);
     return s;
+}
+
+// The Trades layer as a new window, or layers saved before it existed, get it (0016 O5): shown, All, every switch on.
+chart::LayerState default_trades_layer(const QString& id = "trades") {
+    chart::LayerState l;
+    l.id = id;
+    l.kind = chart::LayerKind::Trades;
+    l.name = "Trades";
+    l.icon = "trades";
+    l.z = 110;
+    l.config = chart::TradesConfig{}.to_json();
+    return l;
+}
+
+bool fixed_layer(chart::LayerKind k) {
+    return k == chart::LayerKind::Chart || k == chart::LayerKind::Volume || k == chart::LayerKind::Trades;
 }
 }  // namespace
 
@@ -294,6 +325,12 @@ QWidget* LayerManager::layer_row(const chart::LayerState& l) {
     if (l.kind == chart::LayerKind::Indicator) m->addAction("Add fill here…", [this, id = l.id] { w_->add_fill(id); });
     if (l.kind == chart::LayerKind::Trigger) m->addAction("Add trigger here…", [this, id = l.id] { w_->add_trigger(id); });
     if (l.kind == chart::LayerKind::Volume) m->addAction("Settings…", [this] { w_->edit_volume_settings(); });
+    if (l.kind == chart::LayerKind::Trades)
+        m->addAction("Settings…", [this] {  // the Trades button's menu
+            QMenu menu(this);
+            w_->fill_trades_menu(&menu);
+            menu.exec(QCursor::pos());
+        });
     m->addAction("Rename…", [this, id = l.id, n = l.name] {
         bool ok = false;
         const QString nn = QInputDialog::getText(this, "Rename layer", "Name", QLineEdit::Normal, n, &ok);
@@ -304,7 +341,7 @@ QWidget* LayerManager::layer_row(const chart::LayerState& l) {
     });
     m->addAction("Move up", [this, id = l.id] { w_->move_layer(id, +1); });
     m->addAction("Move down", [this, id = l.id] { w_->move_layer(id, -1); });
-    if (l.kind != chart::LayerKind::Chart && l.kind != chart::LayerKind::Volume) {
+    if (!fixed_layer(l.kind)) {  // the Chart, Volume and Trades layers are hidden, never duplicated or deleted
         m->addAction("Duplicate", [this, id = l.id] { w_->duplicate_layer(id); });
         m->addSeparator();
         m->addAction("Delete", [this, id = l.id] { w_->remove_layer(id); });
@@ -509,6 +546,26 @@ ChartWindow::ChartWindow(AppContext& ctx, const QString& id, QWidget* parent) : 
         view_->invalidate();
         check_triggers();
     });
+    // Trades (0016 C3): the account shared by every chart, the service's changes, and the Portfolio panel's rows for the
+    // cards of open trades (their mark and unrealised P&L), at most once a second.
+    if (ctx_.user) trades_account_ = ctx_.user->setting("chart_trades_account", QString()).toString();
+    trades_refresh_.setSingleShot(true);
+    trades_refresh_.setInterval(1000);
+    connect(&trades_refresh_, &QTimer::timeout, this, [this] { rebuild_trades(true); });
+    trades_clock_.setInterval(60000);
+    connect(&trades_clock_, &QTimer::timeout, this, [this] {
+        if (shown_in_workspace()) rebuild_trades(true);
+    });
+    if (ctx_.trade_history) connect(ctx_.trade_history, &trades::TradeHistoryService::changed, this, [this] { rebuild_trades(); });
+    if (ctx_.portfolio) {
+        auto open_cards = [this] {
+            const auto& o = view_->trade_overlay();
+            const bool open = std::any_of(o.trades.cbegin(), o.trades.cend(), [](const chart::OverlayTrade& t) { return t.open; });
+            if (open && !trades_refresh_.isActive()) trades_refresh_.start();
+        };
+        connect(ctx_.portfolio, &portfolio::BrokerPortfolioService::positions_changed, this, open_cards);
+        connect(ctx_.portfolio, &portfolio::BrokerPortfolioService::row_changed, this, open_cards);
+    }
     connect(ctx_.history, &history::HistoryService::series_updated, this, &ChartWindow::on_series);
     connect(ctx_.history, &history::HistoryService::series_live, this, [this](const SeriesKey& k) {
         if (series_open_ && k == open_key_ && !repaint_.isActive()) repaint_.start();
@@ -651,6 +708,15 @@ void ChartWindow::build_toolbar(QWidget* bar) {
     draw_btn_->setMenu(dm);
     draw_btn_->setPopupMode(QToolButton::InstantPopup);
     h->addWidget(draw_btn_);
+    trades_btn_ = tbtn(QString::fromUtf8("⇅ Trades · All"), "Your trades on this chart: which ones, the account (shared by every chart), lines and text", bar);
+    auto* trm = new QMenu(trades_btn_);
+    connect(trm, &QMenu::aboutToShow, this, [this, trm] {  // filled when shown: it follows the layer and the account
+        trm->clear();
+        fill_trades_menu(trm);
+    });
+    trades_btn_->setMenu(trm);
+    trades_btn_->setPopupMode(QToolButton::InstantPopup);
+    h->addWidget(trades_btn_);
     layers_btn_ = tbtn("☰ Layers", "Layer manager", bar, true);
     h->addWidget(layers_btn_);
     status_ = new QLabel(bar);
@@ -715,7 +781,7 @@ void ChartWindow::fill_drawing_menu(QMenu* dm) {
 QToolButton* ChartWindow::toolbar_button(const QString& key) const {
     const QHash<QString, QToolButton*> buttons = {{"search", search_btn_}, {"type", type_btn_},     {"session", session_btn_},
                                                   {"live", live_btn_},     {"indicators", ind_btn_}, {"drawing", draw_btn_},
-                                                  {"layers", layers_btn_}};
+                                                  {"trades", trades_btn_}, {"layers", layers_btn_}};
     return buttons.value(key, nullptr);
 }
 
@@ -813,6 +879,7 @@ void ChartWindow::open_series() {
 void ChartWindow::set_workspace(QWidget* workspace) {
     workspace_ = workspace;
     update_live_demand();
+    update_trades_lease();
 }
 
 bool ChartWindow::shown_in_workspace() const {
@@ -845,11 +912,14 @@ void ChartWindow::showEvent(QShowEvent* e) {
         attach_studies();
     }
     update_live_demand();
+    update_trades_lease();
+    rebuild_trades();
 }
 
 void ChartWindow::hideEvent(QHideEvent* e) {
     QWidget::hideEvent(e);
     update_live_demand();
+    update_trades_lease();
 }
 
 void ChartWindow::retry_gap(Millis from, Millis to) {
@@ -915,11 +985,8 @@ bool ChartWindow::set_instrument(const Instrument& sent, bool load_setup) {
     Instrument in = sent;
     if (in.is_option()) {
         std::optional<Instrument> u = in.underlying ? ctx_.master->by_id(in.underlying) : std::nullopt;
-        if (!u) {
-            QString root = in.option_root;
-            while (!root.isEmpty() && root.back().isDigit()) root.chop(1);
-            u = ctx_.master->resolve(root);
-        }
+        // Else the stock its root names by the shared rule (0016 C2): DEMO1's options under DEMO1, SPXW's under SPX.
+        if (!u && !in.option_root.isEmpty()) u = ctx_.master->resolve(ctx_.master->underlying_of_root(in.option_root));
         if (!u) return false;
         in = *u;
     }
@@ -942,6 +1009,7 @@ bool ChartWindow::set_instrument(const Instrument& sent, bool load_setup) {
     else apply_layers(false);
     open_series();
     attach_studies();
+    rebuild_trades();
     Q_EMIT state_changed();
     return true;
 }
@@ -959,6 +1027,7 @@ void ChartWindow::set_interval(Interval iv) {
     open_series();
     attach_studies();
     view_->drawings_changed();
+    rebuild_trades();  // intraday fills at their times, daily ones at noon (D16)
     Q_EMIT state_changed();
 }
 
@@ -1004,7 +1073,7 @@ chart::LayerItem* ChartWindow::item(const QString& item_id, chart::LayerState** 
 }
 
 int ChartWindow::next_z(chart::LayerKind kind) const {
-    const int base = kind == chart::LayerKind::Indicator ? 10 : kind == chart::LayerKind::Trigger ? 50 : 100;
+    const int base = kind == chart::LayerKind::Indicator ? 10 : kind == chart::LayerKind::Trigger ? 50 : kind == chart::LayerKind::Trades ? 110 : 100;
     int z = base;
     for (const auto& l : model_)
         if (l.kind == kind) z = std::max(z, l.z + 1);
@@ -1128,6 +1197,9 @@ void ChartWindow::apply_layers(bool reattach, bool refresh_panel) {
     view_->drawings_changed();
     if (refresh_panel && layers_panel_->isVisible()) layers_panel_->refresh();
     if (reattach) attach_studies();
+    update_trades_lease();
+    rebuild_trades();  // a change of the Trades layer's config (opacity, z and visibility need none: the view applies them)
+    update_trades_button();
     Q_EMIT state_changed();
 }
 
@@ -1169,6 +1241,7 @@ void ChartWindow::load_layers_json(const QJsonArray& a) {
             l.id = chart::new_uid("lyr");
             l.pane = 0;
             l.style = {};
+            l.config = {};  // the item's, not the layer's
             l.items = {it};
         }
         if (l.kind == chart::LayerKind::Drawings)
@@ -1189,6 +1262,14 @@ void ChartWindow::load_layers_json(const QJsonArray& a) {
         c.icon = "chart";
         model_.prepend(c);
     }
+    // Exactly one Trades layer (0016 O5): layers saved before it existed get it, shown and with the defaults.
+    bool has_trades = false;
+    for (int i = 0; i < model_.size(); ++i) {
+        if (model_[i].kind != chart::LayerKind::Trades) continue;
+        if (has_trades) model_.removeAt(i--);
+        has_trades = true;
+    }
+    if (!has_trades) model_.push_back(default_trades_layer(layer("trades") ? chart::new_uid("lyr") : QString("trades")));
 }
 
 void ChartWindow::factory_setup() {
@@ -1217,6 +1298,7 @@ void ChartWindow::factory_setup() {
     dr.z = 100;
     model_.push_back(dr);
     active_[int(chart::LayerKind::Drawings)] = dr.id;
+    model_.push_back(default_trades_layer());
 }
 
 QJsonObject ChartWindow::setup(bool with_drawings) const {
@@ -1359,7 +1441,7 @@ void ChartWindow::redo() {
 // ---------------------------------------------------------------- layers
 void ChartWindow::remove_layer(const QString& layer_id) {
     const auto* l = layer(layer_id);
-    if (!l || l->kind == chart::LayerKind::Chart || l->kind == chart::LayerKind::Volume) return;  // hidden, not removed
+    if (!l || fixed_layer(l->kind)) return;  // the Chart, Volume and Trades layers are hidden, not removed
     int n = l->items.size();
     for (const auto& d : view_->drawings()) n += d.layer == layer_id;
     if (n > 0 && QMessageBox::question(this, "Delete layer", QString("Delete the layer '%1' and the %2 item(s) on it?").arg(l->name).arg(n)) != QMessageBox::Yes)
@@ -1919,6 +2001,233 @@ void ChartWindow::context_menu(QPoint pos, const QString& what) {
         if (series_open_) ctx_.history->reload(open_key_);
     });
     m.exec(pos);
+}
+
+// ---------------------------------------------------------------- trades (decision 0016, C3)
+const chart::LayerState* ChartWindow::trades_layer() const {
+    for (const auto& l : model_)
+        if (l.kind == chart::LayerKind::Trades) return &l;
+    return nullptr;
+}
+
+QString ChartWindow::trades_account() const {
+    if (!ctx_.trade_history) return {};
+    if (auto a = trades::default_account(ctx_.trade_history->accounts(), trades_account_)) return a->key();
+    return {};
+}
+
+void ChartWindow::set_trades_account(const QString& key) {
+    if (key == trades_account_) return;
+    trades_account_ = key;
+    rebuild_trades();
+}
+
+void ChartWindow::choose_trades_account(const QString& key) {
+    if (ctx_.user) ctx_.user->set_setting("chart_trades_account", key);
+    set_trades_account(key);
+    Q_EMIT trades_account_chosen(key);  // MainWindow passes it to every other chart (O3)
+}
+
+void ChartWindow::update_trades_button() {
+    // The mode in the label, as the mock-up: "⇅ Trades · All", "· Today", or "· Off" while the layer is hidden.
+    if (!trades_btn_) return;
+    const auto* l = trades_layer();
+    QString mode = "Off";
+    if (l && l->visible) mode = chart::TradesConfig::from_json(l->config).today ? "Today" : "All";
+    trades_btn_->setText(QString::fromUtf8("⇅ Trades · ") + mode);
+}
+
+void ChartWindow::update_trades_lease() {
+    // Held while the layer is shown and the window is shown in its workspace (H4's rule, as the live demand): a chart behind
+    // the Trade history view keeps it, a background tab or a closed window doesn't.
+    const auto* l = trades_layer();
+    const bool want = ctx_.trade_history && l && l->visible && shown_in_workspace();
+    if (want == trades_lease_.held()) return;
+    if (want) trades_lease_ = ctx_.trade_history->lease();
+    else trades_lease_.release();
+}
+
+void ChartWindow::rebuild_trades(bool force) {
+    auto* svc = ctx_.trade_history;
+    const auto* l = trades_layer();
+    if (!svc || !l || !in_.valid()) {
+        trades_key_.clear();
+        trades_on_symbol_ = -1;
+        trades_clock_.stop();
+        view_->set_trade_overlay({});
+        return;
+    }
+    if (!l->visible) {  // drawn again when shown: the key then tells whether anything changed meanwhile
+        trades_clock_.stop();
+        return;
+    }
+    const QString account = trades_account();
+    const chart::TradesConfig cfg = chart::TradesConfig::from_json(l->config);
+    const bool intraday = interval_intraday(iv_);
+    // Unchanged inputs keep the overlay: dragging the layer's opacity or moving it changes none of them. The generation is
+    // the one trades() is from: while a worker rebuilds, generation() is already the next, and the changed() that applies
+    // it must still rebuild.
+    const QString key = QStringList{in_.symbol(), account, QString::fromUtf8(QJsonDocument(cfg.to_json()).toJson(QJsonDocument::Compact)),
+                                    intraday ? "intraday" : "daily", QString::number(svc->applied_generation()),
+                                    svc->loaded() ? "loaded" : "reading"}
+                            .join('\n');
+    if (!force && key == trades_key_) return;
+    trades_key_ = key;
+    ++trades_builds_;
+    const trades::Env& env = svc->env();
+    trades::ChartTrades sel;
+    if (svc->loaded() && !account.isEmpty()) {
+        // Today: from the last trading date through the date a fill made now lands on (0016 "For C3": not through(), which
+        // stops at the year's end for the YTD timeframe).
+        const QDate from = trades::last_trading_date(svc->today(), env);
+        const QDate through = env.now ? trades::fill_date(env.now(), env) : svc->through();
+        sel = trades::for_underlying(svc->trades(), svc->fills(), in_.symbol(), account,
+                                     cfg.today ? trades::ChartMode::Today : trades::ChartMode::All, from, through);
+        trades_on_symbol_ = sel.on_symbol;
+    } else {
+        trades_on_symbol_ = -1;
+    }
+    ChartTradesEnv e;
+    e.to_ny = [this](Millis t) -> qint64 {
+        if (ctx_.calendar)
+            if (auto z = ctx_.calendar->zone("America/New_York")) return z->utc_to_local(t);
+        return t - 5 * 3600000LL;  // no calendar (some tests): Eastern Standard Time
+    };
+    e.ny_time = env.ny_time;
+    e.intraday = intraday;
+    e.now = env.now;
+    e.broker_name = [this](const QString& b) {
+        if (ctx_.brokers)
+            if (const auto* en = ctx_.brokers->entry(b)) return en->name;
+        return b;
+    };
+    e.position = [this](const QString& broker, const QString& account, const QString& symbol) -> const portfolio::PositionRow* {
+        if (!ctx_.portfolio) return nullptr;
+        for (const auto& r : ctx_.portfolio->rows())
+            if (r.broker == broker && r.pos.account == account && r.pos.symbol == symbol) return &r;
+        return nullptr;
+    };
+    view_->set_trade_overlay(chart_trades(sel, cfg, e));
+    // An open trade's card says how long it has been held: once a minute it is built again (a card-only change keeps the
+    // cached chart).
+    const auto& o = view_->trade_overlay();
+    const bool open = std::any_of(o.trades.cbegin(), o.trades.cend(), [](const chart::OverlayTrade& t) { return t.open; });
+    if (!open) trades_clock_.stop();
+    else if (!trades_clock_.isActive()) trades_clock_.start();
+}
+
+void ChartWindow::fill_trades_menu(QMenu* m) {
+    // A menu filled again (the button's, on each show): its old action groups go with its old actions.
+    for (auto* g : m->findChildren<QActionGroup*>(QString(), Qt::FindDirectChildrenOnly)) delete g;
+    const auto* l = trades_layer();
+    if (!l) return;
+    const QString lid = l->id;
+    const chart::TradesConfig cfg = chart::TradesConfig::from_json(l->config);
+    const bool shown = l->visible;
+    const bool timed = chart::time_aligned(view_->config().type);
+    auto* svc = ctx_.trade_history;
+    const QString account = trades_account();
+    const QString dot = QString::fromUtf8(" · ");
+    auto masked = [](const QString& key) { return base::mask_account(key.mid(key.indexOf('/') + 1)); };
+    m->addSection("Trades layer");
+    auto note = [m](const QString& text) { m->addAction(text)->setEnabled(false); };
+    if (!svc) note("The trade history isn't available");
+    else if (!svc->loaded()) note("Reading the trade history…");
+    // (Counted when the overlay was last built: only while the layer is shown.)
+    else if (shown && !account.isEmpty() && in_.valid() && trades_on_symbol_ == 0)
+        note(QString("No %1 trades in %2").arg(in_.symbol(), masked(account)));
+    // Off, Today or All: Off is the layer hidden (its eye), so the switches below keep their values.
+    auto set_config = [this, lid](const std::function<void(chart::LayerState&, chart::TradesConfig&)>& f) {
+        // Choosing what is already chosen changes nothing: no undo point and no unsaved setup.
+        if (const auto* x = layer(lid)) {
+            chart::LayerState after = *x;
+            auto c = chart::TradesConfig::from_json(after.config);
+            f(after, c);
+            if (after.visible == x->visible && c == chart::TradesConfig::from_json(x->config)) return;
+        }
+        change([this, lid, f] {
+            if (auto* x = layer(lid)) {
+                auto c = chart::TradesConfig::from_json(x->config);
+                f(*x, c);
+                x->config = c.to_json();
+            }
+        });
+    };
+    m->addSection("Show trades");
+    auto* modes = new QActionGroup(m);
+    const struct {
+        const char* text;
+        int mode;  // 0 off, 1 today, 2 all
+        bool on;
+    } mode_items[] = {{"Off (hides the layer)", 0, !shown},
+                      {"Today (this trading day, and open trades)", 1, shown && cfg.today},
+                      {"All", 2, shown && !cfg.today}};
+    for (const auto& it : mode_items) {
+        auto* a = m->addAction(it.text);
+        a->setCheckable(true);
+        a->setChecked(it.on);
+        a->setActionGroup(modes);
+        a->setEnabled(timed);
+        a->setObjectName(QString("trades_mode_%1").arg(it.mode));
+        connect(a, &QAction::triggered, this, [set_config, mode = it.mode] {
+            set_config([mode](chart::LayerState& x, chart::TradesConfig& c) {
+                x.visible = mode != 0;
+                if (mode != 0) c.today = mode == 1;
+            });
+        });
+    }
+    m->addSection("Account" + dot + "every chart");
+    if (svc) {
+        auto* accounts = new QActionGroup(m);
+        for (const auto& a : svc->accounts()) {
+            QStringList text;
+            if (a.paper == market::PaperFlag::Paper) text << "PAPER";
+            else if (a.paper == market::PaperFlag::Live) text << "LIVE";
+            text << base::mask_account(a.account);
+            QString broker = a.broker;
+            if (ctx_.brokers)
+                if (const auto* e = ctx_.brokers->entry(a.broker)) broker = e->name;
+            text << broker;
+            auto* act = m->addAction(text.join(dot));
+            act->setCheckable(true);
+            act->setChecked(a.key() == account);
+            act->setActionGroup(accounts);
+            act->setData(a.key());
+            connect(act, &QAction::triggered, this, [this, key = a.key()] { choose_trades_account(key); });
+        }
+        if (svc->loaded() && svc->accounts().isEmpty()) note("No account has trades yet");
+    }
+    m->addSection("Show");
+    const struct {
+        const char* text;
+        int which;  // 0 stocks, 1 options, 2 lines
+        bool on;
+    } switches[] = {{"Stock trades", 0, cfg.stocks}, {"Option trades (on the underlying)", 1, cfg.options}, {"Lines (entry → exit)", 2, cfg.lines}};
+    for (const auto& it : switches) {
+        auto* a = m->addAction(QString::fromUtf8(it.text));
+        a->setCheckable(true);
+        a->setChecked(it.on);
+        a->setEnabled(shown && timed);
+        connect(a, &QAction::toggled, this, [set_config, which = it.which](bool on) {
+            set_config([which, on](chart::LayerState&, chart::TradesConfig& c) { (which == 0 ? c.stocks : which == 1 ? c.options : c.lines) = on; });
+        });
+    }
+    m->addSection(QString::fromUtf8("Text · labels and P&&L badges"));
+    auto* texts = new QActionGroup(m);
+    for (const bool hover : {false, true}) {
+        auto* a = m->addAction(hover ? "Only on mouseover" : "Always");
+        a->setCheckable(true);
+        a->setChecked(cfg.text_hover == hover);
+        a->setActionGroup(texts);
+        a->setEnabled(shown && timed);
+        connect(a, &QAction::triggered, this, [set_config, hover] {
+            set_config([hover](chart::LayerState&, chart::TradesConfig& c) { c.text_hover = hover; });
+        });
+    }
+    if (!timed) {
+        m->addSeparator();
+        note("Not shown on Renko or Kagi charts");
+    }
 }
 
 // ---------------------------------------------------------------- workspace state

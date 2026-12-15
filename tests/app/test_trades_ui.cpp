@@ -122,13 +122,19 @@ struct UiRig : TradesRig {
     FillRow& sell(const QString& sym, double qty, double price, Millis t) {
         return exec("ib", "DU1", sym, market::Side::Sell, qty, price, t, 1.0, market::PaperFlag::Paper);
     }
-    // A shown window with one chart of AAPL in front.
-    ui::ChartWindow* start() {
+    // A shown window with one chart of AAPL in front. `chart_trades` false hides the chart's Trades layer first, so only
+    // the page leases the service (0016: a chart holds a lease while its Trades layer is shown).
+    ui::ChartWindow* start(bool chart_trades = true) {
         win->resize(1400, 900);
         win->restore_workspace("none");
         REQUIRE(win->chart_windows().size() == 1);
         auto* w = win->chart_windows()[0];
         w->set_instrument(aapl);
+        if (!chart_trades)
+            w->change([w] {
+                for (const auto& l : w->layers())
+                    if (l.kind == chart::LayerKind::Trades) w->layer(l.id)->visible = false;
+            });
         win->show();
         spin(50);
         return w;
@@ -347,7 +353,7 @@ TEST_CASE("the app starts on Charts, and on Trade history with --trade-history",
 
 TEST_CASE("the page holds a service lease only while its view is shown", "[trades][ui]") {
     UiRig r;
-    r.start();
+    r.start(false);
     CHECK(r.svc->leases() == 0);
     CHECK(r.svc->reads() == 0);  // nothing is read before the page is first shown
     r.win->show_view(View::TradeHistory);
@@ -422,7 +428,7 @@ TEST_CASE("the page's state survives a save and restore", "[trades][ui]") {
 TEST_CASE("the page says what it is doing and when there is nothing to show", "[trades][ui]") {
     UiRig r;
     r.rows.clear();
-    r.start();
+    r.start(false);
     auto* page = r.win->trade_history();
     CHECK(page->message()->text() == QString::fromUtf8("Reading fills…"));
     r.win->show_view(View::TradeHistory);

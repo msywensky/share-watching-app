@@ -12,6 +12,7 @@
 #include "base/types.hpp"
 #include "chart/chart_view.hpp"
 #include "hub/hub.hpp"
+#include "trades/trade_history.hpp"
 #include "ui/app_context.hpp"
 #include "ui/dialogs.hpp"
 #include "ui/panels.hpp"
@@ -153,7 +154,22 @@ public:
     AppContext& ctx() { return ctx_; }
     void scripts_reloaded(const QString& script_id);
 
+    // The Trades layer (decision 0016, C3): one per window, fixed like the Chart and Volume layers. It shows one account's
+    // trades on the symbol; the account is shared by every chart (O3): choosing one in any chart saves the Setting
+    // chart_trades_account and MainWindow sends it to every chart. The window holds a TradeHistoryService lease while the
+    // layer is shown and the window is shown in its workspace, and rebuilds its overlay on the service's changed(), and on a
+    // symbol, interval, account or layer change.
+    const chart::LayerState* trades_layer() const;
+    void set_trades_account(const QString& key);
+    QString trades_account() const;   // the account shown: the saved one if listed, else D2's default; "" when none
+    void fill_trades_menu(QMenu* m);  // the Trades button's menu, and the layer's Settings…
+    bool holds_trades_lease() const { return trades_lease_.held(); }
+    int trades_on_symbol() const { return trades_on_symbol_; }  // the account's trades on the symbol; -1 before a read
+    int trades_builds() const { return trades_builds_; }        // overlays built so far (tests)
+    QTimer* trades_clock() { return &trades_clock_; }           // the open trades' minute tick (tests)
+
 Q_SIGNALS:
+    void trades_account_chosen(QString key);  // the account picked in this chart's Trades menu
     void symbol_chosen(int link_group, swa::Instrument in);
     void interval_chosen(int link_group, swa::Interval iv);
     void title_changed(QString title);
@@ -248,6 +264,19 @@ private:
     QVector<QJsonArray> undo_, redo_;
     QHash<QString, int> trigger_seen_;  // trigger item -> last confirmed bar count checked
     QPointer<QWidget> settings_dialog_;
+    // Trades (RUNTIME_MODEL.md "Chart trade overlays"): the lease, the chosen account and what the overlay was built for.
+    void update_trades_lease();
+    void update_trades_button();
+    void rebuild_trades(bool force = false);  // skipped while the inputs are unchanged, unless forced
+    void choose_trades_account(const QString& key);
+    QToolButton* trades_btn_{nullptr};
+    trades::TradeHistoryService::Lease trades_lease_;
+    QString trades_account_;  // the saved choice (chart_trades_account), maybe not listed
+    QString trades_key_;      // symbol, account, config, interval kind and service generation of the overlay shown
+    int trades_on_symbol_{-1};
+    int trades_builds_{0};
+    QTimer trades_refresh_;  // the Portfolio panel's rows changed: the open trades' cards, at most once a second
+    QTimer trades_clock_;    // an open trade's card is built again each minute (its time held)
 };
 
 }  // namespace swa::ui
