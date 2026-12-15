@@ -612,6 +612,7 @@ Agents: qa (suites, `[perf]`, screenshot), with the dev agents fixing what qa fi
 | The journal lacks fills | Statistics look complete but aren't | Empty-state text, a tooltip, the completeness check (D5) |
 | Alpaca's two ids for one fill | The trade's P&L is counted twice | Duplicate guard and test (V7). Measure on paper (Alpaca plan, Still open 3) |
 | IB time with no zone becomes the arrival time (`ib_account.cpp:411`) | A replayed fill lands on the wrong day | Check IB's format in the paper message check. Later: journal a marker on such fills |
+| IB links a correction to the execution it corrects only within one session (`exec_latest_` in `IbAccount::on_execution`, in memory) | A correction that arrives in a later session, without its original in that session's replay, is journaled with no `corrects` link, and the page counts both fills | Found in the H1 review; outside this plan. Later: link corrections by the execution id's prefix when the journal reads them |
 | The expiry estimate (D3) | Wrong P&L for an option that was exercised or assigned | Marked "Expired (estimated)" or "Check" |
 | The cash-settled estimate (D17) | An AM-settled option's value differs from its closing-price estimate; with no index close cached, an in-the-money option shows 0 | Marked "approximate: AM-settled" or "Check: settled in cash, value unknown"; the H8 check compares one with the settlement |
 | Skipped instruments (D15) | A future or FX trade isn't in the totals | Counted in the completeness tooltip, and logged once |

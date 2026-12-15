@@ -297,7 +297,9 @@ Agent: infra-dev. Needs H3.
 
 1. `trades::ChartTrades for_underlying(const Result&, const QString& symbol, const AccountKey&, Mode, QDate today)`: the
    trades (closed, open, expired) of the account on that symbol, each with its fills (role, split parts, recorded
-   underlying), its FIFO matches, net, gross, fees state, hold and notes.
+   underlying), its FIFO matches, net, gross, fees state, hold and notes. As H3 was built, `Result`, `AccountKey` and
+   `Mode` don't exist: take the trades from `TradeHistoryService::trades()`, the account from `Trade::broker` and
+   `Trade::account`, and the symbol from `Trade::underlying` (an option's underlying, or a stock's own symbol).
 2. Leases on `TradeHistoryService` (`Lease lease()`, RAII). The service reads while one is held. (Built in H3, before it
    merged: C2 uses them.)
 3. Tests (`tests/app/test_trades.cpp`, `[trades][chart]`):
