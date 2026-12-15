@@ -381,7 +381,7 @@ TEST_CASE("unknown contracts and option history are answered without asking for 
 }
 
 // ================================================================ live
-TEST_CASE("a watched stock is one reqMktData line with RTVolume; ticks become trades, quotes and session stats", "[ib][live]") {
+TEST_CASE("a watched stock is one reqMktData line with RT Trade Volume; ticks become trades, quotes and session stats", "[ib][live]") {
     IbRig rig;
     const Instrument in = rig.stock("TESTA");
     std::vector<hub::TradeEvent> trades;
@@ -396,7 +396,7 @@ TEST_CASE("a watched stock is one reqMktData line with RTVolume; ticks become tr
     rig.apply({demand(in, hub::WatchlistDemand, market::Trades | market::Quotes | market::SessionBar)});
     REQUIRE(wait_for([&] { return rig.sent("1").size() == 1; }));
     const auto req = rig.sent("1")[0];
-    CHECK(req.value(16) == "233");  // RTVolume
+    CHECK(req.value(16) == "375");  // RT Trade Volume (tick 77): no unreportable trades, unlike RTVolume (233)
     CHECK(req.value(17) == "0");    // streaming, not a snapshot
     CHECK(req.value(18) == "0");    // never a regulatory snapshot
     // Delayed data where there is no subscription: the session's market data type went out first.
@@ -413,8 +413,9 @@ TEST_CASE("a watched stock is one reqMktData line with RTVolume; ticks become tr
     rig.server.send_frame({"2", "6", id, "0", "250"});
     rig.server.send_frame({"1", "6", id, "9", "99", "0", "0"});    // previous close
     rig.server.send_frame({"1", "6", id, "14", "100", "0", "0"});  // open
-    rig.server.send_frame({"46", "6", id, "48", "100.55;100;" + num(trade_ms) + ";123456;100.5;false"});
-    rig.server.send_frame({"1", "6", id, "4", "100.55", "100", "0"});  // last: with RTVolume flowing, not a second trade
+    rig.server.send_frame({"2", "6", id, "8", "123456"});          // the session's volume
+    rig.server.send_frame({"46", "6", id, "77", "100.55;100;" + num(trade_ms) + ";120000;100.5;false"});  // its total: not used
+    rig.server.send_frame({"1", "6", id, "4", "100.55", "100", "0"});  // last: with RT Trade Volume flowing, not a second trade
     REQUIRE(wait_for([&] { return !trades.empty() && sessions.size() >= 3 && quotes.size() >= 3; }));
     swa_test::spin(100);
     CHECK(rig.live->states().value(in.id) == market::SubState::Acknowledged);
@@ -505,7 +506,7 @@ TEST_CASE("changing demand cancels only the changed lines, then requests the new
     CHECK(rig.live->cancels_sent() == 1);
 }
 
-TEST_CASE("charts get tick-by-tick while the small pool has room; the rest stay on RTVolume", "[ib][live]") {
+TEST_CASE("charts get tick-by-tick while the small pool has room; the rest stay on RT Trade Volume", "[ib][live]") {
     IbRig rig;
     QVector<Instrument> charts;
     for (const char* s : {"CHA", "CHB", "CHC", "CHD"}) charts.push_back(rig.stock(s));
@@ -518,11 +519,11 @@ TEST_CASE("charts get tick-by-tick while the small pool has room; the rest stay 
     REQUIRE(wait_for([&] { return rig.sent("97").size() == 3 && rig.sent("1").size() == 4; }));
     swa_test::spin(100);
     CHECK(rig.sent("97").size() == ib::IbLiveProvider::kTickByTick);
-    CHECK(rig.sent("97")[0].value(14) == "AllLast");
+    CHECK(rig.sent("97")[0].value(14) == "Last");  // not AllLast: its combo, derivative and average-price trades
     CHECK(rig.live->tick_by_tick().size() == 3);
     CHECK_FALSE(rig.live->tick_by_tick().contains(charts[3].id));
 
-    // On tick-by-tick, RTVolume trades are ignored and every tick-by-tick trade counts.
+    // On tick-by-tick, RT Trade Volume trades are ignored and every tick-by-tick trade counts.
     QByteArray mkt, tbt;
     for (const auto& f : rig.sent("1"))
         if (f.value(4) == "CHA") mkt = f.value(2);
@@ -531,14 +532,28 @@ TEST_CASE("charts get tick-by-tick while the small pool has room; the rest stay 
     REQUIRE(!mkt.isEmpty());
     REQUIRE(!tbt.isEmpty());
     const qint64 secs = QDateTime::currentSecsSinceEpoch();
-    rig.server.send_frame({"46", "6", mkt, "48", "50;10;" + num(secs * 1000) + ";1000;50;false"});
-    rig.server.send_frame({"99", tbt, "2", num(secs), "50.25", "7", "0", "NYSE", ""});
+    rig.server.send_frame({"46", "6", mkt, "77", "50;10;" + num(secs * 1000) + ";1000;50;false"});
+    rig.server.send_frame({"99", tbt, "1", num(secs), "50.25", "7", "0", "NYSE", ""});
     REQUIRE(wait_for([&] { return !trades.empty(); }));
     swa_test::spin(100);
     REQUIRE(trades.size() == 1);
     CHECK(trades[0].price == 50.25);
     CHECK(trades[0].size == 7);
     CHECK(trades[0].time == secs * 1000);
+    CHECK(trades[0].updates == hub::TradeUpdatesAll);
+    CHECK(trades[0].last == 50.25);
+
+    // An AllLast print (never asked for) is ignored; a print IB marks unreported (attribute 2) adds volume
+    // only: it moves neither a bar's prices nor the last price.
+    rig.server.send_frame({"99", tbt, "2", num(secs), "49", "3", "0", "NYSE", ""});
+    rig.server.send_frame({"99", tbt, "1", num(secs), "48.5", "4", "2", "NYSE", ""});
+    REQUIRE(wait_for([&] { return trades.size() >= 2; }));
+    swa_test::spin(100);
+    REQUIRE(trades.size() == 2);
+    CHECK(trades[1].price == 48.5);
+    CHECK(trades[1].size == 4);
+    CHECK(trades[1].updates == hub::TradeUpdatesVolume);
+    CHECK(std::isnan(trades[1].last));
 
     // A chart closes: its tick-by-tick is cancelled and the next chart gets it.
     rig.apply({}, {charts[0].id});
@@ -546,7 +561,7 @@ TEST_CASE("charts get tick-by-tick while the small pool has room; the rest stay 
     CHECK(rig.sent("98").size() == 1);
     CHECK(rig.live->tick_by_tick().contains(charts[3].id));
 
-    // IB refuses a tick-by-tick request: that chart falls back to RTVolume and the pool shrinks.
+    // IB refuses a tick-by-tick request: that chart falls back to RT Trade Volume and the pool shrinks.
     rig.server.send_frame(error_frame(rig.sent("97")[3].value(1), 10190, "Max number of tick-by-tick requests has been reached."));
     REQUIRE(wait_for([&] { return rig.live->tick_by_tick_capacity() == 2; }));
     CHECK_FALSE(rig.live->tick_by_tick().contains(charts[3].id));
@@ -576,24 +591,61 @@ TEST_CASE("keepUpToDate: empty end time, a later minute finalises the forming on
     rig.server.send_frame(update_frame(id, m0 + 120, 2.5, 2.7, 2.8, 2.4, 5));               // a later minute
     rig.server.send_frame(update_frame(id, m0 + 60, 9, 9, 9, 9, 9));                        // late: ignored
     rig.server.send_frame(update_frame(id, m0 + 180, 2.7, 2.9, 3.0, 2.6, 8));
-    REQUIRE(wait_for([&] { return bars.size() >= 2; }));
+    REQUIRE(wait_for([&] { return bars.size() >= 7; }));
     swa_test::spin(100);
-    REQUIRE(bars.size() == 2);
+    REQUIRE(bars.size() == 7);
+    for (const auto& b : bars) {
+        CHECK(b.feed == "ib");
+        CHECK(b.provider == "ib");
+        CHECK(b.final == (b.bar.status == 0));
+        CHECK_FALSE(b.from_trades);
+    }
+    // The first answer: its finished minute (stored by HistoryService) and the one still forming.
     CHECK(bars[0].final);
-    CHECK(bars[0].bar.t == (m0 + 60) * 1000);
-    CHECK(bars[0].bar.c == 2.5);  // the last update of that minute, not the late one
-    CHECK(bars[0].bar.h == 2.6);
-    CHECK(bars[0].bar.v == 30);
-    CHECK(bars[0].feed == "ib");
-    CHECK(bars[1].bar.t == (m0 + 120) * 1000);
+    CHECK(bars[0].bar.t == m0 * 1000);
+    CHECK(bars[0].bar.c == 1);
+    CHECK_FALSE(bars[1].final);
+    CHECK(bars[1].bar.t == (m0 + 60) * 1000);
+    CHECK(bars[1].bar.c == 2);
+    // Updates of the forming minute.
+    CHECK_FALSE(bars[2].final);
+    CHECK(bars[2].bar.t == (m0 + 60) * 1000);
+    CHECK(bars[2].bar.c == 2.5);
+    CHECK(bars[2].bar.h == 2.6);
+    CHECK(bars[2].bar.v == 30);
+    CHECK(bars[3].final);
+    CHECK(bars[3].bar.t == (m0 + 60) * 1000);
+    CHECK(bars[3].bar.c == 2.5);  // the last update of that minute, not the late one
+    CHECK(bars[3].bar.h == 2.6);
+    CHECK(bars[3].bar.v == 30);
+    CHECK_FALSE(bars[4].final);
+    CHECK(bars[4].bar.t == (m0 + 120) * 1000);
+    CHECK(bars[4].bar.c == 2.7);
+    CHECK(bars[5].final);
+    CHECK(bars[5].bar.t == (m0 + 120) * 1000);
+    CHECK_FALSE(bars[6].final);
+    CHECK(bars[6].bar.t == (m0 + 180) * 1000);
+    CHECK(bars[6].bar.c == 2.9);
 
     // The stream ends with an error: the gap is fetched again and the stream restarts.
     rig.server.send_frame(error_frame(id, 162, "Historical Market Data Service error message:API historical data query cancelled: 1"));
     REQUIRE(wait_for([&] { return rig.sent("20").size() == 2; }));
     CHECK(rig.sent("20")[1].value(21) == "1");
-    REQUIRE(wait_for([&] { return bars.size() == 3; }));
-    CHECK(bars[2].refetch);
-    CHECK(bars[2].bar.t == (m0 + 180) * 1000);  // from the minute after the last finished one
+    REQUIRE(wait_for([&] { return bars.size() == 8; }));
+    CHECK(bars[7].refetch);
+    CHECK(bars[7].bar.t == (m0 + 180) * 1000);  // from the minute after the last finished one
+
+    // The restarted stream's first answer: only the minutes after the last finished one are new.
+    const QByteArray id2 = rig.sent("20")[1].value(1);
+    rig.server.send_frame(bars_frame(id2, {{m0 + 120, 7, 7, 7, 7, 7}, {m0 + 180, 3, 3.1, 2.9, 3, 9}, {m0 + 240, 3, 3, 3, 3, 1}}));
+    REQUIRE(wait_for([&] { return bars.size() >= 10; }));
+    swa_test::spin(100);
+    REQUIRE(bars.size() == 10);
+    CHECK(bars[8].final);
+    CHECK(bars[8].bar.t == (m0 + 180) * 1000);
+    CHECK(bars[8].bar.c == 3);
+    CHECK_FALSE(bars[9].final);
+    CHECK(bars[9].bar.t == (m0 + 240) * 1000);
 }
 
 TEST_CASE("snapshots carry no generic ticks, publish what they got, and fail at their deadline", "[ib][live]") {

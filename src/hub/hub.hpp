@@ -76,6 +76,10 @@ struct LiveBar {
     // A correction or cancel of a trade inside a minute that may already be stored: the minute
     // [bar.t, bar.t_end) is fetched again (reconciliation) instead of being patched.
     bool refetch{false};
+    // Built locally from trades (LiveBarBuilder). Where the provider sends its own bar for the minute,
+    // that bar is shown: trades only move its close (and the high or low the close passes), and never
+    // its final bar.
+    bool from_trades{false};
     QString feed;  // e.g. "sip": final bars are stored only in the series of the same feed
     QString provider;
     quint64 generation{0};

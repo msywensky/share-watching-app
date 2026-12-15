@@ -135,8 +135,27 @@ private:
     void dock_chain_below_charts();
     // True when the docked chain is the bottom row under the chart windows (open or closed): the place
     // layout presets and a first chart window keep it in. A chain moved elsewhere by hand is left there.
+    // Windows that share its place (chain companions, e.g. Orders beside it or tabbed with it) don't change that.
     bool chain_below_charts() const;
+    // A window that may share the chain's place and moves with it: not the chain, a chart or a side panel.
+    bool chain_companion(ads::CDockWidget* d) const;
+    // The chain's place in the dock layout: its area, or the row of dock areas it shares with companions only.
+    QWidget* chain_slot() const;
+    // The companions in the chain's place, as they sit around it, while the chain is docked again.
+    struct ChainRowArea {
+        QVector<ads::CDockWidget*> docks;  // the area's windows other than the chain
+        QVector<bool> open;
+        ads::CDockWidget* current{nullptr};
+    };
+    struct ChainRow {
+        QVector<ChainRowArea> areas;  // left to right; the chain's own area (its tabs) at `chain_at`
+        int chain_at{0};
+        QList<int> widths;          // the row's splitter sizes, when it was a row
+    };
+    ChainRow take_chain_row();             // records the companions and takes them out of the layout
+    void put_chain_row(const ChainRow& r);  // puts them back around the chain, as they were
     // Docks the chain under every chart window again (as it was: open or closed), `height` px tall when > 0.
+    // Its companions come along, in the same places beside it or as tabs.
     void restack_chain(int height);
     void set_chain_height(int height);
     // A chain shown at a size nobody could use (saved closed at height 0, or a thin floating strip) gets a usable one.

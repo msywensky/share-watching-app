@@ -149,6 +149,20 @@ QChar right_of(const Instrument& in) {
     const auto occ = market::symbology::parse_occ(in.code);
     return occ ? occ->right : QChar();
 }
+
+// A minute of the keepUpToDate stream: final (stored by HistoryService) or the one still forming.
+hub::LiveBar stream_bar(InstrumentId id, const BarRec& b, bool final, quint64 generation) {
+    hub::LiveBar lb;
+    lb.instrument = id;
+    lb.bar = b;
+    lb.bar.status = final ? 0 : kBarProvisional;
+    lb.closed = final;
+    lb.final = final;
+    lb.feed = kId;
+    lb.provider = kId;
+    lb.generation = generation;
+    return lb;
+}
 }  // namespace
 
 // ================================================================ provider
@@ -467,14 +481,14 @@ void IbLiveProvider::subscribe(InstrumentId id, int delay_ms) {
                 self->by_req_.insert(tbt, {id, ReqKind::Tbt});
             }
         }
-        // Stocks: RTVolume (233) for trades. Options: volume, open interest and implied volatility. Never a
-        // regulatory snapshot (billed per request).
+        // Stocks: RT Trade Volume (375) for trades; RTVolume (233) would add IB's unreportable trades. Options:
+        // volume, open interest and implied volatility. Never a regulatory snapshot (billed per request).
         if (mkt >= 0) {
-            c.send(ibproto::encode_req_mkt_data(mkt, contract, option ? QString(kOptionGenericTicks) : QString("233"), false));
+            c.send(ibproto::encode_req_mkt_data(mkt, contract, option ? QString(kOptionGenericTicks) : QString("375"), false));
             ++self->requests_;
         }
         if (tbt >= 0) {
-            c.send(ibproto::encode_req_tick_by_tick(tbt, contract, "AllLast", 0, false));
+            c.send(ibproto::encode_req_tick_by_tick(tbt, contract, "Last", 0, false));  // not AllLast: see ib_live.hpp
             ++self->requests_;
         }
         if (mkt >= 0 || tbt >= 0)
@@ -647,7 +661,7 @@ void IbLiveProvider::on_tick_price(const ibproto::TickPrice& t) {
             gen = generation_;
         } else {
             changed = it->f.apply_price(t.tick_type, t.price, now);
-        // Without RTVolume (delayed data has none) the last price is the trade; never while tick-by-tick runs.
+        // Without RT Trade Volume (delayed data has none) the last price is the trade; never while tick-by-tick runs.
         trade = (changed & TickFields::LastPrice) && !it->seen_rtvolume && it->tbt_id < 0 && (it->channels & market::Trades);
         }
     }
@@ -751,12 +765,13 @@ void IbLiveProvider::on_tick_string(const ibproto::TickString& t) {
             if (ok && secs > 0) f->last_time = secs * 1000;
             return;
         }
-        if (t.tick_type != tick::RtVolume || !sub) return;
+        if (t.tick_type != tick::RtTradeVolume || !sub) return;
         rt = parse_rt_volume(t.value);
         if (!rt) return;
         id = ref->id;
         sub->seen_rtvolume = true;
-        if (std::isfinite(rt->total_volume)) sub->f.volume = rt->total_volume;
+        // The session volume stays tick 8's: this total leaves out the unreportable trades, so the two would
+        // take turns.
         if (std::isfinite(rt->price)) {
             sub->f.last = rt->price;
             if (rt->time) sub->f.last_time = rt->time;
@@ -769,7 +784,11 @@ void IbLiveProvider::on_tick_string(const ibproto::TickString& t) {
 }
 
 void IbLiveProvider::on_tick_by_tick(const ibproto::TickByTick& t) {
-    if (t.kind != ibproto::TickByTick::Kind::AllLast && t.kind != ibproto::TickByTick::Kind::Last) return;
+    // Only the "Last" kind is asked for (ib_live.hpp): AllLast's extra trade types never reach a bar.
+    if (t.kind != ibproto::TickByTick::Kind::Last) return;
+    // TickAttribLast: 1 = past limit, 2 = unreported (as ib_async 2.1.0 decodes the mask; THIRD_PARTY_NOTICES).
+    // An unreported print adds volume but sets no price, like the SIP rules' average-price trades.
+    const bool unreported = t.attrib_mask & 2;
     InstrumentId id = 0;
     {
         std::lock_guard l(m_);
@@ -778,12 +797,13 @@ void IbLiveProvider::on_tick_by_tick(const ibproto::TickByTick& t) {
         auto it = subs_.find(ref->id);
         if (it == subs_.end()) return;
         id = ref->id;
-        if (t.price > 0) {
+        if (t.price > 0 && !unreported) {
             it->f.last = t.price;
             it->f.last_time = t.time * 1000;
         }
     }
-    if (t.price > 0) publish_trade(id, t.price, size_or_nan(t.size), t.time * 1000, hub::TradeUpdatesAll);
+    if (t.price > 0)
+        publish_trade(id, t.price, size_or_nan(t.size), t.time * 1000, unreported ? hub::TradeUpdatesVolume : hub::TradeUpdatesAll);
 }
 
 void IbLiveProvider::on_req_params(int req_id) {
@@ -826,23 +846,35 @@ void IbLiveProvider::on_data_type(int req_id, int type) {
 }
 
 void IbLiveProvider::on_bars(const ibproto::HistoricalData& d) {
-    std::lock_guard l(m_);
-    const auto ref = by_req_.constFind(d.req_id);
-    if (ref == by_req_.constEnd() || ref->kind != ReqKind::Bars) return;
-    auto it = subs_.find(ref->id);
-    if (it == subs_.end() || d.bars.isEmpty()) return;
-    // The first answer of a keepUpToDate stream: its last bar is still forming; the one before it is finished
-    // (HistoryService has it from the initial load).
-    if (const auto b = IbHistoryProvider::to_bar(d.bars.back(), SourceInterval::M1, cal_)) it->forming = *b;
-    if (d.bars.size() >= 2)
-        if (const auto b = IbHistoryProvider::to_bar(d.bars[d.bars.size() - 2], SourceInterval::M1, cal_))
-            it->last_final = std::max(it->last_final, b->t);
+    QVector<hub::LiveBar> publish;
+    {
+        std::lock_guard l(m_);
+        const auto ref = by_req_.constFind(d.req_id);
+        if (ref == by_req_.constEnd() || ref->kind != ReqKind::Bars) return;
+        auto it = subs_.find(ref->id);
+        if (it == subs_.end() || d.bars.isEmpty()) return;
+        // The first answer of a keepUpToDate stream (its last half hour): the last bar is still forming, the
+        // ones before it are finished. Those not yet published are, as final minutes: a chart's load leaves
+        // a short tail to the live feed, and trades build minutes only from the moment they arrive, so these
+        // fill the minutes in between. After a restart only the minutes since the last final one are new.
+        for (qsizetype i = 0; i + 1 < d.bars.size(); ++i) {
+            const auto b = IbHistoryProvider::to_bar(d.bars[i], SourceInterval::M1, cal_);
+            if (!b || b->t <= it->last_final) continue;
+            it->last_final = b->t;
+            publish.push_back(stream_bar(ref->id, *b, true, generation_));
+        }
+        if (const auto b = IbHistoryProvider::to_bar(d.bars.back(), SourceInterval::M1, cal_)) {
+            it->forming = *b;
+            if (b->t > it->last_final) publish.push_back(stream_bar(ref->id, *b, false, generation_));
+        }
+    }
+    for (const auto& lb : publish) hub_.publish(hub::LiveBarTopic{lb.instrument}, lb);
 }
 
 void IbLiveProvider::on_bar_update(const ibproto::HistoricalUpdate& u) {
     const auto bar = IbHistoryProvider::to_bar(u.bar, SourceInterval::M1, cal_);
     if (!bar) return;
-    hub::LiveBar lb;
+    QVector<hub::LiveBar> publish;
     {
         std::lock_guard l(m_);
         const auto ref = by_req_.constFind(u.req_id);
@@ -850,24 +882,16 @@ void IbLiveProvider::on_bar_update(const ibproto::HistoricalUpdate& u) {
         auto it = subs_.find(ref->id);
         if (it == subs_.end()) return;
         if (bar->t <= it->last_final) return;  // a late update for a finished bar: ignored
-        if (it->forming.t == 0 || bar->t == it->forming.t) {
-            it->forming = *bar;
-            return;
+        if (it->forming.t != 0 && bar->t < it->forming.t) return;
+        if (it->forming.t > it->last_final && bar->t > it->forming.t) {
+            // An update for a later minute: the forming one is finished.
+            it->last_final = it->forming.t;
+            publish.push_back(stream_bar(ref->id, it->forming, true, generation_));
         }
-        if (bar->t < it->forming.t) return;
-        // An update for a later minute: the forming one is finished.
-        lb.instrument = ref->id;
-        lb.bar = it->forming;
-        lb.bar.status = 0;
-        lb.closed = true;
-        lb.final = true;
-        lb.feed = kId;
-        lb.provider = kId;
-        lb.generation = generation_;
-        it->last_final = it->forming.t;
         it->forming = *bar;
+        publish.push_back(stream_bar(ref->id, it->forming, false, generation_));
     }
-    hub_.publish(hub::LiveBarTopic{lb.instrument}, lb);
+    for (const auto& lb : publish) hub_.publish(hub::LiveBarTopic{lb.instrument}, lb);
 }
 
 void IbLiveProvider::on_error(const ibproto::ErrorMsg& e) {
@@ -1032,7 +1056,7 @@ void IbLiveProvider::publish_trade(InstrumentId id, double price, double size, M
     t.price = price;
     t.size = size;
     t.updates = updates;
-    t.last = price;
+    t.last = (updates & hub::TradeUpdatesLast) ? price : kNaN;  // an unreported print doesn't move the last price
     t.time = time;
     t.provider = kId;
     {

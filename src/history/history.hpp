@@ -122,6 +122,17 @@ Q_SIGNALS:
     void fetch_failed(swa::SeriesKey key, QString message);
 
 private:
+    // One live minute of a chart as the stream gave it: the provider's own bar (IB keepUpToDate, Alpaca,
+    // demo) and the one LiveBarBuilder builds from trades. The provider's bar is the one shown; a newer
+    // trade only moves its close (and the high or low the close passes) until its final bar arrives, which
+    // is shown as it is.
+    struct LiveMinute {
+        BarRec provider, trades;
+        bool has_provider{false}, has_trades{false};
+        bool final{false};              // the provider's finished bar
+        bool close_from_trades{false};  // the newest close came from trades
+        BarRec shown() const;
+    };
     struct Entry {
         SeriesKey key;
         Millis from{0};
@@ -137,7 +148,7 @@ private:
         Millis history_cutoff{0};
         QVector<BarRec> live_bars;  // chart-interval live bars (provisional), ascending
         bool live_merge_last{false};
-        QMap<Millis, BarRec> bucket_minutes;  // live 1-minute bars after the history (latest version of each)
+        QMap<Millis, LiveMinute> bucket_minutes;  // live 1-minute bars after the history (latest version of each)
         BarRec bucket_base;                   // history part of the bucket starting at bucket_base.t
         bool bucket_base_valid{false};
         // Forgets the live merge (and the snapshot's live tail): after a rebuild, or when the last
@@ -182,6 +193,7 @@ private:
     struct StreamState {
         bool streaming{false};
         Millis lost_at{0};
+        bool initial_reconciled{false};
     };
     std::map<InstrumentId, StreamState> stream_;
     hub::Subscription generation_sub_;

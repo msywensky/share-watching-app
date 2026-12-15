@@ -639,10 +639,30 @@ void HistoryService::on_feed_status(const hub::FeedStatus& f) {
     auto& st = stream_[f.instrument];
     const Millis now = now_ms();
     if (st.streaming && !streaming) st.lost_at = now;
-    if (!st.streaming && streaming && st.lost_at) {
-        qInfo().noquote() << "Stream gap for instrument" << f.instrument << "-" << (now - st.lost_at) / 1000 << "s: fetching it again";
-        reconcile(f.instrument, st.lost_at - 60000, now);
-        st.lost_at = 0;
+    if (!st.streaming && streaming) {
+        if (st.lost_at) {
+            qInfo().noquote() << "Stream gap for instrument" << f.instrument << "-" << (now - st.lost_at) / 1000 << "s: fetching it again";
+            reconcile(f.instrument, st.lost_at - 60000, now);
+            st.lost_at = 0;
+        } else if (!st.initial_reconciled) {
+            // The first live status during a regular session: the session so far is fetched again once,
+            // replacing minutes stored from trades alone (thin where the feed samples its trades) and any
+            // the stream never crossed. Outside a session the session-end reconciliation covers the day.
+            std::optional<QString> exchange;
+            {
+                std::lock_guard lock(m_);
+                const auto it = instruments_.constFind(f.instrument);
+                if (it != instruments_.constEnd() && !it->synthetic) exchange = it->exchange;
+            }
+            if (exchange) {
+                const auto regular = cal_.open_calendar(*exchange, SessionMode::Regular);
+                if (regular.valid())
+                    if (const auto inst = regular.instance_at(now)) {
+                        st.initial_reconciled = true;
+                        reconcile(f.instrument, inst->start, now);
+                    }
+            }
+        }
     }
     st.streaming = streaming;
 }
@@ -1053,6 +1073,22 @@ void HistoryService::unsubscribe_live(int id) {
     live_sinks_.erase(id);
 }
 
+BarRec HistoryService::LiveMinute::shown() const {
+    if (!has_provider) return trades;
+    BarRec b = provider;
+    if (final || !has_trades) return b;
+    // A trade newer than the provider's last update moves only the close (and the high or low it passes).
+    // The trades' own high and low don't count: a feed's trades may include prints the provider's bars leave
+    // out, which would draw tails its bars never have. The open and the volume stay the provider's too
+    // (trades may have started mid-minute, or be sampled).
+    if (close_from_trades && std::isfinite(trades.c)) {
+        b.c = trades.c;
+        b.h = std::isfinite(b.h) ? std::max(b.h, b.c) : b.c;
+        b.l = std::isfinite(b.l) ? std::min(b.l, b.c) : b.c;
+    }
+    return b;
+}
+
 void HistoryService::on_live_bar(const hub::LiveBar& lb) {
     Instrument in;
     {
@@ -1164,7 +1200,18 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
                 it = e.bucket_minutes.erase(it);
             e.live_merge_last = hist_last && hist_last->t == start;
         } else {
-            e.bucket_minutes[mm.t] = mm;  // the latest version of each minute (a final bar corrects it)
+            // The latest version of each minute from each source (see LiveMinute: a final bar corrects it).
+            auto& lm = e.bucket_minutes[mm.t];
+            if (lb.from_trades) {
+                lm.trades = mm;
+                lm.has_trades = true;
+                lm.close_from_trades = true;
+            } else if (lb.final || !lm.final) {  // a forming bar never undoes the minute's final one
+                lm.provider = mm;
+                lm.has_provider = true;
+                lm.final = lm.final || lb.final;
+                lm.close_from_trades = false;
+            }
         }
         BarRec& cur = lbs[idx];
         const bool has_base = e.bucket_base_valid && e.bucket_base.t == start;
@@ -1179,7 +1226,7 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
         }
         const bool add_volume = intraday || !has_base;  // daily history volume already covers today so far
         for (auto it = e.bucket_minutes.lowerBound(start); it != e.bucket_minutes.end() && it.key() < end; ++it) {
-            const BarRec& x = it.value();
+            const BarRec x = it.value().shown();
             if (first) {
                 cur.o = x.o;
                 cur.h = x.h;
@@ -1264,6 +1311,7 @@ void LiveBarBuilder::on_trade(const hub::TradeEvent& e) {
                 closed.instrument = e.instrument;
                 closed.bar = b;
                 closed.closed = true;
+                closed.from_trades = true;
                 closed.provider = e.provider;
                 closed.generation = e.generation;
                 have_closed = true;
@@ -1293,6 +1341,7 @@ void LiveBarBuilder::on_trade(const hub::TradeEvent& e) {
     hub::LiveBar cur;
     cur.instrument = e.instrument;
     cur.bar = b;
+    cur.from_trades = true;
     cur.provider = e.provider;
     cur.generation = e.generation;
     hub_.publish(hub::LiveBarTopic{e.instrument}, cur);

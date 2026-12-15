@@ -382,14 +382,17 @@ Code in `swa_ib`: `ib_history` (`IbTransport`, `IbHistoryProvider`), `ib_live` (
   A chart that failed this way loads again by itself when IB connects (`HistoryService` watches the provider's
   `BrokerStatusTopic`); other failures, such as not entitled, are not retried.
 - **Option history** is answered `unavailable` (deferred by the plan).
-- **Live**: one `reqMktData` line per granted stock with generic tick 233, never a regulatory snapshot; ticks
-  1/2/0/3 quotes, 14/6/7/9/8/4 session; trades from RTVolume, or from tick 4/68 (price only, no volume) where no
-  RTVolume comes (delayed data). Charts and an open ticket with trades get `reqTickByTickData(AllLast)` while the
-  tick-by-tick pool has room (3 until measured; error 10190 lowers it); their RTVolume trades are then ignored.
+- **Live**: one `reqMktData` line per granted stock with generic tick 375 (233 until 2026-12-15, below), never a
+  regulatory snapshot; ticks 1/2/0/3 quotes, 14/6/7/9/8/4 session; trades from RT Trade Volume (tick 77), or from
+  tick 4/68 (price only, no volume) where none comes (delayed data). Charts and an open ticket with trades get
+  `reqTickByTickData(Last)` (AllLast until 2026-12-15) while the tick-by-tick pool has room (3 until measured;
+  error 10190 lowers it); their RT Trade Volume trades are then ignored.
   `apply()` cancels only changed lines and sends new requests 200 ms after a cancel. After a reconnect the market
   data type and every granted line are requested again.
 - **FinalBars**: `reqHistoricalData(keepUpToDate)` with an empty end time, 1-minute TRADES; the first answer's
-  last bar is the forming one; an update for a later minute publishes the forming bar as final; an update for a
+  last bar is the forming one, and its finished bars not yet published are published as final (since 2026-12-15:
+  they fill the minutes between a chart's history and the stream); each update publishes the forming bar
+  (provisional); an update for a later minute publishes the forming bar as final; an update for a
   finished minute is ignored; an error ending the stream (or a reconnect) publishes a `refetch` for the minutes
   since the last finished bar and restarts the stream after 5 s (paced by `IbPacer`).
 - **Snapshots**: per contract, `reqMktData` with snapshot on and an **empty** generic tick list, at most 4 at a
@@ -438,6 +441,30 @@ read-only and places no order. It also lists the tick types an AAPL option sends
 Still to measure, with real-time stock data for the API: the effect of type 3, tick-by-tick, and the line use of
 keepUpToDate and snapshots. Log the live user out everywhere first (10197), or run on an account with the
 streaming API bundle.
+
+### Owner decision, 2026-12-15: IB trades filtered like IB's own bars
+
+IB charts showed highs and lows (tails) that the same minutes on Webull, Alpaca and IB's own history don't have.
+Alpaca's trades go through the SIP rules (`market::sip_trade_flags`); IB's went through no filter. IB documents
+that its historical TRADES bars (and so keepUpToDate) leave out trades away from the best bid and offer (combo legs,
+block trades, derivatives), while RTVolume (generic tick 233, tick 48) includes its "unreportable" trades and
+tick-by-tick AllLast adds combo, derivative and average-price trades. Minutes built from those had the off-price
+prints IB's bars leave out. Changed (superseding the provisional choices in "Phase 5 as built" and the plan's
+Phase 5 items 2 and 3):
+
+- **RT Trade Volume** (generic tick 375, tick 77, the same `price;size;time;total;VWAP;single` form as
+  RTVolume) instead of RTVolume: it leaves out IB's unreportable trades. Its running total isn't used for the
+  session volume, which stays tick 8's (the two would differ).
+- **Tick-by-tick "Last"** instead of "AllLast". A print with the "unreported" attribute (mask value 2; the
+  layout from `ib_async` 2.1.0's decoder, a reference under the sources allowed on 2026-12-09) adds volume only
+  (`TradeUpdatesVolume`): it moves neither a bar's prices nor the last price.
+- **IB's bar first on the chart**: while IB's keepUpToDate bar for a minute is shown, a newer trade moves only its
+  close (and the high or low the close passes), never its high or low by itself; the minute's final bar replaces
+  it as it is (`HistoryService::LiveMinute`, `hub::LiveBar::from_trades`).
+
+Not done: the SIP rules on tick-by-tick `specialConditions`, whose codes haven't been seen on a live feed. To
+confirm on paper with real-time data: that tick 77 comes for generic tick 375, and how often the unreported
+attribute is set.
 
 ## Phase 6 as built (IB option chain; exit criteria on TWS still to run)
 

@@ -80,6 +80,19 @@ template <class F>
 void wait_for(F done, int ms = 4000) {
     for (int i = 0; i < ms / 20 && !done(); ++i) spin(20);
 }
+// The "US" hours replaced by known ones, so a test doesn't follow the wall clock: every day, all day
+// (UTC). With `closed_now`, yesterday, today and tomorrow are holidays instead.
+void known_hours_all_day(market::MarketCalendar& cal, bool closed_now = false) {
+    market::ExchangeSessions s = market::builtin_sessions("TEST");
+    s.regular.day_mask = 0x7F;
+    if (closed_now) {
+        const qint64 today = QDateTime::currentMSecsSinceEpoch() / 86400000LL;
+        s.regular.closed_days = {today - 1, today, today + 1};
+    }
+    s.extended = s.regular;
+    s.hours_known = true;
+    cal.override_sessions("US", s);
+}
 }  // namespace
 
 
@@ -496,6 +509,7 @@ TEST_CASE("cache retention removes old intraday bars and their coverage", "[stor
 
 TEST_CASE("a stream gap is fetched again once; an unbroken stream costs nothing", "[history][live]") {
     HistRig rig;
+    known_hours_all_day(rig.cal);  // in a regular session whenever the test runs
     RecordingHistory src;
     history::HistoryService hist(*rig.s.market, rig.cal, rig.master, rig.hub);
     hist.set_provider(&src);
@@ -516,16 +530,25 @@ TEST_CASE("a stream gap is fetched again once; an unbroken stream costs nothing"
         spin(100);
     };
     feed("live");
+    wait_for([&] { return asked() > n; });
+    spin(200);
+    REQUIRE(asked() == n + 1);  // the first live status: the regular session so far is fetched again once
+    {
+        std::lock_guard l(src.mu);
+        const auto r = src.asked.last();
+        CHECK(r.first % 86400000LL == 0);  // from the session's start (midnight UTC here)
+        CHECK(r.first > QDateTime::currentMSecsSinceEpoch() - 86400000LL);
+    }
     feed("live");
     spin(200);
-    CHECK(asked() == n);  // streaming: nothing to fetch
+    CHECK(asked() == n + 1);  // an unbroken live stream costs no additional fetch
     feed("connecting");   // the stream dropped...
     spin(50);
     const Millis lost = QDateTime::currentMSecsSinceEpoch();
     feed("live");         // ... and came back: one fetch of the gap
-    wait_for([&] { return asked() > n; });
+    wait_for([&] { return asked() > n + 1; });
     spin(200);
-    REQUIRE(asked() == n + 1);
+    REQUIRE(asked() == n + 2);
     {
         std::lock_guard l(src.mu);
         const auto r = src.asked.last();
@@ -534,7 +557,30 @@ TEST_CASE("a stream gap is fetched again once; an unbroken stream costs nothing"
     }
     feed("live");
     spin(200);
-    CHECK(asked() == n + 1);
+    CHECK(asked() == n + 2);
+}
+
+TEST_CASE("the first live status outside a regular session fetches nothing", "[history][live]") {
+    HistRig rig;
+    known_hours_all_day(rig.cal, true);  // a holiday whenever the test runs
+    RecordingHistory src;
+    history::HistoryService hist(*rig.s.market, rig.cal, rig.master, rig.hub);
+    hist.set_provider(&src);
+    hist.open(SeriesKey{rig.in.id, Interval::M1, SessionMode::Regular});
+    wait_for([&] {
+        std::lock_guard l(src.mu);
+        return !src.asked.isEmpty();
+    });
+    spin(300);
+    auto asked = [&] {
+        std::lock_guard l(src.mu);
+        return src.asked.size();
+    };
+    const auto n = asked();
+    REQUIRE(n > 0);
+    rig.hub.publish(hub::FeedStatusTopic{rig.in.id}, hub::FeedStatus{rig.in.id, "live", {}});
+    spin(600);
+    CHECK(asked() == n);
 }
 
 
@@ -689,6 +735,7 @@ TEST_CASE("a late final bar corrects its own minute instead of appending another
             lb.bar.status = final ? 0 : kBarProvisional;
             lb.final = final;
             lb.closed = final;
+            lb.from_trades = !final;
             lb.provider = "test";
             hub.publish(hub::LiveBarTopic{in.id}, lb);
             spin(30);
@@ -712,6 +759,76 @@ TEST_CASE("a late final bar corrects its own minute instead of appending another
         }
         hist.close(key);
     }
+}
+
+TEST_CASE("a provider's own minute bar is shown over the one built from trades", "[history][live]") {
+    const int minute_of_day = QDateTime::currentDateTimeUtc().time().hour() * 60 + QDateTime::currentDateTimeUtc().time().minute();
+    if (minute_of_day < 5 || minute_of_day > 1420) SKIP("too close to the UTC day boundary");
+    TempStores ts;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    trade_all_day(cal);
+    market::InstrumentMaster master(*ts.market);
+    Instrument in;
+    in.code = "MIX1";
+    in.id = master.ensure(in);
+    InProgressHistory src;
+    history::HistoryService hist(*ts.market, cal, master, hub);
+    hist.set_provider(&src);
+    const SeriesKey key{in.id, Interval::M1, SessionMode::Regular};
+    hist.open(key);
+    for (int i = 0; i < 200 && !(hist.snapshot(key) && !hist.snapshot(key)->bars.isEmpty()); ++i) spin(20);
+    REQUIRE(hist.snapshot(key));
+    const Millis next = (QDateTime::currentMSecsSinceEpoch() / 60000 + 1) * 60000;  // after the history
+    auto send = [&](double o, double h, double l, double c, double v, bool trades, bool final) {
+        hub::LiveBar lb;
+        lb.instrument = in.id;
+        lb.bar = bar(next, o, h, l, c, v);
+        lb.bar.status = final ? 0 : kBarProvisional;
+        lb.final = final;
+        lb.closed = final;
+        lb.from_trades = trades;
+        lb.provider = "test";
+        hub.publish(hub::LiveBarTopic{in.id}, lb);
+        spin(30);
+    };
+    auto shown = [&] {
+        const auto s = hist.snapshot(key);
+        REQUIRE(s->tail.size() == 1);
+        return s->tail[0];
+    };
+    send(20, 22, 19, 21, 500, false, false);       // the provider's forming bar (IB keepUpToDate)
+    // Trades since, with an off-price print the provider's bars leave out (a high of 25, a low of 17).
+    send(20.5, 25, 17, 21.5, 40, true, false);
+    BarRec b = shown();
+    CHECK(b.o == 20);
+    CHECK(b.h == 22);  // no tail from the trades' own high or low
+    CHECK(b.l == 19);
+    CHECK(b.c == 21.5);  // the newer close
+    CHECK(b.v == 500);   // the provider's volume, not the trades'
+    send(20.5, 25, 17, 22.3, 45, true, false);     // a close above the provider's high stretches the bar to it
+    b = shown();
+    CHECK(b.o == 20);
+    CHECK(b.h == 22.3);
+    CHECK(b.l == 19);
+    CHECK(b.c == 22.3);
+    CHECK(b.v == 500);
+    send(20, 22.4, 19, 22.1, 520, false, false);   // the provider's next update: its bar again
+    b = shown();
+    CHECK(b.h == 22.4);
+    CHECK(b.l == 19);
+    CHECK(b.c == 22.1);
+    CHECK(b.v == 520);
+    send(20, 22.4, 19, 22, 530, false, true);      // the provider's final bar
+    send(20.5, 23, 18, 22.6, 50, true, false);     // a late bar from trades for the same minute
+    send(20, 22.9, 18.5, 22.8, 540, false, false); // a late forming bar for it
+    b = shown();
+    CHECK(b.o == 20);
+    CHECK(b.h == 22.4);
+    CHECK(b.l == 19);
+    CHECK(b.c == 22);
+    CHECK(b.v == 530);  // the final bar, as it is
+    hist.close(key);
 }
 
 TEST_CASE("indicators line up with the chart's bars, with the forming bar left to the live feed", "[history][live][indicators]") {

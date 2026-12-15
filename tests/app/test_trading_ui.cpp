@@ -2,6 +2,8 @@
 // SWA tests: the trading UI (docs/ib-alpaca-trading-plan.md, Phase 8 items 5 and 6) over the demo broker: the
 // order ticket and its confirmation, the chain's double-click entry, the Orders panel, Settings → Trading and the
 // main window's Orders window and Unknown segment. Synthetic only.
+#include <DockAreaWidget.h>
+#include <DockManager.h>
 #include <DockWidget.h>
 #include <QCheckBox>
 #include <QComboBox>
@@ -17,6 +19,7 @@
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QDialog>
+#include <QSplitter>
 
 #include "demo/demo.hpp"
 #include "demo/demo_broker.hpp"
@@ -895,6 +898,72 @@ TEST_CASE("the main window has an Orders window and an Unknown segment when trad
     win.reset();
     QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     CHECK_FALSE(u.ctx.open_ticket);
+}
+
+TEST_CASE("Orders docked beside the option chain stays beside it after a restart and through layout presets", "[trading][ui][options]") {
+    TradeUi u;
+    u.ctx.open_ticket = nullptr;  // the main window provides its own
+    std::unique_ptr<ui::MainWindow> win;
+    auto make = [&] {  // a restart: a new main window from the saved workspace
+        win.reset();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        win = std::make_unique<ui::MainWindow>(u.ctx);
+        win->resize(1600, 1000);
+        win->show();
+        win->restore_workspace();
+        spin(80);
+    };
+    make();
+    win->open_option_chain();
+    spin(80);
+    REQUIRE(win->orders_dock());
+    REQUIRE_FALSE(win->chain_dock()->isFloating());
+    // Orders docked by hand to the right of the chain, which sits below the charts.
+    auto* orders = win->orders_dock();
+    orders->dockManager()->addDockWidget(ads::RightDockWidgetArea, orders, win->chain_dock()->dockAreaWidget());
+    orders->toggleView(true);
+    spin(80);
+    auto beside = [&](const char* when) {
+        INFO(when);
+        auto* chain = win->chain_dock();
+        auto* o = win->orders_dock();
+        REQUIRE(chain->dockAreaWidget());
+        REQUIRE(o->dockAreaWidget());
+        CHECK_FALSE(chain->isClosed());
+        CHECK_FALSE(o->isClosed());
+        auto* row = qobject_cast<QSplitter*>(chain->dockAreaWidget()->parentWidget());
+        REQUIRE(row);
+        CHECK(row->orientation() == Qt::Horizontal);
+        CHECK(o->dockAreaWidget()->parentWidget() == row);  // beside the chain, not above or below it
+        CHECK(row->indexOf(chain->dockAreaWidget()) < row->indexOf(o->dockAreaWidget()));  // on its right
+        // The row is the bottom of the chart column.
+        auto* column = qobject_cast<QSplitter*>(row->parentWidget());
+        REQUIRE(column);
+        CHECK(column->orientation() == Qt::Vertical);
+        CHECK(column->indexOf(row) == column->count() - 1);
+        CHECK(column->isAncestorOf(win->chart_dock(win->chart_windows()[0])));
+        CHECK_FALSE(column->isAncestorOf(win->watchlist()));
+    };
+    beside("docked by hand");
+    win->save_workspace();
+    make();
+    beside("after a restart");
+    win->apply_layout_preset("2x2");
+    spin(80);
+    beside("after the 2x2 layout");
+    win->save_workspace();
+    make();
+    beside("after the 2x2 layout and a restart");
+    // Every chart closed, then a new one: the chain and Orders go below it together.
+    for (auto* w : win->chart_windows()) win->chart_dock(w)->closeDockWidget();
+    spin(80);
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    REQUIRE(win->chart_windows().isEmpty());
+    REQUIRE(win->new_chart_window());
+    spin(80);
+    beside("first chart after closing all");
+    win.reset();
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 }
 
 TEST_CASE("the Orders panel's tab counts follow the orders", "[trading][ui]") {

@@ -255,7 +255,7 @@ own polling loop, rate limiter, back-off schedule, cache or calendar logic.
 
 | Value | Alpaca | IB |
 |---|---|---|
-| Last price, trades | `trades` channel | `reqMktData` (RTVolume); `reqTickByTickData(AllLast)` for the active chart's symbol |
+| Last price, trades | `trades` channel | `reqMktData` (RT Trade Volume, generic tick 375); `reqTickByTickData(Last)` for the active chart's symbol (0009, 2026-12-15) |
 | Bid/ask | `quotes` channel, only where bid/ask is shown | `reqMktData` |
 | Session OHLCV, previous close | `dailyBars` channel; previous close from one multi-symbol snapshot at start | `reqMktData` ticks 6, 7, 9, 14 (and volume) |
 | Finished minute bars | `bars` + `updatedBars`; corrections and cancels arrive with `trades` | `reqHistoricalData(keepUpToDate=true)` for charted intraday series |
@@ -763,13 +763,13 @@ Provisional choices and measurements as built: decision 0009, "Phase 5 as built"
    - Daily bars come back as `yyyyMMdd`. Map them with `MarketCalendar::daily_bar_time`.
    - The newest bars are provisional, as today (`kFinaliseMs`).
    - **Splits**: we expect IB TRADES history to be split-adjusted (to verify). The provider-neutral newest-stored-daily-bar check from Phase 2 applies unchanged.
-   - **RTVolume caveat** (recorded in 0009): `233` is sampled (about 250 ms) and misses some odd-lot prints. Forming bars built from it are approximate; the active chart uses tick-by-tick instead, and finished bars come from `keepUpToDate` (FinalBars), not from a periodic historical refresh.
+   - **RTVolume caveat** (recorded in 0009): `233` is sampled (about 250 ms) and misses some odd-lot prints. Forming bars built from it are approximate; the active chart uses tick-by-tick instead, and finished bars come from `keepUpToDate` (FinalBars), not from a periodic historical refresh. Since 2026-12-15 trades come from RT Trade Volume (`375`) and tick-by-tick "Last", which leave out the trades IB's own bars leave out, and IB's keepUpToDate bar is the one a chart shows (0009, "IB trades filtered like IB's own bars").
 2. **IB pools for `ResourceAllocator`**: `lines` (shared by stock and option `reqMktData`, plus `keepUpToDate` and snapshots if Phase 5 measures that they hold lines), `tick_by_tick` (a small separate pool), and any limit measured for concurrent historical updates. Capacity learning from error 101 applies to `lines`; see the next item.
 3. **`IbLiveProvider : ILiveProvider`**
-   - Granted instruments get `reqMktData` (generic ticks `233` RTVolume for stocks), always with `regulatorySnapshot=false` (regulatory snapshots are billed per request).
-   - Published as `TradeTopic` (from RTVolume) and `QuoteTopic` (bid/ask ticks), so `LiveBarBuilder` and `QuoteService` work unchanged.
+   - Granted instruments get `reqMktData` (generic tick `375` RT Trade Volume for stocks; `233` RTVolume until 2026-12-15), always with `regulatorySnapshot=false` (regulatory snapshots are billed per request).
+   - Published as `TradeTopic` (from RT Trade Volume) and `QuoteTopic` (bid/ask ticks), so `LiveBarBuilder` and `QuoteService` work unchanged.
    - **SessionBar** from the same subscription: ticks 14 (open), 6 (high), 7 (low), 9 (previous close) and 8 (volume) fill the session fields. No history for watched symbols.
-   - **Active chart symbol**: `reqTickByTickData(AllLast)` replaces RTVolume, so every trade reaches the forming bar. IB allows only a few tick-by-tick subscriptions (the number and whether they use lines are measured in this phase); the rest stay on RTVolume.
+   - **Active chart symbol**: `reqTickByTickData(Last)` (AllLast until 2026-12-15: it adds combo, derivative and average-price trades) replaces RT Trade Volume, so every trade reaches the forming bar; a print IB marks unreported adds volume only. IB allows only a few tick-by-tick subscriptions (the number and whether they use lines are measured in this phase); the rest stay on RT Trade Volume.
    - **FinalBars**: charted intraday series use `reqHistoricalData(keepUpToDate=true)` (empty `endDateTime`) after their initial load. `historicalDataUpdate` messages update the forming bar; when an update arrives for a **later** bar time, the previous bar is finalised and published as `LiveBar.final`, and any late update for an already-finalised bar is ignored. On an error that ends the subscription (bust, reconnect, pacing), the request is restarted and the gap reconciled. Whether `keepUpToDate` uses a market data line is measured in this phase; if it does, it costs a `lines` unit.
    - `snapshot()` sends one-off `reqMktData` snapshots for the batch `SnapshotRotator` hands it (stocks now, options in Phase 6), published marked "snapshot". **Snapshot requests always send an empty generic tick list**: IB refuses snapshots with generic ticks (error 321). Values a snapshot doesn't carry (e.g. open interest) show "—". This rule is stated here once and applies to options too.
    - **Capacity**: the `lines` pool size comes from the IB registry field "market data lines" (default 100), editable in Settings → Brokers (e.g. after buying a Quote Booster). `BrokerStatusTopic` carries "lines 64/100".
