@@ -261,6 +261,7 @@ private:
     bool show_outside_hours_{false};
     int line_h_{16};  // one line of text in the chart's font (axis labels, legend rows)
     void update_metrics();  // axis sizes and line height from the font (Settings -> Display)
+    void update_axis_width();  // price axis width from the font, the bars' price range and decimals_
     // interaction
     DrawTool tool_{DrawTool::None};
     bool magnet_{true};

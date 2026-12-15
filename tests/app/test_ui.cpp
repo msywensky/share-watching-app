@@ -559,6 +559,35 @@ TEST_CASE("Reset Axis: latest bar, zoom 1, visible bars in the centre 75%", "[ui
     CHECK(v.bar_spacing() == Approx(chart::ChartView::kDefaultSpacing));
 }
 
+TEST_CASE("the price axis is as wide as the prices need and never narrower than four integer digits", "[ui]") {
+    chart::ChartView v;
+    v.resize(600, 400);
+    auto series = [](double price) {
+        auto s = std::make_shared<BarSeries>();
+        for (int k = 0; k < 20; ++k)
+            s->bars.push_back(bar(utc(2026, 7, 1, 13, 30) + k * 60000LL, price, price * 1.01, price * 0.99, price));
+        s->interval = Interval::M1;
+        return s;
+    };
+    const QFontMetrics fm(v.font());
+    const int four_digits = std::max(fm.horizontalAdvance("0000.00"), fm.horizontalAdvance("-000000")) + 14;
+    const int empty = v.price_axis_width();
+    CHECK(empty == four_digits);
+    v.set_series(series(50), false);
+    CHECK(v.price_axis_width() == four_digits);  // a $50 stock does not reserve room for $100,000
+    v.set_series(series(9990), false);
+    CHECK(v.price_axis_width() > four_digits);  // the axis margin above 9990 reaches 10000
+    v.set_series(series(250000), false);
+    const int six_digits = v.price_axis_width();
+    CHECK(six_digits >= fm.horizontalAdvance("000000.00") + 14);
+    // More decimals widen it too; back to a small price narrows it again.
+    v.set_header("X", "USD", Interval::M1, 4);
+    CHECK(v.price_axis_width() > six_digits);
+    v.set_header("X", "USD", Interval::M1, 2);
+    v.set_series(series(50), false);
+    CHECK(v.price_axis_width() == four_digits);
+}
+
 
 TEST_CASE("dragging the chart moves the bars with the pointer", "[ui]") {
     chart::ChartView v;
