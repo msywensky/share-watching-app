@@ -16,7 +16,7 @@ All are stacked on `main` at `713f351` (after PR #69, the overlay plan). Each ph
 | `feat/trade-history-h3` | `3ae6ab8` | H3: `TradeHistoryService`, wiring, CLI; the H2/H3 review fixes (`f5e7130`); 0016 amendment: leases, the demo's fixed session on DEMO1/DEMO2 |
 | `feat/trade-history-h4` | `28199f3` | H4: the Charts / Trade history view switch and the page frame |
 | `feat/trade-history-h5` | `bad3ef0` | H5: KPI cards, day table, completeness badge, `pnl_style`, fee estimates in Settings → Trading |
-| `feat/trade-history-h6` | the PR's head | this handoff (`82b2733`); the review and CI fixes for H1 to H5 (`b941ad0`); H6, the P&L calendar (`9cb414f`); H7, the charts |
+| `feat/trade-history-h6` | the PR's head | this handoff (`82b2733`); the review and CI fixes for H1 to H5 (`b941ad0`); H6, the P&L calendar (`9cb414f`); H7, the charts (`60cfdd0`); the H6 review's fixes (`84ace07`); the page's minimum width (`7b924eb`); H8's documents (`9c27ad7`) |
 
 The plan asks for one PR per phase. Draft PR #70, from `feat/trade-history-h6`, holds everything so it is reviewed and
 CI-tested in one place. The fixes in `b941ad0` touch H1, H2, H4 and H5 code, so the phase branches above don't have them:
@@ -24,11 +24,17 @@ merge the PR whole, or split it with `b941ad0` going with H5.
 
 ## Checks run (macOS, AppleClang, Homebrew Qt 6.8)
 
-- Full `swa_tests` after the fixes (`b941ad0`): 584 cases pass, 1 skipped (an existing time-of-day test).
-  `"[trades][ui]"` with H6: 31 cases.
-- CI on PR #70 at `82b2733`: Linux failed the floating-chart test and Windows the narrow-layout test (both fixed in
-  `b941ad0`: a skip off X11, and a page-only test). Windows also fails "an option's name keeps its strike and C/P in the
-  header" (`test_trading_ui.cpp:1123`), which fails on `main` too: not this work.
+- Full `swa_tests` at `7b924eb`: 600 cases; 599 pass, 1 skipped (an existing time-of-day test). One history test
+  ("…the minute in progress…", `test_history.cpp:659`) failed once in a full run and passes alone: it depends on the
+  clock, in code this work doesn't touch.
+- `[perf]`, the new case under load, 60 s: see 0015 "As built in H8".
+- CI on PR #70:
+  - at `82b2733`: Linux failed the floating-chart test, Windows the narrow-layout test (fixed in `b941ad0`).
+  - at `9cb414f`: Windows still couldn't narrow the page, which led to the real fix in `7b924eb` (the filter bar held
+    the page, and so the main window, about 1,550 px wide there). Linux failed "IB reconciliation reads open and
+    completed orders and the executions" (`test_ib_orders.cpp:484`), untouched by this work and passing locally three
+    times out of three: likely a timing race.
+  - Windows' "an option's name keeps its strike and C/P in the header" (`test_trading_ui.cpp`) fails on `main` too.
 - Smoke: `--demo --demo-trade-history --trade-history --fresh-workspace --screenshot out.png`, dark and light themes
   (theme: `Setting` `theme` = `["light"]` in the data folder's `user2.db`). The screenshots are not committed; rerun the
   command for the owner's H5 and H6 reviews.
@@ -55,7 +61,10 @@ On the overlay plan's amendments (recorded in 0015, 0016 and the plans):
   clamped to the calendar's month, the views switching back to Charts, "Fees pending", "1 contract", the KPI tooltips,
   the font change, the untested rules, the nits) except one: `28199f3`'s commit message ends "…and set_active on show and
   hide", but the code holds a lease. Reword it when the stack is merged (a squash merge rewrites it anyway).
-- **H6 (and `b941ad0`):** code review running when H7 was committed; H7 not yet reviewed.
+- **H6 (and `b941ad0`):** no correctness bug; its findings are fixed in `84ace07` (a chosen month without trades keeps
+  the page; Return, Enter and Space choose a calendar cell, also on macOS; `isInFloatingContainer` for the view switch;
+  the override cleared when the page changes the selection itself; titles and accessible texts). H7 and H8 are not yet
+  reviewed: the plan's final code-reviewer pass covers them.
 
 ## Pre-existing issues found (outside this plan)
 
@@ -66,9 +75,9 @@ On the overlay plan's amendments (recorded in 0015, 0016 and the plans):
 
 ## What is left
 
-1. code-reviewer on H6 (and `b941ad0`) and H7; CI green on PR #70.
-2. H8: hardening and docs (USER_JOURNEYS, RUNTIME_MODEL's status line, `orm.json`'s commit, STATUS, CLAUDE.md); the full
-   suites; the owner's paper check.
+1. CI green on PR #70; code-reviewer's final pass (H7, H8).
+2. The owner's paper check (plan H8 item 3) and sign-off. Done in H8 otherwise: the `[perf]` case under load, USER_JOURNEYS §8, RUNTIME_MODEL's status line, `orm.json`'s commit,
+   traceability, STATUS. CLAUDE.md already lists the test areas and CLI options.
 
 ## For the chart overlays (C1 to C4)
 

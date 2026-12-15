@@ -1,6 +1,6 @@
 # Plan: Trade history and performance page
 
-Status: **H0 done; H1 to H7 built (not yet merged); H8 not started.** Written 2026-12-13 and checked against `main` at `60c7a96`. On 2026-12-13 the owner
+Status: **H0 done; H1 to H8 built (not yet merged); the owner's paper check (H8 item 3) is outstanding.** Written 2026-12-13 and checked against `main` at `60c7a96`. On 2026-12-13 the owner
 answered D1 to D9 and set the year buttons. On 2026-12-14 the plan was reviewed against the mockup and re-checked against
 `main` at `9d9e726` (code references updated), and the owner answered D10 to D17. The same day the chart trade overlays
 (0016, [`chart-trade-overlays-plan.md`](chart-trade-overlays-plan.md)) amended H1, H2 and H3, marked "(0016)" below. It

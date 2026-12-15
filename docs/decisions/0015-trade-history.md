@@ -223,6 +223,19 @@ As built in H3 (2026-12-14):
   ticker is highlighted; ranked below the eighth row, it takes the eighth row's place.
 - Each chart's accessible description is a text summary of what it shows.
 
+## As built in H8 (2026-12-14)
+
+- **The page's width.** The filters (timeframe, month, account, ticker, kind) are in a flow layout and wrap onto a
+  second row when narrow; the badge and Refresh stay on the right. Without that the filter bar set the page's minimum
+  width (896 px on macOS, about 1,550 on the Windows CI runner), and since a stacked widget's minimum size is its largest
+  page's, shown or not, it held the main window that wide in the Charts view too. The page scrolls sideways when the
+  window is narrower than the calendar.
+- **Under load (measured, macOS, 60 s):** the 5,000 messages a second load with the page shown while the service
+  re-reads and rebuilds 20,000 fills every two seconds and the filters change every second: every one of 149,900 trades
+  reached its ordered consumer, in order; the GUI thread's longest gap between 10 ms ticks was 66 ms; the longest rebuild
+  (on the worker) 17 ms; the longest read chunk 1 ms. `[perf]`: "the trade history page keeps the GUI thread free under
+  the load while the service rebuilds 20,000 fills".
+
 ## To be measured (recorded here as each phase measures it)
 
 - **H1 (measured): the fill read's query plan.** With the bundled SQLite (3.54.1) and the user store's schema at

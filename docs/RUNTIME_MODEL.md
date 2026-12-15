@@ -6,7 +6,7 @@ Entity names used here are the `orm.json` names. The tables and fact types are n
 
 **Status:** audit of `main` at `7c90276`, 2026-12-12. Since `8bca147` the schema migrations in `src/store/stores.cpp` have
 gained only the user store's version 3 (`order_op.perm_id` dropped, `stores.cpp:112-117`). Line numbers refer to `e1b08bc`
-(refreshed 2026-12-13 with the stock order entry fixes, PRs #51 to #54 and #56; `docs/USER_JOURNEYS_FINDINGS.md` DOC-06).
+(refreshed 2026-12-13 with the stock order entry fixes, PRs #51 to #54 and #56; `docs/USER_JOURNEYS_FINDINGS.md` DOC-06). The trade history rows (`swa_trades`, the page, the calendar and the charts: decision 0015, H1 to H8) were checked against `84ace07` on 2026-12-14.
 
 **Method and limits.** The structs, containers, locks and thread hand-offs were found by search and then read at the cited
 lines. Nothing was run against a live broker, and not every `.cpp` was read in full. Claims are marked as one of:
