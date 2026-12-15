@@ -29,6 +29,7 @@
 #include "market/market.hpp"
 #include "market/registry.hpp"
 #include "trades/trade_history.hpp"
+#include "ui/pnl_calendar.hpp"
 
 namespace swa::ui {
 
@@ -301,7 +302,11 @@ TradeHistoryPanel::TradeHistoryPanel(AppContext& ctx, QWidget* parent) : QWidget
     auto* lv = new QVBoxLayout(left_);
     lv->setContentsMargins(0, 0, 0, 0);
     lv->setSpacing(10);
-    calendar_box_ = section("P&L calendar", "calendar_section", nullptr);
+    QVBoxLayout* cal_body = nullptr;
+    calendar_box_ = section("P&L calendar", "calendar_section", &cal_body);
+    calendar_box_->findChild<QLabel*>("calendar_section_title")->hide();  // the calendar's own title names the month
+    calendar_ = new PnlCalendar(calendar_box_);
+    cal_body->addWidget(calendar_);
     lv->addWidget(calendar_box_);
     // The day's trades: a header that collapses the table.
     day_box_ = new QFrame(left_);
@@ -406,6 +411,10 @@ TradeHistoryPanel::TradeHistoryPanel(AppContext& ctx, QWidget* parent) : QWidget
         set_day_collapsed(!day_collapsed_);
         Q_EMIT state_changed();
     });
+    connect(calendar_, &PnlCalendar::prev_requested, this, [this] { step_month(-1); });
+    connect(calendar_, &PnlCalendar::next_requested, this, [this] { step_month(+1); });
+    connect(calendar_, &PnlCalendar::day_clicked, this, &TradeHistoryPanel::show_day);
+    connect(calendar_, &PnlCalendar::week_clicked, this, &TradeHistoryPanel::show_week);
     connect(splitter_, &QSplitter::splitterMoved, this, [this] {
         if (splitter_->orientation() != Qt::Horizontal) return;
         wide_sizes_ = splitter_->sizes();
@@ -428,6 +437,7 @@ TradeHistoryPanel::TradeHistoryPanel(AppContext& ctx, QWidget* parent) : QWidget
     fill_tickers();
     style_ = PnlStyle::from(palette());
     day_model_->set_style(style_);
+    calendar_->set_style(style_);
     apply_style();
     update_message();
     refresh_sections();
@@ -629,6 +639,7 @@ void TradeHistoryPanel::set_day_collapsed(bool on) {
 void TradeHistoryPanel::emit_changed() {
     if (building_) return;
     day_chosen_ = false;  // a new selection starts on its latest day
+    cal_override_ = 0;    // and the calendar on its month
     update_message();
     refresh_sections();
     Q_EMIT selection_changed();
@@ -644,16 +655,52 @@ void TradeHistoryPanel::refresh_sections() {
     const auto res = svc_->results(s);
     refresh_cards(res.summary, s.kind);
     refresh_completeness();
-    // The calendar's month (D10): the chosen month, else the latest with trades.
-    if (s.month > 0) {
-        cal_year_ = s.from.year();
-        cal_month_ = s.month;
-    } else if (res.latest_month) {
-        cal_year_ = s.from.year();
-        cal_month_ = *res.latest_month;
-    } else {
-        cal_year_ = cal_month_ = 0;
+    // The calendar's month (D10): the chosen month; with Whole year, where Prev and Next moved it, else the latest with
+    // trades, else the timeframe's last.
+    const auto months = timeframe_months();
+    cal_year_ = s.from.year();
+    if (s.month > 0) cal_month_ = s.month;
+    else if (cal_override_ > 0 && months.contains(cal_override_)) cal_month_ = cal_override_;
+    else if (res.latest_month) cal_month_ = *res.latest_month;
+    else cal_month_ = months.isEmpty() ? 0 : months.back();
+    if (cal_month_ == 0) cal_year_ = 0;
+    refresh_calendar(s);
+    refresh_day();
+}
+
+QVector<int> TradeHistoryPanel::timeframe_months() const {
+    if (!svc_) return {};
+    const auto tfs = svc_->timeframes();
+    const int i = timeframes_->checkedId();
+    if (i < 0 || i >= tfs.size()) return {};
+    return trades::months(tfs[i], svc_->through());
+}
+
+void TradeHistoryPanel::refresh_calendar(const trades::Selection& s) {
+    if (cal_month_ <= 0) {
+        calendar_->set_month({}, false, false);
+        return;
     }
+    const auto months = timeframe_months();
+    const bool can_prev = !months.isEmpty() && cal_month_ > months.front();
+    const bool can_next = !months.isEmpty() && cal_month_ < months.back();
+    calendar_->set_month(svc_->month_grid(s, cal_year_, cal_month_), can_prev, can_next);
+}
+
+void TradeHistoryPanel::step_month(int delta) {
+    if (month_->currentData().toInt() > 0) {
+        // A month is chosen: the month box moves, and with it the whole page.
+        const int i = month_->currentIndex() + delta;
+        if (i >= 1 && i < month_->count()) month_->setCurrentIndex(i);
+        return;
+    }
+    // Whole year: only the calendar (and the day table under it) moves; the cards keep the year.
+    const auto months = timeframe_months();
+    const int m = cal_month_ + delta;
+    if (!months.contains(m)) return;
+    cal_override_ = m;
+    cal_month_ = m;
+    refresh_calendar(selection());
     refresh_day();
 }
 
@@ -810,6 +857,7 @@ void TradeHistoryPanel::refresh_day() {
     }
     day_header_->setText(title);
     day_model_->set_trades(list, week_);
+    calendar_->set_selection(day_from_, day_to_, week_);
     day_view_->setVisible(!list.isEmpty());
     day_empty_->setText(list.isEmpty() ? QString("No closed trades to list.") : QString());
     day_empty_->setVisible(list.isEmpty());
@@ -848,6 +896,7 @@ void TradeHistoryPanel::changeEvent(QEvent* e) {
     if (e->type() != QEvent::PaletteChange) return;
     style_ = PnlStyle::from(palette());
     day_model_->set_style(style_);
+    calendar_->set_style(style_);
     apply_style();
     refresh_sections();
 }
@@ -912,6 +961,7 @@ void TradeHistoryPanel::restore(const QJsonObject& o) {
     if (wide_sizes_.size() == 2 && splitter_->orientation() == Qt::Horizontal) splitter_->setSizes(wide_sizes_);
     set_day_collapsed(o["day_collapsed"].toBool(false));
     day_chosen_ = false;
+    cal_override_ = 0;
     ++building_;
     if (auto* b = timeframes_->checkedButton()) {
         // fill_timeframes keeps the checked button: clear it so the restored one wins.

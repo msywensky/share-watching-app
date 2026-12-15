@@ -1,9 +1,9 @@
 # Handoff: trade history H1 to H6 (2026-12-14)
 
 Where the implementation of [`trade-history-plan.md`](trade-history-plan.md) stands, what the reviews found, and what to
-do next. Written at the end of a session that ran out of budget. Phase state is in [`STATUS.md`](STATUS.md); decisions are
+do next. Written when a session ran out of budget, and kept up to date since. Phase state is in [`STATUS.md`](STATUS.md); decisions are
 in [`decisions/0015-trade-history.md`](decisions/0015-trade-history.md) and, for the chart overlays' amendments,
-[`decisions/0016-chart-trade-overlays.md`](decisions/0016-chart-trade-overlays.md). Delete this file when H6 is merged.
+[`decisions/0016-chart-trade-overlays.md`](decisions/0016-chart-trade-overlays.md). Delete this file when the trade history is merged.
 
 ## Branches
 
@@ -16,18 +16,22 @@ All are stacked on `main` at `713f351` (after PR #69, the overlay plan). Each ph
 | `feat/trade-history-h3` | `3ae6ab8` | H3: `TradeHistoryService`, wiring, CLI; the H2/H3 review fixes (`f5e7130`); 0016 amendment: leases, the demo's fixed session on DEMO1/DEMO2 |
 | `feat/trade-history-h4` | `28199f3` | H4: the Charts / Trade history view switch and the page frame |
 | `feat/trade-history-h5` | `bad3ef0` | H5: KPI cards, day table, completeness badge, `pnl_style`, fee estimates in Settings → Trading |
-| `feat/trade-history-h6` | this commit | H6 **in progress**: the calendar widget and draft tests, not built yet (see "H6") |
+| `feat/trade-history-h6` | the PR's head | this handoff (`82b2733`); the review and CI fixes for H1 to H5 (`b941ad0`); H6, the P&L calendar |
 
-The plan asks for one PR per phase. The draft PR opened from `feat/trade-history-h6` holds everything so it can be
-reviewed and CI-tested in one place; it can be split into the phase branches above when they are merged in order.
+The plan asks for one PR per phase. Draft PR #70, from `feat/trade-history-h6`, holds everything so it is reviewed and
+CI-tested in one place. The fixes in `b941ad0` touch H1, H2, H4 and H5 code, so the phase branches above don't have them:
+merge the PR whole, or split it with `b941ad0` going with H5.
 
 ## Checks run (macOS, AppleClang, Homebrew Qt 6.8)
 
-- Full `swa_tests` at `bad3ef0`: 581 cases, all pass. `"[trades]"`: 76 cases. `"[trades][ui]"`: 20 cases.
-- **Not run:** CI on Linux GCC and Windows MSVC, `ntf_tests` (untouched code), the `[perf]` load test.
+- Full `swa_tests` after the fixes (`b941ad0`): 584 cases pass, 1 skipped (an existing time-of-day test).
+  `"[trades][ui]"` with H6: 31 cases.
+- CI on PR #70 at `82b2733`: Linux failed the floating-chart test and Windows the narrow-layout test (both fixed in
+  `b941ad0`: a skip off X11, and a page-only test). Windows also fails "an option's name keeps its strike and C/P in the
+  header" (`test_trading_ui.cpp:1123`), which fails on `main` too: not this work.
 - Smoke: `--demo --demo-trade-history --trade-history --fresh-workspace --screenshot out.png`, dark and light themes
-  (theme: `Setting` `theme` = `"light"` in the data folder's `user2.db`). The screenshots were not committed; rerun the
-  command for the owner's H5 review.
+  (theme: `Setting` `theme` = `["light"]` in the data folder's `user2.db`). The screenshots are not committed; rerun the
+  command for the owner's H5 and H6 reviews.
 
 ## Owner decisions taken this session (2026-12-14)
 
@@ -42,31 +46,16 @@ On the overlay plan's amendments (recorded in 0015, 0016 and the plans):
 
 - **H2/H3 code review:** all seven findings fixed in `f5e7130`.
 - **Trading-safety review of `35328cc` (the fill read) and `bad3ef0` (Settings → Trading):** no blocking finding; no path
-  to an unintended, duplicate, lost or vanished order. Notes still open:
-  1. No test saves Settings → Trading with both an order service and the fee group (`ctx.brokers` set). Add one to
-     "Settings → Trading switches accounts and keeps the limits" with an invalid fee, and one with a replace-mode demo
-     router (reports no commission) to show its fee rows.
-  2. `read_fills` would read a text `"px"` as a price, and accepts any `basis`. Harmless before C1; tighten with
-     `json_type(...) IN ('real','integer')` or check in C1's review that only numbers are written.
-- **Code review of the 0016 amendments, H4 and H5:** no correctness bug in leases, the worker, the save path, the chart
-  demand rule or the KPI figures. Open findings, most severe first:
-  1. **Week view vs the weekly total (shows in H6).** `TradeHistoryPanel::show_week` lists Monday to Friday whole, but
-     `month_grid`'s weekly total counts only in-month days. Clamp the week to the calendar's month, and show the date in
-     the Time column in week mode ("Tue 15:50").
-  2. **Some actions don't switch back from the Trade history view:** Indicators → Script editor
-     (`main_window.cpp` ~504), `send_to_charts` / `new_chart_window` from a floating Watchlist or Portfolio, and the
-     `add_to_watchlist` handlers. Call `show_view(View::Charts)` there; add a test.
-  3. **Fees card says "not reported" when fees are only pending** (all fills IB with commissions not yet arrived). Add a
-     `Summary::fees_pending` flag in `summarise` and show "Fees pending".
-  4. **"1 contracts"** on the Options volume card: use the plural helper.
-  5. **KPI wording vs the plan:** no 0DTE-by-contracts tooltip (`Summary::zero_dte_contracts` unused); Largest win/loss
-     put the contract and date inline rather than in a tooltip (two dates on one line); the no-drawdown tooltip drops "by
-     closed trades per day". Implement, or record the deviation in 0015 "As built in H5".
-  6. **Stale commit message:** `28199f3`'s body ends "…and set_active on show and hide"; the code holds a lease.
-  7. **Untested rules:** the one-digit strip (`DEMO21…` with an empty master → DEMO2) and the `!own_root` branch of
-     `multiplier_assumed` (a DEMO1 option without an order multiplier).
-  8. Nits: KPI value fonts don't follow a font change; `place_cards` re-places on every narrow resize;
-     `restore()` doesn't reset `day_chosen_`; a misplaced comment above `history_env.fee_rate` in `main.cpp`.
+  to an unintended, duplicate, lost or vanished order. Its two notes are done in `b941ad0`: a test saves Settings →
+  Trading with an order service and the fee rows (a replace-mode demo router), and `read_fills` reads
+  `raw_json.underlying`'s fields only when their JSON type is the written one. For C1's review it asks that the quote
+  lookup can never delay, fail or skip `append_execution`, and that `INSERT OR IGNORE` by `exec_id` stays the only
+  de-duplication.
+- **Code review of the 0016 amendments, H4 and H5:** no correctness bug. Its findings are fixed in `b941ad0` (the week
+  clamped to the calendar's month, the views switching back to Charts, "Fees pending", "1 contract", the KPI tooltips,
+  the font change, the untested rules, the nits) except one: `28199f3`'s commit message ends "…and set_active on show and
+  hide", but the code holds a lease. Reword it when the stack is merged (a squash merge rewrites it anyway).
+- **H6:** not yet reviewed.
 
 ## Pre-existing issues found (outside this plan)
 
@@ -75,31 +64,12 @@ On the overlay plan's amendments (recorded in 0015, 0016 and the plans):
   filed under a synthesized "DEMO". Carry into C2 and C3.
 - IB execution corrections are linked only within one session (`src/ib/ib_account.cpp` ~614-619).
 
-## H6: what is done and what is left
+## What is left
 
-Done (this commit, not compiled into anything yet):
-- `src/ui/pnl_calendar.{hpp,cpp}`: `PnlCalendarModel` (rows are weeks, MON–FRI and WEEKLY TOTAL; roles for date, net,
-  trades, in-month, holiday, week, selected; tint by sign; accessible text), `PnlCalendarDelegate` (day number, net,
-  "N trades", "Holiday", the 2 px Highlight ring, a focus ring), `PnlCalendar` (title "P&L calendar — October 2026",
-  ‹ Prev month / month / Next month ›, the summary line "October 2026 summary: Net P&L … | N green days / M red days |
-  Win ratio …"; signals `prev_requested`, `next_requested`, `day_clicked`, `week_clicked`; Enter on a cell = click).
-- `tests/app/drafts/h6_calendar_tests.cpp.draft`: the plan's eight H6 tests, written against the API below, values
-  checked by hand against V10. Not in CMake.
-
-Left:
-1. Add `ui/pnl_calendar.cpp ui/pnl_calendar.hpp` to `swa_ui` in `src/CMakeLists.txt`; fix compile errors.
-2. In `TradeHistoryPanel`: put a `PnlCalendar` in `calendar_box_` (drop the section's own title or hide it), add
-   `calendar()` accessor. In `refresh_sections`, fill it from `svc_->month_grid(selection, cal_year_, cal_month_)`.
-3. D10 month logic: with a month chosen, Prev/Next change the month box (±1 index); with Whole year they move only the
-   calendar (keep an override month until the selection changes). Disable Prev at January and Next at the timeframe's
-   last month (`trades::months(tf, svc_->through())`). With Whole year and no trades, show the timeframe's last month.
-4. `day_clicked` → `show_day`, `week_clicked` → `show_week` (clamped, review finding 1); after `refresh_day`, call
-   `calendar->set_selection(day_from_, day_to_, week_)`. On a palette change, `calendar->set_style(style_)`.
-5. Move the draft tests into `tests/app/test_trades_ui.cpp` (they use `PageRig`, `add_v10` and `r.page->calendar()`),
-   delete `tests/app/drafts/`.
-6. Docs: STATUS H6, traceability row, RUNTIME_MODEL (the calendar model's copy of the grid and the override month),
-   plan status line, 0015 "As built in H6". Screenshot for the owner. Commit `feat: the trade history calendar`.
-7. code-reviewer on H6; then H7 (QPainter charts) and H8 (hardening, docs, the owner's paper check).
+1. code-reviewer on H6 (and `b941ad0`); CI green on PR #70.
+2. H7: the QPainter charts (`pnl_charts`: the axis helper, cumulative P&L, calls vs puts, by ticker) and their tests.
+3. H8: hardening and docs (USER_JOURNEYS, RUNTIME_MODEL's status line, `orm.json`'s commit, STATUS, CLAUDE.md); the full
+   suites; the owner's paper check.
 
 ## For the chart overlays (C1 to C4)
 

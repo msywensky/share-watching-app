@@ -93,7 +93,7 @@ QVariant PnlCalendarModel::data(const QModelIndex& idx, int role) const {
             case TradesRole: return row.trades;
             case InMonthRole: return true;
             case WeekRole: return true;
-            case SelectedRole: return sel_week_ && sel_from_ == row.monday;
+            case SelectedRole: return sel_week_ && sel_from_ >= row.monday && sel_from_ <= row.monday.addDays(4);
             default: return {};
         }
     }

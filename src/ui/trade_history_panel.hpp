@@ -34,6 +34,8 @@ class TradeHistoryService;
 
 namespace swa::ui {
 
+class PnlCalendar;
+
 // The day's trades (docs/trade-history-plan.md, "Day table"): a static model of closed trades, rebuilt when the day or
 // the data changes (not a LiveTableModel: nothing here ticks).
 class DayTradesModel : public QAbstractTableModel {
@@ -84,6 +86,7 @@ public:
     QSplitter* splitter() const { return splitter_; }
     QWidget* kpi_row() const { return kpi_row_; }
     QFrame* calendar_section() const { return calendar_box_; }
+    PnlCalendar* calendar() const { return calendar_; }
     QFrame* day_section() const { return day_box_; }
     QWidget* right_column() const { return right_; }
     bool day_collapsed() const { return day_collapsed_; }
@@ -100,7 +103,8 @@ public:
     DayTradesModel* day_model() const { return day_model_; }
     QTableView* day_view() const { return day_view_; }
     QToolButton* day_header() const { return day_header_; }
-    // The month the calendar shows: the chosen month, else the latest with trades (D10). {0, 0} without trades.
+    // The month the calendar shows (D10): the chosen month; with Whole year, the one Prev and Next moved to, else the latest
+    // with trades, else the timeframe's last. {0, 0} before the first read.
     QPair<int, int> calendar_month() const { return {cal_year_, cal_month_}; }
 
 Q_SIGNALS:
@@ -130,6 +134,10 @@ private:
     void refresh_cards(const trades::Summary& sum, trades::KindFilter kind);
     void refresh_completeness();
     void refresh_day();
+    void refresh_calendar(const trades::Selection& s);
+    // Prev (-1) or Next (+1) on the calendar: with a month chosen, the month box moves; with Whole year, only the calendar.
+    void step_month(int delta);
+    QVector<int> timeframe_months() const;  // the checked timeframe's months, through the date a fill made now lands on
     QFrame* card(const QString& name, const QString& title, const QStringList& lines);
     void place_cards(int columns);  // five in a row, or a grid of three columns when narrow
     qint64 to_local(Millis t) const;
@@ -168,6 +176,8 @@ private:
     QDate week_of_;  // the week's Monday (the range may start later: the month's first day)
     bool day_chosen_{false};  // chosen on the calendar: kept while the data changes
     int cal_year_{0}, cal_month_{0};
+    int cal_override_{0};  // with Whole year, the month Prev and Next moved the calendar to (0: none); reset by a new selection
+    PnlCalendar* calendar_{nullptr};
     PnlStyle style_;
     QList<int> wide_sizes_;  // the splitter's sizes side by side (saved); unused while narrow
     // What a restore asked for, applied as the lists fill (the service may not have read yet).
