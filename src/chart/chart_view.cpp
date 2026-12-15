@@ -698,6 +698,7 @@ void ChartView::render(QPainter& p) {
                 case LayerKind::Indicator: render_indicator_layer(p, pane, *l, 0); break;
                 case LayerKind::Trigger: render_trigger_layer(p, pane, *l); break;
                 case LayerKind::Drawings: render_drawings_layer(p, pane, *l); break;
+                case LayerKind::Trades: break;  // C3 in progress: render_trades_layer is declared, not yet written
             }
             p.setOpacity(1.0);
         }

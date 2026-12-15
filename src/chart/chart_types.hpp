@@ -7,8 +7,10 @@
 #include <QJsonObject>
 #include <QPointF>
 #include <QString>
+#include <QStringList>
 #include <QVector>
 
+#include <cstdint>
 #include <optional>
 
 #include "base/types.hpp"
@@ -43,7 +45,8 @@ struct ChartConfig {
     static ChartConfig from_json(const QJsonObject& o);
 };
 
-enum class LayerKind { Chart, Volume, Indicator, Trigger, Drawings };
+// Trades: the one fixed layer per window that draws the chosen account's trades on the symbol (0016, O5).
+enum class LayerKind { Chart, Volume, Indicator, Trigger, Drawings, Trades };
 QString layer_kind_name(LayerKind k);
 LayerKind layer_kind_from(const QString& key);
 
@@ -188,5 +191,85 @@ QVector<char> evaluate_rule(const TriggerRule& r, const SeriesValues& a, const S
 QVector<char> edges(const QVector<char>& holds);
 
 QString new_uid(const QString& prefix);
+
+// ---------------------------------------------------------------- trades (decision 0016, C3)
+// The Trades layer's `config` (O5): {"mode": "all"|"today", "stocks", "options", "lines", "text": "always"|"hover"}.
+// Off is the layer hidden, not a mode. A missing key, or a value it doesn't know, takes its default.
+struct TradesConfig {
+    bool today{false};
+    bool stocks{true}, options{true}, lines{true};
+    bool text_hover{false};  // labels and badges only for the trade under the pointer
+    QJsonObject to_json() const;
+    static TradesConfig from_json(const QJsonObject& o);
+    bool operator==(const TradesConfig&) const = default;
+};
+
+// What the trades are drawn in. The view resolves each role from its theme and ChartConfig when it paints (O6): a buy or a
+// sell (the marks), a trade's result (lines and badges: the up and down colours), and an open trade (amber).
+enum class TradeColourRole : std::uint8_t { Buy, Sell, Win, Loss, Scratch, Open };
+
+// One fill of a trade on the chart (one leg: a fill through zero is two marks, one per trade).
+struct TradeMark {
+    int trade{0};        // in TradeOverlay::trades
+    int leg{0};          // the trade's leg (Trade::legs order)
+    Millis time{0};      // where it goes: the fill's time on an intraday chart, noon New York of its trading day on others
+    double price{kNaN};  // a stock fill's price (its tick); NaN for an option
+    bool option{false};  // a diamond, else a triangle
+    bool buy{true};      // its colour
+    bool opening{true};  // filled, else hollow
+    bool expiry{false};  // the estimated close at expiry (D3, D17): dashed and hollow
+    bool above{false};   // above the bar: a stock sell, and every mark of a bearish option trade
+    bool ring{false};    // an amber ring: an opening mark of an open option trade (O8)
+    QString label;       // "582C ×10 @ 3.10", "100", "Expired (est.)"
+    QString filled_et;   // "17:42", for the card's note when the fill is outside the chart's bars (O9)
+};
+
+// A FIFO match: a line from an opening mark to the closing mark it was matched to (indices in TradeOverlay::marks).
+struct TradeLink {
+    int trade{0};
+    int from{0}, to{0};
+};
+
+// A closed trade's net and hold, beside its last closing mark (O7).
+struct TradeBadge {
+    int trade{0};
+    int mark{0};
+    QString text;  // "+$587.00 · 40m"
+    TradeColourRole role{TradeColourRole::Scratch};
+};
+
+// An open stock trade's average open price: an amber dashed line from its first opening fill to the right edge, and a tag
+// on the price axis (O8).
+struct OpenLine {
+    int trade{0};
+    Millis from{0};
+    double price{0};
+};
+
+// The hover card's text, built with the trade (the view adds the notes it alone knows: a fill outside the chart's bars).
+struct TradeCard {
+    QString title;        // "SPY 582C 0DTE · Long call · Closed"
+    QString account;      // "PAPER · DU•••123 · IB"
+    QStringList fills;    // one per fill
+    QStringList figures;  // hold, gross, fees and net; or what is open
+    QStringList notes;
+};
+
+struct OverlayTrade {
+    QString id;  // stable across rebuilds: the account and the first fill
+    TradeColourRole result{TradeColourRole::Scratch};  // its lines: the net, or an open trade's realised part
+    bool option{false};
+    bool open{false};
+    TradeCard card;
+};
+
+// Everything the Trades layer draws for one chart: plain data, no trade logic (ui::chart_trades builds it).
+struct TradeOverlay {
+    QVector<OverlayTrade> trades;
+    QVector<TradeMark> marks;  // by time
+    QVector<TradeLink> links;
+    QVector<TradeBadge> badges;
+    QVector<OpenLine> open_lines;
+};
 
 }  // namespace swa::chart

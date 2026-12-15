@@ -99,13 +99,14 @@ QString layer_kind_name(LayerKind k) {
         case LayerKind::Indicator: return "indicator";
         case LayerKind::Trigger: return "trigger";
         case LayerKind::Drawings: return "drawings";
+        case LayerKind::Trades: return "trades";
     }
     return "indicator";
 }
 
 LayerKind layer_kind_from(const QString& k) {
     return k == "chart" ? LayerKind::Chart : k == "volume" ? LayerKind::Volume : k == "trigger" ? LayerKind::Trigger
-           : k == "drawings" ? LayerKind::Drawings : LayerKind::Indicator;
+           : k == "drawings" ? LayerKind::Drawings : k == "trades" ? LayerKind::Trades : LayerKind::Indicator;
 }
 
 QJsonObject LayerItem::to_json() const {
@@ -144,6 +145,10 @@ QJsonObject LayerState::to_json() const {
         for (const auto& i : items) a.append(i.to_json());
         o["items"] = a;
     }
+    // The Trades layer's settings (0016 O5). Indicator and trigger layers keep theirs in their items, and always write
+    // "items", so a layer config never reads as the earlier one-item format.
+    if (kind == LayerKind::Trades) o["config"] = TradesConfig::from_json(config).to_json();
+    else if (!config.isEmpty()) o["config"] = config;
     return o;
 }
 
@@ -159,6 +164,7 @@ LayerState LayerState::from_json(const QJsonObject& o) {
     l.locked = o["locked"].toBool(false);
     l.pane = o["pane"].toInt();
     l.style = o["style"].toObject();
+    l.config = o["config"].toObject();
     for (const auto& v : o["items"].toArray()) l.items.push_back(LayerItem::from_json(v.toObject()));
     return l;
 }
@@ -415,6 +421,23 @@ QVector<char> edges(const QVector<char>& holds) {
     QVector<char> out(holds.size(), 0);
     for (int i = 1; i < holds.size(); ++i) out[i] = holds[i] && !holds[i - 1];
     return out;
+}
+
+// ---------------------------------------------------------------- trades
+QJsonObject TradesConfig::to_json() const {
+    return QJsonObject{{"mode", today ? "today" : "all"}, {"stocks", stocks},
+                       {"options", options},           {"lines", lines},
+                       {"text", text_hover ? "hover" : "always"}};
+}
+
+TradesConfig TradesConfig::from_json(const QJsonObject& o) {
+    TradesConfig c;
+    c.today = o["mode"].toString() == "today";
+    c.stocks = o["stocks"].toBool(true);
+    c.options = o["options"].toBool(true);
+    c.lines = o["lines"].toBool(true);
+    c.text_hover = o["text"].toString() == "hover";
+    return c;
 }
 
 }  // namespace swa::chart

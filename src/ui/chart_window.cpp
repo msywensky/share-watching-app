@@ -137,6 +137,7 @@ QString kind_title(chart::LayerKind k) {
         case chart::LayerKind::Indicator: return "Indicators";
         case chart::LayerKind::Trigger: return "Triggers";
         case chart::LayerKind::Drawings: return "Drawings";
+        case chart::LayerKind::Trades: return "Trades";
         case chart::LayerKind::Volume: return "Volume";
         case chart::LayerKind::Chart: return "Chart";
     }
@@ -148,6 +149,7 @@ QString kind_icon(chart::LayerKind k) {
         case chart::LayerKind::Indicator: return "moving_average";
         case chart::LayerKind::Trigger: return "trigger";
         case chart::LayerKind::Drawings: return "drawings";
+        case chart::LayerKind::Trades: return "trades";
         case chart::LayerKind::Volume: return "volume";
         case chart::LayerKind::Chart: return "chart";
     }
