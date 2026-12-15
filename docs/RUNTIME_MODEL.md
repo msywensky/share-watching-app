@@ -10,7 +10,7 @@ gained only the user store's version 3 (`order_op.perm_id` dropped, `stores.cpp:
 against `4f4a2e3` (`feat/chart-trades-c1`, on `main` at `fc200dc`) on 2026-12-15. The C2 rows (`trades::ChartTrades`, the
 recorded underlying on `trades::Fill`, the master's root rule and repair) were checked against `92b5936` (`feat/chart-trades-c2`, on
 `main` at `16f14ea`) on 2026-12-15. The C3 rows (`chart::TradeOverlay`, the chart's Trades layer, its lease and account, D12)
-were checked against the C3 commit on `feat/chart-trades-c3` (from `main` at `e1a15df`) on 2026-12-15.
+were checked against `1e41b8e` (`feat/chart-trades-c3`, on `main` at `e1a15df`) on 2026-12-15.
 
 **Method and limits.** The structs, containers, locks and thread hand-offs were found by search and then read at the cited
 lines. Nothing was run against a live broker, and not every `.cpp` was read in full. Claims are marked as one of:
