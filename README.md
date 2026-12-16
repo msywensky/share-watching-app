@@ -31,16 +31,25 @@ written from IB's public protocol documentation; it contains no IB SDK code.
 - **Option chains**: **View → Option chain** (or `--option-chain`) shows a stock's chain with dropdowns
   for the expiry (M = monthly, W = weekly, with days to expiry) and for how many strikes, and can centre
   the strikes on the last price. Contracts stream within the provider's quote capacity; the rest show as
-  not streaming.
+  not streaming. The chain's **Trade** button shows Quick Trade beside it (see trading, below).
 - **Broker portfolio** (IB): positions and account values come from the broker only. Manual
   transactions, CSV import and the cost-basis engine were removed. Positions are marked from the live
   stream where the market data allows it; delayed data never gives a live mark.
 - **Single-leg trading** (off until you switch it on):
   - Turn it on per account in **Settings → Trading**. The page only appears when a broker that can trade
     is registered; every order still needs a confirmation.
-  - Open the ticket from a chart's right-click menu (**Trade SYMBOL…**) or from the option chain. Orders
-    are single-leg, limit or market, DAY only. The ticket previews the order (IB's `whatIf`: commission,
-    margin change and equity after the order) before it is confirmed.
+  - Open the ticket from a chart's right-click menu (**Trade SYMBOL…**) or from the option chain's
+    (**Buy …** / **Sell …**). Orders are single-leg, limit or market, DAY only. The ticket previews the order
+    (IB's `whatIf`: commission, margin change and equity after the order) before it is confirmed.
+  - **Quick Trade** is a compact order form beside the option chain (its **Trade** button shows or hides it).
+    Click a call or a put to load it: a click on Bid follows the bid, on Ask the ask, and on any other cell of that
+    side the mid. Strike loads nothing. The price drop-down switches between Ask, Mid and Bid (↑ marks the one being
+    followed); changing the price yourself stops following. While following, a price that isn't live (stale,
+    one-sided, crossed, delayed or a snapshot) turns BUY and SELL off with the reason; a typed price lifts that.
+    **SELL only sells what you hold**: a long position, less the working, pending and Unknown sells against it, so
+    there are no naked shorts from the panel (the full ticket still allows them, with its warning). The header shows
+    PAPER or LIVE beside the account. Every order goes through the same confirmation as the ticket, and the price sent
+    is the price shown when you pressed. A new underlying clears the form; another expiry or re-centring keeps it.
   - Per-account limits on contracts, shares and notional value apply before anything is sent.
   - **View → Orders** lists Working, Filled, Closed and Unknown orders. An order is Unknown when the app
     has not had a clear answer from the broker (for example, no acknowledgement within 10 seconds); it
@@ -307,6 +316,10 @@ $env:SWA_IB_LIVE_PORT = "7497"; build\bin\swa_tests.exe "a real paper TWS report
 ## Documentation
 
 - `docs/ib-alpaca-trading-plan.md`: the phased plan, the source of truth for the rebuild.
+- `docs/STATUS.md`: what each phase has built, what is merged, and the owner's checks still open.
+- Feature plans, each with its decision record in `docs/decisions/`: `docs/trade-history-plan.md` (0015),
+  `docs/chart-trade-overlays-plan.md` (0016) and `docs/quick-trade-plan.md` (Quick Trade, 0017).
+- `docs/USER_JOURNEYS.md`: what a user does, step by step, and the tests behind each step.
 - `docs/decisions/`: design decisions and the deviations from the original design.
 - `docs/requirements-traceability.md`: requirements mapped to code and tests.
 - `CONTRIBUTING.md`: how to contribute, and the clean-room rule for the IB client.

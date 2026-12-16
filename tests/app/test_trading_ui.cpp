@@ -10,6 +10,9 @@
 #include <QLabel>
 #include <QPointer>
 #include <QPushButton>
+#include <QHeaderView>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QTabBar>
 #include <QTableView>
 #include <QToolButton>
@@ -18,6 +21,8 @@
 #include <QStyle>
 #include <QKeyEvent>
 #include <QWheelEvent>
+#include <QFontMetricsF>
+#include <QLayout>
 #include <QLineEdit>
 #include <QDialog>
 #include <QSplitter>
@@ -2347,6 +2352,29 @@ TEST_CASE("Quick Trade screenshots for review", "[.screens]") {
         c.qt()->grab().save(dir + QString("/quicktrade-%1-sell-working.png").arg(is_dark ? "dark" : "light"));
     }
     qApp->setPalette(original);
+    // Q4: a narrow chain window, and a larger font.
+    {
+        ChainUi c;
+        c.p->resize(640, 420);
+        c.click(2, true, ui::ChainField::Ask);
+        REQUIRE(wait_for([&] { return c.qt()->form()->contract().has_value(); }));
+        spin(1200);
+        c.p->grab().save(dir + "/quicktrade-narrow.png");
+    }
+    const QFont font = qApp->font();
+    QFont big = font;
+    big.setPointSizeF(font.pointSizeF() * 1.5);
+    qApp->setFont(big);
+    {
+        ChainUi c;
+        c.p->resize(1500, 560);
+        c.click(2, true, ui::ChainField::Ask);
+        REQUIRE(wait_for([&] { return c.qt()->form()->contract().has_value(); }));
+        c.q.ask_time = QDateTime::currentMSecsSinceEpoch() - 42000;
+        spin(1300);
+        c.p->grab().save(dir + "/quicktrade-big-font.png");
+    }
+    qApp->setFont(font);
 }
 
 // ---------------------------------------------------------------- Quick Trade: Buy (Q2)
@@ -2945,6 +2973,16 @@ TEST_CASE("Quick Trade acknowledges a warning for one side only", "[trading][ui]
     CHECK(qt->ack_box(market::Side::Buy, "duplicate")->text() == "Buy again");
     CHECK(qt->ack_box(market::Side::Buy, "duplicate")->isVisible());
     CHECK(qt->ack_box(market::Side::Sell, "duplicate")->isVisible());
+    // The boxes go under the line, one under the other, inside the panel: beside the line they'd squeeze its text.
+    {
+        auto* buy_box = qt->ack_box(market::Side::Buy, "duplicate");
+        auto* sell_box = qt->ack_box(market::Side::Sell, "duplicate");
+        REQUIRE(buy_box->parentWidget() == qt->status_label()->parentWidget());
+        CHECK(buy_box->geometry().top() > qt->status_label()->geometry().bottom());
+        CHECK(sell_box->geometry().top() > qt->status_label()->geometry().bottom());
+        CHECK_FALSE(buy_box->geometry().intersects(sell_box->geometry()));
+        for (auto* box : {buy_box, sell_box}) CHECK(box->mapTo(qt, QPoint(box->width(), 0)).x() <= qt->width());
+    }
     CHECK_FALSE(qt->buy_button()->isEnabled());
     CHECK_FALSE(qt->sell_button()->isEnabled());
     qt->ack_box(market::Side::Buy, "duplicate")->setChecked(true);
@@ -3260,4 +3298,169 @@ TEST_CASE("a close confirmed by Quick Trade is refused at the router's last look
     CHECK(c.order(ref).state == market::OrderState::Rejected);
     CHECK(c.order(ref).message.contains("changed while it waited"));
     CHECK(c.order(ref).broker_order_id.isEmpty());  // the broker never took it
+}
+
+// ---------------------------------------------------------------- Quick Trade: polish (Q4)
+
+TEST_CASE("in a narrow window the chain scrolls sideways around Strike instead of squeezing its columns", "[trading][ui][quicktrade][narrow]") {
+    ChainUi c;
+    auto* view = c.p->view();
+    auto* qt = c.qt();
+    c.load_call_ask();
+    REQUIRE(view->horizontalScrollBar()->maximum() == 0);  // 1500 px: everything fits, the columns stretch
+    c.p->resize(640, 420);
+    spin(50);
+    auto* hh = view->horizontalHeader();
+    for (int col = 0; col < c.p->model()->columnCount(); ++col) CHECK(hh->sectionSize(col) >= hh->minimumSectionSize());
+    CHECK(hh->minimumSectionSize() >= view->fontMetrics().horizontalAdvance("00,000"));
+    CHECK(view->horizontalScrollBar()->maximum() > 0);
+    const QRect strike = view->visualRect(c.p->model()->index(0, c.p->model()->strike_column()));
+    CHECK(strike.left() >= 0);
+    CHECK(strike.right() <= view->viewport()->width());
+    // The panel keeps its width and stays whole in the window.
+    CHECK(qt->mapTo(c.p.get(), QPoint(qt->width(), 0)).x() <= c.p->width());
+    CHECK(qt->buy_button()->isVisibleTo(c.p.get()));
+    CHECK(qt->sell_button()->geometry().right() <= qt->width());
+    c.p->resize(1500, 420);
+    spin(50);
+    CHECK(view->horizontalScrollBar()->maximum() == 0);
+}
+
+TEST_CASE("Tab goes through Quick Trade's fields in reading order, then BUY and SELL", "[trading][ui][quicktrade][keyboard]") {
+    ChainUi c;
+    auto* qt = c.qt();
+    c.load_call_ask();
+    const QList<QWidget*> expected = {qt->account_box(), qt->quantity_box(), qt->price_box(), qt->price_mode_box(),
+                                      qt->limit_button(), qt->market_button(), qt->buy_button(), qt->sell_button()};
+    QList<QWidget*> seen;
+    QWidget* w = qt->account_box();
+    for (int i = 0; i < 200 && seen.size() < expected.size(); ++i, w = w->nextInFocusChain())
+        if (expected.contains(w) && !seen.contains(w)) seen << w;
+    CHECK(seen == expected);
+    for (auto* step : qt->findChildren<QToolButton*>()) CHECK(step->focusPolicy() == Qt::NoFocus);  // the arrow keys step
+}
+
+TEST_CASE("Quick Trade grows with the font and its text still fits", "[trading][ui][quicktrade][font]") {
+    auto fits = [](ui::QuickTradePanel* qt) {
+        for (auto* l : qt->findChildren<QLabel*>())
+            if (l->isVisibleTo(qt) && !l->wordWrap() && !l->text().isEmpty()) {
+                INFO(l->objectName().toStdString() << ": " << l->text().toStdString());
+                CHECK(l->minimumSizeHint().width() <= l->width());
+            }
+        for (auto* b : qt->findChildren<QPushButton*>()) {
+            INFO(b->text().toStdString());
+            CHECK(b->minimumSizeHint().width() <= b->width());
+        }
+        for (auto* box : qt->findChildren<QComboBox*>()) CHECK(box->minimumSizeHint().width() <= box->width());
+    };
+    int normal = 0;
+    {
+        ChainUi c;
+        c.load_call_ask();
+        spin(50);
+        normal = c.qt()->width();
+        fits(c.qt());
+    }
+    const QFont font = qApp->font();
+    QFont big = font;
+    big.setPointSizeF(font.pointSizeF() * 1.5);
+    qApp->setFont(big);
+    {
+        ChainUi c;
+        c.p->resize(1500, 600);
+        c.load_call_ask();
+        spin(50);
+        // The panel is as wide as its rows need (frames, arrows and margins don't grow with the font): wider, and whole.
+        CHECK(c.qt()->width() > normal);
+        CHECK(c.qt()->width() == c.qt()->minimumSizeHint().width());
+        fits(c.qt());
+    }
+    qApp->setFont(font);
+}
+
+TEST_CASE("in a short dock Quick Trade scrolls instead of squeezing its rows", "[trading][ui][quicktrade][narrow]") {
+    ChainUi c;
+    auto* qt = c.qt();
+    c.load_call_ask();
+    c.p->resize(1500, 220);  // shorter than the panel
+    spin(50);
+    CHECK(qt->height() >= qt->minimumSizeHint().height());
+    for (QWidget* w : {static_cast<QWidget*>(qt->quantity_box()), static_cast<QWidget*>(qt->price_box()),
+                       static_cast<QWidget*>(qt->buy_button()), static_cast<QWidget*>(qt->sell_button())})
+        CHECK(w->height() >= w->minimumSizeHint().height());
+    auto* area = qobject_cast<QScrollArea*>(qt->parentWidget()->parentWidget());
+    REQUIRE(area);
+    CHECK(area->verticalScrollBar()->isVisible());
+    CHECK(area->width() >= qt->width() + area->verticalScrollBar()->width());  // the bar doesn't cover the panel
+    c.p->resize(1500, 600);
+    spin(50);
+    CHECK_FALSE(area->verticalScrollBar()->isVisible());
+    CHECK(area->width() == qt->width());
+}
+
+TEST_CASE("Quick Trade's boxes hold a price of 999.99 and the panel is no wider than its rows", "[trading][ui][quicktrade][narrow]") {
+    ChainUi c;
+    auto* qt = c.qt();
+    c.load_call_ask();
+    spin(50);
+    auto* price = qt->price_box();
+    auto* edit = price->findChild<QLineEdit*>();
+    REQUIRE(edit);
+    // QLineEdit scrolls the text once it, a pixel for rounding and the cursor don't fit inside its 2 px margins.
+    auto whole = [&](const QString& text) {
+        INFO(text.toStdString() << " in " << edit->width() << " px");
+        CHECK(edit->width() - 4 >= qRound(QFontMetricsF(edit->font()).horizontalAdvance(text)) + 1 + 1);
+    };
+    const int w999 = price->width_for("999.99");
+    CHECK(price->width() == w999);
+    CHECK(qt->quantity_box()->width() == w999);  // the same width, so the rows line up; 9999 fits in it
+    whole("999.99");
+    CHECK(w999 < edit->fontMetrics().horizontalAdvance("999.99") * 2);
+    CHECK(qt->width() == qt->minimumSizeHint().width());  // as narrow as its widest row
+    const int inner = qt->contentsRect().width() - qt->layout()->contentsMargins().left() - qt->layout()->contentsMargins().right();
+    CHECK(std::abs(qt->buy_button()->width() - qt->sell_button()->width()) <= 1);  // BUY and SELL share the row
+    CHECK(qt->buy_button()->width() < inner / 2 + 1);
+    // A price over 999.99 widens the boxes and the panel while it shows, so the text never hides the value.
+    const int narrow = qt->width();
+    price->setValue(1234.55);
+    spin(50);
+    CHECK(price->width() == price->width_for(price->text()));
+    CHECK(price->width() > w999);
+    CHECK(qt->quantity_box()->width() == price->width());
+    whole(price->text());
+    CHECK(qt->width() > narrow);
+    CHECK(qt->width() == qt->minimumSizeHint().width());
+    auto* area = qobject_cast<QScrollArea*>(qt->parentWidget()->parentWidget());
+    REQUIRE(area);
+    CHECK(area->width() == qt->width());  // the chain makes room
+    price->setValue(18.80);
+    spin(50);
+    CHECK(price->width() == w999);
+    CHECK(qt->width() == narrow);
+    // Typed, before it is committed: the box widens as the text grows.
+    type_into(price, "4321.05");
+    CHECK(edit->text() == "4321.05");
+    CHECK(price->value() == Catch::Approx(18.80));  // not taken yet
+    whole(edit->text());
+    type_into(price, "18.80");
+    spin(50);
+    CHECK(price->width() == w999);
+    // The account box shows the account alone (the badge says PAPER); its list and tooltip keep the whole text.
+    auto* box = qt->account_box();
+    REQUIRE(box->currentIndex() >= 0);
+    CHECK(box->currentText().endsWith(" · PAPER"));
+    CHECK(box->toolTip().contains(box->currentText()));
+    CHECK(box->width() < box->fontMetrics().horizontalAdvance(box->currentText()) + 20);
+    CHECK(box->width() >= box->fontMetrics().horizontalAdvance(box->currentText().section(" · ", 0, 0)));
+    // An account that arrives after the box was laid out with none still fits: as when the broker connects after the
+    // window opens (the box was cut to the width of "Account").
+    c.u.broker->stop();
+    REQUIRE(wait_for([&] { return box->count() == 0; }));
+    box->updateGeometry();
+    spin(50);
+    c.u.broker->start();
+    REQUIRE(wait_for([&] { return box->count() == 1; }));
+    spin(50);
+    CHECK(box->width() >= box->minimumSizeHint().width());
+    CHECK(qt->width() == qt->minimumSizeHint().width());
 }

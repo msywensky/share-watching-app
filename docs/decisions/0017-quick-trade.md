@@ -85,6 +85,28 @@ changes. The panel is a second face over the ticket's own logic, which Q0 moves 
 - **IB, outside orders:** without TWS's Master API client ID, a sell placed in TWS after connecting is netted only from
   the next Refresh or reconnect. The plan says so; the owner's paper check also places a sell in TWS.
 
+## As built (Q1 to Q4, 2026-12-16)
+
+- **Q1**: a new contract resets the type to Limit with the quantity; loading the same contract again changes only the
+  price mode. The pointer over the chain holds the automatic re-centre as well as the scroll.
+- **Q2**: an outcome that closed the dialog ("Nothing was transmitted") stays on the status line until the next change.
+  A demo-broker reconnect takes its account off the login for a moment, so the panel drops the account choice, as the
+  ticket does.
+- **Q3**: the sell rule is `QuickTradePanel::sell_problem`; a sell is validated only once it allows it. With an
+  unresolved Unknown sell, the order service also refuses any other sell of the contract until it is resolved.
+- **Q4**: the chain's columns keep a readable width and the table scrolls sideways around Strike in a narrow window,
+  with or without the panel. The panel is as wide as its widest row, usually the price row, so it follows the font
+  and never cuts text off: the quantity and price boxes hold a price of 999.99 (an option's price; a quantity up to
+  9999 fits too), and a longer price widens both while it is shown, since the price sent is the price shown. BUY and
+  SELL share the row. In a short dock (the dock manager lets a dock shrink below its content) the panel scrolls
+  instead of squeezing its rows. Tab goes through the fields in reading order, then BUY and SELL; the step buttons take
+  no focus. The account box shows the masked account alone, beside the PAPER or LIVE badge; its list and tooltip keep
+  the whole "DE•••001 · PAPER", so a choice among accounts still shows which are live. "Trading off" is on the status
+  line and the item's tooltip (the header has no room for it). A warning's acknowledge box goes under the status line.
+- **For the owner's paper check**: IB stamps an option's bid and ask times only when the price changes, so a quiet
+  option that is still streaming reads "Quote N s old, not live" after 15 s and BUY and SELL are off while following
+  (a typed price still sends). Whether a streaming line with no change counts as live is the owner's to decide.
+
 ## Consequences
 
 - `OrderFormCore` (Q0) holds the instrument, its contract and lookup, the quote hold, the account-pick rule, the
