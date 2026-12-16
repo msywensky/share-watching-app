@@ -292,6 +292,37 @@ TEST_CASE("the account reads the account and positions, and publishes a complete
     CHECK(account.held("MSFT") == std::optional<double>(0.0));
 }
 
+// A read sent on one connection and answered after a reconnect may predate fills reported while the stream was down: its
+// list carries the connection it was read on (so the order service doesn't trust it), and the positions are read again.
+TEST_CASE("a positions read that straddles a reconnect carries its own connection, and is read again", "[alpaca][trading][account]") {
+    auto t = std::make_unique<FakeHttp>();
+    auto shared = t->shared;
+    shared->handler = [](const market::HttpRequest& r) {
+        if (r.url.path() == "/v2/account") return http(200, kAccountJson);
+        if (r.url.path() == "/v2/positions") return http(200, kPositionsJson);
+        return http(404, "{}");
+    };
+    shared->delay = [](const market::HttpRequest&) { return 150; };
+    alpaca::AlpacaRest rest(paper_config(), std::move(t));
+    hub::DataHub hub;
+    alp_trading::AlpacaAccount account(rest, hub);
+    quint64 generation = 1;
+    account.set_generation_source([&] { return generation; });
+    std::vector<market::PositionList> lists;
+    auto sub = hub.subscribe_direct(market::PositionsTopic{"alpaca"}, [&](const market::PositionList& l) { lists.push_back(l); });
+
+    account.reload();
+    REQUIRE(wait_until([&] { return shared->count_path("/v2/positions") == 1; }));
+    ++generation;  // the stream reconnected while the read was out
+    REQUIRE(wait_until([&] { return !lists.empty(); }));
+    CHECK(lists.front().complete);
+    CHECK(lists.front().generation == 1);  // not the new connection's
+    REQUIRE(wait_until([&] { return lists.size() >= 2; }));
+    CHECK(shared->count_path("/v2/positions") == 2);
+    CHECK(lists.back().complete);
+    CHECK(lists.back().generation == 2);
+}
+
 TEST_CASE("the account summary carries the day's P&L and the positions' unrealised total", "[alpaca][trading][account]") {
     SECTION("the figures") {
         alp_trading::AccountInfo a;
