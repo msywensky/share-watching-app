@@ -24,6 +24,7 @@
 #include "market/broker.hpp"
 #include "trading/order_service.hpp"
 #include "ui/app_context.hpp"
+#include "ui/order_form.hpp"
 
 class QAbstractButton;
 class QCheckBox;
@@ -133,10 +134,11 @@ public:
     void reload_settings();
 
     // Tests.
-    const Instrument& instrument() const { return in_; }
+    const Instrument& instrument() const { return core_->instrument(); }
+    OrderFormCore* form() const { return core_; }
     bool amending() const { return !target_ref_.isEmpty(); }
     bool account_lost() const { return account_lost_; }
-    bool contract_resolved() const { return contract_.has_value(); }
+    bool contract_resolved() const { return core_->contract().has_value(); }
     QComboBox* account_box() const { return account_; }
     QPushButton* buy_button() const { return buy_; }
     QPushButton* sell_button() const { return sell_; }
@@ -218,13 +220,13 @@ private:
     bool have_account() const;
     market::IOrderRouter* router() const;
 
+    const Instrument& in() const { return core_->instrument(); }
+
     AppContext& ctx_;
     orders::OrderService* svc_;
-    Instrument in_;
+    // The instrument, its contract and the lookup, the quote hold, and the sending sequence (shared with Quick Trade).
+    OrderFormCore* core_;
     QString target_ref_;  // amend
-    std::optional<market::BrokerContract> contract_;
-    QString contract_broker_;
-    quint64 resolve_seq_{0};
     quint64 preview_seq_{0};  // a preview answer for an older draft is dropped
     bool loading_{false};
     bool following_{false};  // the limit box is being set by the followed price, not by the owner
@@ -232,16 +234,12 @@ private:
     QSet<QString> acks_;
     QVector<orders::Issue> issues_;
     QHash<QString, QCheckBox*> ack_boxes_;  // warning code -> its acknowledge box, kept across revalidations
-    hub::Subscription quote_sub_, feed_sub_;
-    history::QuoteWatch quote_hold_;  // the instrument's price (stock or option), while the ticket is shown
     QTimer age_timer_;
     QString last_ref_;
     // The status line's sources, highest priority first: an outcome (sent, refused, ...), the contract lookup, then what
     // validate() returned (a warning, else the trading state).
     QString transient_;
     Kind transient_kind_{Kind::None};
-    bool finding_{false};
-    QString contract_msg_;
     QString status_plain_;
     QColor border_;  // the window border: PAPER blue, LIVE red, neutral without an account
 

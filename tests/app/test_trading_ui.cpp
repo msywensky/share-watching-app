@@ -1818,3 +1818,77 @@ TEST_CASE("clicking a non-zero position fills the quantity", "[trading][ui]") {
     u.ticket->position_button()->click();
     CHECK(u.ticket->quantity_box()->value() == Catch::Approx(3));
 }
+
+// ---------------------------------------------------------------- the shared order form (docs/quick-trade-plan.md, Q0)
+
+TEST_CASE("the ticket sends the confirmed price though its followed price moves while the dialog is open", "[trading][ui][orderform]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Buy, 1, 9.50);
+    u.ticket->ask_button()->click();  // follow the ask: 10.05
+    REQUIRE(u.ticket->limit_box()->value() == Catch::Approx(10.05));
+    double shown_while_open = 0;
+    u.ticket->on_confirm_dialog = [&](ui::OrderConfirmDialog* d) {
+        u.bid = 10.25;  // the market moves behind the open dialog
+        u.ask = 10.30;
+        wait_for([&] { return u.ticket->limit_box()->value() == Catch::Approx(10.30); }, 3000);
+        shown_while_open = u.ticket->limit_box()->value();
+        QTimer::singleShot(0, d, [d] { d->place_button()->click(); });
+    };
+    u.ticket->submit_button()->click();
+    CHECK(shown_while_open == Catch::Approx(10.30));  // the ticket kept following
+    REQUIRE(wait_for([&] { return u.only_order() != nullptr; }));
+    CHECK(u.only_order()->request.limit_price == Catch::Approx(10.05));  // what was confirmed is what is sent
+}
+
+TEST_CASE("a followed mid goes on the ladder: passive for the ticket, nearest for Quick Trade, a tie down", "[trading][ui][orderform]") {
+    market::TickLadder l;
+    l.tiers = {{0, 0.05}};
+    market::MarketQuote q;
+    q.bid = 18.80;
+    q.ask = 19.85;  // mid 19.325: between 19.30 and 19.35, exactly halfway
+    using ui::Follow;
+    using ui::MidRounding;
+    CHECK(ui::followed_price(q, Follow::Mid, market::Side::Buy, l, MidRounding::Passive) == Catch::Approx(19.30));
+    CHECK(ui::followed_price(q, Follow::Mid, market::Side::Sell, l, MidRounding::Passive) == Catch::Approx(19.35));
+    CHECK(ui::followed_price(q, Follow::Mid, market::Side::Buy, l, MidRounding::Nearest) == Catch::Approx(19.30));
+    CHECK(ui::followed_price(q, Follow::Mid, market::Side::Sell, l, MidRounding::Nearest) == Catch::Approx(19.30));
+    q.ask = 19.90;  // mid 19.35: on the ladder
+    CHECK(ui::followed_price(q, Follow::Mid, market::Side::Buy, l, MidRounding::Nearest) == Catch::Approx(19.35));
+    q.ask = 19.87;  // mid 19.335: nearer 19.35
+    CHECK(ui::followed_price(q, Follow::Mid, market::Side::Buy, l, MidRounding::Nearest) == Catch::Approx(19.35));
+    CHECK(ui::followed_price(q, Follow::Bid, market::Side::Buy, l, MidRounding::Nearest) == Catch::Approx(18.80));
+    CHECK(ui::followed_price(q, Follow::Ask, market::Side::Sell, l, MidRounding::Nearest) == Catch::Approx(19.87));
+    q.bid = kNaN;
+    CHECK(std::isnan(ui::followed_price(q, Follow::Mid, market::Side::Buy, l, MidRounding::Nearest)));
+    CHECK(std::isnan(ui::followed_price(q, Follow::Bid, market::Side::Buy, l, MidRounding::Nearest)));
+    CHECK(ui::followed_price(q, Follow::Ask, market::Side::Buy, l, MidRounding::Nearest) == Catch::Approx(19.87));
+}
+
+TEST_CASE("a followed price is live only with its own sides, positive, not crossed and fresh", "[trading][ui][orderform]") {
+    using ui::Follow;
+    const Millis now = 1'000'000'000;
+    market::MarketQuote q;
+    q.bid = 1.10;
+    q.ask = 1.20;
+    q.bid_time = q.ask_time = now - 1000;
+    CHECK(ui::follow_problem(q, Follow::Bid, now, 15000).isEmpty());
+    CHECK(ui::follow_problem(q, Follow::Mid, now, 15000).isEmpty());
+    CHECK(ui::follow_problem(q, Follow::None, now, 15000).isEmpty());
+    CHECK(ui::follow_problem(std::nullopt, Follow::Ask, now, 15000) == "No quote yet");
+    auto one_sided = q;
+    one_sided.ask = kNaN;
+    CHECK(ui::follow_problem(one_sided, Follow::Bid, now, 15000).isEmpty());
+    CHECK(ui::follow_problem(one_sided, Follow::Ask, now, 15000) == "No ask");
+    CHECK(ui::follow_problem(one_sided, Follow::Mid, now, 15000) == "No ask");
+    auto zero = q;
+    zero.bid = 0;
+    CHECK(ui::follow_problem(zero, Follow::Bid, now, 15000) == "No bid");
+    auto crossed = q;
+    crossed.bid = 1.30;
+    CHECK(ui::follow_problem(crossed, Follow::Ask, now, 15000) == "Quote is crossed");
+    auto old = q;
+    old.ask_time = now - 42000;  // only the ask is old
+    CHECK(ui::follow_problem(old, Follow::Bid, now, 15000).isEmpty());
+    CHECK(ui::follow_problem(old, Follow::Ask, now, 15000) == "Quote 42 s old, not live");
+    CHECK(ui::follow_problem(old, Follow::Mid, now, 15000) == "Quote 42 s old, not live");
+}
