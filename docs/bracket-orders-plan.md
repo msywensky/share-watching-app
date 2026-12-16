@@ -1,0 +1,452 @@
+# Plan: Bracket orders on the chart
+
+Status: **Draft for the owner's review, 2026-12-16** (decision 0018). Written 2026-12-16, checked against `main` at `14ee2a3`.
+Revised the same day after a review ([`bracket-orders-plan-review.md`](bracket-orders-plan-review.md)): the exits are one
+OCO pair on every broker, exits net conservatively, exits whose entry died unfilled are cancelled, a position reduced
+under working exits is flagged, and the paper checklists grew. What was changed for each finding is at the end
+("Review findings").
+Mockup: [`mockups/bracket-orders.html`](mockups/bracket-orders.html) (six screens: place, adjust, review and working for a
+stock; an option bracket held by IB; and an option bracket held by the app, marked **ruled out** on the screen itself and
+kept only to show what was rejected). Phases are
+numbered **B0 to B10**. Decisions go in `docs/decisions/0018-bracket-orders.md`. When a phase starts, `STATUS.md` changes
+in the same change.
+
+## What it is
+
+A bracket is three orders sent together: an **entry**, a **take profit** and a **stop loss**. The two exits wait until the
+entry fills, and when one of them fills the broker cancels the other. The owner places a bracket on a chart: right-click
+at a price, or pick the Bracket tool and click. Three lines appear: the entry, the target and the stop. The owner drags
+them into place and confirms once for all three. While the orders work, the chart shows them, and a dragged line
+changes the order at the broker.
+
+Stocks come first, on IB and Alpaca. Then option brackets on IB, whose exits trigger on the **underlying's** price and
+are held by IB.
+
+## Decided (owner, 2026-12-16)
+
+| | |
+|---|---|
+| Scope | Stock brackets on IB and Alpaca, then option brackets on IB triggered by the underlying's price. IB holds the option exits (order conditions). **No exits held by the app**, so no option brackets on Alpaca. |
+| Where | **On the chart only**: the right-click menu and a Bracket tool on the chart toolbar. The order ticket and Quick Trade stay single-order forms. |
+| Starting target and stop | **ATR based**: the stop starts 1 × ATR(14) of the chart's interval from the entry, the target 2 × ATR. The two multiples are set in Settings → Trading. |
+| Dragging a working line | A switch in Settings → Trading, **default: ask**. With "ask", the line moves as a draft and a "Send modify / Undo" prompt appears; with it off, releasing the line sends the modify. |
+| Time in force | **Day for all three orders.** No GTC. The exits of a filled bracket expire at the close, so the app warns before the close (B7). |
+| Stop leg | **Stop or stop-limit.** No trailing stop. |
+| Entry | **Limit, stop or market.** |
+| Live accounts | **The same gate as every other order**: trading on for the account, and `live_signed_off=true` in `trading.ini` for a live one. No separate sign-off. |
+
+## What the code gives us (checked at `14ee2a3`)
+
+| Fact | Where | Consequence |
+|---|---|---|
+| Order types are Limit and Market only; the only TIF is Day | `OrderType`, `Tif`, `src/market/broker.hpp:25-26` | Stop and stop-limit are new types end to end (B1). TIF stays Day, as decided. |
+| `OrderRequest` has one price, `limit_price` | `broker.hpp:185` | A `stop_price` is added. The bracket fields go on the request too (B2). |
+| One `OrderOp` is one order, committed to `order_op` **before** dispatch, one row per op | `OrderOp`, `broker.hpp:211`; `OrderJournal::record_op`, `src/trading/journal.cpp:170` | A bracket needs three ops committed in **one** transaction, all or none (B2). |
+| `order_op.payload_json` holds the whole request as JSON | `request_to_json`, `journal.cpp:79`; schema, `src/store/stores.cpp:70` | The bracket fields ride in the payload. **No new table or column**; `user_version` doesn't change. `orm.json` still documents the new JSON fields. |
+| A confirmation binds one draft by its payload hash, account, paper flag and connection generation | `Confirmation`, `src/trading/order_service.hpp:63`; `confirm`, `order_service.cpp:845`; `submit`, `:866` | A bracket gets one confirmation over all three legs: one hash over the three payloads. |
+| `confirm` pins the position effect; `submit` refuses an option whose effect changed | `position_effect`, `order_service.cpp:438`; `:898` | The exits close a position that doesn't exist yet. They get their own effect rule ("Netting and effects", below). |
+| `available_to_close` nets working, pending and Unknown closing orders | `order_service.cpp:390` | Exits waiting for their entry must not net against a position held before the bracket (below). |
+| A router dispatches one op at a time. IB takes the order id on the feed thread at the write | `IOrderRouter::dispatch`, `broker.hpp:349`; `conn.next_request_id()`, `src/ib/ib_orders.cpp:408` | IB needs the entry's id to write the exits' `parentId`. The three are written in one feed-thread step (B3). |
+| IB's place encoder already carries `aux_price`, `oca_group`, `parent_id` and `transmit`. It writes zero conditions | `OrderParams`, `src/ibproto/ib_messages.hpp:396`; `encode_place_order`, `ib_messages_orders.cpp:109`, `:145` | Stocks need no new wire fields (B3). Options need the conditions written (B9). |
+| `params_for` always sends `transmit = true`, `DAY`, and LMT or MKT | `ib_orders.cpp:188` | B1 adds STP and STP LMT; B3 sets transmit per leg. |
+| An IB order with conditions is shown as "Has conditions the app doesn't read: change it in TWS" | `ib_orders.cpp:566` | B9 reads the app's own price conditions back, or its option exits would show as foreign. |
+| Alpaca places one order per POST, `type` limit or market, `time_in_force` day, our `client_order_id` | `place_body`, `src/alpaca/alpaca_trading.cpp:676` | B4 adds `order_class: bracket` with `take_profit` and `stop_loss`. |
+| Alpaca orders are ours only when the client order id carries our prefix | `is_app_order_ref`, `alpaca_trading.cpp:666` | Alpaca names the legs itself, so the router maps the legs to our refs from the parent's `legs` (B4). |
+| An Alpaca amend is a replace that makes a new order | `modify_keeps_id = false`, `alpaca_trading.cpp:768` | Whether Alpaca replaces a bracket's legs is not settled; see D8. |
+| The demo broker is a full router | `DemoBroker`, `src/demo/demo_broker.hpp:27` | It gets brackets in B2, so `--demo` and the conformance suite cover them before any real broker. |
+| `swa_chart` can't see trading; the Trades layer is built from a plain overlay struct in `swa_ui` | `TradeOverlay`, `src/chart/chart_types.hpp:270`; 0016 | Order lines follow the same pattern: an `OrderOverlay` struct in `swa_chart`, built in `swa_ui` (B5). |
+| The chart's right-click goes to `ChartWindow::context_menu` | `ChartView::contextMenuEvent`, `src/chart/chart_view.cpp:3014`; `chart_window.cpp:1943` | The bracket items go into this menu (B6). |
+| Black-Scholes with implied volatility is in `swa_market` | `implied_vol`, `price`, `src/market/black_scholes.hpp:32-36` | The option tags' estimated prices (B10). |
+| NTF's TA library has `atr`, and every SWA module links `trading_core` through `swa_base` | `trading::ta::atr`, `framework/include/trading/ta/ta.hpp:59`; `src/CMakeLists.txt:54` | The default offsets call `ta::atr` on the chart's bars: the same code and golden vectors as the indicators, so nothing can drift. No plugin is loaded (B6). |
+| Alpaca's `held` status isn't mapped; `new` and `accepted` map to Working | `alpaca_trading.cpp:650` | Alpaca reports bracket legs waiting for their entry as `held`. B4 maps it to Working, shown as Held. |
+
+## Design
+
+### The bracket in the order path
+
+**Request fields** (on `market::OrderRequest`, in `payload_json`):
+
+- `type`: `Limit`, `Market`, and new `Stop` and `StopLimit`. `stop_price` is new (`aux_price` on IB, `stop_price` on Alpaca).
+- `bracket_id`: a UUID shared by the three legs; empty for a single order.
+- `bracket_role`: `entry`, `take_profit` or `stop_loss`.
+- `parent_ref`: on the exits, the entry's `order_ref`.
+
+Each leg is its own order with its own `order_ref`, its own `TrackedOrder` and its own events, exactly like a single order.
+The bracket is **not** a new kind of stored state. It is the set of orders that share a `bracket_id`, and anything the
+UI shows about it (Held, Working, Done) is derived from the three orders' states. That keeps RUNTIME_MODEL 2.1's rule:
+order state comes only from `order_op` and `order_event`.
+
+**One confirmation, three ops.** `OrderService` gets `confirm_bracket(BracketDraft)` and `submit_bracket(BracketConfirmation)`.
+`validate` runs on each leg and on the bracket as a whole (below). The confirmation binds all three payloads with one hash.
+`submit_bracket` re-validates, then commits the three `order_op` rows in **one** journal transaction
+(`OrderJournal::record_ops`): if that commit fails, nothing is sent. Then it hands the three ops to the router in one
+call.
+
+**Router interface.** `BrokerCapabilities` gains `stop_orders`, `brackets`, `bracket_leg_modify` and (B9)
+`conditional_exits`. `IOrderRouter` gains `dispatch_bracket(entry, take_profit, stop_loss, done)`, with one
+`DispatchResult` per leg. It runs the same `op_problem` checks as `dispatch` on every leg. A router without `brackets`
+refuses it, and the chart doesn't offer the tool for that account.
+
+**Rules `validate` adds for a bracket.**
+
+- Prices: for a buy, stop < entry < target; for a sell, the reverse. With a market entry, "entry" is the quote the
+  confirmation shows, and the rule is checked against the bid (sell) or ask (buy) again at submit.
+- Stop-limit: the stop leg's limit is on the far side of its stop (below it for a sell stop) or equal to it. How far is
+  the owner's choice; there is no maximum. The ticket starts it `bracket_stop_limit_ticks` ticks away (a `Setting`,
+  default 10, range 0 to 100).
+- Every price on the contract's tick ladder. The exits' quantity equals the entry's.
+- The existing limits (shares, contracts, notional) apply to the entry. The exits add no notional.
+- Alpaca: its own rules, as Alpaca documents them, checked here so the refusal comes before the confirmation (for example
+  the target at least 0.01 from the entry).
+- A live market entry on Alpaca follows the existing SIP rule (A3). A **stop** order becomes a market order when
+  touched, so the same rule applies to a live stop entry and a live stop leg. A stop-limit becomes a limit order, so the
+  rule doesn't apply to it.
+- A stop-limit **exit** gets a warning to acknowledge: "A stop-limit may not fill if the price gaps through it. The
+  position then has no stop." That is the trade-off for a price limit, and the owner makes it knowingly.
+
+**The two exits are one OCO pair on every broker.** When one exit fills, the broker cancels the other. IB: the two
+children share the entry as parent **and** one OCA group (`oca_group` = the bracket id, OCA type "cancel the others with
+block"). IB treats a bracket's attached children as one-cancels-all by itself. The explicit group costs nothing, the
+encoder writes it already, and it doesn't depend on that default. B3's paper check confirms that a fill cancels the
+sibling. Alpaca: the `bracket` order class is documented as OCO; B4 confirms it on paper. The demo broker cancels the
+sibling on fill, and the conformance suite requires it of every router with `brackets`.
+
+**Netting and effects.** The rule is the conservative one until the paper checks show what each broker does with
+exits after a partial fill.
+
+- A bracket's exits count in `available_to_close` **once per bracket**, at the larger remaining quantity of its two exits.
+  They count from the moment they're sent, whatever the entry has filled. They are one OCO pair, so counting both would
+  double the hold. Counting fewer than the entry's fill, though, would under-count if a broker keeps an exit at full
+  size after a partial fill and a cancel.
+- What this costs: while a bracket works, up to its quantity of a position held before it can't be sold from the ticket
+  or Quick Trade. The refusal says why ("Held for SPY's bracket exits: 100").
+- If B3 and B4 show that both brokers shrink or cancel the exits to the entry's fill (D4), the rule may be relaxed to
+  the entry's filled quantity in B8, with tests. Never earlier.
+- `confirm` pins the entry's effect as today. The exits are pinned **Close**, by rule, not by the current position. For
+  options (B10), `submit_bracket` refuses if the entry would no longer pin Open.
+
+**Exits whose entry died unfilled.** An entry can end with nothing filled: the app cancels it, it expires at the close
+(Day), the broker rejects it, or it's cancelled in TWS or the Alpaca dashboard. Both brokers are expected to cancel the
+held exits with it; B3 and B4 check each case on paper. The app doesn't rely on that alone. When an entry is final with
+**zero** filled and an exit of its bracket is still working or Unknown, `OrderService` sends a cancel for that exit.
+Such an exit can only open a position nobody asked for. The cancel is an ordinary op with a reason ("entry ended
+unfilled") in the journal, and the Orders dock shows a notice. Reconcile applies the same rule after a restart. An entry
+that filled **partly** keeps its exits: they protect the filled shares (D4).
+
+**A position reduced under working exits.** The owner can sell outside the bracket: from the ticket, in TWS, on the
+Alpaca dashboard. Then the exits can sell more than is held and open a short. The app can't stop a sell made elsewhere,
+but it says so in two places:
+
+- **Before:** `validate` gives a closing sell from the ticket a warning to acknowledge when the symbol has working
+  bracket exits: "SPY has bracket exits working for 100. This sell and an exit together could open a short." Flatten
+  (D5) avoids this by cancelling the exits first.
+- **After:** whenever the positions are complete for the current connection and a bracket's exits (counted once, as
+  above) exceed the position, or would turn it through zero, the bracket is flagged "Position 40, exits for 100". The
+  flag shows on its chart tags, in the Orders dock and on the portfolio row. The same flag covers both exits filling in a
+  gap (Risks). The app doesn't resize or cancel the exits on its own; the owner decides.
+
+**Cancel and modify.**
+
+- Cancelling the entry before it fills cancels the bracket. Both brokers cancel the exits with it.
+- After the entry fills, "Cancel exits" cancels both exits. Each is an ordinary cancel.
+- Modifying a leg is an ordinary amend of that one order through the existing path, where `bracket_leg_modify` allows
+  it. The bracket rules (stop < entry < target) are checked on the amended set.
+- **Flatten** cancels both exits, waits until both are reported cancelled or filled, then opens the normal confirmation
+  for a closing order of what's held. It never sends the close while an exit may still fill (D5).
+
+**Held.** An exit waiting for its entry is **Held**. That's a label, not an `OrderState`. The order's state stays
+Working, so the state machine, the journal and reconcile don't change. The label is derived: an exit whose entry
+hasn't filled anything and isn't final is Held. Each router maps the broker's words to Working:
+
+| Broker | A held exit reports | Mapped to |
+|---|---|---|
+| IB | `PreSubmitted` on a child whose parent hasn't filled | Working (`map_status` does this today, `ib_orders.cpp:163`) |
+| Alpaca | `held` on a leg | Working (new in B4: `held` isn't mapped today) |
+| Demo | its own held flag | Working |
+
+The rule for exits whose entry died reads the entry's state, not this label, so a broker word nobody mapped can't hide
+an orphan.
+
+### The chart
+
+**Order lines** are a new overlay on the main pane: `chart::OrderOverlay` (prices, roles, states and labels, plain data).
+`swa_ui` builds it from `OrderService` for the chart's symbol and the chart's trading account. Draft lines are dashed;
+lines at the broker are solid. Colours follow 0016's O6: the entry in the side colour (buy blue, sell magenta), the target
+in the win colour, the stop in the loss colour, and an open position in amber. Each line has a tag at the right with a drag
+grip, the price, and the P&L at that level (and R, the distance in units of the stop's risk). Each line also has a tag on
+the price axis. Lines never change the price scale.
+
+**Placing.** The right-click menu gets "Buy bracket at 583.50", "Sell bracket at 583.50", "Buy bracket at market" and
+"Sell bracket at market". The entry type follows from where the price is: below the market a buy is a limit and a sell is
+a stop, above it the reverse. The **Bracket** toolbar button arms a tool whose ghost line follows the pointer; a click
+drops the entry. Esc leaves the tool or discards the draft.
+
+**The draft ticket** floats over the top left of the chart: account (PAPER or LIVE badge), Buy/Sell, quantity, entry
+type and price, target, stop type and price, TIF (Day, fixed), and risk, reward and ratio. Typing in it moves the lines;
+dragging a line updates it. **Review 3 orders…** opens the confirmation dialog with one row per leg and one Place button.
+
+**Working.** Sent lines go solid. Exits waiting for their entry are labelled **Held**. Once the entry fills, its line
+becomes the open-position line (amber dashed, 0016's O8) and the exits are **Working · OCO**. Dragging a working line follows
+the Settings switch. Each tag has × to cancel that order. The chart's card for the bracket offers Cancel exits and Flatten.
+
+**Before the close.** 15 minutes before the session's close (the calendar's, so early closes count), every filled bracket
+with working Day exits gets a notice on its chart and in the Orders dock: "SPY exits expire at 16:00 ET. The position
+stays open." Nothing is sent automatically.
+
+### Option brackets on IB (B9, B10)
+
+The exits are option orders with an IB **price condition** on the underlying: the target sells when SPY ≥ 585.50, the
+stop when SPY ≤ 582.50. Both are attached to the entry and in one OCA group, so IB holds them and they work with the app
+closed. On the underlying's chart, the target and stop are SPY prices. The tags add the **estimated** option price at that
+level (Black-Scholes at the implied volatility of the option's current mid, at today's time to expiry), marked "≈". The
+entry is the option's own limit price, shown at the current underlying price. The ticket picks the contract: expiry and
+strike from the option chain service, starting at the nearest strike and the side that matches the direction (a call for a
+buy bracket, a put for a sell bracket).
+
+What triggers the condition (last trade or quote midpoint), regular hours only, and the exit's order type (market, or a
+limit the owner sets) are B9's paper checks and settings. If IB refuses conditions on attached orders, the exits are sent
+as an OCA pair once the entry fills, and the plan comes back for review: in that window the position has no exits.
+
+### Runtime state (goes into `RUNTIME_MODEL.md` in B2)
+
+- No new owner. Brackets are `TrackedOrder`s in `OrderService` with the three new request fields, derived from the journal
+  like any order.
+- `OrderService` keeps an index `bracket_id → order_refs`, rebuilt from the orders at load. It is derived, never stored.
+- The chart's draft bracket lives in the `ChartWindow`'s bracket controller (UI only, not saved). Closing the chart
+  discards it. Drafts are never sent, journaled or restored.
+- The Settings values (ATR multiples, the drag switch) are `Setting` rows in the user store.
+
+### Store changes (`orm.json`, B1 and B2)
+
+- `order_op.payload_json` documents `type` values `stop` and `stop_limit`, `stop_price`, `bracket_id`, `bracket_role`
+  and `parent_ref`. No table, column or `user_version` change.
+- New `Setting` keys: `bracket_stop_atr` (default 1.0), `bracket_target_atr` (default 2.0), `bracket_stop_limit_ticks`
+  (default 10), `chart_order_drag_confirm` (default true).
+- The automatic exit cancel ("Exits whose entry died unfilled") is an ordinary cancel op. Its reason goes in a local
+  `order_event` (as `journal_local` writes today), so no new column is needed. `orm.json` notes that such a cancel has no
+  confirmation (B2).
+- Re-check the order observations; note the commit in `source`.
+
+## Open questions for review
+
+Each has a recommendation. Say nothing and the recommendation is what gets built.
+
+**D1. Which orders does the chart draw?** *Recommendation:* every working order of the app on the chart's symbol in the
+chart's trading account, single orders too. Any order of the app with a price can be dragged, by the same rules. The
+account is a chip on the chart toolbar (as in the mockup), defaulting to the Trades layer's account (0016's O3) when
+trading is on for it.
+
+**D2. Orders from outside the app** (TWS, the Alpaca dashboard). *Recommendation:* drawn dimmed, read-only, with no drag
+and no ×.
+
+**D3. A partial fill of the entry.** *Recommendation:* follow the broker. The app doesn't resize the exits itself; it
+shows what each broker reports. B3 and B4 record what IB and Alpaca do on paper, and the decision record says it.
+
+**D4. Cancelling a partly filled entry.** *Recommendation:* the exits stay for the filled quantity (both brokers do this
+by design, to be confirmed on paper). The chart says "Entry cancelled, 40 of 100 filled. Exits cover 40."
+
+**D5. Flatten.** *Recommendation:* as above: cancel both exits, wait for both to be reported done, then open the normal
+confirmation for a market or limit close. Sending the close first could leave an exit that fills after it and opens a
+short.
+
+**D6. The close warning.** *Recommendation:* 15 minutes before the close, as above, without a sound: a sound would
+compete with the chart's alerts, which the owner sets on purpose. A setting is not needed.
+
+**D7. Single orders from the chart menu** ("Buy limit 583.50", no bracket). The mockup shows them. *Recommendation:* not
+in this plan. Ask again after B8.
+
+D1 and D2 together mean the chart can drag **any** order of the app's with a price, not only bracket legs. B5 to B7 test
+single orders as well as legs (see there).
+
+**D8. Alpaca's bracket legs can't be modified.** Alpaca's docs say order replacement isn't supported for OTO orders "like
+bracket orders", which may mean brackets too. *Recommendation:* B4 checks on paper. If Alpaca refuses, its bracket lines
+are read-only after sending (`bracket_leg_modify` false), with × to cancel. The app never cancels and places again on its
+own, because the position would have no stop in between.
+
+## Phases
+
+Each phase is one PR, leaves `main` working, and passes `ctest -LE perf`. Phases B1 to B4 and B9 change the order path:
+each gets the `trading-safety-reviewer` as well as the `code-reviewer`.
+
+### B0. Decisions and documents
+
+This plan, decision 0018, the mockup in `docs/mockups/bracket-orders.html`, the `STATUS.md` rows, a pointer from the IB
+plan's "Future phases". Done when the owner accepts the plan, D1 to D8 included.
+
+### B1. Stop and stop-limit orders
+
+- `OrderType::Stop` and `StopLimit`, `stop_price`; journal JSON, `payload_hash`, `OrderDetails`, `OrderUpdate` details.
+- `validate`: stop on the right side of the market for its side, ticks, the live-SIP rule for stops on Alpaca.
+- IB: `STP` and `STP LMT` with `aux_price`; reading them back from openOrder. Alpaca: `stop` and `stop_limit`. Demo: a stop
+  triggers on the demo market's trades.
+- `stop_orders` capability. The conformance suite places, amends and cancels a stop and a stop-limit.
+- No UI. The ticket keeps Limit and Market.
+
+Tests: each type through the demo broker, the IB fake server and the Alpaca fake; a stop on the wrong side is refused; a
+restart restores a working stop with its stop price.
+
+### B2. The bracket in the order service and journal
+
+- The request fields, `BracketDraft`, `confirm_bracket`, `submit_bracket`, the bracket rules, netting and effects.
+- `OrderJournal::record_ops`: three rows in one transaction. The crash gate: dying after the intent leaves three
+  "maybe sent" orders that reconcile resolves like single orders.
+- `IOrderRouter::dispatch_bracket`, the capabilities. The demo broker implements brackets: exits held until the entry
+  fills, OCO on fill, cancel of the entry cancels the exits. It also has a test switch that **leaves** the exits working
+  when the entry ends unfilled, to exercise the app's own cancel.
+- The conformance suite gets a bracket section every router with `brackets` passes: an exit fill cancels the sibling;
+  the entry's cancel cancels the exits; the three are sent as a unit or not at all.
+- The rules from the Design: conservative netting, the automatic cancel of exits whose entry died unfilled (live and at
+  reconcile), the reduced-position flag, and the ticket's warning for a sell under working exits.
+- `RUNTIME_MODEL.md` and `orm.json`.
+
+Tests: the three ops commit together or not at all; a changed leg after confirmation is refused; a bracket's exits net
+once, at the larger remaining quantity, from the moment they're sent; the demo's OCO (a target fill cancels the stop); an
+entry that expires, is rejected or is cancelled outside the app with nothing filled gets its exits cancelled by the app,
+while a partly filled one keeps them; a sell from the ticket under working exits asks for the acknowledgement; exits
+larger than the position raise the flag; a restart restores the three orders with their roles and the bracket index, and
+runs the orphan rule.
+
+### B3. IB stock brackets
+
+- `dispatch_bracket`: one feed-thread step takes three ids and writes the entry (`transmit` false), the target
+  (`parentId`, the OCA group, `transmit` false) and the stop (`parentId`, the OCA group, `transmit` true).
+- **The three move as one unit.** The rate limit takes the group as a block of three writes: it waits until it can
+  write all three, and never writes a subset. The `op_problem` checks and the deadline apply to the group: if any leg
+  fails them before the first write, none is written, and all three are refused with the same reason. Every op's
+  `still_valid` runs at the group's write, so a draft discarded meanwhile stops all three.
+- **A write that stops part way is inert.** Only the stop's `transmit = true` makes TWS send the group to IB. If the
+  connection drops after the entry or the target was written, TWS holds untransmitted orders that can't fill. The router
+  cancels them when the connection returns. Reconcile also cancels any untransmitted order of ours it finds, and the
+  orphan rule (Design) covers an exit whose entry is gone. The crash gate needs no other path: an app that dies between
+  the writes leaves the same untransmitted orders, and reconcile finds them as three "maybe sent" orders.
+- Reading the children back: `parentId` → `parent_ref`; the OCA group → the bracket id. A `PreSubmitted` child of an
+  unfilled entry is Working, shown as Held.
+- `bracket_leg_modify` true: an amend re-sends the child with its id, `parentId` and OCA group.
+- Fake server tests: the block of three under a full rate limit; a disconnect after each of the first two writes; the
+  untransmitted cleanup.
+- A new `[.ib-live]` paper case (owner, regular hours) and checklist:
+  - Place a bracket far from the market; check the three and their OCA group in TWS; modify the stop; cancel.
+  - A target fill cancels the stop (place one with a marketable target).
+  - The held exits after the entry (a) expires unfilled at the close, (b) is rejected at placement, (c) is cancelled
+    from TWS.
+  - A partial entry fill then a cancel of the entry: do the exits shrink to the filled quantity, stay at full size, or
+    get cancelled? (D3, D4; decides whether B8 may relax the netting.)
+  - The results go in decision 0018.
+
+### B4. Alpaca stock brackets
+
+- `order_class: bracket` with `take_profit.limit_price` and `stop_loss.stop_price` (and `limit_price` for stop-limit).
+- Mapping the legs: the reply and `trade_updates` carry the parent's `legs`; the router maps each leg's Alpaca id to our
+  exit refs, and reconcile does the same with `nested=true`.
+- The `held` status maps to Working (shown as Held).
+- D8's paper check decides `bracket_leg_modify`.
+- Fake tests; a paper check by the owner with B3's checklist: OCO on a fill, the held legs after the entry expires, is
+  rejected or is cancelled from the dashboard, and a partial fill then a cancel. Alpaca sends the bracket as one request,
+  so a partial send can't happen.
+
+### B5. Order lines on the chart (display only)
+
+- `chart::OrderOverlay`, drawn in the cached pass; tags and axis tags; hit tests for the tags (no drag yet).
+- The builder in `swa_ui` (D1, D2). The account chip on the toolbar. × on a tag cancels through the normal cancel.
+- The chip's default is the Trades layer's account (0016's O3). This is a deliberate link, so the chart shows the trades
+  and the orders of one account. Changing the chip doesn't change the Trades layer's setting, and the reverse holds too.
+- The flags from the Design show on the tags: Held, and "Position 40, exits for 100".
+
+Tests: render log and hit geometry, as for the Trades layer; both themes; a demo screenshot. A single order's line is drawn
+with a grip; an outside order's tag has no grip and no ×.
+
+### B6. Placing a bracket on the chart
+
+- The right-click items, the Bracket tool, the ghost line, the draft lines and their drag, the draft ticket.
+- `trading::ta::atr(14)` on the chart's bars for the starting offsets, the same function the indicators use. The
+  Settings → Trading fields hold the multiples and the stop-limit ticks.
+- The confirmation dialog shows three legs and one Place button. Sending goes through `submit_bracket`.
+- Hidden when trading is off for the account or the router lacks `brackets`. Not on Renko or Kagi charts, as for the
+  Trades layer.
+
+Tests: the menu offers the right entry type above and below the market; the ATR defaults; typing and dragging agree; the
+frozen order (the dialog sends what was confirmed, as in Quick Trade); a demo bracket end to end.
+
+### B7. Working brackets
+
+- Drag to modify with the Settings switch (default ask), the prompt, Undo.
+- Held / Working · OCO labels; the entry becoming the open-position line; Cancel exits; Flatten (D5).
+- The close warning (D6).
+
+Tests: drag with ask on and off, on a bracket leg and on a single limit order; a modify refused by the broker puts the line
+back, for a leg and for a single order; a leg on a router with `bracket_leg_modify` false has no grip; Flatten never sends
+the close while an exit is working; the warning at 15:45 and on an early-close day.
+
+### B8. Hardening and the owner's paper check (stocks)
+
+Documents, `requirements-traceability.md`, the user journey, screenshots in both themes. The owner's paper session on IB
+and Alpaca: place, modify, let one exit fill, cancel, flatten, sell part of the position from the ticket under working
+exits (the warning, then the flag). If B3 and B4 showed both brokers shrink the exits to a partial fill, the netting may
+be relaxed here, with tests. Stock brackets are done here.
+
+### B9. IB order conditions (options, groundwork)
+
+- A paper spike first: does IB accept a price condition on an attached child order, and do the children stay one OCA
+  group? The result goes in the decision record before any code. If the answer is no, the plan comes back for review.
+- **Market data.** IB evaluates a price condition on its servers, from its own market data. The spike uses an underlying
+  the account has real-time data for, and checks what happens without it: does IB refuse the condition, or accept an exit
+  that may never trigger? The decision record states the caveat. If IB accepts it silently, B10 refuses an option bracket
+  whose underlying the app can't see live from IB, so a bracket that can't fire never looks healthy.
+- Encoding price conditions in `encode_place_order` (from IB's public documentation), `conditional_exits` capability.
+- Reading our own conditions back from openOrder, so the app's exits aren't "conditions the app doesn't read".
+- The trigger method and regular-hours setting.
+
+### B10. Option brackets on the chart (IB)
+
+- The ticket's contract picker, the underlying-price lines with "≈" option prices, the "Held by IB" note.
+- Option rules: whole contracts, the option's tick ladder for the entry, exits pinned Close, the contract limits.
+- The paper check: an option bracket where SPY crosses a level and IB sends the exit.
+
+## Risks
+
+- **Three orders, one decision.** A partial send on IB leaves untransmitted orders in TWS. They have no exposure, because
+  only the last write transmits. B3 cancels them and reconcile looks for them. On Alpaca the bracket is one request, so
+  it is all or nothing.
+- **Both exits fill.** The exits are one OCO pair (Design), but in a fast gap both can execute before the broker cancels
+  one, leaving a short. The reduced-position flag shows it at once; the app doesn't trade it away by itself.
+- **Exits that outlive their entry.** Covered by the app's cancel of exits whose entry ended unfilled, live and at
+  reconcile, on top of the brokers' own behaviour.
+- **A position reduced elsewhere.** A sell in TWS or on the dashboard under working exits can make them oversell. The app
+  can only warn before a sell from its own ticket, and flag the mismatch after.
+- **Stop-limit exits.** A stop-limit can be skipped in a gap and leave the position without a stop. The confirmation
+  warns. The stop is the default.
+- **Conservative netting.** Until the paper checks, a working bracket holds back up to its quantity of an older position
+  from other sells. That's safe, and the refusal explains it, but it may surprise the owner.
+- **Day exits.** The owner chose Day. A filled bracket's position is unprotected after the close; B7's warning is the
+  only mitigation.
+- **IB conditions and market data** (B9). An option exit's condition may never trigger without IB data for the
+  underlying; B9 checks this, and B10 refuses such a bracket if IB doesn't.
+- **Estimated option prices** (B10) can be far off near expiry or when volatility moves. They are labelled "≈" and never
+  used as an order price.
+
+## Later (not in this plan)
+
+- GTC exits; trailing stops; brackets from the order ticket or Quick Trade; single orders from the chart menu (D7).
+- Option brackets on Alpaca (they would need exits held by the app; ruled out).
+- Brackets on more than one entry, scaling out (two targets).
+
+## Review findings (2026-12-16)
+
+The review is [`bracket-orders-plan-review.md`](bracket-orders-plan-review.md). Every finding was accepted. Where the
+change differs from the review's suggestion, the last column says how.
+
+| # | Finding | Change |
+|---|---|---|
+| 1 | The stock exits were never linked | Design, "one OCO pair on every broker": explicit OCA group on IB, Alpaca's documented OCO, required of the demo and the conformance suite; B3 and B4 check it on paper. |
+| 2 | Netting by the entry's fill under-counts | Design, "Netting and effects": the exits count once per bracket at their larger remaining quantity from the moment they're sent. That goes further than the review: counting both exits would double the hold on one OCO pair. B8 may relax the rule only after the paper checks. |
+| 3 | Orphaned exits | Design, "Exits whose entry died unfilled": the app cancels them (live and at reconcile) when the entry ended with nothing filled; B3 and B4 checklists. |
+| 4 | Reduced positions not detected | Design, "A position reduced under working exits": the flag on tags, Orders dock and portfolio row. |
+| 5 | No warning for a manual close | The same section: the ticket's acknowledgement for a sell under working exits. |
+| 6 | Undefined stop-limit offset | The maximum is dropped. `bracket_stop_limit_ticks` (default 10) only sets the starting value. |
+| 7 | Stop-limit exits in a gap | The SIP rule now applies to stops only; a stop-limit exit gets a warning; Risks. |
+| 8 | The rate limit under load | B3: the group is written as a block or not at all; the checks and deadline apply to the group. |
+| 9 | Drag tests only for brackets | B5 and B7 test single orders and outside orders; B5 states the account chip's link to 0016's O3. |
+| 10 | IB conditions need market data | B9: the spike checks it; B10 refuses an option bracket that can't fire. |
+| 11 | Partial dispatch and the crash gate | B3: a partial write is inert (only the last write transmits); reconcile and the orphan rule cover it, with no other path. |
+| 12 | Held against broker vocabulary | Design, "Held": a derived label over Working, with the mapping per broker (Alpaca's `held` is new in B4). |
+| Nits | ATR, D6, the mockup | ATR: the plan now uses NTF's `ta::atr`, which every module links already, so there is no second copy at all. D6 gives its reason. The ruled-out screen is marked on the screen itself. |
