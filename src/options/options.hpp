@@ -94,6 +94,11 @@ public:
     // Re-centres when the price has stayed more than one strike from the centre for kRecentreHoldMs.
     // Runs on a 1 s timer; public for tests.
     void check_recentre();
+    // Holds the automatic re-centre while the pointer is over the chain (Quick Trade, Q1): rows don't move between aiming
+    // and clicking. The drift keeps its start, so the re-centre happens soon after the hold ends if it is still due. The
+    // Centre button, a new expiry or a new strike count still re-centre.
+    void hold_recentre(bool on) { recentre_held_ = on; }
+    bool recentre_held() const { return recentre_held_; }
 
     const Instrument& underlying() const { return underlying_; }
     const market::ChainSpec& spec() const { return spec_; }
@@ -164,6 +169,7 @@ private:
     QVector<double> strikes_;
     int centre_{-1};
     bool centred_on_price_{false};
+    bool recentre_held_{false};
     Millis drift_since_{0};
     QVector<ChainRow> rows_;
     QHash<InstrumentId, QPair<int, bool>> row_of_;  // contract -> (row, is call)

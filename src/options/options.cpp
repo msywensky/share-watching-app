@@ -559,6 +559,7 @@ void OptionChainService::check_recentre() {
         drift_since_ = t;
         return;
     }
+    if (recentre_held_) return;  // the pointer is over the chain: later
     if (t - drift_since_ >= kRecentreHoldMs) centre_now();
 }
 

@@ -142,6 +142,12 @@ This is first, and alone, because it moves live order code. It should be reviewa
   `rows_changed` today, so a row can move between aiming and clicking.
 - BUY and SELL are present and disabled.
 
+As built: a new contract also resets the order type to Limit; a click on the loaded contract again changes only the price
+mode (a double-click must not reset the quantity). The pointer over the table also holds the chain service's automatic
+re-centre (`OptionChainService::hold_recentre`), not only the scroll: a re-centre replaces the rows under the pointer. The
+Centre button, a new expiry and a new strike count are never held. The existing double-click test now checks that a
+double-click opens nothing.
+
 Tests: each cell type loads the right contract and mode; strike loads nothing; arrow clears on re-select and on manual edit;
 a new contract resets; re-centre and expiry change don't alter the form; underlying change clears it. After an expiry change, the
 panel still shows the loaded contract's expiry, highlighted, and its price follows that contract's quote, not a row the chain

@@ -4,6 +4,7 @@
 #include <QApplication>
 #include <QComboBox>
 #include <QDateTime>
+#include <QEvent>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QJsonArray>
@@ -26,12 +27,14 @@
 #include "ui/link_button.hpp"
 #include "ui/order_ticket.hpp"
 #include "ui/panels.hpp"
+#include "ui/quick_trade.hpp"
 
 namespace swa::ui {
 
 namespace {
 const QColor kItmCall(38, 166, 154, 34), kItmPut(239, 83, 80, 30);
 const QColor kLine(255, 152, 0);
+const QColor kMarked(41, 98, 255, 70);  // the contract loaded in Quick Trade
 
 const hub::OptionField* field_of(const hub::OptionTick& t, ChainField f) {
     switch (f) {
@@ -106,6 +109,12 @@ OptionChainModel::OptionChainModel(options::OptionChainService& svc, QObject* pa
         // In-the-money shading and the price line follow the underlying.
         for (int r = 0; r < rowCount(); ++r) mark_changed(r);
     });
+}
+
+void OptionChainModel::set_marked(InstrumentId id) {
+    if (id == marked_) return;
+    marked_ = id;
+    for (int r = 0; r < rowCount(); ++r) mark_changed(r);
 }
 
 int OptionChainModel::rowCount(const QModelIndex& parent) const { return parent.isValid() ? 0 : int(svc_.rows().size()); }
@@ -188,6 +197,7 @@ QVariant OptionChainModel::data(const QModelIndex& idx, int role) const {
     case Qt::TextAlignmentRole: return int((strike ? Qt::AlignHCenter : Qt::AlignRight) | Qt::AlignVCenter);
     case Qt::BackgroundRole:
         if (strike) return QApplication::palette().color(QPalette::AlternateBase);
+        if (marked_ && (call ? r.call.id : r.put.id) == marked_) return kMarked;
         if (itm) return call ? kItmCall : kItmPut;
         return {};
     case Qt::ForegroundRole:
@@ -309,6 +319,15 @@ OptionChainPanel::OptionChainPanel(AppContext& ctx, QWidget* parent) : QWidget(p
     columns_->setText("⚙");
     columns_->setToolTip("Choose columns");
     columns_->setAutoRaise(true);
+    if (ctx_.orders) {
+        trade_btn_ = new QToolButton(this);
+        trade_btn_->setObjectName("chain_trade");
+        trade_btn_->setText("Trade");
+        trade_btn_->setCheckable(true);
+        trade_btn_->setChecked(true);
+        trade_btn_->setAutoRaise(true);
+        trade_btn_->setToolTip("Show or hide Quick Trade: click a call or a put to load it there");
+    }
     und_ = new QLabel(this);
     status_ = new QLabel(this);
     status_->setStyleSheet("color: gray");
@@ -326,6 +345,7 @@ OptionChainPanel::OptionChainPanel(AppContext& ctx, QWidget* parent) : QWidget(p
     bar->addStretch(1);
     bar->addWidget(status_);
     bar->addWidget(greeks_);
+    if (trade_btn_) bar->addWidget(trade_btn_);
     bar->addWidget(columns_);
     v->addLayout(bar);
     sides_ = new QLabel(this);
@@ -333,7 +353,15 @@ OptionChainPanel::OptionChainPanel(AppContext& ctx, QWidget* parent) : QWidget(p
     sides_->setAlignment(Qt::AlignHCenter);
     v->addWidget(sides_);
     table_ = new QTableView(this);
-    v->addWidget(table_, 1);
+    auto* body = new QHBoxLayout();
+    body->setSpacing(0);
+    body->setContentsMargins(0, 0, 0, 0);
+    body->addWidget(table_, 1);
+    if (ctx_.orders) {
+        quick_ = new QuickTradePanel(ctx_, this);
+        body->addWidget(quick_, 0);
+    }
+    v->addLayout(body, 1);
     footer_ = new QLabel(this);
     footer_->setStyleSheet("color: gray");
     v->addWidget(footer_);
@@ -352,23 +380,18 @@ OptionChainPanel::OptionChainPanel(AppContext& ctx, QWidget* parent) : QWidget(p
     table_->setContextMenuPolicy(Qt::CustomContextMenu);
     follow_font_row_height(table_);
     connect(table_, &QTableView::customContextMenuRequested, this, &OptionChainPanel::context_menu);
-    // Trading (Phase 8): double-click a Bid to sell at the bid, an Ask to buy at the ask.
-    connect(table_, &QTableView::doubleClicked, this, [this](const QModelIndex& idx) {
-        if (!trading_available(ctx_) || !idx.isValid() || idx.column() == model_->strike_column() || idx.row() >= int(svc_->rows().size()))
-            return;
-        const auto f = model_->field_at(idx.column());
-        if (f != ChainField::Bid && f != ChainField::Ask) return;
-        const Instrument in = model_->contract_at(idx.row(), idx.column());
-        if (!in.valid()) return;
-        const auto& row = svc_->rows()[size_t(idx.row())];
-        const auto& tick = model_->is_call_column(idx.column()) ? row.call_tick : row.put_tick;
-        const auto& field = f == ChainField::Bid ? tick.bid : tick.ask;
-        TicketRequest t;
-        t.instrument = in;
-        t.side = f == ChainField::Bid ? TicketRequest::Side::Sell : TicketRequest::Side::Buy;
-        if (field.valid()) t.price = field.value;
-        ctx_.open_ticket(t);
-    });
+    // Quick Trade (decision 0017): a click loads the contract. There is no double-click entry (D1): the full ticket is on
+    // the right-click menu.
+    connect(table_, &QTableView::clicked, this, &OptionChainPanel::cell_clicked);
+    table_->viewport()->installEventFilter(this);
+    if (quick_) {
+        connect(quick_, &QuickTradePanel::loaded_changed, this, [this](InstrumentId id) { model_->set_marked(id); });
+        connect(trade_btn_, &QToolButton::toggled, this, [this](bool on) {
+            set_quick_trade_open(on);
+            Q_EMIT state_changed();
+        });
+    }
+    set_quick_trade_open(quick_open_);
     connect(table_->selectionModel(), &QItemSelectionModel::currentChanged, this, &OptionChainPanel::update_footer);
 
     // Fields: remembered per machine; Last or Volume shown means the rows ask for trades too.
@@ -412,14 +435,17 @@ OptionChainPanel::OptionChainPanel(AppContext& ctx, QWidget* parent) : QWidget(p
     connect(svc_, &options::OptionChainService::spec_changed, this, [this] {
         rebuild_expiries();
         rebuild_classes();
+        if (quick_) quick_->set_chain_expiry(svc_->expiry());
     });
     connect(svc_, &options::OptionChainService::rows_changed, this, [this] {
         rebuild_strike_choices();
         update_status();
         update_footer();
-        // Keep the centre strike in view.
+        if (quick_) quick_->set_chain_expiry(svc_->expiry());
+        // Keep the centre strike in view, but not under the pointer: a row must not move between aiming and clicking.
         const int r = svc_->rows().isEmpty() ? -1 : int(svc_->rows().size()) / 2;
-        if (r >= 0) table_->scrollTo(model_->index(r, model_->strike_column()), QAbstractItemView::PositionAtCenter);
+        if (r >= 0 && !table_->viewport()->underMouse())
+            table_->scrollTo(model_->index(r, model_->strike_column()), QAbstractItemView::PositionAtCenter);
     });
     connect(svc_, &options::OptionChainService::status_changed, this, &OptionChainPanel::update_status);
     connect(svc_, &options::OptionChainService::row_updated, this, [this] { update_status(); });
@@ -437,7 +463,11 @@ void OptionChainPanel::set_link_group(int g) { link_btn_->set_group(g); }
 
 void OptionChainPanel::follow(const Instrument& in) {
     if (!svc_ || !in.valid()) return;
+    const InstrumentId before = svc_->underlying().id;
     svc_->set_underlying(in);  // an option resolves to its underlying here
+    // A new underlying clears Quick Trade (D2): a loaded contract must not sit beside another symbol's chain.
+    if (quick_ && quick_->loaded() && svc_->underlying().id != before)
+        quick_->clear(QString("The chain moved to %1, so %2 was cleared.").arg(svc_->underlying().symbol(), quick_->instrument().display_name()));
     // The price comes from QuoteService like every other price. The new hold is taken before the old one
     // is released, so an unchanged underlying never drops out of the store.
     quote_hold_ = ctx_.quotes && svc_->underlying().valid() ? ctx_.quotes->hold(svc_->underlying()) : history::QuoteWatch{};
@@ -448,11 +478,13 @@ QJsonObject OptionChainPanel::state() const {
     QJsonObject o;
     o["link"] = link_group();
     if (svc_ && svc_->underlying().valid()) o["symbol"] = svc_->underlying().symbol();
+    if (quick_) o["quick_trade"] = quick_open_;
     return o;
 }
 
 void OptionChainPanel::restore(const QJsonObject& o) {
     set_link_group(o.value("link").toInt(0));
+    if (o.contains("quick_trade")) set_quick_trade_open(o.value("quick_trade").toBool(true));
     const QString sym = o.value("symbol").toString();
     if (!sym.isEmpty())
         if (auto in = ctx_.master->resolve(sym)) follow(*in);
@@ -465,7 +497,38 @@ void OptionChainPanel::showEvent(QShowEvent* e) {
 
 void OptionChainPanel::hideEvent(QHideEvent* e) {
     QWidget::hideEvent(e);
+    if (svc_) svc_->hold_recentre(false);
     update_activity();  // hidden (another tab, closed, minimised): the chain releases its demand
+}
+
+bool OptionChainPanel::eventFilter(QObject* o, QEvent* e) {
+    if (svc_ && table_ && o == table_->viewport()) {
+        if (e->type() == QEvent::Enter) svc_->hold_recentre(true);
+        else if (e->type() == QEvent::Leave) svc_->hold_recentre(false);
+    }
+    return QWidget::eventFilter(o, e);
+}
+
+void OptionChainPanel::set_quick_trade_open(bool open) {
+    quick_open_ = open;
+    if (!quick_) return;
+    const bool available = trading_available(ctx_) && svc_;
+    if (trade_btn_) {
+        const QSignalBlocker block(trade_btn_);
+        trade_btn_->setChecked(open);
+        trade_btn_->setVisible(available);
+    }
+    quick_->setVisible(open && available);
+}
+
+void OptionChainPanel::cell_clicked(const QModelIndex& idx) {
+    if (!quick_ || !quick_->isVisible() || !trading_available(ctx_) || !idx.isValid() || idx.column() == model_->strike_column() ||
+        idx.row() >= int(svc_->rows().size()))
+        return;  // the Strike column loads nothing
+    const Instrument in = model_->contract_at(idx.row(), idx.column());
+    if (!in.valid()) return;
+    const auto f = model_->field_at(idx.column());
+    quick_->load(in, f == ChainField::Bid ? Follow::Bid : f == ChainField::Ask ? Follow::Ask : Follow::Mid);
 }
 
 void OptionChainPanel::update_activity() {
