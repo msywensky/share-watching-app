@@ -23,7 +23,9 @@ supported on Linux, so Alpaca trading is one of two options there. Trading on Li
 
 **What this plan decides, and what it leaves open.** It makes Alpaca orders and the Alpaca account a real phase, which
 is the premise of the IB plan's open decision ("Linux data and the Alpaca question"). It does **not** decide whether
-Alpaca can be cancelled. That still depends on the owner's comparison (IB plan, Phase 9).
+Alpaca can be cancelled. The comparison planned for that (IB plan, Phase 9) was dropped on 2026-12-15. Cancelling the
+Alpaca data plan now waits only on the owner's Linux route (0009, "Phase 9 dropped"); the account and its trading
+stay on Alpaca's free plan.
 
 ## Scope
 
@@ -481,4 +483,5 @@ until the owner's sign-off.
 - GTC and extended-hours orders; fractional and notional orders. GTC is documented for options.
 - Option exercise and do-not-exercise requests, and assignment handling.
 - Option contract charts (IB plan, "Future phases").
-- Execution-quality comparison between IB and Alpaca fills, as part of the IB plan's Phase 9 evidence.
+- Execution-quality comparison between IB and Alpaca fills (the IB plan's Phase 9, which was to collect it, was
+  dropped on 2026-12-15).
