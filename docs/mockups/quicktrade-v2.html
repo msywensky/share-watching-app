@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Quick Trade mockup v2</title>
+<style>
+:root{--bg:#1a1d26;--line:#2c303c;--text:#d7dae1;--dim:#8b909d;--teal:#19b5ad;--red:#f0554e;--buy:#10b981;--sell:#d9443f;--blue:#0a64ff}
+*{box-sizing:border-box}
+body{margin:0;padding:24px;background:#0e1015;color:var(--text);font:13px -apple-system,"Segoe UI",sans-serif;width:1568px}
+h2{font-size:12px;letter-spacing:.08em;color:var(--dim);font-weight:600;margin:0 0 10px}
+.win{display:flex;background:var(--bg);border:1px solid var(--line)}
+.chain{flex:1;min-width:0}
+.bar{display:flex;align-items:center;gap:12px;padding:6px 10px;height:40px}
+.box{border:1px solid var(--line);border-radius:4px;padding:5px 9px;background:#14171e}
+.up{color:var(--teal)} .dim{color:var(--dim)}
+.cp{text-align:center;font-weight:700;height:24px}
+table{border-collapse:collapse;width:100%;table-layout:fixed;font-variant-numeric:tabular-nums}
+th{font-weight:400;background:#242834;border:1px solid #30343f;height:26px}
+td{text-align:right;padding:0 10px;height:39px;border-bottom:1px solid #242833}
+.c{color:var(--teal)} .p{color:var(--red)}
+td.call{background:#10282c} td.k{text-align:center;font-weight:700;background:#222632}
+tr.sel td.call{background:#143b41} td.hit{background:var(--blue)!important}
+.qt{width:310px;flex:none;border-left:1px solid var(--line);background:var(--bg);display:flex;flex-direction:column}
+.hd{display:flex;align-items:center;justify-content:space-between;padding:0 12px;height:36px;border-bottom:1px solid var(--line)}
+.hd b{font-weight:500;color:var(--dim);letter-spacing:.04em}
+.acct{display:flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:5px;padding:3px 7px 3px 3px;font-size:12px}
+.badge{font-size:10px;font-weight:700;letter-spacing:.06em;padding:3px 6px;border-radius:3px;color:#fff;background:#2563eb}
+.live .badge{background:#dc2626} .qt.live{box-shadow:inset 0 2px 0 #dc2626}
+.ct{padding:10px 12px;border-bottom:1px solid var(--line)}
+.ct .n{font-size:15px;font-weight:700} .ct .d{color:var(--dim);font-weight:400;font-size:12px;margin-left:4px}
+.ct .q{margin-top:4px;color:var(--dim)} .ct .q span{color:var(--text)}
+.row{display:flex;align-items:center;gap:7px;padding:0 12px;height:38px;border-bottom:1px solid var(--line)}
+.row label{width:40px;color:var(--dim);flex:none}
+.b{border:1px solid var(--line);border-radius:5px;height:28px;display:flex;align-items:center;justify-content:center;background:#14171e}
+.pm{width:32px} .in{width:86px} .in.r{justify-content:flex-end;padding-right:9px}
+.dd{width:74px;justify-content:space-between;padding:0 7px}
+.dd.on{border-color:#3b82f6;color:#7db0ff}
+.dd i{font-style:normal;color:var(--dim);font-size:10px}
+.seg{padding:0 14px;color:var(--dim);background:none} .seg.on{border-color:#6366f1;color:var(--text);background:#1d2036}
+.btns{display:flex;gap:10px;padding:10px 12px 6px}
+.btn{flex:1;height:36px;border-radius:6px;display:flex;align-items:center;justify-content:center;font-weight:700;color:#fff}
+.btn.buy{background:var(--buy)} .btn.sell{background:var(--sell)}
+.btn.off{background:#2a2e38;color:#5d626e}
+.st{padding:2px 12px 10px;min-height:44px;font-size:12px;line-height:1.4;color:var(--dim)}
+.st.warn{color:#e3a33b} .st.ok{color:var(--buy)}
+.grid{display:grid;grid-template-columns:repeat(5,304px);gap:12px;margin-top:10px}
+.grid .qt{width:auto;border:1px solid var(--line)}
+.cap{font-size:12px;color:var(--dim);line-height:1.45;margin-top:8px}
+.cap b{display:block;color:var(--text);margin-bottom:2px}
+</style></head><body>
+<h2>DOCKED TO THE OPTION CHAIN &mdash; user clicked the call&rsquo;s Ask cell</h2>
+<div class="win"><div class="chain">
+ <div class="bar"><span style="width:10px;height:10px;border-radius:9px;background:var(--teal)"></span>
+  <span class="box" style="width:120px">AAA</span><span class="box">Wed 16 Dec 2026 &middot; 1d &middot; W &nbsp;&#9662;</span><span class="box">20 &nbsp;&#9662;</span>
+  <span>Centre</span><span><b>AAA</b> 100.00 <span class="up">+1.20 (+1.21%)</span></span>
+  <span class="dim" style="margin-left:auto">streaming 40 &middot; IV/greeks: local &nbsp;&#9881;</span></div>
+ <div class="cp"><span class="c">CALLS</span> &middot; <span class="p">PUTS</span></div>
+ <table id="t"><thead><tr></tr></thead><tbody></tbody></table>
+</div><div id="main"></div></div>
+<h2 style="margin-top:26px">PANEL STATES</h2>
+<div class="grid" id="states"></div>
+<script>
+const H=['Delta','IV','OI','Volume','Last','Ask','Bid','Strike','Bid','Ask','Last','Volume','OI','IV','Delta'];
+// Synthetic numbers (THIRD_PARTY_NOTICES, "Market data"): an invented underlying AAA at 100.
+const R=[['','','140','52','8.60','8.75','8.45','92.5','0.40','0.44','0.42','210','95','31.0%','-0.110'],
+['','','220','75','6.55','6.70','6.40','95','0.75','0.80','0.78','340','160','29.6%','-0.180'],
+['','','410','120','4.15','4.20','4.05','97.5','1.62','1.68','1.65','505','230','28.4%','-0.290'],
+['','','615','260','2.45','2.50','2.38','100','2.90','2.98','2.95','480','390','27.5%','-0.450'],
+['','','330','190','1.30','1.34','1.26','102.5','4.70','4.82','4.75','150','120','27.0%','-0.610'],
+['','','260','85','0.62','0.66','0.58','105','6.95','7.10','7.00','60','75','26.8%','-0.760']];
+document.querySelector('#t thead tr').innerHTML=H.map((h,i)=>`<th class="${i<7?'c':i>7?'p':''}">${h}</th>`).join('');
+document.querySelector('#t tbody').innerHTML=R.map((r,y)=>`<tr class="${y==2?'sel':''}">`+r.map((v,i)=>`<td class="${i<7?'call':i==7?'k':''}${y==2&&i==5?' hit':''}">${v}</td>`).join('')+'</tr>').join('');
+function panel(o){const s=Object.assign({acct:'PAPER',num:'••4521',k:'97.5',cp:'CALL',bid:'4.05',ask:'4.20',qty:1,price:'4.20',dd:'↑ Ask',on:1,cost:['Est. cost','$420.00'],held:'0 contracts',buy:1,sell:0,st:'',sc:''},o);
+return `<div class="qt ${s.acct=='LIVE'?'live':''}">
+<div class="hd"><b>QUICK TRADE</b><span class="acct"><span class="badge">${s.acct}</span>${s.num}<span class="dim">▾</span></span></div>
+<div class="ct"><div class="n">AAA ${s.k} <span class="${s.cp=='CALL'?'c':'p'}">${s.cp}</span><span class="d">16 Dec 2026</span></div>
+<div class="q">Bid <span>${s.bid}</span> &middot; Ask <span>${s.ask}</span></div></div>
+<div class="row"><label>Qty</label><div class="b pm">−</div><div class="b in">${s.qty}</div><div class="b pm">+</div></div>
+<div class="row"><label>Price</label><div class="b pm">−</div><div class="b in r" style="width:68px">${s.price}</div><div class="b pm">+</div><div class="b dd ${s.on?'on':''}">${s.dd}<i>▾</i></div></div>
+<div class="row"><label>Type</label><div class="b seg on">Limit</div><div class="b seg">Market</div></div>
+<div class="row"><span class="dim" style="width:72px">${s.cost[0]}</span>${s.cost[1]}</div>
+<div class="row"><span class="dim" style="width:72px">Held</span>${s.held}</div>
+<div class="btns"><div class="btn ${s.buy?'buy':'off'}">BUY</div><div class="btn ${s.sell?'sell':'off'}">SELL</div></div>
+<div class="st ${s.sc}">${s.st}</div></div>`}
+document.getElementById('main').outerHTML=panel({});
+const S=[
+[{qty:2,price:'4.15',dd:'Mid',on:0,cost:['Est. value','$830.00'],held:'5 contracts',sell:1},'Holding, price typed by hand','Follow is off, so the arrow is gone. Sell is enabled because qty ≤ held.'],
+[{qty:8,dd:'↑ Bid',price:'4.05',cost:['Est. value','$3,240.00'],held:'5 contracts',st:'Sell is off: qty 8 is more than the 5 you hold.'},'Qty > held','Sell is disabled and the status line says why. Buy is unaffected.'],
+[{qty:4,dd:'↑ Bid',price:'4.05',cost:['Est. value','$1,620.00'],held:'5 · 2 in working sells',st:'Sell is off: 3 available (5 held, 2 in working sell orders).'},'Working sell orders','Contracts already offered for sale don’t count as available.'],
+[{k:'97.5',cp:'PUT',bid:'1.62',ask:'1.68',price:'1.68',cost:['Est. cost','$168.00'],st:'Order sent. Follow it in the Orders panel.',sc:'ok',qty:0,buy:0},'Put, just after an order','Red PUT. Qty drops to 0 after a send, as the ticket does today, so a second click can’t repeat it.'],
+[{acct:'LIVE',num:'••7788',bid:'3.60',ask:'4.20',dd:'↑ Mid',price:'3.90',cost:['Est. cost','$390.00'],st:'Wide spread: 0.60 (15% of mid).',sc:'warn'},'Live account, wide spread','Red badge and top edge for live. Warnings use the same status line.']];
+document.getElementById('states').innerHTML=S.map(([o,t,c])=>`<div>${panel(o)}<div class="cap"><b>${t}</b>${c}</div></div>`).join('');
+</script></body></html>

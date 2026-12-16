@@ -35,27 +35,14 @@ using orders::Issue;
 
 namespace {
 
-constexpr int kConfirmMs = 30000;  // OrderService's confirmation lifetime
-// PAPER (blue) and LIVE (red) are the same in both themes; they are the documented exceptions to "colours come from the theme".
-constexpr const char* kLiveColour = "#c5221f";
-constexpr const char* kPaperColour = "#1a73e8";
 constexpr const char* kQtyKeyShares = "trading_qty_buttons_shares";
 constexpr const char* kQtyKeyOptions = "trading_qty_buttons_options";
 
 Millis wall_now() { return QDateTime::currentMSecsSinceEpoch(); }
 
-QString price_text(double p) {
-    if (!std::isfinite(p)) return "—";
-    return QString::number(p, 'f', std::fabs(p) < 1 ? 4 : 2);
-}
-
-QString age_text(Millis t, Millis now) {
-    if (t <= 0) return {};
-    const qint64 s = std::max<qint64>(0, (now - t) / 1000);
-    if (s < 60) return QString("%1 s").arg(s);
-    if (s < 3600) return QString("%1 min").arg(s / 60);
-    return QString("%1 h").arg(s / 3600);
-}
+using fmt::age_text;
+using fmt::money;
+using fmt::price_text;
 
 QString tif_text(market::Tif t) {
     switch (t) {
@@ -64,39 +51,14 @@ QString tif_text(market::Tif t) {
     return "?";
 }
 
-QString money(double v) { return QLocale().toCurrencyString(v, "$"); }
 QString money0(double v) { return "$" + QLocale().toString(v, 'f', 0); }
 
 // `a` towards `b` by `t` (0..1).
-QColor mix(const QColor& a, const QColor& b, qreal t) {
-    return QColor::fromRgbF(a.redF() + (b.redF() - a.redF()) * t, a.greenF() + (b.greenF() - a.greenF()) * t,
-                            a.blueF() + (b.blueF() - a.blueF()) * t);
-}
+QColor mix(const QColor& a, const QColor& b, qreal t) { return mix_colour(a, b, t); }
 
-// The semantic colours, chosen per theme (dark or light by the palette's window colour). Everything else in the ticket
-// comes from palette roles.
-struct Tones {
-    QColor buy, sell, warn, ok, orange;
-    bool dark{true};
-};
-Tones tones_for(const QPalette& p) {
-    Tones t;
-    t.dark = p.color(QPalette::Window).lightness() < 128;
-    if (t.dark) {
-        t.buy = "#1fa457";
-        t.sell = "#d6453f";
-        t.warn = "#e3a008";
-        t.ok = "#3fb86f";
-        t.orange = "#e8590c";
-    } else {
-        t.buy = "#1e8e3e";
-        t.sell = "#c5221f";
-        t.warn = "#b06000";
-        t.ok = "#1e8e3e";
-        t.orange = "#d9480f";
-    }
-    return t;
-}
+// The semantic colours, chosen per theme. Everything else in the ticket comes from palette roles.
+using Tones = OrderTones;
+Tones tones_for(const QPalette& p) { return order_tones(p); }
 
 // A label that elides its text with "…" instead of widening the window (option names, the preview line).
 class ElidedLabel : public QLabel {
@@ -124,16 +86,6 @@ QFont scaled(const QFont& base, qreal factor, bool bold) {
     if (base.pointSizeF() > 0) f.setPointSizeF(base.pointSizeF() * factor);
     f.setBold(bold);
     return f;
-}
-
-QString action_button_style(const QColor& c, const QPalette& pal) {
-    const QColor win = pal.color(QPalette::Window);
-    return QString("QPushButton { background: %1; color: white; border: none; border-radius: 6px; font-weight: bold; padding: 8px 20px; }"
-                   "QPushButton:hover { background: %2; }"
-                   "QPushButton:disabled { background: %3; color: %4; }")
-        // The disabled label is muted from the palette (WindowText towards Window), so it reads in both themes.
-        .arg(c.name(), c.lighter(112).name(), mix(c, win, 0.75).name(),
-             mix(win, pal.color(QPalette::WindowText), 0.6).name());
 }
 
 }  // namespace
@@ -386,7 +338,8 @@ void OrderConfirmDialog::tick() {
 }
 
 // ================================================================ ticket
-OrderTicket::OrderTicket(AppContext& ctx, QWidget* parent) : QWidget(parent, Qt::Tool), ctx_(ctx), svc_(ctx.orders) {
+OrderTicket::OrderTicket(AppContext& ctx, QWidget* parent)
+    : QWidget(parent, Qt::Tool), ctx_(ctx), svc_(ctx.orders), core_(new OrderFormCore(ctx, this)) {
     setObjectName("order-ticket");
     setWindowTitle("Order ticket");
     setAttribute(Qt::WA_DeleteOnClose, false);
@@ -472,6 +425,20 @@ OrderTicket::OrderTicket(AppContext& ctx, QWidget* parent) : QWidget(parent, Qt:
             if (ref == last_ref_) set_transient(msg, Kind::Err);
         });
     }
+    connect(core_, &OrderFormCore::contract_status_changed, this, [this] { update_status(); });
+    connect(core_, &OrderFormCore::contract_resolved, this, [this] {
+        following_ = true;  // a change of decimals is not the owner's edit
+        limit_->set_ladder(core_->contract()->ladder);
+        following_ = false;
+        follow_price();  // the mid rounds to this ladder
+        revalidate();
+        update_status();  // also while hidden or loading: revalidate returns early then
+    });
+    connect(core_, &OrderFormCore::quote_changed, this, [this] {
+        refresh_quote();
+        follow_price();
+        revalidate();
+    });
     age_timer_.setInterval(1000);
     connect(&age_timer_, &QTimer::timeout, this, [this] {
         refresh_quote();
@@ -887,37 +854,14 @@ void OrderTicket::rebuild_accounts(const QString& broker, const QString& account
     const bool was = loading_;
     loading_ = true;
     account_->clear();
-    int pick = -1, first_enabled = -1;
-    for (const auto& a : svc_->accounts()) {
-        if (!a.on_login) continue;
-        QString text = QString("%1 · %2").arg(base::mask_account(a.account), paper_text(a.paper));
-        if (!a.enabled) text += " (trading off)";
-        account_->addItem(text, a.key());
-        const int i = account_->count() - 1;
-        if (const auto* e = ctx_.brokers ? ctx_.brokers->entry(a.broker) : nullptr)
-            account_->setItemData(i, e->name + " · " + text, Qt::ToolTipRole);  // the broker's name for the drop-down entry
-        else account_->setItemData(i, a.broker + " · " + text, Qt::ToolTipRole);
-        if (a.enabled && first_enabled < 0) first_enabled = i;
-        if (a.broker == broker && a.account == account) pick = i;
+    const auto list = list_accounts(ctx_, broker, account, keep_choice, account_lost_, !target_ref_.isEmpty());
+    for (const auto& it : list.items) {
+        account_->addItem(it.text, it.key);
+        if (!it.tooltip.isEmpty()) account_->setItemData(account_->count() - 1, it.tooltip, Qt::ToolTipRole);
     }
-    if (pick < 0 && !target_ref_.isEmpty() && !account.isEmpty()) {
-        // Modifying: the order's own account is always the entry, never another one, even when it isn't on a login now.
-        const auto paper = svc_->paper_of(broker, account);
-        account_->addItem(QString("%1 · %2 (not connected)").arg(base::mask_account(account), paper_text(paper)), broker + "/" + account);
-        pick = account_->count() - 1;
-    }
-    if (!keep_choice) account_lost_ = false;
-    if (pick >= 0) {
-        account_lost_ = false;
-    } else if (!account.isEmpty() || (keep_choice && account_lost_)) {
-        // The account asked for (a position's, the one the ticket had) isn't listed: nothing is chosen. Falling back to
-        // another account could move a close or a draft from paper to live.
-        account_lost_ = true;
-        acks_.clear();  // acknowledgements were for the old account
-    } else {
-        pick = first_enabled >= 0 ? first_enabled : 0;
-    }
-    account_->setCurrentIndex(account_->count() > 0 ? pick : -1);
+    if (list.lost) acks_.clear();  // acknowledgements were for the old account
+    account_lost_ = list.lost;
+    account_->setCurrentIndex(list.pick);
     loading_ = was;
 }
 
@@ -930,26 +874,24 @@ void OrderTicket::open(const TicketRequest& r) {
     loading_ = true;
     target_ref_.clear();
     release_follow();
-    in_ = r.instrument;
+    core_->set_instrument(r.instrument);
     acks_.clear();
     last_ref_.clear();
     clear_preview();
     transient_.clear();
     transient_kind_ = Kind::None;
-    contract_msg_.clear();
-    finding_ = false;
+    core_->clear_contract_message();
     for (auto* w : {static_cast<QWidget*>(account_), static_cast<QWidget*>(buy_), static_cast<QWidget*>(sell_),
                     static_cast<QWidget*>(type_), static_cast<QWidget*>(tif_)})
         w->setEnabled(true);
     setWindowTitle("Order ticket");
     qty_caption_->setText("Quantity");
-    contract_lbl_->setText(in_.display_name());
-    contract_lbl_->setToolTip(in_.display_name());
+    contract_lbl_->setText(in().display_name());
+    contract_lbl_->setToolTip(in().display_name());
     rebuild_accounts(r.broker, r.account, false);
     set_side(r.side == TicketRequest::Side::Sell ? Side::Sell : Side::Buy);
     qty_->setValue(r.quantity > 0 ? r.quantity : 1);
-    contract_.reset();
-    contract_broker_.clear();
+    core_->reset_contract();
     apply_capabilities();
     limit_->set_ladder({});
     limit_->setValue(std::isfinite(r.price) && r.price > 0 ? r.price : 0);
@@ -975,21 +917,19 @@ void OrderTicket::open_amend(const QString& order_ref) {
     loading_ = true;
     target_ref_ = order_ref;
     release_follow();
-    in_ = o->request.instrument;
+    core_->set_instrument(o->request.instrument);
     acks_.clear();
     last_ref_.clear();
     clear_preview();
     transient_.clear();
     transient_kind_ = Kind::None;
-    contract_msg_.clear();
-    finding_ = false;
+    core_->clear_contract_message();
     setWindowTitle("Modify order");
-    contract_lbl_->setText(in_.display_name());
-    contract_lbl_->setToolTip(in_.display_name());
+    contract_lbl_->setText(in().display_name());
+    contract_lbl_->setToolTip(in().display_name());
     rebuild_accounts(o->broker, o->account, false);
     set_side(o->request.side == Side::Sell ? Side::Sell : Side::Buy);
-    contract_ = o->request.contract;
-    contract_broker_ = o->broker;
+    core_->set_contract(o->request.contract, o->broker);
     apply_capabilities();
     type_->setCurrentIndex(std::max(0, type_->findData(int(o->request.type))));
     limit_->set_ladder(o->request.contract.ladder);
@@ -1022,8 +962,8 @@ void OrderTicket::account_changed() {
     transient_kind_ = Kind::None;
     clear_preview();
     apply_capabilities();
-    if (selected_broker() != contract_broker_) {
-        contract_.reset();
+    if (selected_broker() != core_->contract_broker()) {
+        core_->reset_contract();
         resolve_contract();
     }
     refresh_position();
@@ -1063,68 +1003,23 @@ void OrderTicket::apply_capabilities() {
     if (caps.tifs.contains(market::Tif::Day)) tif_->addItem("DAY", int(market::Tif::Day));
     // setDecimals always re-sets the value, which throws away text being typed: only when it changes (a broker's status
     // republishes often, and a Modify ticket re-applies the capabilities on each).
-    const int qty_decimals = caps.fractional_shares && !in_.is_option() ? 4 : 0;
+    const int qty_decimals = caps.fractional_shares && !in().is_option() ? 4 : 0;
     if (qty_->decimals() != qty_decimals) qty_->setDecimals(qty_decimals);
     preview_btn_->setVisible(caps.preview && target_ref_.isEmpty());
     limit_frame_->setEnabled(type_->currentData().toInt() == int(OrderType::Limit));
     loading_ = was;
 }
 
-void OrderTicket::resolve_contract() {
-    auto* r = router();
-    const quint64 seq = ++resolve_seq_;
-    contract_broker_ = selected_broker();  // also when there is none, so choosing the old broker again resolves again
-    contract_msg_.clear();
-    finding_ = false;
-    if (!r || !in_.valid()) {
-        if (!in_.valid()) contract_msg_ = "This instrument isn't in the symbol list, so it can't be traded here.";
-        else if (!selected_broker().isEmpty()) contract_msg_ = "No broker can trade from this account.";
-        update_status();
-        return;
-    }
-    finding_ = true;
-    update_status();
-    QPointer<OrderTicket> self(this);
-    r->resolve(in_, [self, seq](market::BrokerContract bc) {
-        if (!self || seq != self->resolve_seq_) return;
-        self->contract_ = bc;
-        self->following_ = true;  // a change of decimals is not the owner's edit
-        self->limit_->set_ladder(bc.ladder);
-        self->following_ = false;
-        self->follow_price();  // the mid rounds to this ladder
-        self->finding_ = false;
-        if (!bc.tradable || !bc.standard)
-            self->contract_msg_ = "This contract can't be traded here: " + (bc.message.isEmpty() ? QString("the broker refused it.") : bc.message);
-        else self->contract_msg_.clear();
-        self->revalidate();
-        self->update_status();  // also while hidden or loading: revalidate returns early then
-    });
-}
+void OrderTicket::resolve_contract() { core_->resolve_contract(selected_broker()); }
 
 void OrderTicket::watch_quote() {
-    quote_sub_.reset();
-    feed_sub_.reset();
-    if (!ctx_.hub || !in_.id) return;
-    // The price (a stock's or an option's) is QuoteService's, held while the ticket shows it.
-    quote_hold_ = ctx_.quotes ? ctx_.quotes->hold(in_) : history::QuoteWatch{};
-    const int channels = hub::QuotesChannel | hub::TradesChannel;
-    auto on_quote = [this] {
-        refresh_quote();
-        follow_price();
-        revalidate();
-    };
-    quote_sub_ = ctx_.hub->subscribe(hub::SnapshotTopic{in_.id}, this, [on_quote](const hub::QuoteSnapshot&) { on_quote(); },
-                                     hub::Throttle::latest(250), hub::TicketDemand, channels);
-    feed_sub_ = ctx_.hub->subscribe(hub::FeedStatusTopic{in_.id}, this, [on_quote](const hub::FeedStatus&) { on_quote(); },
-                                    hub::Throttle::latest(250));
-    age_timer_.start();
+    core_->watch_quote();
+    if (ctx_.hub && in().id) age_timer_.start();
 }
 
 void OrderTicket::hideEvent(QHideEvent* e) {
     QWidget::hideEvent(e);
-    quote_sub_.reset();  // a closed ticket holds no demand
-    feed_sub_.reset();
-    quote_hold_.release();
+    core_->release_quote();  // a closed ticket holds no demand
     age_timer_.stop();
 }
 
@@ -1132,14 +1027,14 @@ void OrderTicket::showEvent(QShowEvent* e) {
     QWidget::showEvent(e);
     refresh_qty_buttons();
     // Shown again with an instrument chosen: the subscriptions and the price hold were let go on hide.
-    if (in_.id) {
+    if (in().id) {
         watch_quote();
         refresh_quote();
     }
 }
 
 void OrderTicket::refresh_quote() {
-    const auto q = svc_ ? svc_->quote(in_) : std::nullopt;
+    const auto q = svc_ ? svc_->quote(in()) : std::nullopt;
     if (!q) {
         quote_->setText("No quote yet");
         for (auto* l : {bid_val_, mid_val_, ask_val_, price_}) l->setText("—");
@@ -1178,7 +1073,7 @@ void OrderTicket::refresh_quote() {
 double OrderTicket::position_quantity() const {
     // Not in a Modify ticket: its quantity is the order's new total, not a quantity to close.
     if (!svc_ || !have_account() || !target_ref_.isEmpty()) return 0;
-    const auto pos = svc_->position(selected_broker(), selected_account(), in_.code);
+    const auto pos = svc_->position(selected_broker(), selected_account(), in().code);
     if (!pos) return 0;
     // Rounded down to what the box takes: a fraction must never fill in more than is held.
     const double scale = std::pow(10.0, qty_->decimals());
@@ -1194,7 +1089,7 @@ void OrderTicket::refresh_position() {
         position_->setText({});
         return;
     }
-    const auto pos = svc_->position(selected_broker(), selected_account(), in_.code);
+    const auto pos = svc_->position(selected_broker(), selected_account(), in().code);
     if (!pos) {
         position_->setText(svc_->positions_complete(selected_broker()) ? "Pos: 0\n(opens)" : "Position loading…");
         return;
@@ -1214,9 +1109,9 @@ void OrderTicket::refresh_notional() {
     if (limit) {
         if (limit_->value() > 0) price = limit_->value();
     } else if (svc_) {
-        price = svc_->estimate_price(in_, side()).value_or(kNaN);
+        price = svc_->estimate_price(in(), side()).value_or(kNaN);
     }
-    const double mult = contract_ && contract_->multiplier > 0 ? contract_->multiplier : in_.is_option() && in_.multiplier > 0 ? in_.multiplier : 1;
+    const double mult = core_->multiplier();
     const double notional = std::isfinite(price) ? qty_->value() * price * mult : kNaN;
     notional_->setText("Est. Notional: " + (std::isfinite(notional) ? money(notional) : QString("—")));
     max_notional_lbl_->setText(svc_ ? "Max Allowed: " + money0(svc_->limits().max_notional) : QString());
@@ -1225,7 +1120,7 @@ void OrderTicket::refresh_notional() {
 void OrderTicket::reload_settings() { refresh_qty_buttons(); }
 
 void OrderTicket::refresh_qty_buttons() {
-    const auto values = qty_buttons_for(ctx_, in_.is_option());
+    const auto values = qty_buttons_for(ctx_, in().is_option());
     for (int i = 0; i < qty_buttons_.size() && i < values.size(); ++i) qty_buttons_[i]->setText(QString::number(values[i]));
 }
 
@@ -1273,21 +1168,11 @@ void OrderTicket::follow_price() {
 }
 
 void OrderTicket::set_price(int which) {
-    const auto q = svc_ ? svc_->quote(in_) : std::nullopt;
+    const auto q = core_->quote();
     if (!q) return;
-    double p = kNaN;
-    if (which == 0) p = q->bid;
-    else if (which == 2) p = q->ask;
-    else if (std::isfinite(q->bid) && std::isfinite(q->ask)) p = (q->bid + q->ask) / 2;
-    if (!std::isfinite(p) || p <= 0) return;
-    // The mid usually sits between ticks: round it to the ladder, towards the passive side.
-    if (which == 1 && !limit_->ladder().tiers.isEmpty() && !limit_->ladder().on_ladder(p)) {
-        const double inc = limit_->ladder().increment_at(p);
-        if (inc > 0) {
-            const bool buy = side() == Side::Buy;
-            p = buy ? std::floor(p / inc + 1e-9) * inc : std::ceil(p / inc - 1e-9) * inc;
-        }
-    }
+    // The mid usually sits between ticks: rounded to the ladder, towards the passive side.
+    const double p = followed_price(*q, Follow(which), side(), limit_->ladder(), MidRounding::Passive);
+    if (!std::isfinite(p)) return;
     limit_->setValue(p);
 }
 
@@ -1320,8 +1205,8 @@ orders::Draft OrderTicket::draft() const {
     auto& r = d.request;
     r.broker = selected_broker();
     r.account = selected_account();
-    r.instrument = in_;
-    if (contract_) r.contract = *contract_;
+    r.instrument = in();
+    if (core_->contract()) r.contract = *core_->contract();
     r.side = side();
     r.quantity = qty_->value();
     r.type = limit ? OrderType::Limit : OrderType::Market;
@@ -1436,14 +1321,14 @@ void OrderTicket::update_status() {
         html = esc(transient_);
         kind = transient_kind_;
         status_plain_ = transient_;
-    } else if (finding_) {
+    } else if (core_->finding()) {
         html = "Finding the contract at the broker…";
         kind = Kind::Info;
         status_plain_ = html;
-    } else if (!contract_msg_.isEmpty()) {
-        html = esc(contract_msg_);
+    } else if (!core_->contract_message().isEmpty()) {
+        html = esc(core_->contract_message());
         kind = Kind::Err;
-        status_plain_ = contract_msg_;
+        status_plain_ = core_->contract_message();
     } else if (!warn.isEmpty()) {
         QStringList h;
         for (const auto& w : warn) h << esc(w);
@@ -1540,53 +1425,22 @@ void OrderTicket::on_preview() {
 void OrderTicket::on_submit() {
     if (!svc_ || account_lost_) return;
     const auto d = draft();
-    QVector<Issue> issues;
-    auto c = svc_->confirm(d, acks_, &issues);
-    if (!c) {
+    core_->on_confirm_dialog = on_confirm_dialog;
+    const auto res = core_->send(d, acks_, this);
+    using Outcome = OrderFormCore::Outcome;
+    switch (res.outcome) {
+    case Outcome::NotReady:
         revalidate();
-        QString why;
-        for (const auto& i : issues)
-            if (i.level == Issue::Refusal || (i.level == Issue::Warning && !acks_.contains(i.code))) {
-                why = i.text;
-                break;
-            }
-        set_transient(why.isEmpty() ? QString("Not ready to send.") : "Not ready to send: " + why, Kind::Err);
+        set_transient(res.message.isEmpty() ? OrderFormCore::not_ready_text(res.issues, acks_) : res.message, Kind::Err);
         return;
-    }
-    // The dialog counts the 30 s down on the wall clock; OrderService checks its own expiry again at submit.
-    orders::Confirmation shown = *c;
-    shown.expires_at = wall_now() + kConfirmMs;
-    const QString broker_id = c->draft.request.broker;
-    const auto* entry = ctx_.brokers ? ctx_.brokers->entry(broker_id) : nullptr;
-    ConfirmDetails details;
-    details.broker_name = entry ? entry->name : broker_id;
-    {
-        const auto& r = c->draft.request;
-        double price = r.limit_price;
-        if (!std::isfinite(price)) price = svc_->estimate_price(in_, r.side).value_or(kNaN);
-        const double mult = r.contract.multiplier > 0 ? r.contract.multiplier : 1;
-        if (std::isfinite(price)) details.notional = money(r.quantity * price * mult);
-        if (const auto q = svc_->quote(r.instrument); q && (std::isfinite(q->bid) || std::isfinite(q->ask))) {
-            const Millis now = wall_now();
-            const Millis t = std::max(q->bid_time, q->ask_time);
-            details.quote_now = QString("bid %1 · ask %2%3")
-                                    .arg(price_text(q->bid), price_text(q->ask), t > 0 ? " (" + age_text(t, now) + ")" : QString());
-        }
-    }
-    // From the checks confirm() just ran: a limit far through the market, and a wide option spread (decision 0014).
-    for (const auto& i : issues)
-        if (i.level == Issue::Notice && (i.code == "price.through" || (i.code == "spread" && i.highlight))) details.cautions << i.text;
-    OrderConfirmDialog dlg(shown, details, wall_now, this);
-    if (on_confirm_dialog) on_confirm_dialog(&dlg);
-    if (dlg.exec() != QDialog::Accepted) {
-        set_transient(dlg.expired() ? "The confirmation expired. Nothing was transmitted." : "Not sent.", Kind::Info);
-        return;
-    }
-    const auto res = svc_->submit(*c);
-    if (!res.sent) {
-        set_transient(res.message.isEmpty() ? QString("Nothing was transmitted.") : res.message, Kind::Err);
+    case Outcome::Cancelled: set_transient("Not sent.", Kind::Info); return;
+    case Outcome::Expired: set_transient("The confirmation expired. Nothing was transmitted.", Kind::Info); return;
+    case Outcome::Abandoned: set_transient(res.message, Kind::Info); return;
+    case Outcome::Refused:
+        set_transient(res.message, Kind::Err);
         revalidate();
         return;
+    case Outcome::Sent: break;
     }
     last_ref_ = res.order_ref;
     // A new order's quantity doesn't carry over: the ticket stays on the same contract and side, and the same quantity

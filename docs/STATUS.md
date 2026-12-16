@@ -6,6 +6,8 @@ Where each phase of the IB and Alpaca rebuild stands, what is still open, and wh
 - **Trade history** phases H0 to H8: [`trade-history-plan.md`](trade-history-plan.md) (decisions in 0015).
 - **Chart trade overlays** phases C0 to C4: [`chart-trade-overlays-plan.md`](chart-trade-overlays-plan.md) (decisions in
   0016). H1 to H8 merged on 2026-12-15 (#70), so C1 to C4 go ahead in order; C1 merged the same day (#71).
+- **Quick Trade** on the option chain, phases Q0 to Q4: [`quick-trade-plan.md`](quick-trade-plan.md) (decisions in
+  0017).
 - **Decisions** and deviations: [`decisions/`](decisions/) (0009 records the phase outcomes "as built").
 - **State** of each phase: this file. Update the row in the same change that changes the state.
 
@@ -44,6 +46,11 @@ checked against a live broker, unless the row says so.
 | Chart trades C2 | `trades::for_underlying`; the recorded underlying on H2's `Fill`; one option-underlying rule for the instrument master, the engine, the chains and the order service, and the repair of options stored under the old rule's stock | Merged (#73, 2026-12-15) | — | CI on the three OSes (macOS as C1) |
 | Chart trades C3 | The Trades layer: markers, lines, badges, the hover card, the Trades menu | Built (`feat/chart-trades-c3`, PR #74, to review): the layer, the view's marks, lines, badges, hit tests and card, the builder, the Trades menu, the shared account and the window's lease; the UI's root rule is C2's; code review applied; the 33 tests in `test_chart_trades.cpp` and the rest of `[chart][trades]` pass on macOS. Dark and light demo screenshots taken | — | The owner reviews the dark and light screenshots (the phase's exit). CI on the three OSes (macOS as C1) |
 | Chart trades C4 | Hardening, documents and the owner's paper check | Not started | — | — |
+| Quick Trade Q0 | Split the order form logic out of `OrderTicket` into `ui::OrderFormCore`; no visible change | Built (`feat/quick-trade-q0`): the existing `trading_ui` tests pass unedited, the ticket's ten review screenshots are byte-identical to `main`'s, three new tests | — | CI on the three OSes |
+| Quick Trade Q1 | The panel beside the chain, without trading; D1 (no double-click), D2 (a new underlying clears it) | Not started | — | — |
+| Quick Trade Q2 | Buy, the order frozen at the press, the live-price rule, keyboard and accidental sends | Not started | — | — |
+| Quick Trade Q3 | Sell: only what is held, failing closed across a reconnect | Not started | — | — |
+| Quick Trade Q4 | Polish, documents and the owner's paper check | Not started | — | — |
 
 PR numbers are for `msywensky/share-watching-app`. Dates are the merge dates on `main`.
 
