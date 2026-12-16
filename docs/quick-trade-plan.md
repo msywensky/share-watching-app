@@ -212,6 +212,13 @@ Tests, one per row, each asserting on what reached the router:
 | Reconnect while the confirm dialog is open | nothing transmitted |
 | Confirmed as a close; a position or order changes after `submit` hands the op to the router | refused at the router's last look |
 
+As built: the sell rule is `QuickTradePanel::sell_problem`, checked to enable SELL, at the press and in the last check
+after the dialog; a sell is validated only once the rule allows it, so the uncovered-short warnings never appear. A
+sell confirmed as anything but a Close is refused before the dialog. Two rows behave as the order service already
+does: with an unresolved Unknown sell for 2, a sell of 3 is refused too ("an earlier sell order … is Unknown"), and a
+pending sell counts with the working ones in "N in working sell orders". The "complete list for the new connection"
+row checks SELL comes back on and sends nothing (the test's router moves its generation without the demo broker).
+
 The rows from "pending" down run at the router level: `OrderService` over a fake router (the broker conformance fakes), with
 the fake's connection generation and position publishes driven by the test, so the result is the service's and not just the
 panel's. If any of them shows the service can't tell a fresh position list from an old one, the phase stops and comes back

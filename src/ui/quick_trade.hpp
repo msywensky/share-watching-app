@@ -72,6 +72,10 @@ public:
     orders::Draft draft(market::Side side) const;
     // Whether the button for `side` would send now, and if not, why (empty when there is nothing worth saying).
     bool can_send(market::Side side, QString* why = nullptr) const;
+    // The sell rule (docs/quick-trade-plan.md, "The sell rule"): empty when `qty` contracts may be sold now, else why not.
+    // Only a long position, only whole contracts, and only what isn't already in sell orders, against a position list that
+    // is complete for the broker's current connection. `quiet`: nothing held, nothing worth a status line.
+    QString sell_problem(double qty, bool* quiet = nullptr) const;
     const QVector<orders::Issue>& issues(market::Side side) const { return side == market::Side::Sell ? sell_issues_ : buy_issues_; }
     QCheckBox* ack_box(const QString& code) const { return ack_boxes_.value(code); }
     QString last_order_ref() const { return last_ref_; }
