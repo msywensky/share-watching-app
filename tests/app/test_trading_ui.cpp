@@ -17,6 +17,7 @@
 #include <QHelpEvent>
 #include <QStyle>
 #include <QKeyEvent>
+#include <QWheelEvent>
 #include <QLineEdit>
 #include <QDialog>
 #include <QSplitter>
@@ -103,6 +104,7 @@ struct HoldPreviewRouter final : market::IOrderRouter {
     market::IOrderRouter& inner;
     std::function<void(market::OrderPreview)> held;
     int calls{0};
+    quint64 bump{0};  // a new connection the broker's status doesn't show (the account stays on the login)
     explicit HoldPreviewRouter(demo::DemoBroker& b) : inner(static_cast<market::IOrderRouter&>(b)) {}
     QString broker_id() const override { return inner.broker_id(); }
     market::BrokerCapabilities capabilities() const override { return inner.capabilities(); }
@@ -111,7 +113,7 @@ struct HoldPreviewRouter final : market::IOrderRouter {
         held = std::move(done);
         ++calls;
     }
-    quint64 connection_generation() const override { return inner.connection_generation(); }
+    quint64 connection_generation() const override { return inner.connection_generation() + bump; }
     QString trading_blocked() const override { return inner.trading_blocked(); }
     void dispatch(const market::OrderOp& op, std::function<void(market::DispatchResult)> done) override { inner.dispatch(op, std::move(done)); }
     void reconcile(std::function<void(market::ReconcileResult)> done) override { inner.reconcile(std::move(done)); }
@@ -1911,9 +1913,13 @@ struct ChainUi {
     TwoExpiryChain two;
     std::unique_ptr<ui::OptionChainPanel> p;
     TestQuote q;
-    explicit ChainUi(bool two_expiries = false) {
+    Millis clock_offset{0};  // OrderService's clock, ahead of the wall clock by this much (a confirmation that expired)
+    int dialogs{0};          // confirmations shown
+    // `wrapped`: the service trades through TradeUi's HoldPreviewRouter, so a test can move the connection generation.
+    explicit ChainUi(bool two_expiries = false, bool wrapped = false) : u({}, true, wrapped) {
         if (two_expiries) u.chain.set_provider(&two);
         orders::OrderService::Env env;
+        env.now = [this] { return QDateTime::currentMSecsSinceEpoch() + clock_offset; };
         env.quote = [this](const Instrument&) -> std::optional<market::MarketQuote> {
             market::MarketQuote m;
             const Millis now = QDateTime::currentMSecsSinceEpoch();
@@ -1954,6 +1960,25 @@ struct ChainUi {
         Q_EMIT p->view()->clicked(p->model()->index(row, p->model()->strike_column()));
         spin(20);
     }
+    // Loads the call at the 100 strike following the ask, and waits for its contract.
+    void load_call_ask() {
+        click(2, true, ui::ChainField::Ask);
+        REQUIRE(wait_for([&] { return qt()->form()->contract().has_value(); }));
+        spin(20);
+    }
+    // The confirmation's answer: `during` runs while it is open, then Place (or Cancel).
+    void answer(bool place, std::function<void(ui::OrderConfirmDialog*)> during = {}) {
+        qt()->on_confirm_dialog = [this, place, during](ui::OrderConfirmDialog* d) {
+            ++dialogs;
+            if (during) during(d);
+            QTimer::singleShot(0, d, [d, place] {
+                if (place) d->place_button()->click();
+                else d->reject();
+            });
+        };
+    }
+    std::size_t orders() const { return u.svc->orders().size(); }
+    const orders::TrackedOrder* last_order() const { return u.svc->orders().empty() ? nullptr : &u.svc->orders().back(); }
 };
 
 }  // namespace
@@ -2209,4 +2234,260 @@ TEST_CASE("Quick Trade screenshots for review", "[.screens]") {
         c.qt()->grab().save(dir + QString("/quicktrade-%1-stale.png").arg(is_dark ? "dark" : "light"));
     }
     qApp->setPalette(original);
+}
+
+// ---------------------------------------------------------------- Quick Trade: Buy (Q2)
+
+TEST_CASE("Quick Trade buys exactly what it showed when BUY was pressed", "[trading][ui][quicktrade][buy]") {
+    ChainUi c;
+    auto* qt = c.qt();
+    const Instrument call = c.contract(2, true);
+    c.load_call_ask();
+    qt->quantity_box()->setValue(2);
+    REQUIRE(qt->buy_button()->isEnabled());
+    CHECK_FALSE(qt->sell_button()->isEnabled());  // nothing held
+    c.answer(true);
+    qt->buy_button()->click();
+    REQUIRE(wait_for([&] { return c.last_order() != nullptr; }));
+    const auto& r = c.last_order()->request;
+    CHECK(r.broker == "demo");
+    CHECK(r.account == "DEMO001");
+    CHECK(r.instrument.id == call.id);
+    CHECK(r.side == market::Side::Buy);
+    CHECK(r.quantity == Catch::Approx(2));
+    CHECK(r.type == market::OrderType::Limit);
+    CHECK(r.limit_price == Catch::Approx(10.05));
+    CHECK(r.tif == market::Tif::Day);
+    CHECK(c.u.broker->dispatched() == 1);
+    // As the ticket: the quantity drops to 0, so a second click can't repeat the order.
+    CHECK(qt->quantity_box()->value() == 0);
+    CHECK(qt->status_text() == "Order sent. Follow it in the Orders panel.");
+    CHECK_FALSE(qt->buy_button()->isEnabled());
+    CHECK(qt->last_order_ref() == c.last_order()->order_ref);
+}
+
+TEST_CASE("the quote moves while Quick Trade's confirmation is open: the confirmed price is sent", "[trading][ui][quicktrade][buy]") {
+    ChainUi c;
+    auto* qt = c.qt();
+    c.load_call_ask();
+    double shown = 0;
+    c.answer(true, [&](ui::OrderConfirmDialog*) {
+        c.q.bid = 10.30;
+        c.q.ask = 10.40;
+        wait_for([&] { return qt->price_box()->value() == Catch::Approx(10.40); }, 3000);
+        shown = qt->price_box()->value();
+    });
+    qt->buy_button()->click();
+    CHECK(shown == Catch::Approx(10.40));  // the panel kept following
+    REQUIRE(wait_for([&] { return c.last_order() != nullptr; }));
+    CHECK(c.last_order()->request.limit_price == Catch::Approx(10.05));  // the order did not
+}
+
+TEST_CASE("a new underlying or a lost account while Quick Trade's confirmation is open closes it and sends nothing", "[trading][ui][quicktrade][buy]") {
+    SECTION("the chain moves to another underlying (D2)") {
+        ChainUi c;
+        auto* qt = c.qt();
+        c.load_call_ask();
+        const Instrument bbb = make_stock(c.u.master, "BBB");
+        c.answer(true, [&](ui::OrderConfirmDialog*) { c.p->follow(bbb); });
+        qt->buy_button()->click();
+        spin(50);
+        CHECK(c.dialogs == 1);
+        CHECK(c.orders() == 0);
+        CHECK(c.u.broker->dispatched() == 0);
+        CHECK_FALSE(qt->loaded());
+        CHECK(qt->status_text().contains("moved to BBB"));
+        CHECK(qt->status_text().contains("Nothing was transmitted"));
+    }
+    SECTION("the account leaves the login; another, LIVE, account stays") {
+        ChainUi c;
+        demo::DemoBroker::Options lo;
+        lo.id = "demolive";
+        lo.account = "LIVE0042";
+        lo.fill_interval_ms = 0;
+        demo::DemoBroker live(c.u.hub, lo);
+        live.set_paper_flag(market::PaperFlag::Live);
+        live.start();
+        c.u.svc->add_router(&live);
+        c.u.svc->set_account_enabled(lo.id, lo.account, true);
+        REQUIRE(wait_for([&] { return c.u.svc->paper_of(lo.id, lo.account) == market::PaperFlag::Live; }));
+        auto* qt = c.qt();
+        REQUIRE(wait_for([&] { return qt->account_box()->count() == 2; }));
+        REQUIRE(qt->account_box()->currentData().toString() == "demo/DEMO001");
+        c.load_call_ask();
+        c.answer(true, [&](ui::OrderConfirmDialog*) {
+            c.u.broker->stop();
+            wait_for([&] { return qt->account_box()->currentIndex() < 0; });
+        });
+        qt->buy_button()->click();
+        spin(50);
+        CHECK(c.orders() == 0);
+        CHECK(live.dispatched() == 0);  // never moved to the live account
+        CHECK(qt->account_box()->currentIndex() == -1);
+        CHECK(qt->status_text().contains("Nothing was transmitted"));
+        CHECK_FALSE(qt->buy_button()->isEnabled());
+        CHECK(qt->buy_button()->toolTip().contains("Choose an account"));  // the outcome keeps the line until a change
+        c.u.broker->start();  // back: still not chosen until the owner chooses
+        REQUIRE(wait_for([&] { return qt->account_box()->count() == 2; }));
+        CHECK(qt->account_box()->currentIndex() == -1);
+        CHECK_FALSE(qt->buy_button()->isEnabled());
+        live.stop();
+    }
+}
+
+TEST_CASE("a reconnect while Quick Trade's confirmation is open sends nothing", "[trading][ui][quicktrade][buy]") {
+    SECTION("the broker reconnects: its account leaves the login and comes back, so the choice is cleared") {
+        ChainUi c;
+        auto* qt = c.qt();
+        c.load_call_ask();
+        c.answer(true, [&](ui::OrderConfirmDialog*) { c.u.broker->reconnect(); });
+        qt->buy_button()->click();
+        spin(50);
+        CHECK(c.orders() == 0);
+        CHECK(c.u.broker->dispatched() == 0);
+        CHECK(qt->status_text().contains("Nothing was transmitted"));
+        CHECK(qt->account_box()->currentIndex() == -1);
+    }
+    SECTION("a new connection the status doesn't show: submit refuses it") {
+        ChainUi c(false, true);
+        auto* qt = c.qt();
+        c.load_call_ask();
+        c.answer(true, [&](ui::OrderConfirmDialog*) { c.u.hold->bump = 1; });
+        qt->buy_button()->click();
+        spin(50);
+        CHECK(c.orders() == 0);
+        CHECK(c.u.broker->dispatched() == 0);
+        CHECK(qt->status_text().contains("connection changed"));
+    }
+}
+
+TEST_CASE("BUY waits for a live followed price; a typed price is the owner's own", "[trading][ui][quicktrade][buy]") {
+    ChainUi c;
+    auto* qt = c.qt();
+    c.load_call_ask();
+    REQUIRE(qt->buy_button()->isEnabled());
+    c.q.ask_time = QDateTime::currentMSecsSinceEpoch() - 42000;
+    REQUIRE(wait_for([&] { return !qt->buy_button()->isEnabled(); }, 3000));
+    CHECK(qt->buy_button()->toolTip().contains("not live"));
+    c.answer(true);
+    qt->buy_button()->click();  // disabled: nothing
+    CHECK(c.dialogs == 0);
+    c.q.ask_time = 0;
+    REQUIRE(wait_for([&] { return qt->buy_button()->isEnabled(); }, 3000));
+    c.q.ask = kNaN;  // one-sided
+    REQUIRE(wait_for([&] { return !qt->buy_button()->isEnabled(); }, 3000));
+    c.q.ask = 10.05;
+    REQUIRE(wait_for([&] { return qt->buy_button()->isEnabled(); }, 3000));
+    c.q.ask_time = QDateTime::currentMSecsSinceEpoch() - 42000;
+    REQUIRE(wait_for([&] { return !qt->buy_button()->isEnabled(); }, 3000));
+    qt->price_box()->setValue(10.00);  // typed: not following
+    CHECK(qt->buy_button()->isEnabled());
+    qt->buy_button()->click();
+    REQUIRE(wait_for([&] { return c.last_order() != nullptr; }));
+    CHECK(c.last_order()->request.limit_price == Catch::Approx(10.00));
+}
+
+TEST_CASE("trading off, over the limit, an unacknowledged warning, Cancel and an expired confirmation send nothing", "[trading][ui][quicktrade][buy]") {
+    ChainUi c;
+    auto* qt = c.qt();
+    c.load_call_ask();
+    SECTION("trading switched off for the account") {
+        c.u.svc->set_account_enabled("demo", "DEMO001", false);
+        REQUIRE(wait_for([&] { return !qt->buy_button()->isEnabled(); }, 3000));
+        CHECK(qt->status_text() == "Trading not enabled for this account");
+        CHECK(qt->status_label()->text().contains("href=\"trading\""));
+    }
+    SECTION("over the contract limit") {
+        qt->quantity_box()->setValue(11);
+        CHECK_FALSE(qt->buy_button()->isEnabled());
+        CHECK(qt->buy_button()->toolTip().contains("limit"));
+    }
+    SECTION("the same order again asks first") {
+        c.answer(true);
+        qt->buy_button()->click();
+        REQUIRE(wait_for([&] { return c.orders() == 1; }));
+        qt->quantity_box()->setValue(1);
+        REQUIRE(qt->ack_box("duplicate"));
+        CHECK_FALSE(qt->buy_button()->isEnabled());
+        CHECK(qt->status_text().contains("just sent"));
+        qt->buy_button()->click();
+        CHECK(c.dialogs == 1);
+        qt->ack_box("duplicate")->setChecked(true);
+        spin(20);
+        REQUIRE(qt->buy_button()->isEnabled());
+        qt->buy_button()->click();
+        REQUIRE(wait_for([&] { return c.orders() == 2; }));
+    }
+    SECTION("Cancel") {
+        c.answer(false);
+        qt->buy_button()->click();
+        spin(30);
+        CHECK(c.dialogs == 1);
+        CHECK(c.orders() == 0);
+        CHECK(qt->status_text() == "Not sent.");
+        CHECK(qt->quantity_box()->value() == 1);
+    }
+    SECTION("the confirmation expired") {
+        c.answer(true, [&](ui::OrderConfirmDialog*) { c.clock_offset = 31000; });
+        qt->buy_button()->click();
+        spin(30);
+        CHECK(c.orders() == 0);
+        CHECK(c.u.broker->dispatched() == 0);
+        CHECK(qt->status_text().contains("expired"));
+    }
+}
+
+TEST_CASE("Enter, the wheel and a double-click never send from Quick Trade", "[trading][ui][quicktrade][buy][keyboard]") {
+    ChainUi c;
+    auto* qt = c.qt();
+    c.load_call_ask();
+    REQUIRE(qt->buy_button()->isEnabled());
+    c.answer(true);
+    for (auto* b : {qt->buy_button(), qt->sell_button()}) {
+        CHECK_FALSE(b->autoDefault());
+        CHECK_FALSE(b->isDefault());
+        CHECK(b->shortcut().isEmpty());
+        CHECK(b->focusPolicy() == Qt::TabFocus);  // a click leaves no keyboard focus on it
+    }
+    QWidget* qty_edit = qt->quantity_box()->findChild<QLineEdit*>();
+    QWidget* price_edit = qt->price_box()->findChild<QLineEdit*>();
+    for (QWidget* w : {static_cast<QWidget*>(qt->quantity_box()), qty_edit, static_cast<QWidget*>(qt->price_box()), price_edit,
+                       static_cast<QWidget*>(qt->account_box()), static_cast<QWidget*>(qt->price_mode_box()),
+                       static_cast<QWidget*>(c.p->view()), static_cast<QWidget*>(qt), static_cast<QWidget*>(c.p.get())}) {
+        REQUIRE(w);
+        for (const int key : {int(Qt::Key_Return), int(Qt::Key_Enter)}) {
+            QKeyEvent press(QEvent::KeyPress, key, Qt::NoModifier);
+            QApplication::sendEvent(w, &press);
+            QKeyEvent release(QEvent::KeyRelease, key, Qt::NoModifier);
+            QApplication::sendEvent(w, &release);
+        }
+    }
+    spin(30);
+    CHECK(c.dialogs == 0);
+    CHECK(c.orders() == 0);
+    // The wheel over a field without focus changes nothing.
+    REQUIRE_FALSE(qt->quantity_box()->hasFocus());
+    QWheelEvent wheel(QPointF(5, 5), qt->quantity_box()->mapToGlobal(QPointF(5, 5)), QPoint(), QPoint(0, 120), Qt::NoButton,
+                      Qt::NoModifier, Qt::NoScrollPhase, false);
+    QApplication::sendEvent(qt->quantity_box(), &wheel);
+    CHECK(qt->quantity_box()->value() == 1);
+    QWheelEvent wheel2(QPointF(5, 5), qt->price_box()->mapToGlobal(QPointF(5, 5)), QPoint(), QPoint(0, 120), Qt::NoButton,
+                       Qt::NoModifier, Qt::NoScrollPhase, false);
+    QApplication::sendEvent(qt->price_box(), &wheel2);
+    CHECK(qt->price_box()->value() == Catch::Approx(10.05));
+    CHECK(qt->following());
+    // A double-click on Bid and Ask cells only loads (D1).
+    auto* m = c.p->model();
+    for (int col = 0; col < m->columnCount(); ++col) {
+        if (col == m->strike_column()) continue;
+        const auto f = m->field_at(col);
+        if (f != ui::ChainField::Bid && f != ui::ChainField::Ask) continue;
+        Q_EMIT c.p->view()->clicked(m->index(2, col));
+        Q_EMIT c.p->view()->doubleClicked(m->index(2, col));
+        Q_EMIT c.p->view()->clicked(m->index(2, col));
+    }
+    spin(30);
+    CHECK(c.dialogs == 0);
+    CHECK(c.orders() == 0);
+    CHECK_FALSE(c.u.ticket->isVisible());
 }

@@ -8,11 +8,13 @@
 
 #include <QDate>
 #include <QFrame>
+#include <QHash>
 #include <QSet>
 #include <QTimer>
 
 #include "ui/order_form.hpp"
 
+class QCheckBox;
 class QComboBox;
 class QHBoxLayout;
 class QLabel;
@@ -68,6 +70,13 @@ public:
     QString selected_account() const;
     // The order a button would send now: this side, the form's account, contract, quantity, type and price.
     orders::Draft draft(market::Side side) const;
+    // Whether the button for `side` would send now, and if not, why (empty when there is nothing worth saying).
+    bool can_send(market::Side side, QString* why = nullptr) const;
+    const QVector<orders::Issue>& issues(market::Side side) const { return side == market::Side::Sell ? sell_issues_ : buy_issues_; }
+    QCheckBox* ack_box(const QString& code) const { return ack_boxes_.value(code); }
+    QString last_order_ref() const { return last_ref_; }
+    // Runs before the confirmation dialog is shown (tests reach the dialog through it).
+    std::function<void(OrderConfirmDialog*)> on_confirm_dialog;
 
 Q_SIGNALS:
     void loaded_changed(swa::InstrumentId id);  // 0 when cleared; the chain marks the loaded contract
@@ -77,6 +86,7 @@ protected:
     void hideEvent(QHideEvent* e) override;
     void paintEvent(QPaintEvent* e) override;
     void changeEvent(QEvent* e) override;
+    bool eventFilter(QObject* o, QEvent* e) override;  // the wheel changes a field only while it has focus
 
 private:
     enum class Kind { None, Ok, Warn, Err, Info };
@@ -97,6 +107,10 @@ private:
     void update_buttons();
     void update_status();
     void field_changed();
+    void revalidate();  // the buy and sell drafts through OrderService::validate, and the acknowledge boxes
+    void send(market::Side side);
+    // While a confirmation is open: closes it if the panel's account or contract is no longer the one confirmed.
+    void abandon_if_changed(const QString& why);
     bool is_limit() const;
     bool have_account() const;
 
@@ -112,6 +126,10 @@ private:
     bool expiry_highlight_{false};
     QDate chain_expiry_;
     QSet<QString> acks_;
+    QVector<orders::Issue> buy_issues_, sell_issues_;
+    QHash<QString, QCheckBox*> ack_boxes_;  // warning code -> its acknowledge box
+    QString last_ref_;
+    QString sending_key_;  // while a confirmation is open: the account and contract it is for
     QString transient_;
     Kind transient_kind_{Kind::None};
     QString status_plain_;
