@@ -95,10 +95,14 @@ changes. The panel is a second face over the ticket's own logic, which Q0 moves 
 - **Q3**: the sell rule is `QuickTradePanel::sell_problem`; a sell is validated only once it allows it. With an
   unresolved Unknown sell, the order service also refuses any other sell of the contract until it is resolved.
 - **Q4**: the chain's columns keep a readable width and the table scrolls sideways around Strike in a narrow window,
-  with or without the panel; the panel keeps its width, which follows the font. In a short dock (the dock manager lets
-  a dock shrink below its content) the panel scrolls instead of squeezing its rows. Tab goes through the fields in
-  reading order, then BUY and SELL; the step buttons take no focus. The account box shows the account and PAPER or
-  LIVE; "trading off" is on the status line and the item's tooltip (the header has no room for it).
+  with or without the panel. The panel is as wide as its widest row, usually the price row, so it follows the font
+  and never cuts text off: the quantity and price boxes hold a price of 999.99 (an option's price; a quantity up to
+  9999 fits too), and a longer price widens both while it is shown, since the price sent is the price shown. BUY and
+  SELL share the row. In a short dock (the dock manager lets a dock shrink below its content) the panel scrolls
+  instead of squeezing its rows. Tab goes through the fields in reading order, then BUY and SELL; the step buttons take
+  no focus. The account box shows the masked account alone, beside the PAPER or LIVE badge; its list and tooltip keep
+  the whole "DE•••001 · PAPER", so a choice among accounts still shows which are live. "Trading off" is on the status
+  line and the item's tooltip (the header has no room for it). A warning's acknowledge box goes under the status line.
 - **For the owner's paper check**: IB stamps an option's bid and ask times only when the price changes, so a quiet
   option that is still streaming reads "Quote N s old, not live" after 15 s and BUY and SELL are off while following
   (a typed price still sends). Whether a streaming line with no change counts as live is the owner's to decide.

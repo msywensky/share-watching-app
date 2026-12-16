@@ -250,8 +250,9 @@ Review: `code-reviewer` and `trading-safety-reviewer`. Their changes (2026-12-16
 
 - Narrow window behaviour, tab order, font scaling. (Enter and accidental sends are Q2's, before BUY is enabled.)
   As built: in a narrow window the chain's columns keep a readable width and the table scrolls sideways around Strike,
-  instead of squeezing every column; the panel keeps its width, which grows with the font, and scrolls in a dock
-  shorter than itself. Tab: account, quantity, price, price mode, Limit, Market, BUY, SELL.
+  instead of squeezing every column; the panel is as wide as its widest row (the quantity and price boxes hold 999.99,
+  wider only for a longer price), which grows with the font, and scrolls in a dock shorter than itself. Tab: account,
+  quantity, price, price mode, Limit, Market, BUY, SELL.
 - Docs: decision 0017, `RUNTIME_MODEL.md` (the panel's state and its owner), `requirements-traceability.md`,
   `USER_JOURNEYS.md`, `STATUS.md`.
 - **Owner's check on a paper account**: buy 1 from the ask, sell it at the mid, leave a working sell and confirm it reduces

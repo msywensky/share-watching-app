@@ -81,6 +81,8 @@ public:
     QString textFromValue(double v) const override;
     Q_SIGNAL void user_edited();  // typed into or stepped (arrows, keys, wheel), even if the value didn't change
     bool can_step(int dir) const { return stepEnabled() & (dir > 0 ? StepUpEnabled : StepDownEnabled); }  // for the ticket's arrows
+    // The box's width to show `text` whole, without scrolling it, in its font and style (frame and any arrows included).
+    int width_for(const QString& text) const;
 
 protected:
     StepEnabled stepEnabled() const override;

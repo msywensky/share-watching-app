@@ -16,11 +16,15 @@
 #include <QPointer>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QStyle>
+#include <QStyleOptionComboBox>
+#include <QStylePainter>
 #include <QToolButton>
 #include <QValidator>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 
+#include <algorithm>
 #include <cmath>
 
 #include "base/base.hpp"
@@ -50,6 +54,55 @@ QString contracts_text(double n) {
 // The chain's call and put colours (option_chain.cpp), so the panel names the side as the chain colours it.
 const QColor kCallColour(38, 166, 154), kPutColour(239, 83, 80);
 
+// The account box shows the masked account alone, so the header fits a narrow panel: the PAPER or LIVE badge beside it
+// says the rest. Its list, its tooltip and what a screen reader reads keep the whole text ("DE•••001 · PAPER"), so a
+// choice among accounts still shows which ones are live.
+class AccountBox : public QComboBox {
+public:
+    static constexpr int kShortRole = Qt::UserRole + 101;
+    explicit AccountBox(QWidget* parent) : QComboBox(parent) {
+        // The sizes are this class's own (fit), but only this policy makes the box tell its layout when items change:
+        // the accounts arrive after the window is laid out, when the broker connects.
+        setSizeAdjustPolicy(QComboBox::AdjustToContents);
+        connect(this, &QComboBox::currentIndexChanged, this, [this](int i) { setToolTip(itemData(i, Qt::ToolTipRole).toString()); });
+    }
+    QSize sizeHint() const override { return fit(); }
+    QSize minimumSizeHint() const override { return fit(); }
+
+protected:
+    void paintEvent(QPaintEvent*) override {  // as QComboBox::paintEvent, with the short text
+        QStylePainter p(this);
+        p.setPen(palette().color(QPalette::Text));
+        QStyleOptionComboBox opt;
+        initStyleOption(&opt);
+        p.drawComplexControl(QStyle::CC_ComboBox, opt);
+        if (currentIndex() < 0 && !placeholderText().isEmpty()) {
+            opt.palette.setBrush(QPalette::ButtonText, opt.palette.placeholderText());
+            opt.currentText = placeholderText();
+        } else {
+            opt.currentText = shown(currentIndex());
+        }
+        p.drawControl(QStyle::CE_ComboBoxLabel, opt);
+    }
+
+private:
+    QString shown(int i) const {
+        const QString s = itemData(i, kShortRole).toString();
+        return s.isEmpty() ? itemText(i) : s;
+    }
+    // As Qt sizes a box to its contents, over the short texts and the placeholder.
+    QSize fit() const {
+        ensurePolished();
+        const QFontMetrics fm(font());
+        int w = fm.horizontalAdvance(placeholderText());
+        for (int i = 0; i < count(); ++i) w = std::max(w, fm.horizontalAdvance(shown(i)));
+        QStyleOptionComboBox opt;
+        initStyleOption(&opt);
+        const QSize content(w, std::max(fm.height(), 14) + 2);
+        return {style()->sizeFromContents(QStyle::CT_ComboBox, &opt, content, this).width(), QComboBox::sizeHint().height()};
+    }
+};
+
 }  // namespace
 
 QuickTradePanel::QuickTradePanel(AppContext& ctx, QWidget* parent)
@@ -74,6 +127,8 @@ QuickTradePanel::QuickTradePanel(AppContext& ctx, QWidget* parent)
     connect(price_, &LadderSpinBox::user_edited, this, [this] {
         if (!setting_price_) release_follow();
     });
+    // The box widens as a price is typed, before it is taken (keyboard tracking is off): all of the text shows.
+    if (auto* edit = price_->findChild<QLineEdit*>()) connect(edit, &QLineEdit::textChanged, this, [this] { fit_width(); });
     connect(price_down_, &QToolButton::clicked, this, [this] {
         if (price_->can_step(-1)) price_->stepBy(-1);
     });
@@ -175,10 +230,9 @@ void QuickTradePanel::build_ui() {
     badge_ = new QLabel(this);
     badge_->setObjectName("qt_badge");
     badge_->setAlignment(Qt::AlignCenter);
-    account_ = new QComboBox(this);
+    account_ = new AccountBox(this);
     account_->setObjectName("qt_account");
-    account_->setPlaceholderText("Choose an account");
-    account_->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    account_->setPlaceholderText("Account");  // the status line says "Choose an account."
     head->addWidget(title_);
     head->addStretch(1);
     head->addWidget(badge_);
@@ -220,6 +274,14 @@ void QuickTradePanel::build_ui() {
         b->setFocusPolicy(Qt::NoFocus);
         return b;
     };
+    auto stepper = [](QWidget* down, QWidget* box, QWidget* up) {  // –, the box and + close together: one control
+        auto* l = new QHBoxLayout();
+        l->setSpacing(2);
+        l->addWidget(down);
+        l->addWidget(box);
+        l->addWidget(up);
+        return l;
+    };
     qty_down_ = step_button("–", "qt_qty_down");
     qty_ = new QSpinBox(this);
     qty_->setObjectName("qt_qty");
@@ -230,9 +292,7 @@ void QuickTradePanel::build_ui() {
     qty_->setButtonSymbols(QAbstractSpinBox::NoButtons);
     qty_up_ = step_button("+", "qt_qty_up");
     grid->addWidget(caption("Qty"), 0, 0);
-    grid->addWidget(qty_down_, 0, 1);
-    grid->addWidget(qty_, 0, 2);
-    grid->addWidget(qty_up_, 0, 3);
+    grid->addLayout(stepper(qty_down_, qty_, qty_up_), 0, 1);
 
     price_down_ = step_button("–", "qt_price_down");
     price_ = new LadderSpinBox(this);
@@ -248,10 +308,8 @@ void QuickTradePanel::build_ui() {
     mode_box_->setToolTip("The price follows the ask, the mid or the bid while ↑ is shown. Choose the same item again, or "
                           "change the price yourself, to stop following.");
     grid->addWidget(caption("Price"), 1, 0);
-    grid->addWidget(price_down_, 1, 1);
-    grid->addWidget(price_, 1, 2);
-    grid->addWidget(price_up_, 1, 3);
-    grid->addWidget(mode_box_, 1, 4);
+    grid->addLayout(stepper(price_down_, price_, price_up_), 1, 1);
+    grid->addWidget(mode_box_, 1, 2);
 
     auto* types = new QHBoxLayout();
     types->setSpacing(6);
@@ -270,8 +328,8 @@ void QuickTradePanel::build_ui() {
     limit_btn_->setChecked(true);
     types->addStretch(1);
     grid->addWidget(caption("Type"), 2, 0);
-    grid->addLayout(types, 2, 1, 1, 4);
-    grid->setColumnStretch(2, 1);
+    grid->addLayout(types, 2, 1, 1, 2);
+    grid->setColumnStretch(3, 1);  // the boxes keep their width (fit_width): any spare room goes to the right of the rows
     root->addLayout(grid);
     root->addWidget(line());
 
@@ -307,15 +365,16 @@ void QuickTradePanel::build_ui() {
     root->addLayout(buttons);
     status_frame_ = new QFrame(this);
     status_frame_->setObjectName("qt_status_frame");
-    auto* sfl = new QHBoxLayout(status_frame_);
+    auto* sfl = new QVBoxLayout(status_frame_);
     sfl->setContentsMargins(0, 2, 0, 2);
+    sfl->setSpacing(4);
     status_ = new QLabel(status_frame_);
     status_->setObjectName("qt_status");
     status_->setWordWrap(true);
     status_->setTextFormat(Qt::RichText);
-    sfl->addWidget(status_, 1);
-    ack_layout_ = new QHBoxLayout();
-    ack_layout_->setSpacing(6);
+    sfl->addWidget(status_);
+    ack_layout_ = new QVBoxLayout();  // a warning's box goes under its line: beside it, it would squeeze the text
+    ack_layout_->setSpacing(2);
     sfl->addLayout(ack_layout_);
     root->addWidget(status_frame_);
     root->addStretch(1);
@@ -336,7 +395,7 @@ QFrame#qt_rule { background: %1; border: none; }
 QLabel { background: transparent; border: none; }
 QLabel#qt_title, QLabel#qt_cap { color: %2; }
 QLabel#qt_badge { color: white; font-weight: bold; border-radius: 4px; padding: 1px 6px; }
-QToolButton { border: 1px solid %1; border-radius: 4px; padding: 2px 8px; }
+QToolButton { border: 1px solid %1; border-radius: 4px; padding: 2px 6px; }
 QToolButton:disabled { color: %4; }
 QPushButton#qt_limit, QPushButton#qt_market { background: transparent; border: 1px solid %1; border-radius: 5px; padding: 4px 12px; }
 QPushButton#qt_limit:checked, QPushButton#qt_market:checked { border-color: %5; }
@@ -354,10 +413,28 @@ QPushButton#qt_limit:disabled, QPushButton#qt_market:disabled { color: %4; backg
     contract_->setStyleSheet(QString("font-weight: bold; font-size: %1pt;").arg(pt, 0, 'f', 1));
     const QFontMetrics fm(font());
     mode_box_->setMinimumWidth(fm.horizontalAdvance("↑ Mid") + 44);  // the arrow, the longest item and the drop-down
-    // Wide enough for the price row; the chain keeps the rest.
-    setFixedWidth(fm.averageCharWidth() * 44 + 24);
     styling_ = false;
-    refresh();
+    refresh();  // and fit_width
+}
+
+void QuickTradePanel::fit_width() {
+    if (!price_ || !layout()) return;
+    // An option's price fits in 999.99, and a quantity up to 9999 does too; a longer price widens both boxes while it is
+    // shown, since the text must never hide the value (the price sent is the price shown).
+    const int field = std::max(price_->width_for(QStringLiteral("999.99")), price_->width_for(price_->text()));
+    if (price_->minimumWidth() != field || price_->maximumWidth() != field) {
+        price_->setFixedWidth(field);
+        qty_->setFixedWidth(field);
+    }
+    layout()->activate();  // the rows' sizes now, not as they were at the last layout pass
+    const int w = minimumSizeHint().width();
+    if (minimumWidth() != w || maximumWidth() != w) setFixedWidth(w);  // the chain's scroll area follows (OptionChain)
+}
+
+bool QuickTradePanel::event(QEvent* e) {
+    const bool done = QFrame::event(e);
+    if (e->type() == QEvent::LayoutRequest && !styling_) fit_width();  // a label, a box or a badge changed its size
+    return done;
 }
 
 void QuickTradePanel::changeEvent(QEvent* e) {
@@ -416,10 +493,13 @@ void QuickTradePanel::rebuild_accounts(bool keep_choice) {
         }
         account_->addItem(text, it.key);
         account_->setItemData(account_->count() - 1, tip, Qt::ToolTipRole);
+        account_->setItemData(account_->count() - 1, base::mask_account(a), AccountBox::kShortRole);
     }
     if (list.lost) clear_acks();  // acknowledgements were for the old account
     account_lost_ = list.lost;
     account_->setCurrentIndex(list.pick);
+    account_->setToolTip(account_->itemData(account_->currentIndex(), Qt::ToolTipRole).toString());  // also when the index stays
+    account_->updateGeometry();  // the short texts are item data: the box's size follows them
     loading_ = was;
 }
 
@@ -614,6 +694,7 @@ void QuickTradePanel::refresh() {
     revalidate();
     update_buttons();
     update_status();
+    fit_width();
 }
 
 bool QuickTradePanel::eventFilter(QObject* o, QEvent* e) {
@@ -950,7 +1031,7 @@ void QuickTradePanel::update_buttons() {
 }
 
 // The one status line, highest priority first: an error outcome; nothing loaded; the contract lookup; no account; a
-// followed price that isn't live; a warning to acknowledge (its box beside it); an outcome; trading off for the account
+// followed price that isn't live; a warning to acknowledge (its box under it); an outcome; trading off for the account
 // (a link to Settings → Trading); another refusal; a notice worth seeing (a wide spread, a limit through the market); why
 // Sell is off. While both sides are validated (SELL's rule allows it), a warning or refusal for one side only names it.
 void QuickTradePanel::update_status() {

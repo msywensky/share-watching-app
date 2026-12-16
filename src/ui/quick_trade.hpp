@@ -16,11 +16,11 @@
 
 class QCheckBox;
 class QComboBox;
-class QHBoxLayout;
 class QLabel;
 class QPushButton;
 class QSpinBox;
 class QToolButton;
+class QVBoxLayout;
 
 namespace swa::ui {
 
@@ -92,11 +92,15 @@ protected:
     void paintEvent(QPaintEvent* e) override;
     void changeEvent(QEvent* e) override;
     bool eventFilter(QObject* o, QEvent* e) override;  // the wheel changes a field only while it has focus
+    bool event(QEvent* e) override;                    // a row's content changed: fit_width
 
 private:
     enum class Kind { None, Ok, Warn, Err, Info };
     void build_ui();
     void apply_style();
+    // The quantity and price boxes hold a price of 999.99, or the price shown if it is longer; the panel is as wide as its
+    // widest row (the price row, unless some text needs more), so no text is cut off.
+    void fit_width();
     void rebuild_accounts(bool keep_choice);
     void account_changed();
     void choose_mode(int index);  // the drop-down: another item follows it, the followed item again turns following off
@@ -178,7 +182,7 @@ private:
     QPushButton* sell_{nullptr};
     QFrame* status_frame_{nullptr};
     QLabel* status_{nullptr};
-    QHBoxLayout* ack_layout_{nullptr};
+    QVBoxLayout* ack_layout_{nullptr};  // under the status line
 };
 
 }  // namespace swa::ui

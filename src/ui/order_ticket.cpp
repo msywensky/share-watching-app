@@ -6,6 +6,7 @@
 #include <QComboBox>
 #include <QDateTime>
 #include <QFontMetrics>
+#include <QFontMetricsF>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
@@ -17,7 +18,10 @@
 #include <QPainter>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QStyle>
+#include <QStyleOptionSpinBox>
 #include <QToolButton>
+#include <QtMath>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -158,6 +162,19 @@ QString LadderSpinBox::textFromValue(double v) const {
     d = std::max(d, std::min(2, decimals()));
     while (d < decimals() && !scaled_is_whole(v, d)) ++d;  // a value between ticks still shows in full
     return locale().toString(v, 'f', d);
+}
+
+int LadderSpinBox::width_for(const QString& text) const {
+    ensurePolished();
+    // The line edit scrolls its text once the text, its 2 px margin each side, a pixel for rounding and the cursor's
+    // pixel don't fit; the box adds what its style takes around the edit field (measured, not modelled: Fusion's frame
+    // round the field is wider than the frame it reserves).
+    const int edit = qCeil(QFontMetricsF(font()).horizontalAdvance(text)) + 2 * 2 + 1 + style()->pixelMetric(QStyle::PM_TextCursorWidth, nullptr, this);
+    QStyleOptionSpinBox opt;
+    initStyleOption(&opt);
+    opt.rect = QRect(0, 0, edit + 200, std::max(height(), sizeHint().height()));
+    const int field = style()->subControlRect(QStyle::CC_SpinBox, &opt, QStyle::SC_SpinBoxEditField, this).width();
+    return edit + (opt.rect.width() - field);
 }
 
 QAbstractSpinBox::StepEnabled LadderSpinBox::stepEnabled() const {
