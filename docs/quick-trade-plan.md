@@ -165,6 +165,16 @@ now shows. A followed quote that goes stale, one-sided or crossed greys the pric
   default stays Cancel. The mouse wheel changes quantity or price only in a field that has focus. A double-click on a chain
   cell only loads (D1).
 
+As built: a reconnect of the demo broker takes its account off the login for a moment, so the panel drops the account
+choice (as the ticket does) and closes the dialog; `submit`'s own refusal of a new connection is tested with a router
+whose generation moves while the account stays. An outcome that closed the dialog ("Nothing was transmitted") outranks
+"Choose an account" on the status line until the next change. The wheel and keyboard rule: quantity, price, account and
+price mode take focus by click or Tab only (`Qt::StrongFocus`), the wheel is ignored while they don't have it, and BUY
+and SELL take focus by Tab only, so a click leaves none on them. After the code and safety reviews (decision 0017,
+"Changes from the Q0 to Q2 code and safety reviews"): the press commits typed text and takes the followed price of the
+quote now; a delayed or snapshot quote isn't live; the "while the dialog is open" tests make their change inside the
+dialog's event loop.
+
 Tests: against the demo broker and fakes:
 - What reaches the router equals what the panel showed at the press.
 - The quote moves while the dialog is open: the router gets the confirmed price, not the panel's new one.

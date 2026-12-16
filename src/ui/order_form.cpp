@@ -103,6 +103,10 @@ QString follow_problem(const std::optional<market::MarketQuote>& q, Follow which
     if (need_bid && !has_bid) return "No bid";
     if (need_ask && !has_ask) return "No ask";
     if (has_bid && has_ask && q->bid > q->ask) return "Quote is crossed";
+    // A delayed quote can look fresh (IB stamps delayed data with the local clock), and a snapshot isn't the market now:
+    // as the strict rule for a live market order (market::price_for, Strictness::Strict).
+    if (q->delayed) return "Quote is delayed, not live";
+    if (!q->stream) return "Quote is a snapshot, not live";
     Millis oldest = std::numeric_limits<Millis>::max();
     if (need_bid) oldest = std::min(oldest, q->bid_time);
     if (need_ask) oldest = std::min(oldest, q->ask_time);
@@ -278,12 +282,24 @@ OrderFormCore::SendResult OrderFormCore::send(const orders::Draft& d, const QSet
     // From the checks confirm() just ran: a limit far through the market, and a wide option spread (decision 0014).
     for (const auto& i : res.issues)
         if (i.level == Issue::Notice && (i.code == "price.through" || (i.code == "spread" && i.highlight))) details.cautions << i.text;
-    OrderConfirmDialog dlg(shown, details, wall_now, dialog_parent);
-    dialog_ = &dlg;
+    // On the heap, watched: the form or the dialog's parent may be deleted inside exec()'s event loop (the dialog with it).
+    QPointer<OrderFormCore> self(this);
+    QPointer<QWidget> parent_alive(dialog_parent);
+    QPointer<OrderConfirmDialog> dlg(new OrderConfirmDialog(shown, details, wall_now, dialog_parent));
+    dialog_ = dlg;
     abandoned_.clear();
-    if (on_confirm_dialog) on_confirm_dialog(&dlg);
+    if (on_confirm_dialog) on_confirm_dialog(dlg);
     // A hook (a test, or the form reacting to a change) may have abandoned it already: exec() would still show it.
-    const int answer = abandoned_.isEmpty() ? dlg.exec() : int(QDialog::Rejected);
+    const int answer = abandoned_.isEmpty() && dlg ? dlg->exec() : int(QDialog::Rejected);
+    if (!self || (dialog_parent && !parent_alive)) {
+        // The form went away while the dialog was open: nothing of it may be read or sent. (`this` is gone: touch nothing.)
+        if (dlg) dlg->deleteLater();
+        res.outcome = Outcome::Abandoned;
+        res.message = "The order form closed while the confirmation was open. Nothing was transmitted.";
+        return res;
+    }
+    const bool expired = dlg && dlg->expired();
+    delete dlg.data();  // exec() has returned: as the dialog on the stack it replaces, gone before send() returns
     dialog_ = nullptr;
     if (!abandoned_.isEmpty()) {
         res.outcome = Outcome::Abandoned;
@@ -292,7 +308,7 @@ OrderFormCore::SendResult OrderFormCore::send(const orders::Draft& d, const QSet
         return res;
     }
     if (answer != QDialog::Accepted) {
-        res.outcome = dlg.expired() ? Outcome::Expired : Outcome::Cancelled;
+        res.outcome = expired ? Outcome::Expired : Outcome::Cancelled;
         return res;
     }
     if (last_check)

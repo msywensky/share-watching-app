@@ -1426,7 +1426,9 @@ void OrderTicket::on_submit() {
     if (!svc_ || account_lost_) return;
     const auto d = draft();
     core_->on_confirm_dialog = on_confirm_dialog;
+    QPointer<OrderTicket> self(this);
     const auto res = core_->send(d, acks_, this);
+    if (!self) return;  // the ticket went away while the dialog was open (core_->send sent nothing)
     using Outcome = OrderFormCore::Outcome;
     switch (res.outcome) {
     case Outcome::NotReady:
