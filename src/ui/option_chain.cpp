@@ -14,10 +14,13 @@
 #include <QMenu>
 #include <QPainter>
 #include <QPen>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QTableView>
 #include <QToolButton>
 #include <QVBoxLayout>
 
+#include <algorithm>
 #include <cmath>
 #include <utility>
 
@@ -358,8 +361,21 @@ OptionChainPanel::OptionChainPanel(AppContext& ctx, QWidget* parent) : QWidget(p
     body->setContentsMargins(0, 0, 0, 0);
     body->addWidget(table_, 1);
     if (ctx_.orders) {
-        quick_ = new QuickTradePanel(ctx_, this);
-        body->addWidget(quick_, 0);
+        // Quick Trade beside the table. A short dock scrolls the panel rather than squeezing its rows (Q4): the dock
+        // manager lets a dock shrink below its content's minimum size.
+        quick_scroll_ = new QScrollArea(this);
+        quick_scroll_->setObjectName("quick-trade-scroll");
+        quick_scroll_->setFrameShape(QFrame::NoFrame);
+        quick_scroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        quick_scroll_->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        quick_scroll_->setWidgetResizable(true);
+        quick_scroll_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+        quick_ = new QuickTradePanel(ctx_);
+        quick_scroll_->setWidget(quick_);
+        quick_->installEventFilter(this);
+        quick_scroll_->verticalScrollBar()->installEventFilter(this);
+        body->addWidget(quick_scroll_, 0);
+        fit_quick_trade();
     }
     v->addLayout(body, 1);
     footer_ = new QLabel(this);
@@ -377,6 +393,7 @@ OptionChainPanel::OptionChainPanel(AppContext& ctx, QWidget* parent) : QWidget(p
     table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table_->verticalHeader()->hide();
     table_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    table_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     table_->setContextMenuPolicy(Qt::CustomContextMenu);
     follow_font_row_height(table_);
     connect(table_, &QTableView::customContextMenuRequested, this, &OptionChainPanel::context_menu);
@@ -504,11 +521,36 @@ void OptionChainPanel::hideEvent(QHideEvent* e) {
 }
 
 bool OptionChainPanel::eventFilter(QObject* o, QEvent* e) {
+    if (quick_scroll_ && (o == quick_ || o == quick_scroll_->verticalScrollBar()) &&
+        (e->type() == QEvent::Resize || e->type() == QEvent::Show || e->type() == QEvent::Hide))
+        fit_quick_trade();
     if (svc_ && table_ && o == table_->viewport()) {
         if (e->type() == QEvent::Enter) svc_->hold_recentre(true);
         else if (e->type() == QEvent::Leave) svc_->hold_recentre(false);
+        else if (e->type() == QEvent::Resize) fit_columns();
     }
     return QWidget::eventFilter(o, e);
+}
+
+void OptionChainPanel::fit_quick_trade() {
+    if (!quick_ || !quick_scroll_) return;
+    auto* bar = quick_scroll_->verticalScrollBar();
+    const int w = quick_->width() + (bar->isVisibleTo(quick_scroll_) ? bar->sizeHint().width() : 0);
+    if (quick_scroll_->minimumWidth() != w || quick_scroll_->maximumWidth() != w) quick_scroll_->setFixedWidth(w);
+}
+
+// The columns stretch to fill a wide window, but never below the width of their usual text: a narrow window (Quick Trade
+// open beside the chain, or a small screen) scrolls the table sideways instead of squeezing every column until it can't be
+// read. The layout is symmetric about Strike, so the middle of the scroll range puts Strike in the middle.
+void OptionChainPanel::fit_columns() {
+    if (!table_ || !model_) return;
+    auto* hh = table_->horizontalHeader();
+    const QFontMetrics cells(table_->font()), heads(hh->font());
+    const int w = std::max({heads.horizontalAdvance("Volume"), cells.horizontalAdvance("-0.000"), cells.horizontalAdvance("00,000"),
+                            cells.horizontalAdvance("100.0%")}) +
+                  16;
+    if (hh->minimumSectionSize() != w) hh->setMinimumSectionSize(w);
+    if (auto* bar = table_->horizontalScrollBar(); bar->maximum() > 0) bar->setValue(bar->maximum() / 2);
 }
 
 void OptionChainPanel::set_quick_trade_open(bool open) {
@@ -521,6 +563,7 @@ void OptionChainPanel::set_quick_trade_open(bool open) {
         trade_btn_->setVisible(available);
     }
     quick_->setVisible(open && available);
+    quick_scroll_->setVisible(open && available);
     // The tint says "this row is in the panel": only while the panel is on show. The contract stays loaded behind it.
     model_->set_marked(quick_->isVisible() && quick_->loaded() ? quick_->instrument().id : 0);
 }

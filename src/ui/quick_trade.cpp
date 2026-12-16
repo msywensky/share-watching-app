@@ -114,6 +114,14 @@ QuickTradePanel::QuickTradePanel(AppContext& ctx, QWidget* parent)
         w->installEventFilter(this);
     }
     for (auto* b : {buy_, sell_}) b->setFocusPolicy(Qt::TabFocus);
+    // Tab order (Q4): the fields in reading order, then the buttons; the step buttons take no focus (the arrow keys step).
+    QWidget::setTabOrder(account_, qty_);
+    QWidget::setTabOrder(qty_, price_);
+    QWidget::setTabOrder(price_, mode_box_);
+    QWidget::setTabOrder(mode_box_, limit_btn_);
+    QWidget::setTabOrder(limit_btn_, market_btn_);
+    QWidget::setTabOrder(market_btn_, buy_);
+    QWidget::setTabOrder(buy_, sell_);
     if (svc_) {
         connect(svc_, &orders::OrderService::accounts_changed, this, [this] {
             const QString before = account_->currentData().toString();
@@ -398,10 +406,16 @@ void QuickTradePanel::rebuild_accounts(bool keep_choice) {
     const auto list = list_accounts(ctx_, broker, account, keep_choice, account_lost_, false);
     for (const auto& it : list.items) {
         const QString b = it.key.section('/', 0, 0), a = it.key.section('/', 1);
-        QString text = it.text;  // the account and PAPER or LIVE, as the ticket lists it
-        if (svc_ && !svc_->account_enabled(b, a)) text += " (trading off)";
+        // The account and PAPER or LIVE, as the ticket lists it. The header has no room for "(trading off)": the status line
+        // says so with a link to Settings → Trading, and the item's tooltip says it too.
+        QString text = it.text;
+        QString tip = it.tooltip;
+        if (svc_ && !svc_->account_enabled(b, a)) {
+            text.remove(" (trading off)");
+            tip = (tip.isEmpty() ? QString() : tip + "\n") + "Trading is off for this account: Settings → Trading.";
+        }
         account_->addItem(text, it.key);
-        account_->setItemData(account_->count() - 1, it.tooltip, Qt::ToolTipRole);
+        account_->setItemData(account_->count() - 1, tip, Qt::ToolTipRole);
     }
     if (list.lost) clear_acks();  // acknowledgements were for the old account
     account_lost_ = list.lost;

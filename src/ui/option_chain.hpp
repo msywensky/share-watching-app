@@ -19,6 +19,7 @@
 class QComboBox;
 class QLabel;
 class QLineEdit;
+class QScrollArea;
 class QTableView;
 class QToolButton;
 
@@ -119,6 +120,8 @@ protected:
     void showEvent(QShowEvent* e) override;
     void hideEvent(QHideEvent* e) override;
     bool eventFilter(QObject* o, QEvent* e) override;  // the pointer over the table holds the automatic re-centre
+    // Narrow windows (Quick Trade plan, Q4): columns keep a readable width and the table scrolls sideways, centred on Strike.
+    void fit_columns();
 
 private:
     void update_activity();
@@ -151,6 +154,8 @@ private:
     QLabel* sides_{nullptr};
     QLabel* footer_{nullptr};
     QuickTradePanel* quick_{nullptr};
+    QScrollArea* quick_scroll_{nullptr};  // the panel scrolls in a short dock (ADS lets a dock shrink below its content)
+    void fit_quick_trade();               // the scroll area's width: the panel's, and the bar's while it shows
     QToolButton* trade_btn_{nullptr};
     bool quick_open_{true};
     bool updating_{false};

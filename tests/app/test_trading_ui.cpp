@@ -10,6 +10,9 @@
 #include <QLabel>
 #include <QPointer>
 #include <QPushButton>
+#include <QHeaderView>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QTabBar>
 #include <QTableView>
 #include <QToolButton>
@@ -2347,6 +2350,29 @@ TEST_CASE("Quick Trade screenshots for review", "[.screens]") {
         c.qt()->grab().save(dir + QString("/quicktrade-%1-sell-working.png").arg(is_dark ? "dark" : "light"));
     }
     qApp->setPalette(original);
+    // Q4: a narrow chain window, and a larger font.
+    {
+        ChainUi c;
+        c.p->resize(640, 420);
+        c.click(2, true, ui::ChainField::Ask);
+        REQUIRE(wait_for([&] { return c.qt()->form()->contract().has_value(); }));
+        spin(1200);
+        c.p->grab().save(dir + "/quicktrade-narrow.png");
+    }
+    const QFont font = qApp->font();
+    QFont big = font;
+    big.setPointSizeF(font.pointSizeF() * 1.5);
+    qApp->setFont(big);
+    {
+        ChainUi c;
+        c.p->resize(1500, 560);
+        c.click(2, true, ui::ChainField::Ask);
+        REQUIRE(wait_for([&] { return c.qt()->form()->contract().has_value(); }));
+        c.q.ask_time = QDateTime::currentMSecsSinceEpoch() - 42000;
+        spin(1300);
+        c.p->grab().save(dir + "/quicktrade-big-font.png");
+    }
+    qApp->setFont(font);
 }
 
 // ---------------------------------------------------------------- Quick Trade: Buy (Q2)
@@ -3260,4 +3286,100 @@ TEST_CASE("a close confirmed by Quick Trade is refused at the router's last look
     CHECK(c.order(ref).state == market::OrderState::Rejected);
     CHECK(c.order(ref).message.contains("changed while it waited"));
     CHECK(c.order(ref).broker_order_id.isEmpty());  // the broker never took it
+}
+
+// ---------------------------------------------------------------- Quick Trade: polish (Q4)
+
+TEST_CASE("in a narrow window the chain scrolls sideways around Strike instead of squeezing its columns", "[trading][ui][quicktrade][narrow]") {
+    ChainUi c;
+    auto* view = c.p->view();
+    auto* qt = c.qt();
+    c.load_call_ask();
+    REQUIRE(view->horizontalScrollBar()->maximum() == 0);  // 1500 px: everything fits, the columns stretch
+    c.p->resize(640, 420);
+    spin(50);
+    auto* hh = view->horizontalHeader();
+    for (int col = 0; col < c.p->model()->columnCount(); ++col) CHECK(hh->sectionSize(col) >= hh->minimumSectionSize());
+    CHECK(hh->minimumSectionSize() >= view->fontMetrics().horizontalAdvance("00,000"));
+    CHECK(view->horizontalScrollBar()->maximum() > 0);
+    const QRect strike = view->visualRect(c.p->model()->index(0, c.p->model()->strike_column()));
+    CHECK(strike.left() >= 0);
+    CHECK(strike.right() <= view->viewport()->width());
+    // The panel keeps its width and stays whole in the window.
+    CHECK(qt->mapTo(c.p.get(), QPoint(qt->width(), 0)).x() <= c.p->width());
+    CHECK(qt->buy_button()->isVisibleTo(c.p.get()));
+    CHECK(qt->sell_button()->geometry().right() <= qt->width());
+    c.p->resize(1500, 420);
+    spin(50);
+    CHECK(view->horizontalScrollBar()->maximum() == 0);
+}
+
+TEST_CASE("Tab goes through Quick Trade's fields in reading order, then BUY and SELL", "[trading][ui][quicktrade][keyboard]") {
+    ChainUi c;
+    auto* qt = c.qt();
+    c.load_call_ask();
+    const QList<QWidget*> expected = {qt->account_box(), qt->quantity_box(), qt->price_box(), qt->price_mode_box(),
+                                      qt->limit_button(), qt->market_button(), qt->buy_button(), qt->sell_button()};
+    QList<QWidget*> seen;
+    QWidget* w = qt->account_box();
+    for (int i = 0; i < 200 && seen.size() < expected.size(); ++i, w = w->nextInFocusChain())
+        if (expected.contains(w) && !seen.contains(w)) seen << w;
+    CHECK(seen == expected);
+    for (auto* step : qt->findChildren<QToolButton*>()) CHECK(step->focusPolicy() == Qt::NoFocus);  // the arrow keys step
+}
+
+TEST_CASE("Quick Trade grows with the font and its text still fits", "[trading][ui][quicktrade][font]") {
+    auto fits = [](ui::QuickTradePanel* qt) {
+        for (auto* l : qt->findChildren<QLabel*>())
+            if (l->isVisibleTo(qt) && !l->wordWrap() && !l->text().isEmpty()) {
+                INFO(l->objectName().toStdString() << ": " << l->text().toStdString());
+                CHECK(l->minimumSizeHint().width() <= l->width());
+            }
+        for (auto* b : qt->findChildren<QPushButton*>()) {
+            INFO(b->text().toStdString());
+            CHECK(b->minimumSizeHint().width() <= b->width());
+        }
+        for (auto* box : qt->findChildren<QComboBox*>()) CHECK(box->minimumSizeHint().width() <= box->width());
+    };
+    int normal = 0;
+    {
+        ChainUi c;
+        c.load_call_ask();
+        spin(50);
+        normal = c.qt()->width();
+        fits(c.qt());
+    }
+    const QFont font = qApp->font();
+    QFont big = font;
+    big.setPointSizeF(font.pointSizeF() * 1.5);
+    qApp->setFont(big);
+    {
+        ChainUi c;
+        c.p->resize(1500, 600);
+        c.load_call_ask();
+        spin(50);
+        CHECK(c.qt()->width() > normal * 1.3);
+        fits(c.qt());
+    }
+    qApp->setFont(font);
+}
+
+TEST_CASE("in a short dock Quick Trade scrolls instead of squeezing its rows", "[trading][ui][quicktrade][narrow]") {
+    ChainUi c;
+    auto* qt = c.qt();
+    c.load_call_ask();
+    c.p->resize(1500, 220);  // shorter than the panel
+    spin(50);
+    CHECK(qt->height() >= qt->minimumSizeHint().height());
+    for (QWidget* w : {static_cast<QWidget*>(qt->quantity_box()), static_cast<QWidget*>(qt->price_box()),
+                       static_cast<QWidget*>(qt->buy_button()), static_cast<QWidget*>(qt->sell_button())})
+        CHECK(w->height() >= w->minimumSizeHint().height());
+    auto* area = qobject_cast<QScrollArea*>(qt->parentWidget()->parentWidget());
+    REQUIRE(area);
+    CHECK(area->verticalScrollBar()->isVisible());
+    CHECK(area->width() >= qt->width() + area->verticalScrollBar()->width());  // the bar doesn't cover the panel
+    c.p->resize(1500, 600);
+    spin(50);
+    CHECK_FALSE(area->verticalScrollBar()->isVisible());
+    CHECK(area->width() == qt->width());
 }

@@ -10,8 +10,9 @@ while drawing these diagrams; ids `DEF-`, `DOC-`, `DRY-`, `PERF-`).
 **Scope.** Stock and ETF orders: place (limit and market), amend, cancel, rejection by the broker, and orders placed outside
 the app; and, read-only, reviewing what was traded on the Trade history page ([§8](#8-journey-6-review-the-trade-history),
 added with the trade history's H8 at `84ace07`). Three routers implement `market::IOrderRouter`: `demo::DemoBroker`, `ib::IbOrderRouter` and
-`alpaca::trading::AlpacaOrderRouter`. Options use the same ticket and service; their entry point (the Option Chain) is not
-drawn.
+`alpaca::trading::AlpacaOrderRouter`. Options use the same ticket and service; their ticket entry point (the Option Chain's
+right-click Buy…/Sell…) is not drawn. Quick Trade, the order form docked beside the Option Chain (decision 0017), is
+[§9](#9-journey-7-quick-trade-from-the-option-chain), added with its Q4.
 
 **Method.** The code was read; nothing was run against a broker. Each node names a class, a method or a table in this repo.
 A step where the code and `RUNTIME_MODEL.md` disagreed at `64dd520` carries **RM-n**, listed with its resolution in
@@ -741,6 +742,7 @@ reads it (`RUNTIME_MODEL.md` §4.4(b)).
 | 3 | "an amend keeps the order id; the new total must exceed what has filled" (`test_trading.cpp:263`); "on a broker that replaces, an amend makes a new order and the old one is Replaced" (`:294`); "an amend the broker refuses leaves the order working, in the journal and after a restart" (`:618`); "a refused cancel puts the order back, and a warning on a working order reconciles" (`:653`); "an amend refused by Alpaca also rejects its replacement order" (`test_alpaca_trading.cpp:1365`); "a cancel the broker doesn't confirm is checked with the broker at once" (`test_trading_fixes.cpp:790`) |
 | 4 | "an error alone doesn't end an order the broker acknowledged; before the acknowledgement it does" (`test_trading_fixes.cpp:161`); "a refusal from Alpaca rejects the order at once, with its reason, and nothing is resent" (`test_alpaca_trading.cpp:986`); "an unclear answer to a place is looked up by client order id, never resent" (`:973`); "cancel all working cancels only the app's orders in the chosen account" (`test_trading.cpp:314`); "an outside order's row follows every update's details" (`:883`) |
 | 5 | "every order state has a journal key that reads back, and a label" (`test_trading_fixes.cpp:511`); "an error's Rejected gives way to the broker's own evidence, also after a restart" (`test_trading.cpp:677`); "a late status after a final one doesn't reload as Unknown" (`:738`); "the journal reports an order's state as the app holds it, also after a late status" (`:1245`) |
+| 7 | "Quick Trade buys exactly what it showed when BUY was pressed"; "Quick Trade sends the quantity and the price as typed, before the boxes have taken them"; "a new underlying or a lost account while Quick Trade's confirmation is open closes it and sends nothing"; "Quick Trade sells only what is held"; "Quick Trade's sell nets pending, Unknown and late-filled sells through the order service"; "after a reconnect Quick Trade's sell waits for a position list of the new connection"; "a close confirmed by Quick Trade is refused at the router's last look when the position or the orders change"; "Enter, the wheel and a double-click never send from Quick Trade" (`tests/app/test_trading_ui.cpp`, `[quicktrade]`) |
 | 6 | "the Charts and Trade history switch shows one view at a time, from the toolbar, the View menu and the shortcuts" and "a chart keeps its live demand while the Trade history view is shown" (`tests/app/test_trades_ui.cpp`); "the page holds a service lease only while its view is shown"; "the account box lists each account with its PAPER or LIVE badge, and has no All entry"; "clicking a day selects it and lists its trades"; "the day table lists a day's trades under its title, with the open date of a trade opened on an earlier day"; "the trade history page keeps the GUI thread free under the load while the service rebuilds 20,000 fills" (`[perf]`) |
 
 ---
@@ -824,3 +826,54 @@ sequenceDiagram
 
 A new execution while the page is shown (`OrderService::executions_changed`) reads only the rows after the watermark; while
 hidden, it marks the service dirty for the next show.
+
+---
+
+## 9. Journey 7: Quick Trade from the option chain
+
+A click on a chain cell loads that contract into the Quick Trade panel; BUY and SELL go through the same
+`OrderService` sequence as the ticket, by `ui::OrderFormCore::send` (`src/ui/order_form.cpp`), which both forms share
+(decision 0017; plan `docs/quick-trade-plan.md`). Nothing here writes a store but the journal rows of Journey 1.
+
+### 9.1 Sequence
+
+```mermaid
+sequenceDiagram
+    actor U as Owner
+    box rgb(232,240,254) GUI thread
+        participant CH as OptionChainPanel
+        participant QT as QuickTradePanel
+        participant FC as OrderFormCore
+        participant SVC as OrderService
+        participant DLG as OrderConfirmDialog
+    end
+    participant R as IOrderRouter
+
+    U->>CH: Q1 click Ask (or Bid, or another cell: Mid)
+    CH->>QT: load(contract, follow Ask)
+    QT->>FC: set_instrument, resolve_contract, watch_quote (TicketDemand)
+    loop Q2 every quote and every second
+        FC-->>QT: quote_changed: follow_price (Nearest for Mid), revalidate, buttons, status
+    end
+    U->>QT: Q3 BUY (or SELL)
+    QT->>QT: commit typed text, follow_price at the press, sell rule (SELL)
+    QT->>FC: send(draft, acks, ready, last_check)
+    FC->>SVC: confirm(draft): Confirmation (hash, generation, account, paper, Close for a sell)
+    FC->>DLG: exec(): the panel keeps following; a change of account or contract closes it (abandon)
+    U->>DLG: Q4 Place
+    FC->>QT: last_check: same account and contract; the sell rule again for a sell
+    FC->>SVC: submit(Confirmation): re-validated, never repriced
+    SVC->>R: dispatch(OrderOp) with still_valid (the router's last look)
+    SVC-->>QT: Order sent; dispatch_failed later if the router refuses
+```
+
+### 9.2 Steps, threads and rows
+
+| Step | UI action | Code path | Thread | `user2.db` rows |
+|---|---|---|---|---|
+| Q1 | Click a Bid, Ask or other cell (Strike loads nothing; a double-click opens no ticket, D1) | `OptionChainPanel::cell_clicked` → `QuickTradePanel::load`: a new contract resets quantity, type, mode and acknowledgements; the chain tints it while the panel is on show | GUI | none |
+| Q2 | The price follows Ask, Mid or Bid | `OrderFormCore::watch_quote` (its own `TicketDemand` hold, so it follows the contract after a re-centre or another expiry); `follow_problem` turns BUY and SELL off for a missing, one-sided, crossed, delayed, snapshot or stale quote; a typed price is the owner's own | GUI | none |
+| Q3 | BUY or SELL | `QuickTradePanel::send`: `commit_typed`, `follow_price`, `can_send` (for SELL `sell_problem`: complete positions for this connection, long, whole contracts within `available_to_close`), one draft → `OrderFormCore::send` → `OrderService::confirm` | GUI | none |
+| Q4 | Place in the confirmation | `last_check` (account and contract unchanged, the sell rule for the confirmed quantity), `OrderService::submit` → `send` | GUI; the router's thread for the write | as Journey 1 S9 to S13 (`order_op[place]`, `order_event[local/submitting]`, …) |
+| Q5 | A new underlying (D2), the account leaving the login, another contract loaded while the dialog is open | `QuickTradePanel::clear` / `account_changed` / `load` → `OrderFormCore::abandon`: the dialog closes, nothing is sent, the status line says so | GUI | none |
+
