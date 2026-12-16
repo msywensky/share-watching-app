@@ -200,7 +200,8 @@ public:
     QStringList cancel_all_working(const QString& broker, const QString& account);
     void preview(const market::OrderRequest& r, std::function<void(market::OrderPreview)> done);
     // Builds an amend draft from an order (new total quantity and price).
-    std::optional<Draft> amend_draft(const QString& order_ref, double total_quantity, double limit_price) const;
+    // A stop price given changes a stop order's stop (B1); NaN keeps it. The limit price applies to Limit and StopLimit.
+    std::optional<Draft> amend_draft(const QString& order_ref, double total_quantity, double limit_price, double stop_price = kNaN) const;
 
     // ---- orders
     const std::deque<TrackedOrder>& orders() const { return orders_; }

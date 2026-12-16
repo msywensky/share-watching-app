@@ -96,6 +96,7 @@ private:
         market::OrderState state{market::OrderState::Working};
         double filled{0}, value{0};
         QString replaced_by;
+        bool triggered{false};  // a stop or stop-limit whose stop the market has touched (B1)
     };
     struct Holding {
         double qty{0}, avg_cost{0}, multiplier{1};

@@ -595,7 +595,11 @@ TEST_CASE("capabilities drive the ticket: a replacing broker has no preview", "[
     u.open(ui::TicketRequest::Side::Buy, 1);
     CHECK_FALSE(u.ticket->preview_button()->isVisible());
     const auto caps = u.broker->capabilities();
-    CHECK(u.ticket->type_box()->count() == caps.order_types.size());
+    // The ticket offers the broker's limit and market types only: stop types are for brackets on the chart (B1), not the ticket.
+    int ticket_types = 0;
+    for (auto t : {market::OrderType::Limit, market::OrderType::Market}) ticket_types += caps.order_types.contains(t) ? 1 : 0;
+    CHECK(u.ticket->type_box()->count() == ticket_types);
+    CHECK(caps.order_types.contains(market::OrderType::Stop));
     CHECK(u.ticket->tif_box()->count() == caps.tifs.size());
 }
 

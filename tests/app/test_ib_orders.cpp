@@ -352,6 +352,48 @@ TEST_CASE("IB orders resolve, place, amend and cancel against TWS", "[ib][orders
     }
 }
 
+TEST_CASE("IB stop and stop-limit orders go out as STP and STP LMT with the stop in auxPrice, and read back", "[ib][orders][stop]") {
+    OrderRig rig;
+    const auto caps = rig.router->capabilities();
+    CHECK(caps.order_types.contains(market::OrderType::Stop));
+    CHECK(caps.order_types.contains(market::OrderType::StopLimit));
+    const auto bc = rig.resolve("TESTA");
+
+    auto stop = rig.place_op(bc, "ref-s");
+    stop.request.type = market::OrderType::Stop;
+    stop.request.limit_price = kNaN;
+    stop.request.stop_price = 1.45;
+    REQUIRE(rig.dispatch(stop).sent);
+    REQUIRE(rig.sent("3").size() == 1);
+    const auto p1 = rig.sent("3").back();
+    CHECK(p1.value(18) == "STP");
+    CHECK(p1.value(19).isEmpty());  // no limit price
+    CHECK(p1.value(20) == "1.45");
+
+    auto sl = rig.place_op(bc, "ref-t");
+    sl.request.type = market::OrderType::StopLimit;
+    sl.request.limit_price = 1.4;
+    sl.request.stop_price = 1.45;
+    const auto r = rig.dispatch(sl);
+    REQUIRE(r.sent);
+    const auto p2 = rig.sent("3").back();
+    CHECK(p2.value(18) == "STP LMT");
+    CHECK(p2.value(19) == "1.4");
+    CHECK(p2.value(20) == "1.45");
+
+    // TWS's openOrder for it: the type and both prices come back in the details.
+    auto f = open_order_frame(r.broker_order_id.toInt(), rig.client_id, "ref-t", "Submitted");
+    f[15] = "STP LMT";
+    f[16] = "1.4";
+    f[17] = "1.45";
+    rig.server.send_frame(f);
+    REQUIRE(wait_for([&] { return rig.last_update("ref-t") && rig.last_update("ref-t")->details.has_value(); }));
+    const auto& d = *rig.last_update("ref-t")->details;
+    CHECK(d.type == market::OrderType::StopLimit);
+    CHECK(d.limit_price == Catch::Approx(1.4));
+    CHECK(d.stop_price == Catch::Approx(1.45));
+}
+
 TEST_CASE("IB trading is blocked by Read-Only API and by TWS losing its link", "[ib][orders]") {
     OrderRig rig;
     const auto bc = rig.resolve("TESTA");

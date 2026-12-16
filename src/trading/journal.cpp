@@ -107,8 +107,10 @@ QJsonObject request_to_json(const market::OrderRequest& r) {
     o["contract"] = c;
     o["side"] = r.side == market::Side::Buy ? "BUY" : "SELL";
     o["quantity"] = r.quantity;
-    o["type"] = r.type == market::OrderType::Market ? "MKT" : "LMT";
+    o["type"] = market::order_type_code(r.type);
     o["limit"] = num(r.limit_price);
+    // Written only for a stop type (B1), so an order without one hashes as it did before.
+    if (market::has_stop(r.type)) o["stop"] = num(r.stop_price);
     o["tif"] = "DAY";
     o["order_ref"] = r.order_ref;
     // Written only when decided (A4), so a request without it hashes as it did before.
@@ -147,8 +149,9 @@ market::OrderRequest request_from_json(const QJsonObject& o) {
     }
     r.side = o["side"].toString() == "SELL" ? market::Side::Sell : market::Side::Buy;
     r.quantity = o["quantity"].toDouble();
-    r.type = o["type"].toString() == "MKT" ? market::OrderType::Market : market::OrderType::Limit;
+    r.type = market::order_type_from_code(o["type"].toString()).value_or(market::OrderType::Limit);
     r.limit_price = num_from(o["limit"]);
+    r.stop_price = num_from(o["stop"]);
     r.tif = market::Tif::Day;
     r.order_ref = o["order_ref"].toString();
     const QString effect = o["effect"].toString();

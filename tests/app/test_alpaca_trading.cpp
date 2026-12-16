@@ -1369,6 +1369,7 @@ TEST_CASE("the Alpaca router passes the broker conformance suite over its fake",
     t.stock.kind = InstrumentKind::Stock;
     t.stock.exchange = "NASDAQ";
     t.working_price = 150.00;
+    t.stop_working_price = 190.00;
     t.option = option_instrument(kOCC);
     t.option_working_price = 2.00;
     t.fill = [&rig](const QString& id, const QString&, double qty, double price) { rig.book.fill(id, qty, price); };
@@ -1664,6 +1665,35 @@ TEST_CASE("an app order ref is a UUID; the order bodies carry the fields Alpaca 
     CHECK(alp_trading::place_body(r).value("limit_price").toString() == "10.5000");
     CHECK(alp_trading::amend_body(r).value("client_order_id").toString() == "swa-ref-1");
     CHECK(alp_trading::place_body(r).value("client_order_id").toString() == "swa-ref-1");
+}
+
+TEST_CASE("Alpaca stop and stop-limit orders: the bodies, the type names and the stop read back", "[alpaca][trading][orders][stop]") {
+    market::OrderRequest r;
+    r.instrument.code = "AAPL";
+    r.quantity = 5;
+    r.side = market::Side::Sell;
+    r.order_ref = "ref-2";
+    r.type = market::OrderType::Stop;
+    r.stop_price = 148.5;
+    auto b = alp_trading::place_body(r);
+    CHECK(b.value("type").toString() == "stop");
+    CHECK(b.value("stop_price").toString() == "148.5000");
+    CHECK_FALSE(b.contains("limit_price"));
+    r.type = market::OrderType::StopLimit;
+    r.limit_price = 148.25;
+    b = alp_trading::place_body(r);
+    CHECK(b.value("type").toString() == "stop_limit");
+    CHECK(b.value("stop_price").toString() == "148.5000");
+    CHECK(b.value("limit_price").toString() == "148.2500");
+    const auto a = alp_trading::amend_body(r);
+    CHECK(a.value("stop_price").toString() == "148.5000");
+    CHECK(a.value("limit_price").toString() == "148.2500");
+
+    CHECK(alp_trading::order_type_from_alpaca("stop_limit") == market::OrderType::StopLimit);
+    CHECK_FALSE(alp_trading::order_type_from_alpaca("trailing_stop").has_value());
+    const auto o = alp_trading::parse_trade_order(QJsonObject{{"id", "x"}, {"type", "stop"}, {"stop_price", "148.5"}});
+    CHECK(o.type == "stop");
+    CHECK(o.stop_price == Catch::Approx(148.5));
 }
 
 TEST_CASE("a fill the stream published is not published again by reconcile, though the activity id differs", "[alpaca][trading][orders]") {

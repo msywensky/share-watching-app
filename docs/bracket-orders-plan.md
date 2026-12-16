@@ -282,6 +282,12 @@ plan's "Future phases". Done when the owner accepts the plan, D1 to D8 included.
 - `stop_orders` capability. The conformance suite places, amends and cancels a stop and a stop-limit.
 - No UI. The ticket keeps Limit and Market.
 
+As built: there is no `stop_orders` flag. `BrokerCapabilities::order_types` already lists the types a router takes, so
+`Stop` and `StopLimit` are added there, and validation refuses a type that isn't listed (as it always has). The live SIP
+rule for a stop on Alpaca is the router's write check, like the existing one for market orders. `validate` never
+branches on a broker. A stop is not held to the regular session. A stop with no quote to check its side against gets a
+notice on paper and is refused live. The orders dock shows a stop's price with its type (`STP 582.50`).
+
 Tests: each type through the demo broker, the IB fake server and the Alpaca fake; a stop on the wrong side is refused; a
 restart restores a working stop with its stop price.
 

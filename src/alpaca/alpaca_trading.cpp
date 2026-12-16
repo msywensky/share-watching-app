@@ -612,8 +612,9 @@ market::OrderUpdate update_from(const TradeOrder& o, market::OrderState state, c
     d.symbol = o.symbol;
     d.side = side_of(o.side);
     d.quantity = or_zero(o.qty);
-    d.type = o.type == "market" ? market::OrderType::Market : market::OrderType::Limit;
+    d.type = order_type_from_alpaca(o.type).value_or(market::OrderType::Limit);
     d.limit_price = o.limit_price;
+    d.stop_price = o.stop_price;
     d.tif = market::Tif::Day;
     u.details = d;
     u.source = source;
@@ -622,6 +623,22 @@ market::OrderUpdate update_from(const TradeOrder& o, market::OrderState state, c
 }
 
 }  // namespace
+
+QString alpaca_order_type(market::OrderType t) {
+    switch (t) {
+    case market::OrderType::Market: return "market";
+    case market::OrderType::Limit: return "limit";
+    case market::OrderType::Stop: return "stop";
+    case market::OrderType::StopLimit: return "stop_limit";
+    }
+    return "limit";
+}
+
+std::optional<market::OrderType> order_type_from_alpaca(const QString& type) {
+    for (auto t : {market::OrderType::Market, market::OrderType::Limit, market::OrderType::Stop, market::OrderType::StopLimit})
+        if (alpaca_order_type(t) == type) return t;
+    return std::nullopt;
+}
 
 TradeOrder parse_trade_order(const QJsonObject& o) {
     TradeOrder t;
@@ -639,6 +656,7 @@ TradeOrder parse_trade_order(const QJsonObject& o) {
     t.filled_qty = or_zero(num_of(o.value("filled_qty")));
     t.filled_avg_price = num_of(o.value("filled_avg_price"));
     t.limit_price = num_of(o.value("limit_price"));
+    t.stop_price = num_of(o.value("stop_price"));
     t.time = time_of(o.value("updated_at"));
     if (!t.time) t.time = time_of(o.value("submitted_at"));
     if (!t.time) t.time = time_of(o.value("created_at"));
@@ -677,10 +695,11 @@ QJsonObject place_body(const market::OrderRequest& r) {
     QJsonObject b{{"symbol", r.instrument.code},
                   {"qty", QString::number(r.quantity, 'f', 0)},
                   {"side", r.side == market::Side::Sell ? "sell" : "buy"},
-                  {"type", r.type == market::OrderType::Market ? "market" : "limit"},
+                  {"type", alpaca_order_type(r.type)},
                   {"time_in_force", "day"},
                   {"client_order_id", wire_client_id(r.order_ref)}};
-    if (r.type == market::OrderType::Limit) b.insert("limit_price", QString::number(r.limit_price, 'f', 4));
+    if (market::has_limit(r.type)) b.insert("limit_price", QString::number(r.limit_price, 'f', 4));
+    if (market::has_stop(r.type)) b.insert("stop_price", QString::number(r.stop_price, 'f', 4));
     // An option always says whether it opens or closes (plan A4, item 2); Alpaca refuses a mismatch with its own view.
     if (const QString intent = position_intent(r); !intent.isEmpty()) b.insert("position_intent", intent);
     return b;
@@ -688,7 +707,8 @@ QJsonObject place_body(const market::OrderRequest& r) {
 
 QJsonObject amend_body(const market::OrderRequest& r) {
     QJsonObject b{{"qty", QString::number(r.quantity, 'f', 0)}, {"time_in_force", "day"}, {"client_order_id", wire_client_id(r.order_ref)}};
-    if (r.type == market::OrderType::Limit) b.insert("limit_price", QString::number(r.limit_price, 'f', 4));
+    if (market::has_limit(r.type)) b.insert("limit_price", QString::number(r.limit_price, 'f', 4));
+    if (market::has_stop(r.type)) b.insert("stop_price", QString::number(r.stop_price, 'f', 4));
     return b;
 }
 
@@ -756,7 +776,7 @@ AlpacaOrderRouter::~AlpacaOrderRouter() {
 
 market::BrokerCapabilities AlpacaOrderRouter::capabilities() const {
     market::BrokerCapabilities c;
-    c.order_types = {market::OrderType::Limit, market::OrderType::Market};
+    c.order_types = {market::OrderType::Limit, market::OrderType::Market, market::OrderType::Stop, market::OrderType::StopLimit};
     c.tifs = {market::Tif::Day};
     c.preview = false;
     c.fractional_shares = false;
@@ -1030,9 +1050,13 @@ void AlpacaOrderRouter::place(const market::OrderOp& op, std::function<void(mark
             if (option && position_intent(op.request).isEmpty())
                 return tr("The order doesn't say whether it opens or closes a position. Not sent.");
             // A live market order needs a real-time feed (plan A2, item 4; A4, item 3): SIP for a stock, OPRA for an option.
+            // So does a live stop, which becomes a market order when touched (B1). A stop-limit becomes a limit order.
             const QString feed = option ? rest_.config().option_feed() : rest_.config().effective_feed();
-            if (op.request.type == market::OrderType::Market && op.paper == market::PaperFlag::Live && !market_order_feed_ok(feed, false, option))
-                return tr("A live market order needs the %1 feed; this account reads %2. Not sent.").arg(option ? "OPRA" : "SIP", feed);
+            const auto type = op.request.type;
+            if ((type == market::OrderType::Market || type == market::OrderType::Stop) && op.paper == market::PaperFlag::Live &&
+                !market_order_feed_ok(feed, false, option))
+                return tr("A live %1 order needs the %2 feed; this account reads %3. Not sent.")
+                    .arg(type == market::OrderType::Stop ? tr("stop") : tr("market"), option ? "OPRA" : "SIP", feed);
             return write_problem(op, generation_, write_gate());
         },
         [done](bool sent, QString message) { done({sent, {}, message}); },

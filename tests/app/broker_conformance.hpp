@@ -32,6 +32,9 @@ struct BrokerTarget {
     // capabilities take options.
     swa::Instrument option;
     double option_working_price{0};
+    // A buy stop price on the ladder far enough above the market that it works without triggering (B1). Required when the
+    // router's capabilities take stop orders.
+    double stop_working_price{0};
     // Makes the broker report a fill of `qty` at `price` for an order it acknowledged.
     std::function<void(const QString& broker_order_id, const QString& order_ref, double qty, double price)> fill;
     // Makes the broker correct an execution it reported; empty when the broker never corrects executions.
@@ -197,6 +200,57 @@ inline void broker_conformance(BrokerTarget& t) {
             cancel.replaces_ref.clear();
             REQUIRE(cf::dispatch(t, cancel).sent);
             REQUIRE(cf::wait([&] { return rec.state(live_ref) == OrderState::Cancelled; }));
+        }
+    }
+
+    if (caps.order_types.contains(OrderType::Stop)) {
+        // A stop and a stop-limit are placed, the stop is amended, and both are cancelled (docs/bracket-orders-plan.md, B1).
+        SECTION("stop and stop-limit orders are placed, amended and cancelled") {
+            REQUIRE(caps.order_types.contains(OrderType::StopLimit));
+            REQUIRE(t.stop_working_price > 0);
+            const auto sbc = cf::resolve(t);
+            REQUIRE(sbc.ladder.on_ladder(t.stop_working_price));
+            for (auto type : {OrderType::Stop, OrderType::StopLimit}) {
+                auto sop = cf::place_op(t, sbc, 1, type == OrderType::StopLimit ? sbc.ladder.step(t.stop_working_price, 2) : kNaN);
+                sop.request.type = type;
+                sop.request.stop_price = t.stop_working_price;
+                const QString sref = sop.request.order_ref;
+                auto sent = cf::dispatch(t, sop);
+                REQUIRE(sent.sent);
+                if (sent.broker_order_id.isEmpty()) {
+                    REQUIRE(cf::wait([&] { return !rec.broker_id_of(sref).isEmpty(); }));
+                    sent.broker_order_id = rec.broker_id_of(sref);
+                }
+                REQUIRE(cf::wait([&] { return rec.state(sref) == OrderState::Working; }));
+                OrderOp amend = sop;
+                amend.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                amend.kind = OrderOp::Amend;
+                amend.broker_order_id = sent.broker_order_id;
+                amend.request.stop_price = sbc.ladder.step(t.stop_working_price, 1);
+                if (type == OrderType::StopLimit) amend.request.limit_price = sbc.ladder.step(t.stop_working_price, 3);
+                QString live_ref = sref;
+                if (!caps.modify_keeps_id) {
+                    amend.replaces_ref = sref;
+                    amend.request.order_ref = live_ref = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                }
+                const auto amended = cf::dispatch(t, amend);
+                REQUIRE(amended.sent);
+                REQUIRE(cf::wait([&] { return cf::working(rec.state(live_ref)); }));
+                QString live_id = caps.modify_keeps_id ? sent.broker_order_id : amended.broker_order_id;
+                if (live_id.isEmpty()) {
+                    REQUIRE(cf::wait([&] { return !rec.broker_id_of(live_ref).isEmpty(); }));
+                    live_id = rec.broker_id_of(live_ref);
+                }
+                OrderOp cancel = amend;
+                cancel.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                cancel.kind = OrderOp::Cancel;
+                cancel.broker_order_id = live_id;
+                cancel.request.order_ref = live_ref;
+                cancel.replaces_ref.clear();
+                REQUIRE(cf::dispatch(t, cancel).sent);
+                REQUIRE(cf::wait([&] { return rec.state(live_ref) == OrderState::Cancelled; }));
+                CHECK(rec.execs.empty());  // nothing triggered
+            }
         }
     }
 
