@@ -1061,7 +1061,8 @@ Compare screen in `docs/mockups/new-ui.html`.
 
 - **Alpaca parity** (built: see `docs/alpaca-trading-plan.md`, phases A0 to A3; A4 options and A5 live gates are there too). The plan's original wording was `AlpacaAccount : IBrokerAccount` and `AlpacaOrderRouter : IOrderRouter`. Following "Adding a broker later": extend the Alpaca registry entry to provide account and orders, report capabilities (no preview, fractional shares, `modify_keeps_id` false, no commission), map Alpaca statuses, and pass the conformance suite. Deviation: the shared changes listed under "Adding a broker later" were needed (see there and 0013).
 - **Other brokers**: the same recipe, in a new `swa_<id>` module.
-- Stop, stop-limit and bracket orders; GTC and outside-RTH; multi-leg (IB BAG / Alpaca mleg).
+- Stop, stop-limit and bracket orders: planned in `docs/bracket-orders-plan.md` (B0 to B10, decision 0018).
+- GTC and outside-RTH; multi-leg (IB BAG / Alpaca mleg).
 - Several chain windows; IV and greeks exposed to NTF indicator scripts.
 - **Option contract charts** (deferred by the owner after the UI review): Alpaca option bars (from February 2024), IB TRADES/MIDPOINT with the automatic MIDPOINT fallback, a "Chart contract" chain action. The series namespace already has `price_basis` for it.
 - Alpaca account and orders over Alpaca's `trade_updates` stream (no polling): built in the Alpaca plan.

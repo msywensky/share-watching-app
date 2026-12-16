@@ -1,0 +1,49 @@
+# 0018: Bracket orders on the chart
+
+Status: proposed (2026-12-16). The owner answered the scoping questions on 2026-12-16; the plan and its open questions D1 to
+D8 await review. The plan and its phases B0 to B10 are in [`docs/bracket-orders-plan.md`](../bracket-orders-plan.md). The
+mockup is [`docs/mockups/bracket-orders.html`](../mockups/bracket-orders.html).
+
+## Context
+
+Orders are single-leg limit and market orders, Day only (IB plan, Phase 8). Stop, stop-limit and bracket orders were
+left for a later phase (`docs/ib-alpaca-trading-plan.md`, "Future phases"). The owner asked how a bracket would be entered
+on a chart. A mockup followed, then the question of option brackets.
+
+What the brokers document (checked 2026-12-16):
+
+- **Alpaca** documents bracket, OCO and OTO order classes for equities. Its options pages show single orders only
+  (market, limit, stop, stop-limit; day or GTC) and say nothing of order classes for options.
+- **IB** builds a bracket from a parent and two attached children, sent with the transmit flag, and lists options among
+  the products bracket orders support. IB orders can also carry conditions, including a price condition on another
+  contract, which lets an option's exits trigger on the underlying's price at IB.
+
+## Decisions (owner, 2026-12-16)
+
+- **Scope.** Stock brackets on IB and Alpaca first. Then option brackets on IB only, with exits that trigger on the
+  underlying's price and are held by IB. Exits held by the app were considered and **ruled out**: they would not work
+  with the app closed. So there are no option brackets on Alpaca.
+- **Entry point.** On the chart only: the right-click menu and a Bracket tool. The order ticket and Quick Trade stay
+  single-order forms.
+- **Starting target and stop.** ATR based: the stop 1 × ATR(14) of the chart's interval from the entry, the target
+  2 × ATR. The multiples are in Settings → Trading.
+- **Dragging a working line.** A Settings → Trading switch, default: ask before sending the modify.
+- **Time in force.** Day for all three orders. GTC was offered and declined; the app warns before the close instead.
+- **Stop leg.** Stop or stop-limit. No trailing stop.
+- **Entry.** Limit, stop or market.
+- **Live accounts.** The same gate as any order: trading on for the account and `live_signed_off=true`.
+
+## Consequences
+
+- Stop and stop-limit become order types of the whole order path (B1), not only of brackets.
+- A bracket is three ordinary orders that share a `bracket_id` in their payload. No new table, column or
+  `user_version`. Its state is derived from the three orders' states (RUNTIME_MODEL 2.1).
+- The three ops are committed to the journal in one transaction before anything is sent, and written to the broker as
+  one unit: IB transmits nothing until the last of the three is written, and Alpaca takes them as one request.
+- The two exits are one OCO pair on every broker (an explicit OCA group on IB).
+- Safety rules added after the plan's review (2026-12-16): a bracket's exits net once, conservatively, against other sells
+  of the same position. The app cancels exits whose entry ended with nothing filled. A position reduced under working
+  exits is warned about before a sell from the ticket and flagged after.
+- The chart gains an order overlay built in `swa_ui`, as the Trades layer is (0016).
+- Option brackets depend on a paper check (B9): whether IB accepts price conditions on attached orders. If it doesn't, the
+  plan comes back for review.

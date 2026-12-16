@@ -13,6 +13,7 @@ Share Watching App (SWA) is a Qt 6 / C++20 desktop charting app being rebuilt ar
   The trade history page has its own phases, H0 to H8: `docs/trade-history-plan.md` (decisions in `docs/decisions/0015-…`).
   Trades on the charts have C0 to C4: `docs/chart-trade-overlays-plan.md` (decisions in `docs/decisions/0016-…`).
   Quick Trade on the option chain has Q0 to Q4: `docs/quick-trade-plan.md` (decisions in `docs/decisions/0017-…`).
+  Bracket orders on the chart have B0 to B10: `docs/bracket-orders-plan.md` (decisions in `docs/decisions/0018-…`).
   Recorded decisions: `docs/decisions/0009-…`.
 
 EODHD, the gap filler and FX are gone. Alpaca provides stock history, live streams, symbols (with the Nasdaq Trader
