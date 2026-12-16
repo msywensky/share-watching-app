@@ -72,8 +72,13 @@ public:
     orders::Draft draft(market::Side side) const;
     // Whether the button for `side` would send now, and if not, why (empty when there is nothing worth saying).
     bool can_send(market::Side side, QString* why = nullptr) const;
+    // The sell rule (docs/quick-trade-plan.md, "The sell rule"): empty when `qty` contracts may be sold now, else why not.
+    // Only a long position, only whole contracts, and only what isn't already in sell orders, against a position list that
+    // is complete for the broker's current connection. `quiet`: nothing held, nothing worth a status line.
+    QString sell_problem(double qty, bool* quiet = nullptr) const;
     const QVector<orders::Issue>& issues(market::Side side) const { return side == market::Side::Sell ? sell_issues_ : buy_issues_; }
-    QCheckBox* ack_box(const QString& code) const { return ack_boxes_.value(code); }
+    // The acknowledge box for a warning on one side's draft (a warning is acknowledged for that side only).
+    QCheckBox* ack_box(market::Side side, const QString& code) const { return ack_boxes_.value(ack_key(side, code)); }
     QString last_order_ref() const { return last_ref_; }
     // Runs before the confirmation dialog is shown (tests reach the dialog through it).
     std::function<void(OrderConfirmDialog*)> on_confirm_dialog;
@@ -127,9 +132,21 @@ private:
     bool live_{false};
     bool expiry_highlight_{false};
     QDate chain_expiry_;
-    QSet<QString> acks_;
+    // Warnings acknowledged for this contract and account, per side: a tick for the buy never passes the sell (Q3 review).
+    QSet<QString> acks_buy_, acks_sell_;
+    QSet<QString>& acks(market::Side s) { return s == market::Side::Sell ? acks_sell_ : acks_buy_; }
+    const QSet<QString>& acks(market::Side s) const { return s == market::Side::Sell ? acks_sell_ : acks_buy_; }
+    void clear_acks() {
+        acks_buy_.clear();
+        acks_sell_.clear();
+    }
+    static QString ack_key(market::Side s, const QString& code) { return (s == market::Side::Sell ? "sell:" : "buy:") + code; }
+    // The broker's position list: SELL and the held line follow it at once, not on the next second.
+    hub::Subscription positions_sub_;
+    QString positions_broker_;
+    void watch_positions();
     QVector<orders::Issue> buy_issues_, sell_issues_;
-    QHash<QString, QCheckBox*> ack_boxes_;  // warning code -> its acknowledge box
+    QHash<QString, QCheckBox*> ack_boxes_;  // ack_key(side, code) -> its acknowledge box
     QString last_ref_;
     QString sending_key_;  // while a confirmation is open: the account and contract it is for
     QString transient_;

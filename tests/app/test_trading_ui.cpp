@@ -2327,6 +2327,24 @@ TEST_CASE("Quick Trade screenshots for review", "[.screens]") {
         c.click(2, true, ui::ChainField::Ask);
         spin(1300);
         c.qt()->grab().save(dir + QString("/quicktrade-%1-stale.png").arg(is_dark ? "dark" : "light"));
+        // Sell (Q3): 5 held; sell 5 is on, sell 8 is off and says why, and 2 in working sells leave 3.
+        c.q.ask_time = 0;
+        c.u.broker->set_position(c.contract(2, true).code, 5, 2.00, 100, true);
+        c.click(2, true, ui::ChainField::Bid);
+        c.qt()->quantity_box()->setValue(5);
+        spin(1300);
+        c.qt()->grab().save(dir + QString("/quicktrade-%1-sell-on.png").arg(is_dark ? "dark" : "light"));
+        c.qt()->quantity_box()->setValue(8);
+        spin(1300);
+        c.qt()->grab().save(dir + QString("/quicktrade-%1-sell-over.png").arg(is_dark ? "dark" : "light"));
+        auto d = c.qt()->draft(market::Side::Sell);
+        d.request.quantity = 2;
+        d.request.limit_price = 20.50;
+        QVector<orders::Issue> list;
+        if (auto conf = c.u.svc->confirm(d, {}, &list)) c.u.svc->submit(*conf);
+        c.qt()->quantity_box()->setValue(4);
+        spin(1300);
+        c.qt()->grab().save(dir + QString("/quicktrade-%1-sell-working.png").arg(is_dark ? "dark" : "light"));
     }
     qApp->setPalette(original);
 }
@@ -2517,12 +2535,12 @@ TEST_CASE("trading off, over the limit, an unacknowledged warning, Cancel and an
         qt->buy_button()->click();
         REQUIRE(wait_for([&] { return c.orders() == 1; }));
         qt->quantity_box()->setValue(1);
-        REQUIRE(qt->ack_box("duplicate"));
+        REQUIRE(qt->ack_box(market::Side::Buy, "duplicate"));
         CHECK_FALSE(qt->buy_button()->isEnabled());
         CHECK(qt->status_text().contains("just sent"));
         qt->buy_button()->click();
         CHECK(c.dialogs == 1);
-        qt->ack_box("duplicate")->setChecked(true);
+        qt->ack_box(market::Side::Buy, "duplicate")->setChecked(true);
         spin(20);
         REQUIRE(qt->buy_button()->isEnabled());
         qt->buy_button()->click();
@@ -2588,7 +2606,7 @@ TEST_CASE("Enter, the wheel and a double-click never send from Quick Trade", "[t
     CHECK(c.dialogs == 0);
     qt->quantity_box()->setValue(1);
     c.u.broker->set_position(c.contract(2, true).code, 2, 2.00, 100, true);
-    wait_for([&] { return qt->sell_button()->isEnabled(); }, 1500);  // Q3: on, with 2 held
+    REQUIRE(wait_for([&] { return qt->sell_button()->isEnabled(); }, 3000));  // 2 held, sell 1
     enter_everywhere();  // BUY on, SELL as the sell rule says
     CHECK(c.dialogs == 0);
     CHECK(c.orders() == 0);
@@ -2744,8 +2762,8 @@ TEST_CASE("a new contract in Quick Trade clears its acknowledgements", "[trading
     qt->buy_button()->click();
     REQUIRE(wait_for([&] { return c.orders() == 1; }));
     qt->quantity_box()->setValue(1);
-    REQUIRE(qt->ack_box("duplicate"));
-    qt->ack_box("duplicate")->setChecked(true);
+    REQUIRE(qt->ack_box(market::Side::Buy, "duplicate"));
+    qt->ack_box(market::Side::Buy, "duplicate")->setChecked(true);
     spin(20);
     REQUIRE(qt->buy_button()->isEnabled());
     c.click(2, false, ui::ChainField::Ask);  // the put
@@ -2753,8 +2771,8 @@ TEST_CASE("a new contract in Quick Trade clears its acknowledgements", "[trading
     c.load_call_ask();  // back to the call: the same order again asks again
     qt->quantity_box()->setValue(1);
     spin(20);
-    REQUIRE(qt->ack_box("duplicate"));
-    CHECK_FALSE(qt->ack_box("duplicate")->isChecked());
+    REQUIRE(qt->ack_box(market::Side::Buy, "duplicate"));
+    CHECK_FALSE(qt->ack_box(market::Side::Buy, "duplicate")->isChecked());
     CHECK_FALSE(qt->buy_button()->isEnabled());
 }
 
@@ -2771,4 +2789,475 @@ TEST_CASE("closing Quick Trade untints its contract in the chain and keeps it lo
     c.p->trade_button()->click();  // open again
     REQUIRE(qt->isVisible());
     CHECK(c.p->model()->marked() == call.id);
+}
+
+// ---------------------------------------------------------------- Quick Trade: Sell (Q3)
+
+namespace {
+
+// The Quick Trade sell rows (docs/quick-trade-plan.md, Q3): the call at the 100 strike, loaded following the bid (10.00).
+struct SellUi : ChainUi {
+    Instrument call;
+    explicit SellUi(bool wrapped = false) : ChainUi(false, wrapped) { call = contract(2, true); }
+    // The broker's position in the call (negative: short), once the service has it.
+    void hold(double qty) {
+        u.broker->set_position(call.code, qty, 2.00, 100, true);
+        REQUIRE(wait_for([&] { return u.svc->position("demo", "DEMO001", call.code) == std::optional<double>(qty); }));
+        spin(20);
+    }
+    void load_bid() {
+        click(2, true, ui::ChainField::Bid);
+        REQUIRE(wait_for([&] { return qt()->form()->contract().has_value(); }));
+        spin(20);
+    }
+    // SELL as it is once the panel has looked again (positions have no signal of their own: the panel's 1 s timer).
+    bool sell_becomes(bool enabled) { return wait_for([&] { return qt()->sell_button()->isEnabled() == enabled; }, 3000); }
+    QString sell_why() const { return qt()->sell_button()->toolTip(); }
+    // A sell of the call sent from elsewhere (as from the full ticket), above the market: it works and doesn't fill.
+    orders::SubmitResult other_sell(double qty, double price = 10.50) {
+        auto d = qt()->draft(market::Side::Sell);
+        d.request.quantity = qty;
+        d.request.type = market::OrderType::Limit;
+        d.request.limit_price = price;
+        QVector<orders::Issue> list;
+        auto c = u.svc->confirm(d, {}, &list);
+        REQUIRE(c);
+        return u.svc->submit(*c);
+    }
+    const orders::TrackedOrder& order(const QString& ref) const {
+        const auto* o = u.svc->order(ref);
+        REQUIRE(o);
+        return *o;
+    }
+    double available() const { return u.svc->available_to_close("demo", "DEMO001", call.code); }
+};
+
+}  // namespace
+
+TEST_CASE("Quick Trade sells only what is held", "[trading][ui][quicktrade][sell]") {
+    SellUi c;
+    auto* qt = c.qt();
+    SECTION("held 5, sell 5: sent, as a close") {
+        c.hold(5);
+        c.load_bid();
+        qt->quantity_box()->setValue(5);
+        REQUIRE(c.sell_becomes(true));
+        c.answer(true);
+        qt->sell_button()->click();
+        REQUIRE(wait_for([&] { return c.last_order() != nullptr; }));
+        const auto& r = c.last_order()->request;
+        CHECK(r.side == market::Side::Sell);
+        CHECK(r.quantity == Catch::Approx(5));
+        CHECK(r.limit_price == Catch::Approx(10.00));
+        CHECK(r.instrument.id == c.call.id);
+        CHECK(r.effect == market::PositionEffect::Close);
+        CHECK(c.u.broker->dispatched() == 1);
+        CHECK(qt->quantity_box()->value() == 0);
+        CHECK(qt->status_text() == "Order sent. Follow it in the Orders panel.");
+    }
+    SECTION("held 5, sell 6: off") {
+        c.hold(5);
+        c.load_bid();
+        qt->quantity_box()->setValue(6);
+        REQUIRE(c.sell_becomes(false));
+        CHECK(c.sell_why() == "Sell is off: qty 6 is more than the 5 you hold.");
+        CHECK(qt->status_text() == "Sell is off: qty 6 is more than the 5 you hold.");
+        CHECK(qt->buy_button()->isEnabled());
+        qt->quantity_box()->setValue(5);
+        CHECK(c.sell_becomes(true));
+        CHECK(c.orders() == 0);
+        CHECK(c.u.broker->dispatched() == 0);
+    }
+    SECTION("held 5, 2 in working sells, sell 4: off, 3 available") {
+        c.hold(5);
+        c.load_bid();
+        const auto other = c.other_sell(2);
+        REQUIRE(other.sent);
+        REQUIRE(wait_for([&] { return c.order(other.order_ref).state == market::OrderState::Working; }));
+        qt->quantity_box()->setValue(4);
+        REQUIRE(c.sell_becomes(false));
+        CHECK(c.sell_why() == "Sell is off: 3 available (5 held, 2 in other sells).");
+        CHECK(qt->status_text() == "Sell is off: 3 available (5 held, 2 in other sells).");
+        CHECK(qt->held_label()->text() == "5 · 2 in other sells");
+        qt->quantity_box()->setValue(3);
+        CHECK(c.sell_becomes(true));
+        CHECK(c.orders() == 1);  // only the other one
+        CHECK(c.u.broker->dispatched() == 1);
+    }
+    SECTION("nothing held: off, without a word") {
+        REQUIRE(wait_for([&] { return c.u.svc->positions_complete("demo"); }));
+        c.load_bid();
+        REQUIRE(c.sell_becomes(false));
+        CHECK(c.sell_why() == "Sell is off: nothing held.");
+        CHECK_FALSE(qt->status_text().contains("Sell is off"));  // nothing to say on the line: there is nothing to sell
+        CHECK(qt->buy_button()->isEnabled());
+        CHECK(c.orders() == 0);
+        CHECK(c.u.broker->dispatched() == 0);
+    }
+    SECTION("short 3: off") {
+        c.hold(-3);
+        c.load_bid();
+        qt->quantity_box()->setValue(3);
+        REQUIRE(c.sell_becomes(false));
+        CHECK(c.sell_why() == "Sell is off: the position is short. Quick Trade sells only what is held.");
+        CHECK(c.orders() == 0);
+        CHECK(c.u.broker->dispatched() == 0);
+    }
+    SECTION("positions not loaded: off") {
+        c.hold(5);
+        c.load_bid();
+        REQUIRE(c.sell_becomes(true));
+        c.u.broker->publish_positions_incomplete();
+        REQUIRE(c.sell_becomes(false));
+        CHECK(c.sell_why() == "Sell is off: positions loading.");
+        CHECK(qt->held_label()->text() == "Positions loading");
+        CHECK(c.orders() == 0);
+        CHECK(c.u.broker->dispatched() == 0);
+    }
+}
+
+// A warning is acknowledged for one side: the same order again (within 5 s) is asked per side, and a tick for the buy never
+// lets the sell through (Q3 review).
+TEST_CASE("Quick Trade acknowledges a warning for one side only", "[trading][ui][quicktrade][sell]") {
+    SellUi c;
+    auto* qt = c.qt();
+    c.hold(10);
+    c.load_bid();
+    qt->quantity_box()->setValue(2);
+    REQUIRE(c.sell_becomes(true));
+    c.answer(true);
+    qt->sell_button()->click();
+    REQUIRE(wait_for([&] { return c.orders() == 1; }));
+    qt->quantity_box()->setValue(2);
+    REQUIRE(wait_for([&] { return qt->ack_box(market::Side::Sell, "duplicate") != nullptr; }));
+    CHECK(qt->ack_box(market::Side::Buy, "duplicate") == nullptr);
+    CHECK(qt->ack_box(market::Side::Sell, "duplicate")->text() == "Sell again");
+    CHECK_FALSE(qt->sell_button()->isEnabled());
+    CHECK(qt->buy_button()->isEnabled());
+    CHECK(qt->status_text() == "Sell: The same order was just sent. Send it again?");  // the buy has no such warning
+    // The buy at the same price, then the same quantity again: both sides ask.
+    c.answer(true);
+    qt->buy_button()->click();
+    REQUIRE(wait_for([&] { return c.orders() == 2; }));
+    qt->quantity_box()->setValue(2);
+    REQUIRE(wait_for([&] { return qt->ack_box(market::Side::Buy, "duplicate") && qt->ack_box(market::Side::Sell, "duplicate"); }));
+    CHECK(qt->status_text() == "The same order was just sent. Send it again?");  // both sides have it: one line
+    CHECK(qt->ack_box(market::Side::Buy, "duplicate")->text() == "Buy again");
+    CHECK(qt->ack_box(market::Side::Buy, "duplicate")->isVisible());
+    CHECK(qt->ack_box(market::Side::Sell, "duplicate")->isVisible());
+    CHECK_FALSE(qt->buy_button()->isEnabled());
+    CHECK_FALSE(qt->sell_button()->isEnabled());
+    qt->ack_box(market::Side::Buy, "duplicate")->setChecked(true);
+    spin(20);
+    CHECK(qt->buy_button()->isEnabled());
+    CHECK_FALSE(qt->sell_button()->isEnabled());  // the tick was for the buy
+    CHECK(c.sell_why() == "The same order was just sent. Send it again?");
+    CHECK(c.orders() == 2);
+    CHECK(c.u.broker->dispatched() == 2);
+}
+
+TEST_CASE("Quick Trade's status line names the side when only one side is refused", "[trading][ui][quicktrade][sell]") {
+    SellUi c;
+    auto* qt = c.qt();
+    c.hold(20);
+    c.load_bid();
+    qt->quantity_box()->setValue(20);  // a close skips the order limits; a buy of 20 is over them
+    REQUIRE(c.sell_becomes(true));
+    CHECK_FALSE(qt->buy_button()->isEnabled());
+    CHECK(qt->status_text().startsWith("Buy: "));
+    CHECK(qt->status_text().contains("limit"));
+    qt->quantity_box()->setValue(21);  // now the sell is off too, and only the buy is validated: no side named
+    REQUIRE(c.sell_becomes(false));
+    CHECK_FALSE(qt->status_text().startsWith("Buy: "));
+    CHECK(qt->status_text().contains("limit"));
+}
+
+TEST_CASE("Quick Trade values a held contract at the bid for a Market order", "[trading][ui][quicktrade][sell]") {
+    SellUi c;
+    auto* qt = c.qt();
+    c.load_bid();
+    qt->quantity_box()->setValue(1);
+    qt->market_button()->click();
+    spin(20);
+    const auto ask = c.u.svc->estimate_price(c.call, market::Side::Buy);
+    const auto bid = c.u.svc->estimate_price(c.call, market::Side::Sell);
+    REQUIRE(ask);
+    REQUIRE(bid);
+    REQUIRE(*ask != Catch::Approx(*bid));
+    CHECK(qt->cost_label()->text() == ui::fmt::money(*ask * 100));  // nothing held: a cost, at the ask
+    c.hold(5);
+    REQUIRE(wait_for([&] { return qt->cost_label()->text() == ui::fmt::money(*bid * 100); }, 3000));  // held: a value, at the bid
+}
+
+// The second of the three checks: SELL was on until a moment ago and the panel hasn't looked again yet (the hub delivers
+// on the next turn of the event loop; the service reads the new list at once).
+TEST_CASE("pressing a SELL that is out of date sends nothing and turns it off", "[trading][ui][quicktrade][sell]") {
+    SellUi c;
+    auto* qt = c.qt();
+    c.hold(5);
+    c.load_bid();
+    qt->quantity_box()->setValue(5);
+    REQUIRE(c.sell_becomes(true));
+    c.answer(true);
+    SECTION("the position closed") {
+        c.u.broker->set_position(c.call.code, 0, 0, 100, true);
+        REQUIRE(c.u.svc->position("demo", "DEMO001", c.call.code) == std::optional<double>(0));
+        REQUIRE(qt->sell_button()->isEnabled());  // not yet looked again
+        qt->sell_button()->click();
+        CHECK(c.sell_why() == "Sell is off: nothing held.");
+    }
+    SECTION("the list became incomplete") {
+        c.u.broker->publish_positions_incomplete();
+        REQUIRE_FALSE(c.u.svc->positions_complete("demo"));
+        REQUIRE(qt->sell_button()->isEnabled());
+        qt->sell_button()->click();
+        CHECK(c.sell_why() == "Sell is off: positions loading.");
+        CHECK(qt->status_text() == "Sell is off: positions loading.");
+    }
+    CHECK(c.dialogs == 0);
+    CHECK_FALSE(qt->sell_button()->isEnabled());  // at once, not on the next second
+    CHECK(c.orders() == 0);
+    CHECK(c.u.broker->dispatched() == 0);
+}
+
+TEST_CASE("Quick Trade's SELL follows a position change at once", "[trading][ui][quicktrade][sell]") {
+    SellUi c;
+    auto* qt = c.qt();
+    c.hold(5);
+    c.load_bid();
+    qt->quantity_box()->setValue(5);
+    REQUIRE(c.sell_becomes(true));
+    c.u.broker->set_position(c.call.code, 3, 2.00, 100, true);
+    spin(20);  // well inside the panel's 1 s timer
+    CHECK_FALSE(qt->sell_button()->isEnabled());
+    CHECK(c.sell_why() == "Sell is off: qty 5 is more than the 3 you hold.");
+    CHECK(qt->held_label()->text() == "3 contracts");
+}
+
+TEST_CASE("a sell placed elsewhere or the position closed while Quick Trade's confirmation is open: nothing is transmitted",
+          "[trading][ui][quicktrade][sell]") {
+    SellUi c;
+    auto* qt = c.qt();
+    c.hold(5);
+    c.load_bid();
+    qt->quantity_box()->setValue(5);
+    REQUIRE(c.sell_becomes(true));
+    SECTION("a working sell for 5 arrives") {
+        QString other;
+        c.answer(true, [&](ui::OrderConfirmDialog*) {
+            const auto r = c.other_sell(5);
+            REQUIRE(r.sent);
+            other = r.order_ref;
+            wait_for([&] { return c.available() == 0; });
+        });
+        qt->sell_button()->click();
+        CHECK(c.in_exec == 1);  // the change came while the dialog was open
+        spin(50);
+        CHECK(c.dialogs == 1);
+        REQUIRE(c.orders() == 1);  // only the other one
+        CHECK(c.last_order()->order_ref == other);
+        CHECK(c.u.broker->dispatched() == 1);
+        CHECK(qt->status_text() == "Sell is off: 0 available (5 held, 5 in other sells). Nothing was transmitted.");
+    }
+    SECTION("the position is closed elsewhere") {
+        c.answer(true, [&](ui::OrderConfirmDialog*) {
+            c.u.broker->set_position(c.call.code, 0, 0, 100, true);
+            wait_for([&] { return c.u.svc->position("demo", "DEMO001", c.call.code) == std::optional<double>(0); });
+        });
+        qt->sell_button()->click();
+        CHECK(c.in_exec == 1);  // the change came while the dialog was open
+        spin(50);
+        CHECK(c.dialogs == 1);
+        CHECK(c.orders() == 0);
+        CHECK(c.u.broker->dispatched() == 0);
+        CHECK(qt->status_text() == "Sell is off: nothing held. Nothing was transmitted.");
+    }
+}
+
+// The rows from "pending" down run through OrderService over the demo router, with its connection generation and position
+// publishes driven by the test: the numbers are the service's, not the panel's.
+TEST_CASE("Quick Trade's sell nets pending, Unknown and late-filled sells through the order service", "[trading][ui][quicktrade][sell][router]") {
+    SellUi c;
+    auto* qt = c.qt();
+    c.hold(5);
+    c.load_bid();
+    bool unknown = false;
+    SECTION("a sell for 2 sent and not yet acknowledged") {
+        demo::DemoBroker::Faults f;
+        f.hold_dispatch = true;  // the router has it and hasn't answered
+        c.u.broker->set_faults(f);
+        const auto other = c.other_sell(2);
+        REQUIRE(other.sent);
+        REQUIRE(c.order(other.order_ref).state == market::OrderState::Submitting);
+        CHECK(c.available() == 3);
+    }
+    SECTION("an unresolved Unknown sell for 2") {
+        c.u.svc->set_ack_timeout_ms(200);
+        demo::DemoBroker::Faults f;
+        f.drop_acks = true;  // sent, never reported
+        c.u.broker->set_faults(f);
+        const auto other = c.other_sell(2);
+        REQUIRE(other.sent);
+        REQUIRE(wait_for([&] { return c.order(other.order_ref).state == market::OrderState::Unknown; }));
+        CHECK(c.available() == 3);
+        unknown = true;
+    }
+    SECTION("a sell fill for 2 received after the position list's time") {
+        const auto other = c.other_sell(2);
+        REQUIRE(other.sent);
+        REQUIRE(wait_for([&] { return c.order(other.order_ref).state == market::OrderState::Working; }));
+        const auto& o = c.order(other.order_ref);
+        // The broker reports the fill; its positions still say 5 (they lag the executions).
+        market::Execution x;
+        x.account = "DEMO001";
+        x.exec_id = "qt.sell.01";
+        x.symbol = c.call.code;
+        x.side = market::Side::Sell;
+        x.qty = 2;
+        x.price = 10.50;
+        x.time = QDateTime::currentMSecsSinceEpoch() + 50;
+        x.received = x.time;
+        x.broker_order_id = o.broker_order_id;
+        x.perm_ref = o.perm_ref;
+        c.u.hub.publish(market::ExecutionsTopic{"demo"}, x);
+        market::OrderUpdate done;
+        done.handle = {"demo", other.order_ref, o.broker_order_id};
+        done.state = market::OrderState::Filled;
+        done.account = "DEMO001";
+        done.source = "order_status";
+        done.app_owned = true;
+        done.time = x.time;
+        done.filled = 2;
+        c.u.hub.publish(market::OrdersTopic{"demo"}, done);
+        REQUIRE(wait_for([&] { return c.order(other.order_ref).state == market::OrderState::Filled; }));
+        CHECK(c.u.svc->position("demo", "DEMO001", c.call.code) == std::optional<double>(5));
+        CHECK(c.available() == 3);
+    }
+    qt->quantity_box()->setValue(4);
+    REQUIRE(c.sell_becomes(false));
+    CHECK(c.sell_why() == "Sell is off: 3 available (5 held, 2 in other sells).");
+    CHECK(c.orders() == 1);  // only the other one
+    qt->quantity_box()->setValue(3);
+    if (unknown) {
+        // Within what is available, but the service refuses any sell of the contract while an earlier one is Unknown.
+        REQUIRE(wait_for([&] { return c.sell_why().contains("is Unknown"); }, 3000));
+        CHECK_FALSE(qt->sell_button()->isEnabled());
+    } else {
+        CHECK(c.sell_becomes(true));
+    }
+}
+
+TEST_CASE("after a reconnect Quick Trade's sell waits for a position list of the new connection", "[trading][ui][quicktrade][sell][router]") {
+    SellUi c(true);  // the service trades through a router whose connection generation the test moves
+    auto* qt = c.qt();
+    c.hold(5);
+    c.load_bid();
+    qt->quantity_box()->setValue(5);
+    REQUIRE(c.sell_becomes(true));
+    SECTION("the old complete list is still the hub's last value: positions loading, then a new list") {
+        c.u.hold->bump = 1;  // a new connection; nothing new published yet
+        CHECK_FALSE(c.u.svc->positions_complete("demo"));
+        CHECK_FALSE(c.u.svc->position("demo", "DEMO001", c.call.code).has_value());
+        REQUIRE(c.sell_becomes(false));
+        CHECK(c.sell_why() == "Sell is off: positions loading.");
+        CHECK(qt->held_label()->text() == "Positions loading");
+        // A complete list for the new connection.
+        market::PositionList list;
+        list.complete = true;
+        list.generation = c.u.hold->connection_generation();
+        list.time = QDateTime::currentMSecsSinceEpoch();
+        market::Position p;
+        p.account = "DEMO001";
+        p.symbol = c.call.code;
+        p.kind = InstrumentKind::Option;
+        p.qty = 5;
+        p.avg_cost = 2.00;
+        p.multiplier = 100;
+        p.currency = "USD";
+        p.time = list.time;
+        list.positions.push_back(p);
+        c.u.hub.publish(market::PositionsTopic{"demo"}, list);
+        REQUIRE(wait_for([&] { return c.u.svc->positions_complete("demo"); }));
+        CHECK(c.sell_becomes(true));
+        CHECK(c.sell_why().isEmpty());
+        CHECK(c.orders() == 0);
+        CHECK(c.u.broker->dispatched() == 0);
+    }
+    SECTION("a reconnect while the confirmation is open: nothing is transmitted") {
+        c.answer(true, [&](ui::OrderConfirmDialog*) { c.u.hold->bump = 1; });
+        qt->sell_button()->click();
+        CHECK(c.in_exec == 1);  // the change came while the dialog was open
+        spin(50);
+        CHECK(c.dialogs == 1);
+        CHECK(c.orders() == 0);
+        CHECK(c.u.broker->dispatched() == 0);
+        CHECK(qt->status_text() == "Sell is off: positions loading. Nothing was transmitted.");
+    }
+    SECTION("a reconnect and the new connection's complete list, both while the confirmation is open: the service refuses") {
+        // The panel's own rule passes on the new list; only the service's connection check stops the order.
+        c.answer(true, [&](ui::OrderConfirmDialog*) {
+            c.u.hold->bump = 1;
+            market::PositionList list;
+            list.complete = true;
+            list.generation = c.u.hold->connection_generation();
+            list.time = QDateTime::currentMSecsSinceEpoch();
+            market::Position p;
+            p.account = "DEMO001";
+            p.symbol = c.call.code;
+            p.kind = InstrumentKind::Option;
+            p.qty = 5;
+            p.avg_cost = 2.00;
+            p.multiplier = 100;
+            p.currency = "USD";
+            p.time = list.time;
+            list.positions.push_back(p);
+            c.u.hub.publish(market::PositionsTopic{"demo"}, list);
+            REQUIRE(c.u.svc->positions_complete("demo"));
+            REQUIRE(c.available() == 5);
+        });
+        qt->sell_button()->click();
+        CHECK(c.in_exec == 1);
+        spin(50);
+        CHECK(c.dialogs == 1);
+        CHECK(c.orders() == 0);
+        CHECK(c.u.broker->dispatched() == 0);
+        CHECK(qt->status_text().contains("connection changed"));
+    }
+}
+
+TEST_CASE("a close confirmed by Quick Trade is refused at the router's last look when the position or the orders change",
+          "[trading][ui][quicktrade][sell][router]") {
+    SellUi c;
+    auto* qt = c.qt();
+    c.hold(5);
+    c.load_bid();
+    qt->quantity_box()->setValue(5);
+    REQUIRE(c.sell_becomes(true));
+    demo::DemoBroker::Faults f;
+    f.delay_dispatch_ms = 300;  // the op waits at the router after submit hands it over
+    c.u.broker->set_faults(f);
+    c.answer(true);
+    qt->sell_button()->click();
+    REQUIRE(c.orders() == 1);
+    const QString ref = c.last_order()->order_ref;
+    CHECK(c.last_order()->request.effect == market::PositionEffect::Close);
+    REQUIRE(c.order(ref).state == market::OrderState::Submitting);
+    SECTION("the position changes") {
+        c.u.broker->set_position(c.call.code, 3, 2.00, 100, true);
+        REQUIRE(wait_for([&] { return c.order(ref).state != market::OrderState::Submitting; }, 3000));
+        CHECK(c.u.broker->dispatched() == 0);
+    }
+    SECTION("another order") {
+        auto d = qt->draft(market::Side::Buy);
+        d.request.quantity = 1;
+        d.request.limit_price = 9.00;
+        QVector<orders::Issue> list;
+        auto conf = c.u.svc->confirm(d, {}, &list);
+        REQUIRE(conf);
+        REQUIRE(c.u.svc->submit(*conf).sent);
+    }
+    REQUIRE(wait_for([&] { return c.order(ref).state != market::OrderState::Submitting; }, 3000));
+    CHECK(c.order(ref).state == market::OrderState::Rejected);
+    CHECK(c.order(ref).message.contains("changed while it waited"));
+    CHECK(c.order(ref).broker_order_id.isEmpty());  // the broker never took it
 }

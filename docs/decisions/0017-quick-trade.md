@@ -66,6 +66,25 @@ changes. The panel is a second face over the ticket's own logic, which Q0 moves 
   "a late contract answer for an earlier instrument never lands in a Modify ticket". This is the one behaviour
   change in Q0.
 
+## Changes from the Q3 code and safety reviews (2026-12-16)
+
+- **A warning is acknowledged for one side.** Both drafts can carry the same warning (the same order again within 5 s:
+  a sell and a buy at the one price box's price), and one shared tick would have let a repeat sell through that the owner
+  had acknowledged as a buy. The panel keeps acknowledgements per side, with "Buy again" and "Sell again" boxes.
+- **The status line names the side** of an issue only one side has, while both sides are in play: a close skips the
+  order limits, so the line could show a buy's limit refusal beside an enabled SELL. "Sell is off" ranks below the
+  buy's notices.
+- **"N in other sells"**: the count the sell rule holds back includes pending and Unknown sells and late fills, not only
+  working orders; "working" sent the owner looking for orders that might not exist.
+- **SELL follows the positions at once.** The panel subscribes to the broker's position list; a press on a SELL that has
+  just gone out of date refreshes the panel and sends nothing.
+- **Alpaca's position list carries the connection it was read on.** It was stamped when published, so a read sent before
+  a reconnect and answered after it was taken as complete for the new connection, and could show fills from while the
+  stream was down as still held, for one REST round trip. Writes wait for the reconcile and Alpaca refuses a
+  `sell_to_close` above the position, but the "complete for this connection" rule now holds on Alpaca as on IB.
+- **IB, outside orders:** without TWS's Master API client ID, a sell placed in TWS after connecting is netted only from
+  the next Refresh or reconnect. The plan says so; the owner's paper check also places a sell in TWS.
+
 ## Consequences
 
 - `OrderFormCore` (Q0) holds the instrument, its contract and lookup, the quote hold, the account-pick rule, the

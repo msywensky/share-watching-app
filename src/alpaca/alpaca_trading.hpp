@@ -202,6 +202,9 @@ private:
     std::optional<AccountInfo> info_;
     QString number_;  // GUI thread: the account number of the last successful account read; kept across failed reads
     std::optional<QVector<market::Position>> positions_;
+    // GUI thread: the connection generation positions_ was read on (when its read was sent). The list carries it, so a
+    // read that straddles a reconnect reads as the old connection's list, which the order service doesn't trust.
+    quint64 positions_generation_{0};
     bool reading_{false};
     bool again_{false};
     // GUI thread. as_of_: when the read the list is trusted as of was sent (PositionList::time). expected_: the position

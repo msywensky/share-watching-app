@@ -397,7 +397,8 @@ void AlpacaAccount::reload() {
     auto reads = std::make_shared<Reads>();
     QPointer<AlpacaAccount> self(this);
     const Millis sent = now_ms();  // a list is never newer than its read's request
-    auto finish = [self, reads, sent] {
+    const quint64 gen = generation_ ? generation_() : 0;  // and of the connection its request was sent on
+    auto finish = [self, reads, sent, gen] {
         if (!self || --reads->left > 0) return;
         self->reading_ = false;
         // The account first: the positions' account number comes from it. A failed read means not known, never empty.
@@ -415,6 +416,10 @@ void AlpacaAccount::reload() {
         if (reads->positions_ok) {
             const QString account = self->info_ ? self->info_->account_number : QString();
             self->positions_ = parse_positions(reads->positions, account, now_ms());
+            self->positions_generation_ = gen;
+            // Read across a reconnect: what it shows may predate fills reported while the stream was down. Read again on
+            // the new connection (the Listening reload usually asked already).
+            if (self->generation_ && self->generation_() != gen) self->again_ = true;
             // Trusted as of this read only if it shows every fill received so far (expect_fill).
             bool shows_fills = true;
             for (auto it = self->expected_.cbegin(); it != self->expected_.cend(); ++it)
@@ -471,7 +476,7 @@ void AlpacaAccount::publish() {
     market::PositionList list;
     list.complete = positions_.has_value();
     if (positions_) list.positions = *positions_;
-    list.generation = generation_ ? generation_() : 0;
+    list.generation = positions_ ? positions_generation_ : (generation_ ? generation_() : 0);
     // As of the read that showed every fill received (expect_fill); until a read has, the time before them.
     list.time = as_of_;
     hub_.publish(market::PositionsTopic{kId}, list);

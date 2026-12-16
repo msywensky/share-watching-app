@@ -109,7 +109,10 @@ closes, immediately before `submit`. A sell can go in from the full ticket or fr
 check fails, nothing is transmitted and the status line says why. Condition 5 is the service's own backstop. It holds
 even if the panel's checks were wrong.
 
-What this cannot catch: an order placed elsewhere that the broker hasn't reported to the app yet.
+What this cannot catch: an order placed elsewhere that the broker hasn't reported to the app yet. On IB, a sell placed
+in TWS or by another API client after the app connected is reported only if TWS's Master API client ID is set;
+otherwise it is seen at the next Refresh or reconnect (the open orders are read at reconcile). IB has no open or close
+intent, so such a second sell can open a short wherever the account's permissions allow it.
 
 ## Phases
 
@@ -212,12 +215,36 @@ Tests, one per row, each asserting on what reached the router:
 | Reconnect while the confirm dialog is open | nothing transmitted |
 | Confirmed as a close; a position or order changes after `submit` hands the op to the router | refused at the router's last look |
 
-The rows from "pending" down run at the router level: `OrderService` over a fake router (the broker conformance fakes), with
-the fake's connection generation and position publishes driven by the test, so the result is the service's and not just the
-panel's. If any of them shows the service can't tell a fresh position list from an old one, the phase stops and comes back
+As built: the sell rule is `QuickTradePanel::sell_problem`, checked to enable SELL, at the press and in the last check
+after the dialog; a sell is validated only once the rule allows it, so the uncovered-short warnings never appear. A
+sell confirmed as anything but a Close is refused before the dialog. Two rows behave as the order service already
+does: with an unresolved Unknown sell for 2, a sell of 3 is refused too ("an earlier sell order … is Unknown"), and a
+pending sell counts with the others in "N in other sells". The "complete list for the new connection"
+row checks SELL comes back on and sends nothing (the test's router moves its generation without the demo broker).
+
+The rows from "pending" down run at the router level: `OrderService` over the demo broker (with its faults: held, delayed
+and unacknowledged dispatches) and, for a reconnect, a wrapping router whose connection generation the test moves; position
+publishes are driven by the test, so the result is the service's and not just the panel's. If any of them shows the service can't tell a fresh position list from an old one, the phase stops and comes back
 for review.
 
-Review: `code-reviewer` and `trading-safety-reviewer`.
+Review: `code-reviewer` and `trading-safety-reviewer`. Their changes (2026-12-16; decision 0017):
+
+- A warning is acknowledged for one side: "Buy again" and "Sell again" are separate boxes, so a tick for the buy never
+  lets the same sell through.
+- While both sides are in play (the sell rule allows a sell), an issue only one side has is named on the status line
+  ("Buy: …"): a close skips the order limits, so a buy can be over one while SELL is on. "Sell is off" ranks below the
+  notices (a wide spread, a limit through the market), which are the buy's; SELL's tooltip says it too.
+- "N in other sells", not "in working sell orders": the count is everything `available_to_close` holds back (working,
+  pending and Unknown sells, and sells filled after the position list).
+- SELL and the held line follow the broker's position list at once (the panel subscribes to it), not on the next
+  second; a press on a SELL that has just become out of date sends nothing and turns it off.
+- A Market order's estimated value for a held contract is at the bid.
+- Alpaca stamps a position list with the connection its read was sent on, not the one current when it lands: a read that
+  straddles a reconnect reads as the old connection's list, which the service doesn't trust, and is read again.
+- Tests: the dialog-open cases check the exact refusal (the panel's last check, or the service's "connection changed"
+  when a reconnect and the new connection's complete list both arrive while the dialog is open); presses of a disabled
+  button were dropped (Qt ignores them) for a press of a SELL that is still on but out of date; every row checks what
+  reached the router.
 
 ### Q4. Polish and the owner's check
 

@@ -99,6 +99,7 @@ QuickTradePanel::QuickTradePanel(AppContext& ctx, QWidget* parent)
         refresh();
     });
     connect(buy_, &QPushButton::clicked, this, [this] { send(Side::Buy); });
+    connect(sell_, &QPushButton::clicked, this, [this] { send(Side::Sell); });
     connect(status_, &QLabel::linkActivated, this, [this](const QString& page) {
         // Settings runs a modal loop: open it after this signal returns (as the ticket does).
         QTimer::singleShot(0, this, [this, page] {
@@ -402,7 +403,7 @@ void QuickTradePanel::rebuild_accounts(bool keep_choice) {
         account_->addItem(text, it.key);
         account_->setItemData(account_->count() - 1, it.tooltip, Qt::ToolTipRole);
     }
-    if (list.lost) acks_.clear();  // acknowledgements were for the old account
+    if (list.lost) clear_acks();  // acknowledgements were for the old account
     account_lost_ = list.lost;
     account_->setCurrentIndex(list.pick);
     loading_ = was;
@@ -411,7 +412,7 @@ void QuickTradePanel::rebuild_accounts(bool keep_choice) {
 void QuickTradePanel::account_changed() {
     abandon_if_changed("The account changed while the confirmation was open. Nothing was transmitted.");
     if (account_->currentIndex() >= 0) account_lost_ = false;  // an explicit choice
-    acks_.clear();
+    clear_acks();
     transient_.clear();
     transient_kind_ = Kind::None;
     if (loaded() && selected_broker() != form_->contract_broker()) {
@@ -432,7 +433,7 @@ void QuickTradePanel::load(const Instrument& in, Follow mode) {
         form_->set_instrument(in);
         form_->reset_contract();
         form_->clear_contract_message();
-        acks_.clear();
+        clear_acks();
         transient_.clear();
         transient_kind_ = Kind::None;
         qty_->setValue(1);
@@ -468,7 +469,7 @@ void QuickTradePanel::clear(const QString& why) {
     form_->set_instrument({});
     form_->reset_contract();
     form_->clear_contract_message();
-    acks_.clear();
+    clear_acks();
     following_ = false;
     transient_ = why;
     transient_kind_ = why.isEmpty() ? Kind::None : Kind::Info;
@@ -561,6 +562,7 @@ orders::Draft QuickTradePanel::draft(Side side) const {
 
 void QuickTradePanel::refresh() {
     if (styling_ || !status_) return;
+    watch_positions();
     const bool have = loaded();
     for (QWidget* w : {static_cast<QWidget*>(qty_), static_cast<QWidget*>(qty_down_), static_cast<QWidget*>(qty_up_),
                        static_cast<QWidget*>(limit_btn_), static_cast<QWidget*>(market_btn_), static_cast<QWidget*>(mode_box_)})
@@ -612,13 +614,23 @@ bool QuickTradePanel::eventFilter(QObject* o, QEvent* e) {
 void QuickTradePanel::revalidate() {
     buy_issues_.clear();
     sell_issues_.clear();
-    if (svc_ && loaded() && have_account() && form_->contract()) buy_issues_ = svc_->validate(draft(Side::Buy), acks_);
-    // Acknowledgements only count for warnings still shown.
-    QSet<QString> warnings;
-    for (const auto* list : {&buy_issues_, &sell_issues_})
-        for (const auto& i : *list)
-            if (i.level == Issue::Warning) warnings.insert(i.code);
-    acks_.intersect(warnings);
+    if (svc_ && loaded() && have_account() && form_->contract()) {
+        buy_issues_ = svc_->validate(draft(Side::Buy), acks_buy_);
+        // A sell is validated only once the sell rule allows it: a sell the rule refuses would only bring the uncovered-short
+        // warnings, which Quick Trade never offers to acknowledge (decision 0017, Q-A).
+        if (sell_problem(qty_->value()).isEmpty()) sell_issues_ = svc_->validate(draft(Side::Sell), acks_sell_);
+    }
+    // Acknowledgements only count for warnings still shown, each for its own side.
+    QSet<QString> warnings;  // ack keys
+    for (const Side side : {Side::Buy, Side::Sell}) {
+        QSet<QString> codes;
+        for (const auto& i : issues(side))
+            if (i.level == Issue::Warning) {
+                codes.insert(i.code);
+                warnings.insert(ack_key(side, i.code));
+            }
+        acks(side).intersect(codes);
+    }
     for (auto it = ack_boxes_.begin(); it != ack_boxes_.end();) {
         if (warnings.contains(it.key())) {
             ++it;
@@ -630,28 +642,43 @@ void QuickTradePanel::revalidate() {
         box->deleteLater();
         it = ack_boxes_.erase(it);
     }
-    for (const auto* list : {&buy_issues_, &sell_issues_})
-        for (const auto& i : *list) {
+    for (const Side side : {Side::Buy, Side::Sell})
+        for (const auto& i : issues(side)) {
             if (i.level != Issue::Warning) continue;
-            QCheckBox* box = ack_boxes_.value(i.code);
+            const QString key = ack_key(side, i.code);
+            QCheckBox* box = ack_boxes_.value(key);
             if (!box) {
-                box = new QCheckBox(i.code == "duplicate" ? "Send again" : "Acknowledge", status_frame_);
-                box->setObjectName("ack:" + i.code);
-                connect(box, &QCheckBox::toggled, this, [this, code = i.code](bool on) {
-                    if (on) acks_.insert(code);
-                    else acks_.remove(code);
+                const bool sell = side == Side::Sell;
+                box = new QCheckBox(i.code == "duplicate" ? (sell ? "Sell again" : "Buy again") : (sell ? "Acknowledge for the sell" : "Acknowledge for the buy"),
+                                    status_frame_);
+                box->setObjectName("ack:" + key);
+                connect(box, &QCheckBox::toggled, this, [this, side, code = i.code](bool on) {
+                    if (on) acks(side).insert(code);
+                    else acks(side).remove(code);
                     QTimer::singleShot(0, this, [this] { refresh(); });
                 });
-                ack_boxes_.insert(i.code, box);
+                ack_boxes_.insert(key, box);
                 ack_layout_->addWidget(box);
                 box->setVisible(false);  // update_status shows it while it is the line's content
             }
             if (box->toolTip() != i.text) box->setToolTip(i.text);
-            if (box->isChecked() != acks_.contains(i.code)) {
+            if (box->isChecked() != acks(side).contains(i.code)) {
                 const QSignalBlocker block(box);
-                box->setChecked(acks_.contains(i.code));
+                box->setChecked(acks(side).contains(i.code));
             }
         }
+}
+
+void QuickTradePanel::watch_positions() {
+    const QString b = have_account() ? selected_broker() : QString();
+    if (b == positions_broker_) return;
+    positions_broker_ = b;
+    positions_sub_ = {};
+    if (!ctx_.hub || b.isEmpty()) return;
+    // The service reads the hub's last list, which is the new one by the time this runs.
+    positions_sub_ = ctx_.hub->subscribe(market::PositionsTopic{b}, this, [this](const market::PositionList&) {
+        if (isVisible()) refresh();
+    });
 }
 
 bool QuickTradePanel::can_send(Side side, QString* why) const {
@@ -667,11 +694,12 @@ bool QuickTradePanel::can_send(Side side, QString* why) const {
         const Millis fresh = svc_->freshness_ms();
         if (const QString p = follow_problem(form_->quote(), mode_, wall_now(), fresh); !p.isEmpty()) return say(p + ": the price isn't live.");
     }
-    if (side == Side::Sell) return say({});  // Q3
+    if (side == Side::Sell)
+        if (const QString p = sell_problem(qty_->value()); !p.isEmpty()) return say(p);
     const auto& list = issues(side);
-    if (orders::blocks(list, acks_)) {
+    if (orders::blocks(list, acks(side))) {
         for (const auto& i : list)
-            if (i.level == Issue::Refusal || (i.level == Issue::Warning && !acks_.contains(i.code))) return say(i.text);
+            if (i.level == Issue::Refusal || (i.level == Issue::Warning && !acks(side).contains(i.code))) return say(i.text);
         return say({});
     }
     return true;
@@ -692,6 +720,33 @@ bool QuickTradePanel::commit_typed() {
     return qty_ok && price_ok;
 }
 
+QString QuickTradePanel::sell_problem(double qty, bool* quiet) const {
+    if (quiet) *quiet = false;
+    auto hush = [quiet](const QString& why) {
+        if (quiet) *quiet = true;
+        return why;
+    };
+    if (!svc_ || !loaded() || !have_account()) return hush("Sell is off: nothing loaded.");
+    const QString b = selected_broker(), a = selected_account(), sym = instrument().code;
+    // 1. A complete list for this connection: one from before a reconnect never counts (positions_complete checks the
+    // router's connection generation), so after a reconnect Sell waits for the new list.
+    const auto pos = svc_->positions_complete(b) ? svc_->position(b, a, sym) : std::nullopt;
+    if (!pos) return "Sell is off: positions loading.";
+    // 2. Long only. available_to_close works on the absolute position, so a short would otherwise look sellable.
+    if (*pos < -1e-9) return "Sell is off: the position is short. Quick Trade sells only what is held.";
+    if (*pos < 1e-9) return hush("Sell is off: nothing held.");
+    // 3. Whole contracts, within what isn't already in sell orders (working, pending, Unknown, or filled after the list).
+    const double held = *pos;
+    const double available = std::floor(svc_->available_to_close(b, a, sym) + 1e-9);
+    const auto n = [](double v) { return QLocale().toString(v, 'g', 10); };
+    if (!(qty > 0)) return hush("Sell is off: enter a quantity.");
+    if (qty > held + 1e-9) return QString("Sell is off: qty %1 is more than the %2 you hold.").arg(n(qty), n(held));
+    if (qty > available + 1e-9)
+        // Held back: working, pending and Unknown sells, and sells filled after the position list (available_to_close).
+        return QString("Sell is off: %1 available (%2 held, %3 in other sells).").arg(n(available), n(held), n(held - available));
+    return {};
+}
+
 void QuickTradePanel::abandon_if_changed(const QString& why) {
     if (!form_->sending()) return;
     const QString key = account_->currentData().toString() + "|" + QString::number(instrument().id);
@@ -702,7 +757,10 @@ void QuickTradePanel::abandon_if_changed(const QString& why) {
 // it got for it (docs/quick-trade-plan.md, "Freezing the order"). The panel keeps following the quote while the dialog is
 // open; that changes the panel, not the order.
 void QuickTradePanel::send(Side side) {
-    if (!can_send(side)) return;
+    if (!can_send(side)) {
+        refresh();  // a button that was on until now: it goes off, and the line says why
+        return;
+    }
     // Text typed in the quantity or price box that the box hasn't taken yet (keyboard tracking is off, and a click on BUY
     // or SELL takes no focus, so nothing has committed it): take it now, so the order is what the boxes show. Text the box
     // can't take as it stands (it would revert or change it) sends nothing: the owner checks the box and presses again.
@@ -716,6 +774,7 @@ void QuickTradePanel::send(Side side) {
     // quote isn't live), so it takes the followed price of the quote now. That is the price confirmed: the dialog shows it,
     // and the panel shows it behind the dialog. Never an older followed price.
     follow_price();
+    refresh();  // the buttons and the issues for that price
     if (!can_send(side)) {
         refresh();
         return;
@@ -725,19 +784,29 @@ void QuickTradePanel::send(Side side) {
     sending_key_ = key;
     form_->on_confirm_dialog = on_confirm_dialog;
     // After the dialog, immediately before submit: still the account and contract confirmed (a backstop to abandon()).
-    auto last_check = [this, key]() -> QString {
+    auto last_check = [this, key, side, qty = d.request.quantity]() -> QString {
         if (account_->currentData().toString() + "|" + QString::number(instrument().id) != key || !have_account())
             return "The account or the contract changed while the confirmation was open. Nothing was transmitted.";
+        // The sell rule again, for the quantity confirmed: a sell placed elsewhere, a fill or a reconnect while the dialog
+        // was open can leave less to sell (docs/quick-trade-plan.md, "The sell rule").
+        if (side == Side::Sell)
+            if (const QString p = sell_problem(qty); !p.isEmpty()) return p + " Nothing was transmitted.";
+        return {};
+    };
+    // A sell must be confirmed as a close (condition 5). submit() refuses it later if it would no longer be one.
+    auto ready = [side](const orders::Confirmation& c) -> QString {
+        if (side == Side::Sell && c.draft.request.effect != market::PositionEffect::Close)
+            return "Sell is off: the broker's position doesn't cover this sell. Nothing was transmitted.";
         return {};
     };
     QPointer<QuickTradePanel> self(this);
-    const auto res = form_->send(d, acks_, this, {}, last_check);
+    const auto res = form_->send(d, acks(side), this, ready, last_check);
     if (!self) return;  // the panel went away while the dialog was open (form_->send sent nothing)
     sending_key_.clear();
     using Outcome = OrderFormCore::Outcome;
     switch (res.outcome) {
     case Outcome::NotReady:
-        transient_ = res.message.isEmpty() ? OrderFormCore::not_ready_text(res.issues, acks_) : res.message;
+        transient_ = res.message.isEmpty() ? OrderFormCore::not_ready_text(res.issues, acks(side)) : res.message;
         transient_kind_ = Kind::Err;
         break;
     case Outcome::Cancelled:
@@ -762,7 +831,7 @@ void QuickTradePanel::send(Side side) {
         loading_ = true;
         qty_->setValue(0);
         loading_ = false;
-        acks_.clear();
+        clear_acks();
         transient_ = "Order sent. Follow it in the Orders panel.";
         transient_kind_ = Kind::Ok;
         break;
@@ -831,7 +900,7 @@ void QuickTradePanel::refresh_held() {
     else if (p < 0) held_->setText(QString("%1 short").arg(QLocale().toString(-p, 'g', 10)));
     else {
         const double working = p - svc_->available_to_close(selected_broker(), selected_account(), instrument().code);
-        held_->setText(working > 1e-9 ? QString("%1 · %2 in working sells").arg(QLocale().toString(p, 'g', 10), QLocale().toString(working, 'g', 10))
+        held_->setText(working > 1e-9 ? QString("%1 · %2 in other sells").arg(QLocale().toString(p, 'g', 10), QLocale().toString(working, 'g', 10))
                                       : contracts_text(p));
     }
 }
@@ -849,7 +918,7 @@ void QuickTradePanel::refresh_cost() {
     if (is_limit()) {
         if (price_->value() > 0) price = price_->value();
     } else if (svc_) {
-        price = svc_->estimate_price(instrument(), Side::Buy).value_or(kNaN);
+        price = svc_->estimate_price(instrument(), held > 0 ? Side::Sell : Side::Buy).value_or(kNaN);  // a value: the bid
     }
     const double v = std::isfinite(price) ? qty_->value() * price * form_->multiplier() : kNaN;
     cost_->setText(std::isfinite(v) ? fmt::money(v) : QString("—"));
@@ -868,7 +937,8 @@ void QuickTradePanel::update_buttons() {
 
 // The one status line, highest priority first: an error outcome; nothing loaded; the contract lookup; no account; a
 // followed price that isn't live; a warning to acknowledge (its box beside it); an outcome; trading off for the account
-// (a link to Settings → Trading); another refusal; a notice worth seeing (a wide spread, a limit through the market).
+// (a link to Settings → Trading); another refusal; a notice worth seeing (a wide spread, a limit through the market); why
+// Sell is off. While both sides are validated (SELL's rule allows it), a warning or refusal for one side only names it.
 void QuickTradePanel::update_status() {
     QString text, html;
     Kind kind = Kind::None;
@@ -878,12 +948,26 @@ void QuickTradePanel::update_status() {
     QStringList warnings;
     QString refusal, notice;
     bool account_off = false;
-    for (const auto* list : {&buy_issues_, &sell_issues_})
-        for (const auto& i : *list) {
-            if (i.level == Issue::Warning && !warnings.contains(i.text)) warnings << i.text;
+    bool sell_quiet = true;
+    QString sell_off = loaded() && have_account() ? sell_problem(qty_->value(), &sell_quiet) : QString();
+    // Both sides are in play while the sell rule allows a sell (its draft is validated too): then an issue only one side
+    // has says which, since the other button can be on (a close skips the limits, so a buy can be over one alone).
+    const bool both = loaded() && have_account() && sell_off.isEmpty();
+    if (sell_quiet) sell_off.clear();
+    // The text for an issue: named by side while both sides are in play and the other side doesn't have it too.
+    auto sided = [&](Side side, const Issue& i) {
+        if (!both) return i.text;
+        for (const auto& o : issues(side == Side::Buy ? Side::Sell : Side::Buy))
+            if (o.level == i.level && o.text == i.text) return i.text;
+        return (side == Side::Buy ? QString("Buy: ") : QString("Sell: ")) + i.text;
+    };
+    for (const Side side : {Side::Buy, Side::Sell})
+        for (const auto& i : issues(side)) {
+            const QString t = sided(side, i);
+            if (i.level == Issue::Warning && !warnings.contains(t)) warnings << t;
             if (i.level == Issue::Refusal && i.code == "account.off") account_off = true;
-            if (i.level == Issue::Refusal && refusal.isEmpty()) refusal = i.text;
-            if (i.level == Issue::Notice && notice.isEmpty() && (i.highlight || i.code == "price.through")) notice = i.text;
+            if (i.level == Issue::Refusal && refusal.isEmpty()) refusal = t;
+            if (i.level == Issue::Notice && notice.isEmpty() && (i.highlight || i.code == "price.through")) notice = t;
         }
     if (!transient_.isEmpty() && transient_kind_ == Kind::Err) {
         text = transient_;
@@ -921,6 +1005,9 @@ void QuickTradePanel::update_status() {
     } else if (!notice.isEmpty()) {
         text = notice;
         kind = Kind::Warn;
+    } else if (!sell_off.isEmpty()) {  // below the notices: SELL's tooltip says it too
+        text = sell_off;
+        kind = Kind::Info;
     }
     for (auto* box : ack_boxes_) box->setVisible(show_acks);
     status_plain_ = text;
