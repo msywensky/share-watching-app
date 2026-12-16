@@ -35,6 +35,7 @@
 #include "ui/option_chain.hpp"
 #include "ui/order_ticket.hpp"
 #include "ui/orders_panel.hpp"
+#include "ui/quick_trade.hpp"
 
 using namespace swa;
 using namespace swa_test;
@@ -260,43 +261,24 @@ TEST_CASE("trading entry points are hidden without an order router", "[trading][
     QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 }
 
-TEST_CASE("double-clicking Ask in the chain opens a Buy ticket at the ask, Bid a Sell at the bid", "[trading][ui]") {
+TEST_CASE("double-clicking Bid or Ask in the chain opens no ticket: the ticket is on the right-click menu (D1)", "[trading][ui][quicktrade]") {
     TradeUi u;
     REQUIRE(ui::trading_available(u.ctx));
     ui::OptionChainPanel p(u.ctx);
-    p.resize(1000, 500);
+    p.resize(1400, 500);
     p.show();
     p.follow(u.aaa);
     REQUIRE(wait_for([&] { return u.chain.rows().size() == 5; }));
     auto* m = p.model();
     const int row = 2;  // strike 100
-    const Instrument call = u.chain.rows()[row].call;
-    hub::OptionTick t;
-    t.instrument = call.id;
-    t.bid = {1.10, QDateTime::currentMSecsSinceEpoch(), hub::FieldOrigin::Stream};
-    t.ask = {1.20, QDateTime::currentMSecsSinceEpoch(), hub::FieldOrigin::Stream};
-    u.hub.publish(hub::OptionTickTopic{call.id}, t);
-    REQUIRE(wait_for([&] { return u.chain.rows()[row].call_tick.ask.valid(); }));
-    int ask_col = -1, bid_col = -1;
-    for (int c = 0; c < m->strike_column(); ++c) {
-        if (m->field_at(c) == ui::ChainField::Ask) ask_col = c;
-        if (m->field_at(c) == ui::ChainField::Bid) bid_col = c;
+    for (int c = 0; c < m->columnCount(); ++c) {
+        if (c == m->strike_column()) continue;
+        const auto f = m->field_at(c);
+        if (f != ui::ChainField::Bid && f != ui::ChainField::Ask) continue;
+        Q_EMIT p.view()->doubleClicked(m->index(row, c));
     }
-    REQUIRE(ask_col >= 0);
-    Q_EMIT p.view()->doubleClicked(m->index(row, ask_col));
-    REQUIRE(u.ticket->isVisible());
-    CHECK(u.ticket->instrument().id == call.id);
-    CHECK(u.ticket->side() == market::Side::Buy);
-    CHECK(u.ticket->limit_box()->value() == Catch::Approx(1.20));
-    REQUIRE(wait_for([&] { return u.ticket->contract_resolved(); }));
-    // The ticket holds its own demand while open.
-    CHECK(u.hub.demand_priority("snapshot", QString::number(call.id)) == hub::TicketDemand);
-    // Bid: the same ticket, reused, now a Sell at the bid.
-    Q_EMIT p.view()->doubleClicked(m->index(row, bid_col));
-    CHECK(u.ticket->side() == market::Side::Sell);
-    CHECK(u.ticket->limit_box()->value() == Catch::Approx(1.10));
-    u.ticket->close();
-    CHECK(u.hub.demand_priority("optiontick", QString::number(call.id)) != hub::TicketDemand);
+    CHECK_FALSE(u.ticket->isVisible());
+    CHECK(u.svc->orders().empty());
 }
 
 // No watchlist shows AAA here, so only the price holds of the chain and the ticket bring it to QuoteService.
@@ -1891,4 +1873,340 @@ TEST_CASE("a followed price is live only with its own sides, positive, not cross
     CHECK(ui::follow_problem(old, Follow::Bid, now, 15000).isEmpty());
     CHECK(ui::follow_problem(old, Follow::Ask, now, 15000) == "Quote 42 s old, not live");
     CHECK(ui::follow_problem(old, Follow::Mid, now, 15000) == "Quote 42 s old, not live");
+}
+
+// ---------------------------------------------------------------- Quick Trade (docs/quick-trade-plan.md, Q1)
+
+namespace {
+
+// Two expiries of AAA, so a test can change the chain's expiry with a contract loaded.
+struct TwoExpiryChain final : market::IOptionChainProvider {
+    QString id() const override { return "fake2"; }
+    QString feed() const override { return "test"; }
+    void expiries(const Instrument&, quint64 gen, std::function<void(market::ChainSpec)> done) override {
+        market::ChainSpec s;
+        s.provider = id();
+        s.feed = feed();
+        s.generation = gen;
+        s.expiries = {QDate(2026, 12, 18), QDate(2027, 1, 15)};
+        s.strikes = {90, 95, 100, 105, 110};
+        s.roots = {{"AAA", 100, true}};
+        done(s);
+    }
+    void contracts(const Instrument& u, const QDate& expiry, const QString& root, quint64 gen,
+                   std::function<void(market::ChainContracts)> done) override {
+        FakeChain one;
+        one.contracts(u, expiry, root, gen, std::move(done));
+    }
+};
+
+// The quote OrderService reads, set by the test (bid, ask and their times).
+struct TestQuote {
+    double bid{10.00}, ask{10.05};
+    Millis bid_time{0}, ask_time{0};  // 0: now
+};
+
+struct ChainUi {
+    TradeUi u;
+    TwoExpiryChain two;
+    std::unique_ptr<ui::OptionChainPanel> p;
+    TestQuote q;
+    explicit ChainUi(bool two_expiries = false) {
+        if (two_expiries) u.chain.set_provider(&two);
+        orders::OrderService::Env env;
+        env.quote = [this](const Instrument&) -> std::optional<market::MarketQuote> {
+            market::MarketQuote m;
+            const Millis now = QDateTime::currentMSecsSinceEpoch();
+            m.bid = q.bid;
+            m.ask = q.ask;
+            m.last = (q.bid + q.ask) / 2;
+            m.bid_time = q.bid_time ? q.bid_time : now;
+            m.ask_time = q.ask_time ? q.ask_time : now;
+            m.last_time = now;
+            m.stream = true;
+            m.provider = "test";
+            return m;
+        };
+        env.regular_session = [](const Instrument&, Millis) { return std::optional<bool>(true); };
+        u.svc->set_env(env);
+        u.broker->set_quote_fn([this](const Instrument&) -> std::optional<std::pair<double, double>> { return std::pair{q.bid, q.ask}; });
+        p = std::make_unique<ui::OptionChainPanel>(u.ctx);
+        p->resize(1500, 500);
+        p->show();
+        p->follow(u.aaa);
+        REQUIRE(wait_for([&] { return u.chain.rows().size() == 5; }));
+    }
+    ui::QuickTradePanel* qt() const { return p->quick_trade(); }
+    int column(bool call, ui::ChainField f) const {
+        auto* m = p->model();
+        for (int c = 0; c < m->columnCount(); ++c)
+            if (c != m->strike_column() && m->is_call_column(c) == call && m->field_at(c) == f) return c;
+        return -1;
+    }
+    Instrument contract(int row, bool call) const { return call ? u.chain.rows()[row].call : u.chain.rows()[row].put; }
+    void click(int row, bool call, ui::ChainField f) {
+        const int c = column(call, f);
+        REQUIRE(c >= 0);
+        Q_EMIT p->view()->clicked(p->model()->index(row, c));
+        spin(20);
+    }
+    void click_strike(int row) {
+        Q_EMIT p->view()->clicked(p->model()->index(row, p->model()->strike_column()));
+        spin(20);
+    }
+};
+
+}  // namespace
+
+TEST_CASE("a click in the chain loads Quick Trade: Bid follows the bid, Ask the ask, any other cell the mid", "[trading][ui][quicktrade]") {
+    ChainUi c;
+    auto* qt = c.qt();
+    REQUIRE(qt);
+    REQUIRE(qt->isVisible());
+    CHECK_FALSE(qt->loaded());
+    CHECK(qt->quote_label()->text().contains("Click a call or a put"));
+    const Instrument call = c.contract(2, true), put = c.contract(2, false);
+
+    c.click(2, true, ui::ChainField::Ask);
+    REQUIRE(qt->loaded());
+    CHECK(qt->instrument().id == call.id);
+    CHECK(qt->follow_mode() == ui::Follow::Ask);
+    CHECK(qt->following());
+    REQUIRE(wait_for([&] { return qt->form()->contract().has_value(); }));
+    CHECK(qt->price_box()->value() == Catch::Approx(10.05));
+    CHECK(qt->contract_label()->text().contains("AAA 100"));
+    CHECK(qt->contract_label()->text().contains("CALL"));
+    CHECK(qt->expiry_label()->text() == "18 Dec 2026");
+    CHECK(qt->quote_label()->text() == "Bid 10.00 · Ask 10.05");
+    CHECK(qt->price_mode_box()->currentText() == "↑ Ask");
+    CHECK(c.p->model()->marked() == call.id);  // the chain tints the loaded contract
+    CHECK(qt->cost_label()->text() == cur(1005));  // 1 × 10.05 × 100
+    CHECK(qt->held_label()->text() == "0 contracts");
+    CHECK(qt->badge_label()->text() == "PAPER");
+    CHECK(qt->account_box()->currentText().contains("DE"));
+    CHECK_FALSE(qt->live_edge());
+
+    c.click(2, false, ui::ChainField::Bid);
+    CHECK(qt->instrument().id == put.id);
+    CHECK(qt->follow_mode() == ui::Follow::Bid);
+    CHECK(qt->price_box()->value() == Catch::Approx(10.00));
+    CHECK(qt->contract_label()->text().contains("PUT"));
+    CHECK(c.p->model()->marked() == put.id);
+
+    // Last is "any other cell": the mid, 10.025 between 10.00 and 10.05, to the nearest tick with a tie down (D3).
+    c.click(2, true, ui::ChainField::Last);
+    CHECK(qt->instrument().id == call.id);
+    CHECK(qt->follow_mode() == ui::Follow::Mid);
+    CHECK(qt->price_box()->value() == Catch::Approx(10.00));
+
+    c.click_strike(1);  // the Strike column loads nothing
+    CHECK(qt->instrument().id == call.id);
+    CHECK(qt->follow_mode() == ui::Follow::Mid);
+}
+
+TEST_CASE("Quick Trade's price mode: the followed item again, or a price by hand, turns following off", "[trading][ui][quicktrade]") {
+    ChainUi c;
+    auto* qt = c.qt();
+    c.click(2, true, ui::ChainField::Ask);
+    REQUIRE(wait_for([&] { return qt->form()->contract().has_value(); }));
+    auto* box = qt->price_mode_box();
+    const int ask = box->findData(int(ui::Follow::Ask)), bid = box->findData(int(ui::Follow::Bid));
+    Q_EMIT box->activated(ask);  // the followed item again
+    CHECK_FALSE(qt->following());
+    CHECK(box->currentText() == "Ask");  // the arrow is gone; the price stays
+    CHECK(qt->price_box()->value() == Catch::Approx(10.05));
+    c.q.ask = 10.30;
+    spin(1300);  // the panel's own timer
+    CHECK(qt->price_box()->value() == Catch::Approx(10.05));  // not following
+
+    Q_EMIT box->activated(bid);
+    CHECK(qt->following());
+    CHECK(box->currentText() == "↑ Bid");
+    CHECK(qt->price_box()->value() == Catch::Approx(10.00));
+    c.q.bid = 10.10;
+    REQUIRE(wait_for([&] { return qt->price_box()->value() == Catch::Approx(10.10); }, 3000));
+
+    qt->price_box()->setValue(9.90);  // by hand
+    CHECK_FALSE(qt->following());
+    CHECK(box->currentText() == "Bid");
+    Q_EMIT box->activated(bid);
+    REQUIRE(qt->following());
+    Q_EMIT qt->price_box()->findChild<QLineEdit*>()->textEdited("9.");  // typing, before the value is committed
+    CHECK_FALSE(qt->following());
+    Q_EMIT box->activated(bid);
+    REQUIRE(qt->following());
+    qt->price_box()->stepBy(1);  // the arrows
+    CHECK_FALSE(qt->following());
+}
+
+TEST_CASE("a different contract resets Quick Trade's quantity, type and mode; the same contract keeps them", "[trading][ui][quicktrade]") {
+    ChainUi c;
+    auto* qt = c.qt();
+    c.click(2, true, ui::ChainField::Ask);
+    REQUIRE(wait_for([&] { return qt->form()->contract().has_value(); }));
+    qt->quantity_box()->setValue(5);
+    qt->market_button()->click();
+    REQUIRE(qt->market_button()->isChecked());
+    c.click(2, true, ui::ChainField::Bid);  // the same contract: only the mode
+    CHECK(qt->quantity_box()->value() == 5);
+    CHECK(qt->market_button()->isChecked());
+    CHECK(qt->follow_mode() == ui::Follow::Bid);
+    c.click(3, true, ui::ChainField::Ask);  // another contract
+    CHECK(qt->quantity_box()->value() == 1);
+    CHECK(qt->limit_button()->isChecked());
+    CHECK(qt->follow_mode() == ui::Follow::Ask);
+    CHECK(qt->following());
+}
+
+TEST_CASE("Quick Trade keeps its contract through a re-centre and an expiry change, and clears on a new underlying (D2)", "[trading][ui][quicktrade]") {
+    ChainUi c(true);
+    auto* qt = c.qt();
+    const Instrument call = c.contract(2, true);
+    c.click(2, true, ui::ChainField::Ask);
+    REQUIRE(wait_for([&] { return qt->form()->contract().has_value(); }));
+    qt->quantity_box()->setValue(3);
+    c.u.chain.centre_now();
+    spin(50);
+    CHECK(qt->instrument().id == call.id);
+    CHECK(qt->quantity_box()->value() == 3);
+    CHECK_FALSE(qt->expiry_highlighted());
+
+    const int jan = c.p->expiry_box()->findData(QDate(2027, 1, 15));
+    REQUIRE(jan >= 0);
+    c.p->expiry_box()->setCurrentIndex(jan);
+    c.u.chain.flush_expiry();
+    REQUIRE(wait_for([&] { return c.u.chain.expiry() == QDate(2027, 1, 15) && c.u.chain.rows().size() == 5; }));
+    spin(50);
+    CHECK(qt->instrument().id == call.id);  // bound to the contract, not the row
+    CHECK(qt->quantity_box()->value() == 3);
+    CHECK(qt->expiry_label()->text() == "18 Dec 2026");  // its own expiry, highlighted
+    CHECK(qt->expiry_highlighted());
+    CHECK(c.u.chain.rows()[2].call.id != call.id);
+    // It still follows its own quote, through its own demand, though the chain no longer shows it.
+    CHECK(c.u.hub.demand_priority("snapshot", QString::number(call.id)) == hub::TicketDemand);
+    c.q.ask = 10.40;
+    REQUIRE(wait_for([&] { return qt->price_box()->value() == Catch::Approx(10.40); }, 3000));
+    CHECK(c.p->model()->marked() == call.id);
+
+    const Instrument bbb = make_stock(c.u.master, "BBB");
+    c.p->follow(bbb);
+    CHECK_FALSE(qt->loaded());
+    CHECK(qt->status_text().contains("moved to BBB"));
+    CHECK(c.p->model()->marked() == 0);
+    CHECK(c.u.hub.demand_priority("snapshot", QString::number(call.id)) != hub::TicketDemand);
+}
+
+TEST_CASE("a followed quote that goes stale, one-sided or crossed greys Quick Trade's price and says why", "[trading][ui][quicktrade]") {
+    ChainUi c;
+    auto* qt = c.qt();
+    c.click(2, true, ui::ChainField::Ask);
+    REQUIRE(wait_for([&] { return qt->form()->contract().has_value(); }));
+    CHECK(qt->price_live());
+    c.q.ask_time = QDateTime::currentMSecsSinceEpoch() - 42000;
+    REQUIRE(wait_for([&] { return qt->status_text().contains("old, not live"); }, 3000));  // the panel's 1 s check
+    CHECK_FALSE(qt->price_live());
+    c.q.ask_time = 0;
+    REQUIRE(wait_for([&] { return qt->status_text().isEmpty(); }, 3000));
+    CHECK(qt->price_live());
+    c.q.ask = kNaN;
+    REQUIRE(wait_for([&] { return qt->status_text().startsWith("No ask"); }, 3000));
+    CHECK_FALSE(qt->price_live());
+    CHECK(qt->price_box()->value() == Catch::Approx(10.05));  // the last value stays, greyed
+    c.q.ask = 9.90;  // crossed: bid 10.00
+    REQUIRE(wait_for([&] { return qt->status_text().startsWith("Quote is crossed"); }, 3000));
+    qt->price_box()->setValue(10.00);  // a typed price lifts the rule
+    CHECK(qt->price_live());
+    CHECK_FALSE(qt->status_text().contains("isn't live"));
+}
+
+TEST_CASE("Quick Trade's header is PAPER blue, or LIVE red with a red top edge", "[trading][ui][quicktrade]") {
+    ChainUi c;
+    auto* qt = c.qt();
+    CHECK(qt->badge_label()->text() == "PAPER");
+    CHECK(qt->badge_label()->styleSheet().contains("#1a73e8"));
+    c.u.broker->set_paper_flag(market::PaperFlag::Live);
+    REQUIRE(wait_for([&] { return c.u.svc->paper_of("demo", "DEMO001") == market::PaperFlag::Live; }));
+    c.click(2, true, ui::ChainField::Ask);
+    REQUIRE(wait_for([&] { return qt->badge_label()->text() == "LIVE"; }));
+    CHECK(qt->badge_label()->styleSheet().contains("#c5221f"));
+    CHECK(qt->live_edge());
+}
+
+TEST_CASE("the Trade button opens and closes Quick Trade, the choice is saved, and there is none without trading", "[trading][ui][quicktrade]") {
+    {
+        ChainUi c;
+        REQUIRE(c.p->trade_button());
+        CHECK(c.p->trade_button()->isVisible());
+        CHECK(c.p->trade_button()->isChecked());
+        c.p->trade_button()->click();
+        CHECK_FALSE(c.qt()->isVisible());
+        const auto state = c.p->state();
+        CHECK(state.value("quick_trade").toBool(true) == false);
+        ui::OptionChainPanel again(c.u.ctx);
+        again.restore(state);
+        again.show();
+        CHECK_FALSE(again.quick_trade()->isVisible());
+        CHECK_FALSE(again.trade_button()->isChecked());
+        // A click in the chain while it is closed loads nothing.
+        c.click(2, true, ui::ChainField::Ask);
+        CHECK_FALSE(c.qt()->loaded());
+    }
+    TradeUi none({}, false);
+    ui::OptionChainPanel p(none.ctx);
+    CHECK_FALSE(p.quick_trade());
+    CHECK_FALSE(p.trade_button());
+}
+
+TEST_CASE("the pointer over the chain holds its automatic re-centre and its scroll", "[trading][ui][quicktrade]") {
+    ChainUi c;
+    auto* vp = c.p->view()->viewport();
+    QEvent enter(QEvent::Enter);
+    QApplication::sendEvent(vp, &enter);
+    CHECK(c.u.chain.recentre_held());
+    QEvent leave(QEvent::Leave);
+    QApplication::sendEvent(vp, &leave);
+    CHECK_FALSE(c.u.chain.recentre_held());
+    QApplication::sendEvent(vp, &enter);
+    c.p->hide();  // hidden: nothing is under the pointer
+    CHECK_FALSE(c.u.chain.recentre_held());
+}
+
+TEST_CASE("Quick Trade screenshots for review", "[.screens]") {
+    const QString dir = qEnvironmentVariable("SWA_SCREEN_DIR");
+    if (dir.isEmpty()) {
+        WARN("SWA_SCREEN_DIR is not set: no screenshots written");
+        return;
+    }
+    const QPalette original = qApp->palette();
+    QPalette dark;
+    dark.setColor(QPalette::Window, QColor(30, 34, 45));
+    dark.setColor(QPalette::WindowText, QColor(209, 212, 220));
+    dark.setColor(QPalette::Base, QColor(24, 27, 36));
+    dark.setColor(QPalette::AlternateBase, QColor(34, 38, 50));
+    dark.setColor(QPalette::Text, QColor(209, 212, 220));
+    dark.setColor(QPalette::Button, QColor(42, 46, 57));
+    dark.setColor(QPalette::ButtonText, QColor(209, 212, 220));
+    dark.setColor(QPalette::Highlight, QColor(41, 98, 255));
+    dark.setColor(QPalette::HighlightedText, Qt::white);
+    dark.setColor(QPalette::Disabled, QPalette::Text, QColor(100, 100, 110));
+    dark.setColor(QPalette::Disabled, QPalette::ButtonText, QColor(100, 100, 110));
+    for (const bool is_dark : {true, false}) {
+        qApp->setPalette(is_dark ? dark : original);
+        ChainUi c;
+        c.p->resize(1500, 420);
+        c.q.bid = 18.80;
+        c.q.ask = 19.85;
+        c.click(2, true, ui::ChainField::Ask);
+        REQUIRE(wait_for([&] { return c.qt()->form()->contract().has_value(); }));
+        spin(1200);
+        c.p->grab().save(dir + QString("/quicktrade-%1-call-ask.png").arg(is_dark ? "dark" : "light"));
+        c.click(2, false, ui::ChainField::Bid);
+        spin(100);
+        c.qt()->grab().save(dir + QString("/quicktrade-%1-put-bid.png").arg(is_dark ? "dark" : "light"));
+        c.q.ask_time = QDateTime::currentMSecsSinceEpoch() - 42000;
+        c.click(2, true, ui::ChainField::Ask);
+        spin(1300);
+        c.qt()->grab().save(dir + QString("/quicktrade-%1-stale.png").arg(is_dark ? "dark" : "light"));
+    }
+    qApp->setPalette(original);
 }

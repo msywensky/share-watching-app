@@ -30,6 +30,7 @@ struct ChainRow;
 namespace swa::ui {
 
 class LinkButton;
+class QuickTradePanel;
 
 // The values a chain column can show, per side. Defaults: Bid, Ask, Last, Volume, OI, IV, Delta.
 enum class ChainField { Bid, Ask, Last, Volume, OpenInterest, IV, Delta, Gamma, Theta, Vega, Change, Mid };
@@ -55,6 +56,9 @@ public:
     // The contract a cell belongs to (invalid for the strike column or a missing contract).
     Instrument contract_at(int row, int col) const;
     QString cell_text(int row, int col) const;  // tests
+    // The contract loaded in Quick Trade: its cells are tinted wherever its row is (0: none).
+    void set_marked(InstrumentId id);
+    InstrumentId marked() const { return marked_; }
     // The row whose lower edge carries the underlying's price line (strike[row] <= price <
     // strike[row + 1]); -1 when the price is unknown or outside the visible strikes.
     int price_row() const;
@@ -63,6 +67,7 @@ public:
 private:
     options::OptionChainService& svc_;
     QVector<ChainField> fields_;
+    InstrumentId marked_{0};
 };
 
 // Draws the line at the underlying's price, with the price as a pill in the strike column.
@@ -98,6 +103,12 @@ public:
     QLabel* greeks_label() const { return greeks_; }
     QLabel* footer() const { return footer_; }
     QString symbol_text() const;
+    // Quick Trade (docs/quick-trade-plan.md): the panel on the right, and the toolbar button that opens and closes it.
+    // Both are null without an order service; hidden while trading isn't available.
+    QuickTradePanel* quick_trade() const { return quick_; }
+    QToolButton* trade_button() const { return trade_btn_; }
+    void set_quick_trade_open(bool open);
+    bool quick_trade_open() const { return quick_open_; }
 
 Q_SIGNALS:
     void add_to_watchlist(swa::Instrument in);
@@ -107,6 +118,7 @@ Q_SIGNALS:
 protected:
     void showEvent(QShowEvent* e) override;
     void hideEvent(QHideEvent* e) override;
+    bool eventFilter(QObject* o, QEvent* e) override;  // the pointer over the table holds the automatic re-centre
 
 private:
     void update_activity();
@@ -119,6 +131,7 @@ private:
     void apply_fields(const QVector<ChainField>& fields);
     void context_menu(const QPoint& p);
     void columns_menu();
+    void cell_clicked(const QModelIndex& idx);  // loads the contract into Quick Trade
 
     AppContext& ctx_;
     history::QuoteWatch quote_hold_;  // the underlying's price, while the chain follows it
@@ -137,6 +150,9 @@ private:
     QLabel* greeks_{nullptr};
     QLabel* sides_{nullptr};
     QLabel* footer_{nullptr};
+    QuickTradePanel* quick_{nullptr};
+    QToolButton* trade_btn_{nullptr};
+    bool quick_open_{true};
     bool updating_{false};
 };
 

@@ -381,6 +381,37 @@ TEST_CASE("the chain re-centres only after the price stays a strike away for ten
     CHECK(svc.centre_strike() == 110);
 }
 
+TEST_CASE("the chain doesn't re-centre while held, and does soon after the hold ends", "[options][service][quicktrade]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market);
+    const Instrument aaa = make_stock(master, "AAA");
+    hub.publish(hub::SnapshotTopic{aaa.id}, snap(aaa.id, 100));
+    FakeChain fake;
+    Millis t = kNow;
+    options::OptionChainService svc(hub, master, cal, nullptr, [&t] { return t; });
+    svc.set_provider(&fake);
+    svc.set_strike_count(4);
+    svc.set_underlying(aaa);
+    svc.set_active(true);
+    spin(50);
+    REQUIRE(svc.centre_strike() == 100);
+    svc.hold_recentre(true);  // the pointer is over the chain
+    hub.publish(hub::SnapshotTopic{aaa.id}, snap(aaa.id, 111));
+    spin(400);
+    svc.check_recentre();
+    t += options::OptionChainService::kRecentreHoldMs + 1;
+    svc.check_recentre();
+    CHECK(svc.centre_strike() == 100);  // due, but held
+    svc.hold_recentre(false);
+    svc.check_recentre();
+    CHECK(svc.centre_strike() == 110);  // the drift kept its start: at once
+    svc.hold_recentre(true);
+    svc.centre_now();  // the Centre button is never held
+    CHECK(svc.centre_strike() == 110);
+}
+
 TEST_CASE("the chain holds live demand only while active, pinned at chain priority", "[options][service]") {
     TempStores s;
     hub::DataHub hub;
