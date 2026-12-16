@@ -47,6 +47,25 @@ changes. The panel is a second face over the ticket's own logic, which Q0 moves 
   that rule.
 - **Keyboard and accidental sends** are settled in Q2, before BUY is enabled.
 
+## Changes from the Q0 to Q2 code and safety reviews (2026-12-16)
+
+- **A typed value is committed at the press.** The quantity and price boxes take typed text only on Enter or when they
+  lose focus, and BUY and SELL take no focus on a click, so a press now commits the typed text first. Text a box
+  can't take as it stands (it would revert) sends nothing, and the status line says so.
+- **The followed price is the quote's at the press.** The panel's box can trail the quote by its 250 ms throttle, so
+  the press first moves the box to the followed price of the quote now; that is the price confirmed and shown in the
+  dialog. Refusing instead ("the price moved, press again") would refuse again and again in a fast market.
+- **A delayed or snapshot quote is not live** for a followed price, like a stale one: IB stamps delayed data with the
+  local clock, so its age can't show the delay. The same rule as for a live market order (`Strictness::Strict`).
+- **A form deleted while its confirmation is open sends nothing.** The dialog is on the heap and watched; this was
+  out of reach in the app (the chain window lives as long as the main window) but now cannot happen at all.
+- **The chain tints the loaded contract only while the panel is on show.**
+- **Q0 fixed a race the ticket had on `main`**: a Modify ticket set its contract without retiring a contract lookup
+  still on its way, so a slow broker's answer for the instrument the ticket was opened on before could replace the
+  Modify ticket's contract and tick ladder. `OrderFormCore::set_contract` and `reset_contract` retire it. Pinned by
+  "a late contract answer for an earlier instrument never lands in a Modify ticket". This is the one behaviour
+  change in Q0.
+
 ## Consequences
 
 - `OrderFormCore` (Q0) holds the instrument, its contract and lookup, the quote hold, the account-pick rule, the

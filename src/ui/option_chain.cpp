@@ -385,7 +385,9 @@ OptionChainPanel::OptionChainPanel(AppContext& ctx, QWidget* parent) : QWidget(p
     connect(table_, &QTableView::clicked, this, &OptionChainPanel::cell_clicked);
     table_->viewport()->installEventFilter(this);
     if (quick_) {
-        connect(quick_, &QuickTradePanel::loaded_changed, this, [this](InstrumentId id) { model_->set_marked(id); });
+        connect(quick_, &QuickTradePanel::loaded_changed, this, [this](InstrumentId id) {
+            model_->set_marked(quick_->isVisible() ? id : 0);
+        });
         connect(trade_btn_, &QToolButton::toggled, this, [this](bool on) {
             set_quick_trade_open(on);
             Q_EMIT state_changed();
@@ -519,6 +521,8 @@ void OptionChainPanel::set_quick_trade_open(bool open) {
         trade_btn_->setVisible(available);
     }
     quick_->setVisible(open && available);
+    // The tint says "this row is in the panel": only while the panel is on show. The contract stays loaded behind it.
+    model_->set_marked(quick_->isVisible() && quick_->loaded() ? quick_->instrument().id : 0);
 }
 
 void OptionChainPanel::cell_clicked(const QModelIndex& idx) {

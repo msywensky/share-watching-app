@@ -170,7 +170,10 @@ choice (as the ticket does) and closes the dialog; `submit`'s own refusal of a n
 whose generation moves while the account stays. An outcome that closed the dialog ("Nothing was transmitted") outranks
 "Choose an account" on the status line until the next change. The wheel and keyboard rule: quantity, price, account and
 price mode take focus by click or Tab only (`Qt::StrongFocus`), the wheel is ignored while they don't have it, and BUY
-and SELL take focus by Tab only, so a click leaves none on them.
+and SELL take focus by Tab only, so a click leaves none on them. After the code and safety reviews (decision 0017,
+"Changes from the Q0 to Q2 code and safety reviews"): the press commits typed text and takes the followed price of the
+quote now; a delayed or snapshot quote isn't live; the "while the dialog is open" tests make their change inside the
+dialog's event loop.
 
 Tests: against the demo broker and fakes:
 - What reaches the router equals what the panel showed at the press.

@@ -13,9 +13,11 @@
 #include <QLineEdit>
 #include <QLocale>
 #include <QPainter>
+#include <QPointer>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QToolButton>
+#include <QValidator>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 
@@ -395,7 +397,7 @@ void QuickTradePanel::rebuild_accounts(bool keep_choice) {
     const auto list = list_accounts(ctx_, broker, account, keep_choice, account_lost_, false);
     for (const auto& it : list.items) {
         const QString b = it.key.section('/', 0, 0), a = it.key.section('/', 1);
-        QString text = base::mask_account(a);
+        QString text = it.text;  // the account and PAPER or LIVE, as the ticket lists it
         if (svc_ && !svc_->account_enabled(b, a)) text += " (trading off)";
         account_->addItem(text, it.key);
         account_->setItemData(account_->count() - 1, it.tooltip, Qt::ToolTipRole);
@@ -675,6 +677,21 @@ bool QuickTradePanel::can_send(Side side, QString* why) const {
     return true;
 }
 
+bool QuickTradePanel::commit_typed() {
+    // Text the box doesn't accept as it stands would revert to the old value on commit: refused, not sent as the old value.
+    // (An off-ladder price is accepted here and refused by validate as price.tick: the box never snaps it.)
+    auto commit = [](QAbstractSpinBox* box) {
+        QString text = box->text();
+        int pos = 0;
+        const bool takes = box->validate(text, pos) == QValidator::Acceptable;
+        box->interpretText();  // emits valueChanged if the typed text was new: the panel re-validates
+        return takes;
+    };
+    const bool qty_ok = commit(qty_);
+    const bool price_ok = !is_limit() || commit(price_);
+    return qty_ok && price_ok;
+}
+
 void QuickTradePanel::abandon_if_changed(const QString& why) {
     if (!form_->sending()) return;
     const QString key = account_->currentData().toString() + "|" + QString::number(instrument().id);
@@ -686,6 +703,23 @@ void QuickTradePanel::abandon_if_changed(const QString& why) {
 // open; that changes the panel, not the order.
 void QuickTradePanel::send(Side side) {
     if (!can_send(side)) return;
+    // Text typed in the quantity or price box that the box hasn't taken yet (keyboard tracking is off, and a click on BUY
+    // or SELL takes no focus, so nothing has committed it): take it now, so the order is what the boxes show. Text the box
+    // can't take as it stands (it would revert or change it) sends nothing: the owner checks the box and presses again.
+    if (!commit_typed()) {
+        transient_ = "The quantity or the price as typed isn't valid, so nothing was sent. Check it and press again.";
+        transient_kind_ = Kind::Err;
+        refresh();
+        return;
+    }
+    // The followed price at the press: the box can trail the quote by the panel's throttle (and never moves while the
+    // quote isn't live), so it takes the followed price of the quote now. That is the price confirmed: the dialog shows it,
+    // and the panel shows it behind the dialog. Never an older followed price.
+    follow_price();
+    if (!can_send(side)) {
+        refresh();
+        return;
+    }
     const orders::Draft d = draft(side);
     const QString key = account_->currentData().toString() + "|" + QString::number(instrument().id);
     sending_key_ = key;
@@ -696,7 +730,9 @@ void QuickTradePanel::send(Side side) {
             return "The account or the contract changed while the confirmation was open. Nothing was transmitted.";
         return {};
     };
+    QPointer<QuickTradePanel> self(this);
     const auto res = form_->send(d, acks_, this, {}, last_check);
+    if (!self) return;  // the panel went away while the dialog was open (form_->send sent nothing)
     sending_key_.clear();
     using Outcome = OrderFormCore::Outcome;
     switch (res.outcome) {

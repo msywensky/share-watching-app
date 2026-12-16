@@ -109,6 +109,8 @@ private:
     void field_changed();
     void revalidate();  // the buy and sell drafts through OrderService::validate, and the acknowledge boxes
     void send(market::Side side);
+    // Commits text typed in the quantity and price boxes; false if the box couldn't take it as typed (nothing is sent).
+    bool commit_typed();
     // While a confirmation is open: closes it if the panel's account or contract is no longer the one confirmed.
     void abandon_if_changed(const QString& why);
     bool is_limit() const;

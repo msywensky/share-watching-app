@@ -960,7 +960,7 @@ the crash and dispatch gates below and the owner's explicit sign-off.
    - **Preview** (shown only when `capabilities().preview`; IB whatIf): estimated cost (quantity × price × multiplier), commission range, margin change, buying power after, and warnings.
    - **Submit** is coloured by side (green for Buy, red for Sell) and opens a separate confirmation dialog. It summarises everything, with the account and its LIVE (red) or PAPER (blue) status at the top, a countdown to the 30 s expiry, and an explicit "Place order" button coloured by side. If the re-check fails at dispatch it says plainly that nothing was transmitted. There are no hot keys or one-click orders.
    - Entry points: the option chain, the Watchlist and chart context menus "Trade…", and Portfolio "Trade…" and "Close position…" (moved from Phase 7).
-     - **Chain actions added here**: double-click Bid opens the ticket as **Sell** at the bid; Ask opens it as **Buy** at the ask. Context menu Buy…/Sell….
+     - **Chain actions added here**: double-click Bid opens the ticket as **Sell** at the bid; Ask opens it as **Buy** at the ask. Context menu Buy…/Sell…. (The double-click entry was removed by the Quick Trade plan: a click loads Quick Trade, and the ticket is on the right-click menu. Decision 0017 D1.)
      - Trading entry points appear only when an order router is available (IB connected). With Alpaca data only, e.g. on Linux without IB, they're hidden.
    - **Every ticket opens through `IOrderRouter::resolve()`**, whichever provider supplied the chain or quotes. The router finds its exact contract by symbol (IB: OCC `localSymbol`) and returns the `BrokerContract`; an untradable, ambiguous or adjusted result refuses the ticket with the reason. This also covers the mixed case, Alpaca data with IB orders. The quotes shown and used for checks come from the active quote provider and are labelled with it and their age.
 6. **Orders dock** (`orders-panel`)
@@ -995,7 +995,7 @@ the crash and dispatch gates below and the owner's explicit sign-off.
    - Duplicate guard.
    - The confirmation dialog is required: no order goes out without it, checked through the router fake.
    - A UI flow in demo: chain → ticket → preview → confirm → fill → position appears → Close position.
-   - UI test: double-click Ask in the chain opens a Buy ticket at the ask; trading actions are hidden with no order router.
+   - UI test: double-click Ask in the chain opens a Buy ticket at the ask; trading actions are hidden with no order router. (Since 0017 D1: a double-click opens no ticket, tested in `[trading][ui]`.)
    - Every ticket goes through `resolve()`; an Alpaca-sourced contract resolves through IB's cache; an untradable or adjusted contract refuses the ticket.
    - The ticket hides Preview and limits Type/TIF according to capabilities (demo replace mode).
 
