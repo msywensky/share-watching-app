@@ -24,7 +24,7 @@ checked against a live broker, unless the row says so.
 | 6 | IB option chain | Built against the fake server | #26, 2026-12-10 | Exit criteria on TWS paper, Windows and the Mac mini (owner) |
 | 7 | Broker portfolio (IB) | Built against the fake server | #29, 2026-12-10 | The message check and the exit criteria on TWS paper, Windows and the Mac mini (owner). The read-only check is `SWA_IB_LIVE_PORT=7497 … "a real paper TWS reports the portfolio messages"`; it passed on the MacBook against paper Gateway on 2026-12-12 |
 | 8 | Single-leg trading (limit and market) | Built against the demo broker and the fake server | #31, 2026-12-11 | Paper exit criteria on TWS, Windows and the Mac mini (owner). Live enablement (plan item 9) is a separate step that needs the owner's sign-off |
-| 9 | IB-versus-Alpaca comparison | Not started | — | The thresholds for dropping Alpaca must be agreed before this phase collects results (plan) |
+| 9 | IB-versus-Alpaca comparison | Dropped (owner decision, 2026-12-15; 0009 "Phase 9 dropped"). Nothing built | — | None in the app. Owner: check Linux on IB in market hours (its own Gateway, one machine at a time, or an SSH tunnel to the main machine's Gateway with its own client ID), then cancel the Alpaca data plan and set Alpaca's "Market data plan" to Basic |
 | Alpaca A0 | Alpaca trading foundations: order lane, trade-updates connection, paper flag from the host. The router refuses every order (`docs/alpaca-trading-plan.md`, 0013) | Built against the fake server | — | Exit: as planned, "no behaviour change" is not exact: the Alpaca entry provides Orders from A0, so the ticket lists Alpaca accounts (0013, review M7). Owner check on Windows, Linux and macOS. The trading rate limit is still unmeasured (plan, Still open 2) |
 | Alpaca A1 | Alpaca account and positions, read-only; Settings → Trading switches the 30 s refresh | Built against the fake server | — | Exit: on the owner's paper account, positions match Alpaca's dashboard on Windows, Linux and macOS (owner) |
 | Alpaca A2 | Alpaca contracts for the ticket: stock and standard option lookups by symbol, refusals with reasons, tick rules. No order is sent | Built against the fake server | — | Exit: on paper, the ticket opens for an AAPL stock and an AAPL option, and refusals show their reasons (owner). Tick values are unmeasured (plan, Still open 7) |
@@ -49,10 +49,10 @@ PR numbers are for `msywensky/share-watching-app`. Dates are the merge dates on 
 
 ## Open decisions
 
-- **Linux data and the Alpaca question.** Linux may use Alpaca data alone, or reach TWS or Gateway over a protected
-  connection. This decides whether Alpaca orders and account become a phase. Plan, "Open decision for the owner".
-- **Dropping Alpaca.** The thresholds (data coverage, quote age at the usual and widest chain, reconnect recovery, and how
-  Linux gets data without Alpaca) are agreed before Phase 9. Plan, Phase 9.
+- **Linux data and the Alpaca data plan.** IB Gateway is installed on Linux but not yet checked in market hours. IB
+  allows one session per username, so Linux either runs its own Gateway when the other machines don't, or reaches the
+  main machine's Gateway over an SSH tunnel with its own client ID. Once Linux has IB data, the Alpaca data plan is
+  cancelled (Phase 9 dropped, 2026-12-15). Plan, Phase 9, and "Open decision for the owner".
 - **Live trading.** Off until the owner signs off. The app reads `live_signed_off` from `trading.ini` in the data folder
   and never writes it. Plan, Phase 8 item 9.
 

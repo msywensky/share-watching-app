@@ -41,7 +41,7 @@ Supersedes 0007 entirely and the publication-lag, `no_trade` and non-US calendar
    SDK code in the repository).
 5. IB stock data. 6. IB option chain. 7. Broker portfolio (IB). 8. Single-leg trading (limit and
    market, DAY), paper first; live enablement is a separate, signed-off step. 9. IB-vs-Alpaca
-   comparison, against thresholds agreed before results are collected.
+   comparison: dropped on 2026-12-15, never built (see "Phase 9 dropped").
 
 Alpaca orders and positions are a future phase; the interfaces are ready for them.
 
@@ -715,6 +715,25 @@ Still to run on TWS paper (owner), on Windows and the Mac mini: the exit criteri
 limit order, amend, cancel, buy at market in regular hours, close), the crash gate's kill-and-restart run, and the Mac
 sleep test. The first paper orders confirm the `orderStatus` and `completedOrder` layouts (table above), and whether
 `reqAllOpenOrders` lists TWS's own orders without the Master API client ID.
+
+## Phase 9 dropped (owner decision, 2026-12-15)
+
+Phase 9 (Tools → Compare data sources, a `CompareService` and pass/fail against pre-agreed thresholds) is dropped.
+Nothing was built, and no thresholds were agreed. The plan's Phase 9 section has the reasoning. In short:
+
+- **Cost:** the Alpaca real-time plan (SIP and OPRA) costs about $100 a month, against $4.50 a month for the owner's IB
+  real-time data. The Alpaca plan is monthly, so cancelling it can be undone.
+- **IB works for the owner:** IB real-time API data was bought and checked on 2026-12-15. The owner day trades on
+  narrow chains, within IB's ~100 lines.
+- **The metrics were one-sided:** IB bid and ask ticks carry no provider time, and tick-by-tick trades are timed in
+  whole seconds, so lag couldn't be compared fairly.
+- **The tool was costly:** running both providers at once would need a delivery path that keeps the compared
+  provider's ticks out of the charts and the market cache, for a one-off decision.
+
+What decides instead is the owner's Linux route: IB Gateway on Linux one machine at a time (IB allows one session per
+username), or an SSH tunnel to the main machine's Gateway with its own client ID. Once Linux has IB data, the Alpaca
+data plan is cancelled. Alpaca's "Market data plan" is then set to Basic, and the Alpaca account keeps trading with IEX
+and indicative data and no live market orders (0013).
 
 ## Limitations
 

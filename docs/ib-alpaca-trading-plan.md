@@ -4,8 +4,8 @@
 
 Share Watching App (SWA) is a Qt 6 / C++20 desktop charting app built over one weekend around EODHD
 data. The owner does not want EODHD at all. They trade US stocks and, mostly, US equity options
-through Interactive Brokers (IB) and Alpaca, and pay for SIP and OPRA data at both (fees waived for
-volume). **The long-term goal is to run on IB alone and cancel Alpaca if IB is good enough.** So IB is
+through Interactive Brokers (IB) and Alpaca, and pay for SIP and OPRA data at both. **The long-term goal is to run
+on IB alone and cancel Alpaca if IB is good enough.** (Phase 9's comparison was dropped on 2026-12-15: see there.) So IB is
 the primary provider for everything, and Alpaca is added as a data source to compare against.
 
 **Build order: Alpaca data comes first.** The owner also runs the app on a Linux machine where they
@@ -20,14 +20,13 @@ measurements in Phases 5–6.
 > IB order routing is still needed on Linux. The alternatives are for the Linux app to reach TWS or Gateway on the
 > Windows machine, or to run IB's Linux x64 build of TWS or Gateway locally. The IB API connection is unencrypted plain TCP, and a TWS
 > trusted-IP entry is not encryption, so a remote connection needs a protected transport (e.g. an SSH
-> tunnel to loopback) and is **data-only by default** (see Phase 4). The compare report (Phase 9) and
-> this choice together decide whether Alpaca account and orders become a real phase.
+> tunnel to loopback) and is **data-only by default** (see Phase 4). Phase 9's compare report was dropped on
+> 2026-12-15: this choice alone decides when the Alpaca data plan can be cancelled (Phase 9).
 >
 > **The Mac mini doesn't have this problem**: TWS and IB Gateway run natively on macOS (Apple Silicon),
 > so the Mac connects to IB on loopback and gets full IB data and trading, like Windows.
 >
-> **Thresholds for dropping Alpaca are agreed before Phase 9 collects results**: data coverage, quote
-> age at the usual and the widest chain, reconnect recovery, and how Linux gets data without Alpaca.
+> **No comparison thresholds:** Phase 9 was dropped on 2026-12-15, so no thresholds are agreed or collected.
 
 New capabilities wanted:
 
@@ -42,7 +41,7 @@ New capabilities wanted:
 | EODHD                | Remove entirely (code, UI, docs, affiliate links)                                                                                                                                   |
 | Markets              | US stocks/ETFs and US equity options only. No forex, crypto or non-US markets                                                                                                       |
 | IB connection        | **Our own clean-room client** over `QTcpSocket`, written from IB's public protocol documentation. No IB SDK code in the repo (CONTRIBUTING: clean-room, permissive dependencies)    |
-| Alpaca, this plan    | Stock history, live stocks and option-chain snapshots, plus an IB-vs-Alpaca comparison tool. **Built before IB** (Phases 2–3). Alpaca account and positions (A1), contract lookups (A2) and stock orders on paper (A3) are built; see `docs/alpaca-trading-plan.md`. The interfaces were kept ready, and the shared changes this needed are listed under "Future phases" |
+| Alpaca, this plan    | Stock history, live stocks and option-chain snapshots (the IB-vs-Alpaca comparison tool was dropped on 2026-12-15: Phase 9). **Built before IB** (Phases 2–3). Alpaca account and positions (A1), contract lookups (A2) and stock orders on paper (A3) are built; see `docs/alpaca-trading-plan.md`. The interfaces were kept ready, and the shared changes this needed are listed under "Future phases" |
 | Platforms            | Windows, Linux and macOS (the owner's Apple Silicon M4 Mac mini). Windows and the Mac use IB on loopback from Phase 4; Linux uses Alpaca data (or IB over a protected connection). Every phase from 2 on builds and tests on Linux and macOS, and is run on both desktops |
 | Existing data        | **Start fresh.** New database files, no migration. User indicator scripts (`%APPDATA%/ShareWatchingApp/scripts`) are untouched                                                      |
 | Portfolio            | **Broker only** (IB now, Alpaca later). Remove manual transactions, CSV and the cost-basis engine                                                                                   |
@@ -182,7 +181,7 @@ Each feature (stock history, live stocks, option chain) picks its provider by a 
 
 - **Changing the stock-history provider takes effect on restart.** Each history provider has its own market database, and `InstrumentId` values only mean something inside one file. Leaving demo mode already works this way.
 - Live-stock and option-chain providers can switch while running. They resolve instruments through the active master by ticker or OCC symbol. **A switch bumps the generation**: in-flight requests and replayed hub values from the previous provider are rejected, and per-field values are cleared until the new provider delivers (see "Provider switches and stale data").
-- `swa_ui` never links `swa_ib` or `swa_alpaca`. Everything reaches the UI through `AppContext` slots typed with the `swa_market` interfaces, wired in `main.cpp`. That includes a `CompareService` holding two each of `IHistoryProvider*`, `IOptionChainProvider*` and `ILiveProvider*` (chain quotes now come through `ILiveProvider::snapshot()`) for the Phase 9 tool.
+- `swa_ui` never links `swa_ib` or `swa_alpaca`. Everything reaches the UI through `AppContext` slots typed with the `swa_market` interfaces, wired in `main.cpp`. (A `CompareService` holding both providers was planned here for Phase 9; it was dropped with that phase.)
 
 ### Adding a broker later
 
@@ -1014,30 +1013,47 @@ the crash and dispatch gates below and the owner's explicit sign-off.
 
 ---
 
-## Phase 9: IB-vs-Alpaca comparison
+## Phase 9: IB-vs-Alpaca comparison (dropped)
 
-The Alpaca providers were built in Phases 2–3 and the IB ones in Phases 4–6. This phase adds only
-the comparison tool.
+**Dropped by the owner on 2026-12-15. Nothing was built.** This phase was to add Tools → Compare data sources:
+history, live, chain and reference data from both providers, through a `CompareService`, with pass/fail against
+thresholds agreed first. Its report was to decide whether Alpaca can be cancelled. The decision no longer needs it:
 
-1. **Tools → Compare data sources…**
-   - **History**: pick a symbol, interval and range; fetch from both into memory (not into the caches). Report bars missing on each side, OHLC differences beyond 1 tick, volume difference %, timestamp alignment, and request time.
-   - **Live**: for N symbols over M minutes, trade-arrival lag (provider timestamp to receipt), update rate and quote gaps.
-   - **Chain**: one expiry side by side, showing:
-     - bid/ask/IV/delta differences, missing contracts and refresh latency;
-     - **greeks/IV completeness** (% of strikes with valid IV and delta on each side);
-     - **IB line pressure** (contracts streaming vs not streaming during the comparison).
-   - **Reference data**: Alpaca's `/v2/assets` and `/v2/calendar` against the Nasdaq Trader list, IB contract details and IB `liquidHours`.
-   - The tool runs through the provider-neutral `CompareService` in `AppContext`.
-   - A dialog (not a dock). Each metric shows pass/fail against the agreed thresholds.
-   - "Copy report" puts a Markdown summary on the clipboard.
-2. **Method**, so the report can support a decision:
-   - **Thresholds first**: the owner agrees the pass/fail thresholds (coverage, quote age at the usual and the widest chain, reconnect recovery, Linux access without Alpaca) and records them in 0009 **before** results are collected.
-   - Compare **matching sessions** and only quotes whose timestamps are close enough (a stated tolerance).
-   - **Label** IB's sampled or filtered data (RTVolume, not-streaming rows) and **local greeks** separately from broker-model greeks.
-   - Report **sample sizes**, and whether the comparison itself used IB lines or displaced normal subscriptions (it runs with a declared budget and reports what it displaced).
-3. **Tests**: compare-report maths on synthetic bar sets and synthetic chains; timestamp-tolerance matching; labels.
+- **Cost.** Alpaca's real-time plan (Algo Trader Plus: SIP and OPRA) costs about $100 a month. The IB real-time data
+  the owner uses costs $4.50 a month at the owner's commission level. The Alpaca plan is monthly, so cancelling it can
+  be undone the next month if IB falls short.
+- **IB real-time data works.** The owner bought IB real-time market data for the API and checked it on 2026-12-15
+  (around #75). The Phase 5 measurements that need real-time data are still to run (0009, "Phase 5 measurements");
+  they belong to Phase 5, not to a comparison.
+- **Wide chains aren't needed.** The owner day trades on narrow chains, so IB's market-data lines (about 100; the 101st
+  was refused on 2026-12-12) are enough. The chain comparison's main question, IB at the widest chain, no longer
+  matters.
+- **Several planned metrics couldn't be measured fairly on IB.** IB's bid and ask ticks carry no time of their own (the
+  adapter stamps the arrival time), and tick-by-tick trades are timed in whole seconds. A quote and trade lag
+  comparison would have been one-sided.
+- **The tool cost more than the decision is worth.** Streaming both providers at once needs a delivery path that keeps
+  the compared provider's ticks out of the charts and the market cache (`LiveBarBuilder` doesn't filter by provider),
+  plus shared connections (Alpaca allows one stream per endpoint) and a line budget. All of that for a one-off
+  decision.
 
-**Exit criteria**: switching the providers each way works without mixing caches. **Smoke test**: the report runs for AAPL 1m over 5 days and for one AAPL expiry chain. **Decision evidence** (separate, owner-run): several symbols, several sessions including a busy open, the usual and the widest chain, and at least one reconnect, judged against the pre-agreed thresholds. One expiry is a smoke test, not evidence for cancelling Alpaca.
+**What decides instead** (the owner, outside the app):
+
+1. **Linux data.** IB Gateway is installed on the Linux machine but not yet checked in market hours. IB allows one
+   logged-in session per username, so either:
+   - Linux logs into its own Gateway only when the other machines don't (one machine at a time); or
+   - Linux reaches the Gateway on the Windows or Mac machine through an SSH tunnel to loopback
+     (`ssh -N -L 4001:127.0.0.1:4001 …`), with its own client ID in Settings → Brokers (each app instance needs its
+     own). Through a tunnel the app sees 127.0.0.1, so the remote data-only rule (Phase 4) doesn't apply. Whether
+     Linux can trade is then up to Settings → Trading on that machine. Each app keeps its own order journal, so one
+     machine's orders show as outside orders on the other.
+2. **Cancel the Alpaca data plan** once Linux has IB data, and set Alpaca's "Market data plan" to Basic in Settings →
+   Brokers. The Alpaca account and its trading API keep working on Basic, with less data: IEX stock data (at most 30
+   streamed symbols) and the indicative option feed. The app also refuses live Alpaca market orders without SIP or
+   OPRA (0013); limit orders still go.
+
+Older text that mentions the Compare tool records what was planned at the time; this section supersedes it. That
+covers review items 2.8 and 5.3 and the follow-up's "Decision to drop Alpaca" below, the mockup's Compare row, and the
+Compare screen in `docs/mockups/new-ui.html`.
 
 ---
 
@@ -1083,9 +1099,9 @@ the comparison tool.
 | No Secret Service on the Linux desktop                                                           | `APCA_*` environment variables, else session-only key with a visible note; never a plain file             |
 | Alpaca stream limit: usually 1 connection per endpoint (406)                                     | Clear "in use elsewhere" status, slow back-off, REST snapshot fallback; documented in Settings → Brokers   |
 | Alpaca option history only from February 2024                                                    | `earliest_t` marks older ranges covered and empty; IB history for older contracts                         |
-| Very wide chains on IB ("All")                                                                   | Snapshot rotation, marked as such. The compare tool shows whether this is good enough to drop Alpaca      |
+| Very wide chains on IB ("All")                                                                   | Not-streaming rows beyond the line limit. The owner day trades on narrow chains, so this doesn't decide dropping Alpaca (Phase 9, dropped) |
 | Full SIP/OPRA rates overwhelm the GUI or the hub                                                 | `FeedThread` decoding, per-channel subscriptions, throttled delivery, `LiveTableModel`; `[perf]` budget test; batch topics if it fails |
-| Local Black-Scholes greeks differ from broker models (American exercise, dividends)              | Labelled "model (local)"; 60 s cross-check against Alpaca's snapshot greeks; compared in Phase 9         |
+| Local Black-Scholes greeks differ from broker models (American exercise, dividends)              | Labelled "model (local)"; 60 s cross-check against Alpaca's snapshot greeks (the Phase 9 comparison was dropped) |
 | IB stream features with unknown limits (tick-by-tick, `keepUpToDate`, snapshot lines)            | Measured in Phase 5; allocator demands and reserves set from the results                                   |
 
 ---
