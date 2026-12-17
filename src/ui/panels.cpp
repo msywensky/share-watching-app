@@ -20,6 +20,9 @@
 #include <QHeaderView>
 #include <QInputDialog>
 #include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QScopedValueRollback>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
@@ -39,6 +42,7 @@
 #include <QVBoxLayout>
 
 #include <cmath>
+#include <utility>
 
 #include "history/history.hpp"
 #include "market/market.hpp"
@@ -448,6 +452,28 @@ WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
     table_->horizontalHeader()->setStretchLastSection(true);
     table_->horizontalHeader()->setSectionsMovable(true);
     table_->horizontalHeader()->setFirstSectionMovable(true);
+    // Column widths: the user's are kept by column name; the others fit their contents (fit_columns).
+    const auto saved_widths = QJsonDocument::fromJson(ctx_.user->setting("watchlist_widths").toString().toUtf8()).object();
+    for (auto it = saved_widths.begin(); it != saved_widths.end(); ++it)
+        if (it.value().toInt() > 0) widths_[it.key()] = it.value().toInt();
+    widths_timer_.setSingleShot(true);
+    widths_timer_.setInterval(400);  // dragging an edge changes the width often: save once it settles
+    connect(&widths_timer_, &QTimer::timeout, this, &WatchlistPanel::save_widths);
+    fit_timer_.setSingleShot(true);
+    fit_timer_.setInterval(500);  // not restarted by later ticks: a streaming list fits at most twice a second
+    connect(&fit_timer_, &QTimer::timeout, this, [this] {
+        const bool full = std::exchange(fit_full_, false);
+        fit_columns(!full);
+    });
+    connect(table_->horizontalHeader(), &QHeaderView::sectionResized, this, [this](int logical, int, int size) {
+        auto* h = table_->horizontalHeader();
+        // Not the user's: our own fitting, and the last column, which stretches to the panel's edge.
+        if (sizing_ || size <= 0 || (h->stretchLastSection() && h->visualIndex(logical) == h->count() - 1)) return;
+        const QString name = model_->columns().value(logical);
+        if (name.isEmpty()) return;
+        widths_[name] = size;
+        widths_timer_.start();
+    });
     // Dragging a column header reorders the chosen columns (Settings shows the same order).
     connect(table_->horizontalHeader(), &QHeaderView::sectionMoved, this, [this] {
         auto* h = table_->horizontalHeader();
@@ -457,21 +483,28 @@ WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
         ctx_.user->set_setting("watchlist_columns", order);
         QTimer::singleShot(0, this, [this, order] {
             auto* hh = table_->horizontalHeader();
-            const QSignalBlocker quiet(hh);
-            for (int logical = 0; logical < hh->count(); ++logical)
-                if (hh->visualIndex(logical) != logical) hh->moveSection(hh->visualIndex(logical), logical);
-            model_->set_columns(order);
+            {
+                const QSignalBlocker quiet(hh);
+                for (int logical = 0; logical < hh->count(); ++logical)
+                    if (hh->visualIndex(logical) != logical) hh->moveSection(hh->visualIndex(logical), logical);
+            }
+            show_columns(order);
         });
     });
     table_->horizontalHeader()->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(table_->horizontalHeader(), &QHeaderView::customContextMenuRequested, this, [this](const QPoint& p) {
         QMenu m(this);
         m.addAction("Choose and order columns…", [this] { settings_dialog(); });
+        m.addAction("Fit columns to contents", [this] { fit_columns_to_contents(); });
         m.exec(table_->horizontalHeader()->mapToGlobal(p));
     });
     v->addWidget(table_, 1);
     live_on_ = live_->isChecked();
-    model_->set_columns(ctx_.user->setting("watchlist_columns", QStringList{"Symbol", "Last", "Chg", "Chg %", "Currency", "Status"}).toStringList());
+    show_columns(ctx_.user->setting("watchlist_columns", QStringList{"Symbol", "Last", "Chg", "Chg %", "Currency", "Status"}).toStringList());
+    // New values (and rows) can be wider than their column; the interface font changes every width.
+    connect(model_, &QAbstractItemModel::dataChanged, this, [this] { fit_soon(false); });
+    connect(model_, &QAbstractItemModel::rowsInserted, this, [this] { fit_soon(false); });
+    table_->installEventFilter(this);
     model_->set_decimals(ctx_.user->setting("watchlist_decimals", -1).toInt());
     model_->set_flash(ctx_.user->setting("watchlist_flash", true).toBool());
     // Visibility drives demand: only rows on screen, while the panel is shown and Live is on.
@@ -518,7 +551,53 @@ void WatchlistPanel::hideEvent(QHideEvent* e) {
 
 bool WatchlistPanel::eventFilter(QObject* o, QEvent* e) {
     if (o == table_->viewport() && e->type() == QEvent::Resize) demand_timer_.start();
+    if (o == table_ && e->type() == QEvent::FontChange) fit_soon(true);  // the interface font comes after the first fit
     return QWidget::eventFilter(o, e);
+}
+
+void WatchlistPanel::show_columns(const QStringList& cols) {
+    {
+        const QScopedValueRollback<bool> ours(sizing_, true);
+        model_->set_columns(cols);
+    }
+    fit_columns(false);
+}
+
+void WatchlistPanel::fit_columns(bool grow_only) {
+    auto* h = table_->horizontalHeader();
+    const QStringList& cols = model_->columns();
+    const QScopedValueRollback<bool> ours(sizing_, true);
+    if (!grow_only) fitted_.clear();
+    for (int i = 0; i < cols.size() && i < h->count(); ++i) {
+        const QString& name = cols[i];
+        if (const auto it = widths_.constFind(name); it != widths_.cend()) {
+            if (!grow_only && h->sectionSize(i) != *it) h->resizeSection(i, *it);
+            continue;
+        }
+        // As QTableView::resizeColumnToContents: the widest cell, or the header's text. (Public on the base class.)
+        const int want = std::max(static_cast<const QAbstractItemView*>(table_)->sizeHintForColumn(i), h->sectionSizeHint(i));
+        if (want <= 0 || (grow_only && want <= fitted_.value(name))) continue;
+        fitted_[name] = want;
+        h->resizeSection(i, want);
+    }
+}
+
+void WatchlistPanel::fit_soon(bool full) {
+    fit_full_ = fit_full_ || full;
+    if (!fit_timer_.isActive()) fit_timer_.start();
+}
+
+void WatchlistPanel::save_widths() {
+    widths_timer_.stop();
+    QJsonObject o;
+    for (auto it = widths_.cbegin(); it != widths_.cend(); ++it) o[it.key()] = it.value();
+    ctx_.user->set_setting("watchlist_widths", QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)));
+}
+
+void WatchlistPanel::fit_columns_to_contents() {
+    widths_.clear();
+    save_widths();
+    fit_columns(false);
 }
 
 Instrument WatchlistPanel::chart_target(const Instrument& in) const {
@@ -596,10 +675,12 @@ void WatchlistPanel::reload() {
         row->hold = ctx_.quotes->hold(row->in);  // released with the row
         rows.push_back(std::move(row));
     }
-    model_->reset_rows(std::move(rows));
+    {
+        const QScopedValueRollback<bool> ours(sizing_, true);
+        model_->reset_rows(std::move(rows));
+    }
     for (auto& r : model_->rows()) subscribe_row(*r);
-    table_->resizeColumnsToContents();
-    QTimer::singleShot(1500, table_, [t = table_] { t->resizeColumnsToContents(); });  // once the first prices are in
+    fit_columns(false);  // then wider as the prices and status icons come in
     demand_timer_.start();
 }
 
@@ -742,8 +823,7 @@ void WatchlistPanel::settings_dialog() {
     ctx_.user->set_setting("watchlist_flash", flash->isChecked());
     model_->set_decimals(dec->value());
     model_->set_flash(flash->isChecked());
-    model_->set_columns(chosen);
-    table_->resizeColumnsToContents();
+    show_columns(chosen);
     for (auto& r : model_->rows()) r->demand.reset();  // channels may have changed (Bid/Ask)
     update_demand();
 }
