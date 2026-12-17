@@ -6,8 +6,9 @@
 // It uses each broker's values as reported: no local cost basis, no FX. Every amount keeps its currency; an "All" view
 // over accounts in different currencies shows "mixed currencies" instead of a total.
 //
-// Live marks between the broker's updates (IB values positions about every 3 minutes): while the Portfolio panel is
-// shown (set_live), each stock or option position registers Portfolio demand and is marked from the live stream:
+// Live marks between the broker's updates (IB values positions about every 3 minutes): while a Positions table is
+// shown (hold_live: the Portfolio panel, or the Orders window's Positions tab), each stock or option position registers
+// Portfolio demand and is marked from the live stream:
 // - basis: the mid when both sides are fresh, else the last trade if fresh, else no mark;
 // - fresh: from the stream (not a snapshot), within the freshness limit (default 15 s), and not from a delayed feed
 //   (FeedStatusTopic "delayed": delayed quotes arrive on time but are 15-20 minutes old);
@@ -116,20 +117,27 @@ public:
 
     // Every position of every broker, in a stable order (broker, account, symbol); the view filters them.
     const std::vector<PositionRow>& rows() const { return rows_; }
-    bool in_view(const PositionRow& r) const;
+    bool in_view(const PositionRow& r) const { return in_account(r, selected_); }
+    // A row of the account `key` ("" = every account): for a table with its own account choice (the Orders window).
+    static bool in_account(const PositionRow& r, const QString& key) { return key.isEmpty() || r.broker + "/" + r.pos.account == key; }
     SummaryView summary() const;
     std::optional<market::AccountSummary> account_summary(const QString& broker, const QString& account) const;
     // Executions in the selected view, newest first.
-    QVector<market::Execution> executions() const;
+    QVector<market::Execution> executions() const { return executions_in(selected_); }
+    // Executions of the account `key` ("" = every account), newest first.
+    QVector<market::Execution> executions_in(const QString& key) const;
     // Where a broker's executions come from: the order service, which holds every execution once per order. The
     // portfolio keeps no copy of its own.
     void set_executions_source(std::function<QVector<market::Execution>(const QString& broker)> executions_of) {
         executions_source_ = std::move(executions_of);
     }
 
-    // While true (the Portfolio panel is shown), positions hold Portfolio demand and get live marks.
+    // While true, positions hold Portfolio demand and get live marks.
     void set_live(bool on);
     bool live() const { return live_; }
+    // Each widget that shows positions holds the marks while it is shown (the Portfolio panel, the Orders window's
+    // Positions tab): live while any holds them. A holder is only compared, never dereferenced.
+    void hold_live(const void* holder, bool on);
     void set_freshness_ms(int ms) { freshness_ms_ = ms > 0 ? ms : kDefaultFreshnessMs; }
     // The prices come from QuoteService: each feed holds its instrument, stock or option (null: none).
     void set_quotes(history::QuoteService* quotes) { quotes_ = quotes; }
@@ -178,6 +186,7 @@ private:
     std::vector<PositionRow> rows_;
     QString selected_;
     bool live_{false};
+    QSet<const void*> live_holders_;
     int freshness_ms_{kDefaultFreshnessMs};
     std::function<Millis()> now_;
     std::map<InstrumentId, Feed> feeds_;

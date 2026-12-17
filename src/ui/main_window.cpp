@@ -352,6 +352,13 @@ void MainWindow::build_panels() {
         orders_dock_->toggleView(false);
         connect(orders_dock_, &ads::CDockWidget::closed, this, &MainWindow::schedule_save);
         connect(orders_, &OrdersPanel::state_changed, this, &MainWindow::schedule_save);
+        // Its Positions tab has no link button: a clicked position goes to the chart that last had focus.
+        connect(orders_, &OrdersPanel::open_symbol, this, [this](const Instrument& in, bool new_window) { send_to_charts(0, in, new_window); });
+        connect(orders_, &OrdersPanel::add_to_watchlist, this, [this](const Instrument& in) {
+            watchlist_->add_symbol(in);
+            show_watchlist();
+            statusBar()->showMessage("Added " + in.display_name() + " to the watchlist", 4000);
+        });
     }
     connect(triggers_, &TriggerEventsPanel::activate, this, [this](const QString& wid, qint64 t) {
         if (auto* w = charts_.value(wid)) {

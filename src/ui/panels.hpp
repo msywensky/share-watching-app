@@ -123,6 +123,8 @@ public:
     // the link colours never open a chart of a contract).
     Instrument chart_target(const Instrument& in) const;
     void update_demand();
+    // The header menu's "Fit columns to contents": forgets the widths the user set.
+    void fit_columns_to_contents();
 
 Q_SIGNALS:
     void open_symbol(swa::Instrument in, bool new_window);
@@ -139,6 +141,13 @@ private:
     void settings_dialog();
     void context_menu(const QPoint& p);
     void persist_order();
+    // Column widths (owner request 2026-12-17): a width the user drags is kept by column name (Setting
+    // watchlist_widths); every other column fits its contents, and widens when a wider value comes in (the prices,
+    // and the status icon beside the symbol, arrive after the first fit). Nothing shrinks between full fits.
+    void show_columns(const QStringList& cols);  // a model reset: every width applied again
+    void fit_columns(bool grow_only);
+    void fit_soon(bool full);
+    void save_widths();
     AppContext& ctx_;
     qint64 list_id_{0};
     WatchlistModel* model_;
@@ -149,6 +158,11 @@ private:
     bool live_on_{true};
     QTimer demand_timer_;
     hub::Subscription muted_sub_;
+    QHash<QString, int> widths_;  // the user's, by column name
+    QHash<QString, int> fitted_;  // ours, by column name, since the last full fit
+    bool sizing_{false};          // our own header changes: never taken as the user's widths
+    bool fit_full_{false};
+    QTimer fit_timer_, widths_timer_;
 };
 
 struct TriggerEvent {

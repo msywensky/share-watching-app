@@ -11,17 +11,22 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QStackedWidget>
 #include <QTabBar>
 #include <QTableView>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 #include <algorithm>
 #include <cmath>
 
 #include "base/base.hpp"
+#include "portfolio/portfolio.hpp"
 #include "trading/order_service.hpp"
+#include "ui/column_chooser.hpp"
 #include "ui/order_ticket.hpp"
+#include "ui/portfolio_panel.hpp"
 
 namespace swa::ui {
 
@@ -230,17 +235,27 @@ OrdersPanel::OrdersPanel(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
     banner_->hide();
     v->addWidget(banner_);
     tabs_ = new QTabBar(this);
-    for (const char* t : {"Working", "Filled", "Cancelled/Rejected", "Unknown"}) tabs_->addTab(t);
-    v->addWidget(tabs_);
+    for (const char* t : {"Working", "Filled", "Cancelled/Rejected", "Unknown", "Positions", "Transactions"}) tabs_->addTab(t);
+    // The columns of the Positions or Transactions tab, at the end of the tab bar (the header's right-click menu does
+    // the same).
+    columns_btn_ = new QToolButton(this);
+    columns_btn_->setObjectName("ordersColumns");
+    columns_btn_->setText(QString::fromUtf8("\xE2\x9A\x99"));  // ⚙
+    columns_btn_->setAutoRaise(true);
+    columns_btn_->setToolTip("Choose the columns of this tab");
+    auto* tab_row = new QHBoxLayout();
+    tab_row->addWidget(tabs_, 1);
+    tab_row->addWidget(columns_btn_);
+    v->addLayout(tab_row);
     table_ = new QTableView(this);
     model_ = new OrdersModel(svc_, this);
     // Off: the Filled and Closed tabs show today's orders. On: they show every day the journal still has (a restart
     // leaves the earlier finished orders in the journal, so turning this on reads them in).
-    auto* earlier = new QCheckBox("Show earlier orders", this);
-    earlier->setObjectName("orders_show_earlier");
-    earlier->setToolTip("Also list the Filled and Closed orders from earlier days");
-    top->insertWidget(2, earlier);
-    connect(earlier, &QCheckBox::toggled, this, [this](bool on) {
+    earlier_ = new QCheckBox("Show earlier orders", this);
+    earlier_->setObjectName("orders_show_earlier");
+    earlier_->setToolTip("Also list the Filled and Closed orders from earlier days");
+    top->insertWidget(2, earlier_);
+    connect(earlier_, &QCheckBox::toggled, this, [this](bool on) {
         if (on && svc_) svc_->show_earlier();
         model_->set_show_earlier(on);
         refresh_counts();
@@ -253,21 +268,40 @@ OrdersPanel::OrdersPanel(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
     table_->horizontalHeader()->setSectionsMovable(true);
     table_->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
     table_->setContextMenuPolicy(Qt::CustomContextMenu);
-    v->addWidget(table_, 1);
+    // The broker portfolio's positions and executions, of the account chosen above.
+    positions_ = new PositionsTable(ctx_, "orders_positions_layout", this);
+    positions_->setObjectName("ordersPositions");
+    positions_->set_account(QString());
+    connect(positions_, &PositionsTable::open_symbol, this, &OrdersPanel::open_symbol);
+    connect(positions_, &PositionsTable::add_to_watchlist, this, &OrdersPanel::add_to_watchlist);
+    // The layout the Portfolio panel's Transactions tab kept is kept here.
+    transactions_ = new TransactionsTable(ctx_, "portfolio_transactions_layout", this);
+    transactions_->setObjectName("ordersTransactions");
+    views_ = new QStackedWidget(this);
+    views_->addWidget(table_);
+    views_->addWidget(positions_);
+    views_->addWidget(transactions_);
+    v->addWidget(views_, 1);
+    connect(columns_btn_, &QToolButton::clicked, this, [this] {
+        auto* cols = tabs_->currentIndex() == kTransactionsTab ? transactions_->columns() : positions_->columns();
+        cols->show_menu(columns_btn_->mapToGlobal(QPoint(0, columns_btn_->height())));
+    });
     message_ = new QLabel(this);
     message_->setObjectName("orders_message");
     message_->setWordWrap(true);
     v->addWidget(message_);
-    auto* actions = new QHBoxLayout();
-    amend_ = new QPushButton("Modify…", this);
-    cancel_ = new QPushButton("Cancel", this);
-    cancel_all_ = new QPushButton("Cancel all working", this);
+    actions_row_ = new QWidget(this);
+    auto* actions = new QHBoxLayout(actions_row_);
+    actions->setContentsMargins(0, 0, 0, 0);
+    amend_ = new QPushButton("Modify…", actions_row_);
+    cancel_ = new QPushButton("Cancel", actions_row_);
+    cancel_all_ = new QPushButton("Cancel all working", actions_row_);
     cancel_all_->setToolTip("Cancels this app's working orders in the selected account, one by one");
-    check_ = new QPushButton("Check again", this);
-    resolve_ = new QPushButton("Mark resolved…", this);
+    check_ = new QPushButton("Check again", actions_row_);
+    resolve_ = new QPushButton("Mark resolved…", actions_row_);
     for (auto* b : {amend_, cancel_, cancel_all_, check_, resolve_}) actions->addWidget(b);
     actions->addStretch(1);
-    v->addLayout(actions);
+    v->addWidget(actions_row_);
 
     connect(tabs_, &QTabBar::currentChanged, this, [this] {
         apply_view();
@@ -337,12 +371,28 @@ void OrdersPanel::refresh_accounts() {
     apply_view();
 }
 
+bool OrdersPanel::order_tab() const { return tabs_->currentIndex() < kPositionsTab; }
+
 void OrdersPanel::apply_view() {
     const QString key = accounts_->currentData().toString();
+    const int tab = tabs_->currentIndex();
     table_->setColumnHidden(int(OrdersModel::columns().indexOf("Account")), !key.isEmpty());
-    model_->set_view(OrdersModel::Tab(std::max(0, tabs_->currentIndex())), key);
+    if (order_tab()) model_->set_view(OrdersModel::Tab(std::max(0, tab)), key);
+    positions_->set_account(key);
+    transactions_->set_account(key);
+    views_->setCurrentWidget(tab == kPositionsTab ? static_cast<QWidget*>(positions_)
+                             : tab == kTransactionsTab ? static_cast<QWidget*>(transactions_)
+                                                       : static_cast<QWidget*>(table_));
+    actions_row_->setVisible(order_tab());
+    earlier_->setEnabled(order_tab());
+    columns_btn_->setVisible(!order_tab());
+    update_live();
     refresh_counts();
     update_actions();
+}
+
+void OrdersPanel::update_live() {
+    if (ctx_.portfolio) ctx_.portfolio->hold_live(this, shown_ && tabs_->currentIndex() == kPositionsTab);
 }
 
 void OrdersPanel::schedule_counts() {
@@ -467,6 +517,14 @@ void OrdersPanel::showEvent(QShowEvent* e) {
     QWidget::showEvent(e);
     // reqAllOpenOrders is a one-off snapshot: looking at the panel asks again.
     if (svc_ && svc_->has_router()) svc_->reconcile();
+    shown_ = true;
+    update_live();
+}
+
+void OrdersPanel::hideEvent(QHideEvent* e) {
+    QWidget::hideEvent(e);
+    shown_ = false;  // hidden (a minimised window too) means no demand
+    update_live();
 }
 
 QJsonObject OrdersPanel::state() const { return QJsonObject{{"account", wanted_account_}, {"tab", tabs_->currentIndex()}}; }
@@ -474,7 +532,7 @@ QJsonObject OrdersPanel::state() const { return QJsonObject{{"account", wanted_a
 void OrdersPanel::restore(const QJsonObject& o) {
     wanted_account_ = o["account"].toString();
     refresh_accounts();
-    tabs_->setCurrentIndex(std::clamp(o["tab"].toInt(0), 0, 3));
+    tabs_->setCurrentIndex(std::clamp(o["tab"].toInt(0), 0, kTransactionsTab));
 }
 
 }  // namespace swa::ui

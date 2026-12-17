@@ -11,15 +11,19 @@
 #include <QHeaderView>
 #include <QListWidget>
 #include <QMenu>
+#include <QPushButton>
 #include <QStandardItemModel>
+#include <QTabBar>
 #include <QTabWidget>
 #include <QTableView>
 #include <QTimer>
 #include <QToolButton>
 
 #include <functional>
+#include <tuple>
 
 #include "ui/column_chooser.hpp"
+#include "ui/orders_panel.hpp"
 #include "ui/portfolio_panel.hpp"
 
 namespace {
@@ -402,7 +406,7 @@ TEST_CASE("without a broker the Portfolio panel asks the user to connect one", "
     CHECK(label->text().contains("broker", Qt::CaseInsensitive));
 }
 
-TEST_CASE("the Portfolio panel shows the broker's positions, summary and fills, with dashes for missing values", "[portfolio][ui]") {
+TEST_CASE("the Portfolio panel shows the broker's positions and summary, the Orders window its fills, with dashes for missing values", "[portfolio][ui]") {
     PortfolioRig rig;
     ui::AppContext ctx;
     ctx.user = rig.stores.user.get();
@@ -476,7 +480,12 @@ TEST_CASE("the Portfolio panel shows the broker's positions, summary and fills, 
     CHECK(m->data(m->index(0, int(ui::PositionsModel::all_columns().indexOf("Mkt value"))), ui::PositionsModel::kLiveRole).toBool());
     CHECK(m->tool_tip(0, "Mkt value").startsWith("Live mark: the mid"));
 
-    // Fills in the Transactions tab.
+    // Fills: in the Orders window's Transactions tab, no longer in the Portfolio panel.
+    auto* tabs = panel.findChild<QTabWidget*>();
+    REQUIRE(tabs);
+    CHECK(tabs->count() == 1);
+    CHECK(tabs->tabText(0) == "Positions");
+    ui::OrdersPanel orders(ctx);
     market::Execution e;
     e.account = "DU0000001";
     e.exec_id = "0001";
@@ -487,7 +496,7 @@ TEST_CASE("the Portfolio panel shows the broker's positions, summary and fills, 
     rig.fills.push_back(e);
     Q_EMIT rig.svc.executions_changed();
     spin(30);
-    auto* tm = panel.transactions_model();
+    auto* tm = orders.transactions()->transactions_model();
     REQUIRE(tm->rowCount() == 1);
     CHECK(tm->cell_text(0, "Symbol") == "TESTA 18 Dec 26 200 C");
     CHECK(tm->cell_text(0, "Side") == "Buy");
@@ -642,7 +651,6 @@ TEST_CASE("the Account column follows the view and never overwrites the user's c
         Q_EMIT combo->activated(1);
         spin(20);
         CHECK(table->isColumnHidden(0));
-        CHECK(panel.transactions()->isColumnHidden(1));
         CHECK(cols->is_shown("Account"));  // the view hid it, not the user
         // The menu says so.
         auto menu = cols->make_menu(&panel);
@@ -690,32 +698,119 @@ TEST_CASE("the Transactions tab has its own columns, kept apart from the Positio
     f.rig.fills.push_back(e);
     {
         ui::PortfolioPanel panel(f.ctx);
-        panel.resize(1000, 400);
-        panel.show();
+        ui::OrdersPanel orders(f.ctx);
+        orders.resize(1000, 400);
+        orders.show();
+        orders.tabs()->setCurrentIndex(ui::OrdersPanel::kTransactionsTab);
         Q_EMIT f.rig.svc.executions_changed();
         spin(30);
-        auto* cols = panel.transactions_columns();
-        auto* table = panel.transactions();
+        auto* cols = orders.transactions()->columns();
+        auto* table = orders.transactions();
         CHECK(cols->shown() == ui::TransactionsModel::all_columns());
-        CHECK(panel.transactions_model()->cell_text(0, "Price") == "101.25");
+        CHECK(table->transactions_model()->cell_text(0, "Price") == "101.25");
         cols->set_shown("Commission", false);
         CHECK(table->isColumnHidden(ui::TransactionsModel::all_columns().indexOf("Commission")));
         QStringList order = cols->order();
         order.move(order.indexOf("Side"), 0);
         cols->set_layout(order, cols->shown());
         CHECK(table->horizontalHeader()->logicalIndex(0) == ui::TransactionsModel::all_columns().indexOf("Side"));
-        // Nothing changed on the Positions tab.
+        // Nothing changed on either Positions tab.
         CHECK(panel.positions_columns()->shown() == ui::PositionsModel::all_columns());
+        CHECK(orders.positions()->columns()->shown() == ui::PositionsModel::all_columns());
         // New rows don't bring a hidden column back.
         Q_EMIT f.rig.svc.executions_changed();
         spin(30);
         CHECK_FALSE(cols->is_shown("Commission"));
         CHECK(table->isColumnHidden(ui::TransactionsModel::all_columns().indexOf("Commission")));
     }
-    ui::PortfolioPanel next(f.ctx);
-    CHECK(next.transactions_columns()->order().first() == "Side");
-    CHECK_FALSE(next.transactions_columns()->is_shown("Commission"));
-    CHECK(next.positions_columns()->shown() == ui::PositionsModel::all_columns());
+    // Kept in the setting the Portfolio panel's Transactions tab used, so a layout chosen there carries over.
+    CHECK_FALSE(f.ctx.user->setting("portfolio_transactions_layout").toString().isEmpty());
+    ui::OrdersPanel next(f.ctx);
+    CHECK(next.transactions()->columns()->order().first() == "Side");
+    CHECK_FALSE(next.transactions()->columns()->is_shown("Commission"));
+    CHECK(next.positions()->columns()->shown() == ui::PositionsModel::all_columns());
+}
+
+TEST_CASE("the Orders window's Positions and Transactions tabs show the account chosen there", "[portfolio][ui]") {
+    ColumnsRig f;
+    for (const auto& [account, symbol, id] : {std::tuple{"DU0000001", "TESTA", "0001"}, std::tuple{"DU0000002", "TESTB", "0002"}}) {
+        market::Execution e;
+        e.account = account;
+        e.exec_id = id;
+        e.symbol = symbol;
+        e.qty = 1;
+        e.price = 10;
+        e.time = f.rig.now;
+        f.rig.fills.push_back(e);
+    }
+    ui::PortfolioPanel panel(f.ctx);
+    ui::OrdersPanel orders(f.ctx);
+    orders.resize(1000, 400);
+    orders.show();
+    spin(20);
+    auto* tabs = orders.tabs();
+    REQUIRE(tabs->count() == 6);
+    CHECK(tabs->tabText(ui::OrdersPanel::kPositionsTab) == "Positions");
+    CHECK(tabs->tabText(ui::OrdersPanel::kTransactionsTab) == "Transactions");
+    // An order tab: the order actions, no columns button, and no live marks.
+    CHECK(orders.view()->isVisibleTo(&orders));
+    CHECK(orders.cancel_button()->isVisibleTo(&orders));
+    CHECK_FALSE(orders.columns_button()->isVisibleTo(&orders));
+    CHECK_FALSE(f.rig.svc.live());
+
+    tabs->setCurrentIndex(ui::OrdersPanel::kPositionsTab);
+    auto* positions = orders.positions();
+    CHECK(positions->isVisibleTo(&orders));
+    CHECK_FALSE(orders.cancel_button()->isVisibleTo(&orders));
+    CHECK(orders.columns_button()->isVisibleTo(&orders));
+    CHECK(f.rig.svc.live());  // the Positions tab holds the marks while it shows
+    auto* pm = positions->positions_model();
+    CHECK(pm->rowCount() == 2);
+    CHECK_FALSE(positions->isColumnHidden(0));  // Account, with every account
+
+    // One account, chosen in the Orders window: the portfolio's own view is left as it is.
+    orders.account_combo()->addItem("DU0000002", "tb/DU0000002");
+    orders.account_combo()->setCurrentIndex(orders.account_combo()->count() - 1);
+    spin(20);
+    REQUIRE(pm->rowCount() == 1);
+    CHECK(pm->cell_text(0, "Symbol") == "TESTB");
+    CHECK(positions->isColumnHidden(0));
+    CHECK(f.rig.svc.all_view());
+    CHECK(panel.positions_model()->rowCount() == 2);
+    // And the Portfolio panel's choice doesn't move the Orders window's.
+    f.rig.svc.set_selected("tb/DU0000001");
+    spin(20);
+    REQUIRE(panel.positions_model()->rowCount() == 1);
+    CHECK(panel.positions_model()->cell_text(0, "Symbol") == "TESTA");
+    REQUIRE(pm->rowCount() == 1);
+    CHECK(pm->cell_text(0, "Symbol") == "TESTB");
+
+    tabs->setCurrentIndex(ui::OrdersPanel::kTransactionsTab);
+    CHECK_FALSE(f.rig.svc.live());
+    CHECK(orders.transactions()->isVisibleTo(&orders));
+    auto* tm = orders.transactions()->transactions_model();
+    REQUIRE(tm->rowCount() == 1);
+    CHECK(tm->cell_text(0, "Symbol") == "TESTB");
+    CHECK(orders.transactions()->isColumnHidden(1));  // Account
+    orders.account_combo()->setCurrentIndex(0);  // All accounts
+    spin(20);
+    CHECK(tm->rowCount() == 2);
+    CHECK_FALSE(orders.transactions()->isColumnHidden(1));
+
+    // Either panel holds the marks; hidden, neither does.
+    tabs->setCurrentIndex(ui::OrdersPanel::kPositionsTab);
+    panel.show();
+    CHECK(f.rig.svc.live());
+    orders.hide();
+    CHECK(f.rig.svc.live());
+    panel.hide();
+    CHECK_FALSE(f.rig.svc.live());
+
+    // The tab is kept with the workspace.
+    CHECK(orders.state()["tab"].toInt() == ui::OrdersPanel::kPositionsTab);
+    ui::OrdersPanel next(f.ctx);
+    next.restore(QJsonObject{{"tab", ui::OrdersPanel::kTransactionsTab}});
+    CHECK(next.tabs()->currentIndex() == ui::OrdersPanel::kTransactionsTab);
 }
 
 TEST_CASE("the Portfolio panel has a button for the columns of the tab that is showing", "[portfolio][ui][columns]") {

@@ -5,6 +5,11 @@
 // Cancel, Cancel all working (app-owned, cancellable orders in the selected account, one by one), Check again and
 // Mark resolved for Unknown orders, and Refresh (also run when the panel is shown). Everything goes through
 // orders::OrderService.
+//
+// Then the Positions and Transactions tabs (owner request 2026-12-16): the broker portfolio's positions (the same table
+// as the Portfolio panel's, with its own columns) and executions (moved here from the Portfolio panel), both of the
+// account chosen here. The Positions tab holds the live marks while it shows. The order actions show on the order
+// tabs only; a ⚙ button for the columns shows on the other two.
 #pragma once
 
 #include <QJsonObject>
@@ -18,11 +23,14 @@
 #include "ui/app_context.hpp"
 #include "ui/live_table_model.hpp"
 
+class QCheckBox;
 class QComboBox;
 class QLabel;
 class QPushButton;
+class QStackedWidget;
 class QTabBar;
 class QTableView;
+class QToolButton;
 
 namespace swa::orders {
 class OrderService;
@@ -30,6 +38,9 @@ struct TrackedOrder;
 }  // namespace swa::orders
 
 namespace swa::ui {
+
+class PositionsTable;
+class TransactionsTable;
 
 class OrdersModel : public LiveTableModel {
     Q_OBJECT
@@ -73,6 +84,9 @@ private:
 class OrdersPanel : public QWidget {
     Q_OBJECT
 public:
+    // The tabs after OrdersModel's four (a saved tab index stays valid).
+    static constexpr int kPositionsTab = 4, kTransactionsTab = 5;
+
     OrdersPanel(AppContext& ctx, QWidget* parent = nullptr);
     void show_tab(OrdersModel::Tab tab);
     QJsonObject state() const;
@@ -93,6 +107,9 @@ public:
     QPushButton* check_button() const { return check_; }
     QPushButton* resolve_button() const { return resolve_; }
     QPushButton* refresh_button() const { return refresh_; }
+    PositionsTable* positions() const { return positions_; }
+    TransactionsTable* transactions() const { return transactions_; }
+    QToolButton* columns_button() const { return columns_btn_; }
     void select_row(int row);
     void amend_selected();
     void cancel_selected();
@@ -101,11 +118,17 @@ public:
 
 Q_SIGNALS:
     void state_changed();
+    void open_symbol(swa::Instrument in, bool new_window);  // from the Positions tab
+    void add_to_watchlist(swa::Instrument in);
 
 protected:
     void showEvent(QShowEvent* e) override;
+    void hideEvent(QHideEvent* e) override;
 
 private:
+    bool order_tab() const;
+    void update_live();  // the portfolio's live marks, held while the Positions tab shows
+    bool shown_{false};  // between showEvent and hideEvent
     void refresh_accounts();
     void refresh_counts();
     void refresh_banner();
@@ -121,9 +144,15 @@ private:
     orders::OrderService* svc_;
     QComboBox* accounts_{nullptr};
     QLabel* banner_{nullptr};
+    QCheckBox* earlier_{nullptr};
     QTabBar* tabs_{nullptr};
+    QToolButton* columns_btn_{nullptr};
+    QStackedWidget* views_{nullptr};
     QTableView* table_{nullptr};
     OrdersModel* model_{nullptr};
+    PositionsTable* positions_{nullptr};
+    TransactionsTable* transactions_{nullptr};
+    QWidget* actions_row_{nullptr};
     QLabel* message_{nullptr};
     QPushButton* amend_{nullptr};
     QPushButton* cancel_{nullptr};

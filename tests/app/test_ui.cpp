@@ -988,6 +988,75 @@ TEST_CASE("panel columns can be dragged to a new place and keep it", "[ui][colum
     }
 }
 
+TEST_CASE("the watchlist keeps the column widths the user drags and widens the others for wider values", "[ui]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market);
+    history::HistoryService hist(*s.market, cal, master, hub);
+    history::QuoteService quotes(hub, cal);
+    ui::AppContext ctx;
+    ctx.hub = &hub;
+    ctx.market = s.market.get();
+    ctx.user = s.user.get();
+    ctx.calendar = &cal;
+    ctx.master = &master;
+    ctx.history = &hist;
+    ctx.quotes = &quotes;
+    ctx.demo = false;
+    for (const char* code : {"AAPL", "MSFT", "SPY", "QQQ"}) master.ensure(stock(0, code));
+    s.user->set_setting("watchlist_columns", QStringList{"Symbol", "Last", "Chg", "Currency"});
+    auto saved_widths = [&s] { return QJsonDocument::fromJson(s.user->setting("watchlist_widths").toString().toUtf8()).object(); };
+    {
+        ui::WatchlistPanel w(ctx);
+        auto* table = w.view();
+        auto* h = table->horizontalHeader();
+        w.resize(500, 300);
+        w.show();
+        spin(20);
+        // Fitted before any price, Last is as wide as its header; a wider price widens it.
+        const int last_before = h->sectionSize(1);
+        hub::QuoteSnapshot snap;
+        snap.instrument = w.model()->rows()[0]->in.id;
+        snap.last = 123456.78;
+        snap.previous_close = 120000.0;
+        w.model()->apply_snapshot(snap.instrument, snap);
+        for (int i = 0; i < 100 && h->sectionSize(1) <= last_before; ++i) spin(20);
+        CHECK(h->sectionSize(1) > last_before);
+        CHECK(h->sectionSize(1) >= static_cast<QAbstractItemView*>(table)->sizeHintForColumn(1));
+        // Our own fitting is not a width the user chose: nothing is saved.
+        CHECK(s.user->setting("watchlist_widths").toString().isEmpty());
+        // The user widens Symbol: saved, and a later value leaves it alone.
+        h->resizeSection(0, 260);
+        for (int i = 0; i < 100 && s.user->setting("watchlist_widths").toString().isEmpty(); ++i) spin(20);
+        CHECK(saved_widths().value("Symbol").toInt() == 260);
+        snap.last = 9876543.21;
+        w.model()->apply_snapshot(snap.instrument, snap);
+        spin(700);
+        CHECK(h->sectionSize(0) == 260);
+        // The last column stretches to the panel's edge: never saved as the user's width.
+        w.resize(900, 300);
+        spin(600);
+        CHECK_FALSE(saved_widths().contains("Currency"));
+        // Moving a column rebuilds the table in the new order, at the same widths.
+        h->moveSection(h->visualIndex(0), 1);
+        spin(50);
+        REQUIRE(w.model()->columns().indexOf("Symbol") == 1);
+        CHECK(h->sectionSize(1) == 260);
+    }
+    // The next start brings the width back; "Fit columns to contents" forgets it.
+    {
+        ui::WatchlistPanel w(ctx);
+        auto* h = w.view()->horizontalHeader();
+        const int symbol = int(w.model()->columns().indexOf("Symbol"));
+        REQUIRE(symbol >= 0);
+        CHECK(h->sectionSize(symbol) == 260);
+        w.fit_columns_to_contents();
+        CHECK(h->sectionSize(symbol) < 260);
+        CHECK(saved_widths().isEmpty());
+    }
+}
+
 
 TEST_CASE("visibility drives demand: a hidden watchlist and a hidden chart window release theirs", "[ui][live]") {
     TempStores s;
