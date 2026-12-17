@@ -4,6 +4,7 @@
 // (never touches studies). layers() is the flattened render list that the window maintains.
 #pragma once
 
+#include <QDate>
 #include <QElapsedTimer>
 #include <QImage>
 #include <QPointer>
@@ -93,6 +94,15 @@ public:
     void set_drawing_target(const QString& layer_id) { drawing_target_ = layer_id; }
     // Base-currency mode: converts a quoted price at time t to the displayed domain (NaN = no rate).
     void set_price_converter(std::function<double(Millis t, double price)> f) { convert_ = std::move(f); }
+    // The day's change in the legend. Each bar's trading date in exchange time (the window gives the market calendar's;
+    // without one, the New York date), and the quote's previous close for one session: the close before `session`, as
+    // the watchlist shows it (NaN clears it). A session without it takes the last regular-hours close before it from
+    // the bars.
+    void set_trading_date(std::function<QDate(Millis t)> f);
+    void set_previous_close(const QDate& session, double close);
+    // The change from the previous session's close to display bar `i`'s close, in percent. NaN when unknown: a
+    // placeholder, no earlier session in the bars, weekly or monthly bars, and Renko and Kagi (bricks, not bars).
+    double day_change(int i) const;
     void set_tool(DrawTool t);
     DrawTool tool() const { return tool_; }
     void set_magnet(bool on) { magnet_ = on; }
@@ -276,6 +286,10 @@ private:
     bool drawings_ro_{false};
     QString drawings_ro_reason_;
     std::function<double(Millis, double)> convert_;
+    std::function<QDate(Millis)> trading_date_;  // set_trading_date
+    QDate trading_date(Millis t) const;
+    QDate prev_close_session_;                  // set_previous_close
+    double prev_close_{kNaN};
     QVector<Pane> panes_;
     QHash<QString, int> layer_pane_;  // "layer:study_pane" -> window pane id
     double spacing_{kDefaultSpacing};

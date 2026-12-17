@@ -1721,3 +1721,127 @@ TEST_CASE("the main window opens up to 20 chart windows", "[ui][integration]") {
     CHECK(mw.chart_windows().size() == 20);
 }
 
+
+
+namespace {
+// Two sessions of 5-minute bars (1-2 July 2026, EDT): day 1 regular, then after hours; day 2 pre-market, an empty slot,
+// then regular hours. Day 1's last regular close is 101.
+std::shared_ptr<BarSeries> two_sessions() {
+    auto s = std::make_shared<BarSeries>();
+    s->interval = Interval::M5;
+    s->session = SessionMode::Extended;
+    auto add = [&](Millis t, double c, quint16 status = 0) {
+        BarRec b = bar(t, c, c + 0.5, c - 0.5, c, 100, 300000);
+        b.status = status;
+        s->bars.push_back(b);
+    };
+    add(utc(2026, 7, 1, 13, 30), 100);
+    add(utc(2026, 7, 1, 13, 35), 101);
+    add(utc(2026, 7, 1, 20, 30), 105, kBarExtended);  // 16:30 New York: after hours still belong to 1 July
+    add(utc(2026, 7, 2, 12, 0), 103, kBarExtended);   // 08:00 New York: pre-market of 2 July
+    BarRec gap = bar(utc(2026, 7, 2, 13, 30), kNaN, kNaN, kNaN, kNaN, kNaN, 300000);
+    gap.status = kBarMissing;
+    s->bars.push_back(gap);
+    add(utc(2026, 7, 2, 13, 35), 99.99);
+    return s;
+}
+QDate new_york_date(Millis t) { return QDateTime::fromMSecsSinceEpoch(t - 4 * 3600000LL, QTimeZone::UTC).date(); }
+}  // namespace
+
+TEST_CASE("chart legend: the day's change runs from the previous session's regular close", "[ui][chart]") {
+    chart::ChartView v;
+    v.resize(800, 400);
+    v.set_trading_date(new_york_date);
+    v.set_series(two_sessions());
+    // Day 1 has no session before it in the bars; after hours stay on day 1.
+    CHECK(std::isnan(v.day_change(0)));
+    CHECK(std::isnan(v.day_change(1)));
+    CHECK(std::isnan(v.day_change(2)));
+    // Day 2 runs from day 1's last regular close (101), not its after-hours close (105).
+    CHECK(v.day_change(3) == Approx((103 - 101) / 101.0 * 100));
+    CHECK(std::isnan(v.day_change(4)));  // an empty slot has no price
+    CHECK(v.day_change(5) == Approx((99.99 - 101) / 101.0 * 100));
+    CHECK(std::isnan(v.day_change(-1)));
+    CHECK(std::isnan(v.day_change(6)));
+
+    // The quote's previous close, for its session, replaces the bars' close there and nowhere else.
+    v.set_previous_close(QDate(2026, 7, 2), 100.0);
+    CHECK(v.day_change(5) == Approx(-0.01));
+    CHECK(v.day_change(3) == Approx(3.0));
+    CHECK(std::isnan(v.day_change(1)));
+    v.set_previous_close(QDate(2026, 7, 2), kNaN);  // cleared
+    CHECK(v.day_change(5) == Approx((99.99 - 101) / 101.0 * 100));
+
+    // Heikin Ashi: the change is the real close's, not the averaged one's.
+    auto cfg = v.config();
+    cfg.type = chart::ChartType::HeikinAshi;
+    v.set_config(cfg);
+    CHECK(v.day_change(5) == Approx((99.99 - 101) / 101.0 * 100));
+    // Renko bricks aren't bars of a day: no change.
+    cfg.type = chart::ChartType::Renko;
+    v.set_config(cfg);
+    CHECK(std::isnan(v.day_change(int(v.display_bars().size()) - 1)));
+    cfg.type = chart::ChartType::Candles;
+    v.set_config(cfg);
+
+    // Daily bars: the bar before. Weekly bars: a day's change isn't in them.
+    auto d = std::make_shared<BarSeries>();
+    d->interval = Interval::D1;
+    d->bars = {bar(utc(2026, 7, 1, 13, 30), 50, 51, 49, 50, 100, 86400000), bar(utc(2026, 7, 2, 13, 30), 50, 56, 49, 55, 100, 86400000)};
+    v.set_series(d);
+    CHECK(v.day_change(1) == Approx(10.0));
+    auto w = std::make_shared<BarSeries>(*d);
+    w->interval = Interval::W1;
+    v.set_series(w);
+    CHECK(std::isnan(v.day_change(1)));
+}
+
+TEST_CASE("chart window: the legend's day's change takes the quote's previous close", "[ui][integration]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market);
+    history::HistoryService hist(*s.market, cal, master, hub);
+    history::QuoteService quotes(hub, cal);
+    indicators::IndicatorHost host(hist, master, cal, SWA_TEST_TZDATA);
+    ui::AppContext ctx;
+    ctx.hub = &hub;
+    ctx.market = s.market.get();
+    ctx.user = s.user.get();
+    ctx.calendar = &cal;
+    ctx.master = &master;
+    ctx.history = &hist;
+    ctx.indicators = &host;
+    ctx.quotes = &quotes;
+    Instrument in;
+    in.code = "AAA";
+    in.exchange = "US";
+    in.currency = "USD";
+    in.synthetic = true;
+    in.id = master.ensure(in);
+    ui::ChartWindow w(ctx, "chart-day-change");
+    w.set_instrument(in);
+    w.view()->set_series(two_sessions());
+    CHECK(w.view()->day_change(5) == Approx((99.99 - 101) / 101.0 * 100));  // from the bars until a quote comes
+
+    // The quote's latest price is on 2 July (New York): its previous close is the close before that session.
+    hub::QuoteSnapshot q;
+    q.instrument = in.id;
+    q.last = 99.99;
+    q.time = utc(2026, 7, 2, 14, 0);
+    q.previous_close = 100.0;
+    hub.publish(hub::SnapshotTopic{in.id}, q);
+    spin(400);  // past the window's 250 ms throttle
+    w.view()->set_series(two_sessions());  // the history service may have sent its own (empty) series meanwhile
+    CHECK(w.view()->day_change(5) == Approx(-0.01));
+    CHECK(std::isnan(w.view()->day_change(1)));  // 1 July keeps its own (none in the bars)
+
+    // Another symbol drops the old one's previous close.
+    Instrument other = in;
+    other.code = "BBB";
+    other.id = 0;
+    other.id = master.ensure(other);
+    w.set_instrument(other);
+    w.view()->set_series(two_sessions());
+    CHECK(w.view()->day_change(5) == Approx((99.99 - 101) / 101.0 * 100));
+}

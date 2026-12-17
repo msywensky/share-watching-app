@@ -245,6 +245,10 @@ private:
     QPair<InstrumentId, int> demand_key_{0, 0};  // what live_demand_ asks for: kept while unchanged
     QPointer<QWidget> workspace_;
     hub::Subscription feed_sub_;
+    // The legend's day's change: the quote's previous close (QuoteService's hold, no demand of its own; the chart's
+    // live demand asks for the session bar), held while the series is open.
+    history::QuoteWatch quote_hold_;
+    hub::Subscription quote_sub_;
     hub::Subscription muted_sub_;
     QStringList muted_names_;  // switched off in the Live symbols panel
     bool live_on_{true};

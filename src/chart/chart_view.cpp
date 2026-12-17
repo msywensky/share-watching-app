@@ -337,6 +337,55 @@ void ChartView::set_header(const QString& title, const QString& currency_label, 
     invalidate();
 }
 
+void ChartView::set_trading_date(std::function<QDate(Millis t)> f) {
+    trading_date_ = std::move(f);
+    update();
+}
+
+void ChartView::set_previous_close(const QDate& session, double close) {
+    const bool known = session.isValid() && std::isfinite(close);
+    const QDate s = known ? session : QDate();
+    const double c = known ? close : kNaN;
+    if (s == prev_close_session_ && (!known || c == prev_close_)) return;
+    prev_close_session_ = s;
+    prev_close_ = c;
+    update();  // the legend is drawn by the overlay pass
+}
+
+QDate ChartView::trading_date(Millis t) const {
+    if (trading_date_) return trading_date_(t);
+    static const QTimeZone ny("America/New_York");
+    return QDateTime::fromMSecsSinceEpoch(t, ny.isValid() ? ny : QTimeZone::systemTimeZone()).date();
+}
+
+double ChartView::day_change(int i) const {
+    if (!series_ || !time_axis_ || i < 0 || i >= series_->count() || i >= times_.size()) return kNaN;
+    if (!interval_intraday(series_->interval) && series_->interval != Interval::D1) return kNaN;
+    // The source bar, not the display bar: Heikin Ashi closes are averages.
+    const BarRec& b = series_->at(i);
+    if (is_placeholder(b) || !std::isfinite(b.c)) return kNaN;
+    const QDate day = trading_date(b.t);
+    double ref = day.isValid() && day == prev_close_session_ ? prev_close_ : kNaN;
+    if (!std::isfinite(ref)) {
+        // The session's first bar (trading dates never go down along the bars), then the last regular-hours close
+        // before it: after-hours bars don't move the previous close.
+        int lo = 0, hi = i;
+        while (lo < hi) {
+            const int mid = lo + (hi - lo) / 2;
+            if (trading_date(times_[mid]) < day) lo = mid + 1;
+            else hi = mid;
+        }
+        for (int j = lo - 1; j >= 0; --j) {
+            const BarRec& p = series_->at(j);
+            if (is_placeholder(p) || (p.status & kBarExtended) || !std::isfinite(p.c)) continue;
+            ref = p.c;
+            break;
+        }
+    }
+    if (!std::isfinite(ref) || ref <= 0) return kNaN;
+    return (b.c - ref) / ref * 100.0;
+}
+
 void ChartView::set_badges(const QStringList& b) {
     badges_ = b;
     update();
@@ -2352,6 +2401,14 @@ void ChartView::render_overlay(QPainter& p) {
         p.drawText(QPointF(hx, y), fit("No data from the provider for this slot, though the market was open"));
     } else if (idx >= 0 && idx < bars_.size()) {
         const auto& b = bars_[idx];
+        // The day's change (since the previous session's close) at this bar, ahead of the OHLC values.
+        if (double pct = day_change(idx); std::isfinite(pct)) {
+            pct = std::round(pct * 100.0) / 100.0;  // as shown, so -0.001 % reads +0.00 %, not −0.00 %
+            const QString change = QString("%1%2%").arg(pct >= 0 ? "+" : "−").arg(std::abs(pct), 0, 'f', 2);
+            p.setPen(pct >= 0 ? cfg_.up : cfg_.down);
+            p.drawText(QPointF(hx, y), fit(change));
+            hx += QFontMetrics(font()).horizontalAdvance(change) + 10;
+        }
         const QColor c = b.c >= b.o ? cfg_.up : cfg_.down;
         p.setPen(c);
         QString ohlc = QString("O %1  H %2  L %3  C %4").arg(format_price(b.o, decimals_), format_price(b.h, decimals_),
