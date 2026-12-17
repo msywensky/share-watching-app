@@ -595,7 +595,11 @@ TEST_CASE("capabilities drive the ticket: a replacing broker has no preview", "[
     u.open(ui::TicketRequest::Side::Buy, 1);
     CHECK_FALSE(u.ticket->preview_button()->isVisible());
     const auto caps = u.broker->capabilities();
-    CHECK(u.ticket->type_box()->count() == caps.order_types.size());
+    // The ticket offers the broker's limit and market types only: stop types are for brackets on the chart (B1), not the ticket.
+    int ticket_types = 0;
+    for (auto t : {market::OrderType::Limit, market::OrderType::Market}) ticket_types += caps.order_types.contains(t) ? 1 : 0;
+    CHECK(u.ticket->type_box()->count() == ticket_types);
+    CHECK(caps.order_types.contains(market::OrderType::Stop));
     CHECK(u.ticket->tif_box()->count() == caps.tifs.size());
 }
 
@@ -707,6 +711,32 @@ TEST_CASE("the confirmation shows a limit far through the market as a caution li
     REQUIRE(through.size() == 1);
     CHECK(through.first().contains("through the market"));
     CHECK(u.ticket->submit_button()->toolTip().contains("through the market"));
+}
+
+TEST_CASE("the Orders panel shows a stop with its price and doesn't offer Modify for it", "[trading][ui][stop]") {
+    TradeUi u;
+    ui::OrdersPanel p(u.ctx);
+    p.resize(900, 400);
+    p.show();
+    orders::Draft d;
+    d.request.broker = u.broker->broker_id();
+    d.request.account = demo::DemoBroker::Options{}.account;
+    d.request.instrument = u.aaa;
+    u.broker->resolve(d.request.instrument, [&](market::BrokerContract c) { d.request.contract = c; });
+    d.request.side = market::Side::Buy;
+    d.request.quantity = 2;
+    d.request.type = market::OrderType::Stop;
+    d.request.stop_price = 11.00;
+    auto c = u.svc->confirm(d, {});
+    REQUIRE(c);
+    REQUIRE(u.svc->submit(*c).sent);
+    REQUIRE(wait_for([&] { return u.only_order() && u.only_order()->state == market::OrderState::Working; }));
+    REQUIRE(wait_for([&] { return p.model()->rowCount() == 1; }));
+    CHECK(p.model()->cell_text(0, "Type") == "STP 11.00");
+    CHECK(p.model()->cell_text(0, "Limit").isEmpty());
+    p.select_row(0);
+    CHECK_FALSE(p.amend_button()->isEnabled());
+    CHECK(p.cancel_button()->isEnabled());
 }
 
 TEST_CASE("the Orders panel lists, amends, cancels and resolves orders", "[trading][ui]") {

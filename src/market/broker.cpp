@@ -91,6 +91,22 @@ const StateName& name_of(OrderState s) {
 
 }  // namespace
 
+QString order_type_code(OrderType t) {
+    switch (t) {
+    case OrderType::Limit: return QStringLiteral("LMT");
+    case OrderType::Market: return QStringLiteral("MKT");
+    case OrderType::Stop: return QStringLiteral("STP");
+    case OrderType::StopLimit: return QStringLiteral("STP LMT");
+    }
+    return QStringLiteral("LMT");
+}
+
+std::optional<OrderType> order_type_from_code(const QString& code) {
+    for (auto t : {OrderType::Limit, OrderType::Market, OrderType::Stop, OrderType::StopLimit})
+        if (order_type_code(t) == code) return t;
+    return std::nullopt;
+}
+
 QString order_state_name(OrderState s) { return QString::fromLatin1(name_of(s).label); }
 
 QString order_state_key(OrderState s) { return QString::fromLatin1(name_of(s).key); }

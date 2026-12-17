@@ -218,10 +218,14 @@ private:
 // One order as Alpaca's order object describes it. REST replies and trade_updates events carry the same fields.
 struct TradeOrder {
     QString id, client_order_id, symbol, side, type, status, replaced_by, replaces, asset_class, time_in_force;
-    double qty{0}, filled_qty{0}, filled_avg_price{kNaN}, limit_price{kNaN};
+    double qty{0}, filled_qty{0}, filled_avg_price{kNaN}, limit_price{kNaN}, stop_price{kNaN};
     Millis time{0};  // updated_at (or submitted_at, created_at), local ms
 };
 TradeOrder parse_trade_order(const QJsonObject& o);
+// Alpaca's name for an order type ("market", "limit", "stop", "stop_limit"), and back. Another Alpaca type (trailing_stop)
+// reads as nothing; the details then call it a limit order, as before B1.
+QString alpaca_order_type(market::OrderType t);
+std::optional<market::OrderType> order_type_from_alpaca(const QString& type);
 // The neutral state for an order status or a trade_updates event name. Anything not in the table is Unknown and visible,
 // never guessed (plan A3, item 5). `accepted` is Working, not Submitting: OrderService turns a Submitting order that gets
 // no change into Unknown after 10 s, and an order Alpaca holds (an off-hours DAY order) is acknowledged.
@@ -272,6 +276,8 @@ public:
 private:
     void place(const market::OrderOp& op, std::function<void(market::DispatchResult)> done);
     void amend(const market::OrderOp& op, std::function<void(market::DispatchResult)> done);
+    // Why a live market or stop order can't go out on this feed; empty when it can (place and amend).
+    QString live_feed_problem(const market::OrderOp& op) const;
     void cancel(const market::OrderOp& op, std::function<void(market::DispatchResult)> done);
     // GET /v2/orders:by_client_order_id for an order whose answer was unclear. found = true when Alpaca has it (published).
     void lookup(const QString& ref, std::function<void(bool found, int status)> done);  // by client order id; status: HTTP

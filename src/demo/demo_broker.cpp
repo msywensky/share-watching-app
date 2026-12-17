@@ -57,7 +57,7 @@ void DemoBroker::publish_status() {
 
 market::BrokerCapabilities DemoBroker::capabilities() const {
     market::BrokerCapabilities c;
-    c.order_types = {market::OrderType::Limit, market::OrderType::Market};
+    c.order_types = {market::OrderType::Limit, market::OrderType::Market, market::OrderType::Stop, market::OrderType::StopLimit};
     c.tifs = {market::Tif::Day};
     c.preview = !opts_.replace_mode;
     c.fractional_shares = false;
@@ -99,6 +99,7 @@ void DemoBroker::preview(const market::OrderRequest& req, std::function<void(mar
     }
     const double mult = req.contract.multiplier > 0 ? req.contract.multiplier : 1;
     double price = req.limit_price;
+    if (!std::isfinite(price)) price = req.stop_price;
     if (!std::isfinite(price))
         if (auto q = quote(req.instrument)) price = req.side == Side::Buy ? q->second : q->first;
     p.ok = true;
@@ -175,6 +176,7 @@ void DemoBroker::dispatch_now(const market::OrderOp& op, std::function<void(mark
         if (!opts_.replace_mode) {
             it->second.request.quantity = op.request.quantity;
             it->second.request.limit_price = op.request.limit_price;
+            it->second.request.stop_price = op.request.stop_price;
             done({true, it->first, {}});
             if (ack) {
                 const QString id = it->first;
@@ -272,7 +274,14 @@ void DemoBroker::tick() {
         const bool buy = o.request.side == Side::Buy;
         const double exec = buy ? ask : bid;
         if (!(std::isfinite(exec) && exec > 0)) continue;
-        if (o.request.type == market::OrderType::Market) execute(o, remaining, exec);
+        // A stop triggers when the side it would trade on reaches its stop: a buy stop when the ask is at or above it, a sell
+        // stop when the bid is at or below it. Then a stop trades as a market order and a stop-limit as a limit order.
+        if (market::has_stop(o.request.type) && !o.triggered) {
+            if (!(buy ? exec >= o.request.stop_price - kEps : exec <= o.request.stop_price + kEps)) continue;
+            o.triggered = true;
+        }
+        const auto type = o.request.type;
+        if (type == market::OrderType::Market || type == market::OrderType::Stop) execute(o, remaining, exec);
         else if (buy ? exec <= o.request.limit_price + kEps : exec >= o.request.limit_price - kEps) execute(o, remaining, exec);
     }
 }
@@ -280,6 +289,17 @@ void DemoBroker::tick() {
 void DemoBroker::fill(const QString& broker_order_id, double qty, double price) {
     auto it = orders_.find(broker_order_id);
     if (it != orders_.end()) execute(it->second, qty, price);
+}
+
+void DemoBroker::change_outside(const QString& broker_order_id, market::OrderType type, double limit, double stop) {
+    auto it = orders_.find(broker_order_id);
+    if (it == orders_.end()) return;
+    auto& r = it->second.request;
+    r.type = type;
+    r.limit_price = market::has_limit(type) ? limit : kNaN;
+    r.stop_price = market::has_stop(type) ? stop : kNaN;
+    it->second.triggered = false;
+    publish_order(it->second);
 }
 
 void DemoBroker::execute(Order& o, double qty, double price) {
@@ -393,6 +413,7 @@ void DemoBroker::publish_order(const Order& o, const QString& source) {
     d.quantity = o.request.quantity;
     d.type = o.request.type;
     d.limit_price = o.request.limit_price;
+    d.stop_price = o.request.stop_price;
     u.details = d;
     u.source = source;
     u.time = now_ms();

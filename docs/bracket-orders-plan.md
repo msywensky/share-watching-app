@@ -218,8 +218,8 @@ as an OCA pair once the entry fills, and the plan comes back for review: in that
 
 ### Store changes (`orm.json`, B1 and B2)
 
-- `order_op.payload_json` documents `type` values `stop` and `stop_limit`, `stop_price`, `bracket_id`, `bracket_role`
-  and `parent_ref`. No table, column or `user_version` change.
+- `order_op.payload_json` documents `type` values `STP` and `STP LMT` and the `stop` key (B1, as built), and `bracket_id`,
+  `bracket_role` and `parent_ref` (B2). No table, column or `user_version` change.
 - New `Setting` keys: `bracket_stop_atr` (default 1.0), `bracket_target_atr` (default 2.0), `bracket_stop_limit_ticks`
   (default 10), `chart_order_drag_confirm` (default true).
 - The automatic exit cancel ("Exits whose entry died unfilled") is an ordinary cancel op. Its reason goes in a local
@@ -281,6 +281,38 @@ plan's "Future phases". Done when the owner accepts the plan, D1 to D8 included.
   triggers on the demo market's trades.
 - `stop_orders` capability. The conformance suite places, amends and cancels a stop and a stop-limit.
 - No UI. The ticket keeps Limit and Market.
+
+As built: there is no `stop_orders` flag. `BrokerCapabilities::order_types` already lists the types a router takes, so
+`Stop` and `StopLimit` are added there, and validation refuses a type that isn't listed (as it always has). The live SIP
+rule for a stop on Alpaca is the router's write check, like the existing one for market orders. `validate` never
+branches on a broker. A stop is not held to the regular session. The orders dock shows a stop's price with its type
+(`STP 582.50`).
+
+After the code review:
+- **A live stop** is checked against a **strict** quote: fresh, real-time, not delayed, and within the live market order's
+  age limit (`market_quote_max_age_s`). It is refused without one. A stop becomes a market order when touched, and a
+  delayed or old quote could hide that the market is already past it. Like a live market order, a live stop is also
+  refused at the write if its quote went stale while it waited. On paper the estimate is used, and a missing quote is
+  a notice. A stop-limit becomes a limit order, so the write check doesn't apply to it.
+- **An amend that keeps the stop** isn't checked against the market again, so a triggered stop-limit's limit can still
+  change.
+- **Modify** is off in the Orders dock for stop types: the ticket edits limit and market orders only. Cancel works.
+- **Order events** (`order_event.raw_json`) record the type code and the stop.
+- **The demo broker** triggers a stop on its quote: a buy stop when the ask reaches it, a sell stop when the bid does.
+- **Alpaca** applies the live feed rule to an amend of a stop too: an amend there is a replace, which makes a new order.
+- **The ticket** won't open Modify for a stop type, and its confirmation names every type with its prices.
+- **A type changed outside the app** (found by the trading-safety review; the gap predates B1). An app order whose type
+  the broker reports differently was changed outside the app, for example from LMT to STP in TWS. An amend from the app
+  never changes the type. The app now takes the broker's type, prices and quantity, marks the order
+  `TrackedOrder::changed_outside` and refuses amends with `order.changed_outside`; Cancel still works. Restore keeps the
+  mark: the journal's status events record the broker's type (`order_event.raw_json.type`), and a last reported type
+  that differs from the op's marks the order again. The demo broker's `change_outside` stands in for TWS in tests.
+
+Left open by the trading-safety review, for later phases:
+- **Trigger method (B3).** IB triggers a US stock stop on the last trade by default (`triggerMethod` 0), but the app
+  checks the side against bid and ask. A print inside the spread can trigger a stop the check passed. Decide in B3,
+  with the paper check: send a trigger method that matches the check, or also check against the last trade.
+- **Demo only.** An amend in place keeps `triggered`, and a replaced stop-limit starts untriggered.
 
 Tests: each type through the demo broker, the IB fake server and the Alpaca fake; a stop on the wrong side is refused; a
 restart restores a working stop with its stop price.

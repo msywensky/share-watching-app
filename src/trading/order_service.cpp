@@ -83,10 +83,23 @@ double cover_qty(const TrackedOrder& o, Millis positions_as_of) {
     return qty;
 }
 
+// The price part of the duplicate check's key: "MKT", the limit as it always was, or the stop (and limit) of a stop type.
+QString price_key(const market::OrderRequest& r) {
+    switch (r.type) {
+    case market::OrderType::Market: return QStringLiteral("MKT");
+    case market::OrderType::Limit: return QString::number(r.limit_price, 'g', 12);
+    case market::OrderType::Stop: return "STP " + QString::number(r.stop_price, 'g', 12);
+    case market::OrderType::StopLimit:
+        return "STP " + QString::number(r.stop_price, 'g', 12) + " LMT " + QString::number(r.limit_price, 'g', 12);
+    }
+    return {};
+}
+
 void key_request(QByteArray& k, const market::OrderRequest& r) {
     k += r.instrument.code.toUtf8() + '\x1f' + QByteArray::number(qlonglong(r.instrument.id)) + '\x1f' +
          QByteArray::number(int(r.side)) + '\x1f' + QByteArray::number(r.quantity, 'g', 17) + '\x1f' +
-         QByteArray::number(r.limit_price, 'g', 17) + '\x1f' + QByteArray::number(int(r.type)) + '\x1f' +
+         QByteArray::number(r.limit_price, 'g', 17) + '\x1f' + QByteArray::number(r.stop_price, 'g', 17) + '\x1f' +
+         QByteArray::number(int(r.type)) + '\x1f' +
          QByteArray::number(int(r.tif)) + '\x1f' + QByteArray::number(int(r.effect)) + '\x1e';
 }
 
@@ -127,7 +140,8 @@ bool is_echo(const TrackedOrder& o, const market::OrderUpdate& u) {
         const auto& d = *u.details;
         const auto& r = o.request;
         if (d.side != r.side || d.type != r.type || d.tif != r.tif || std::abs(d.quantity - r.quantity) > kEps) return false;
-        if (d.type == market::OrderType::Limit && !same_price(d.limit_price, r.limit_price)) return false;
+        if (market::has_limit(d.type) && !same_price(d.limit_price, r.limit_price)) return false;
+        if (market::has_stop(d.type) && !same_price(d.stop_price, r.stop_price)) return false;
         if (!o.app_owned && d.symbol != r.instrument.code) return false;
     }
     return true;
@@ -627,6 +641,12 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
             add(Issue::Refusal, "order.outside", tr("This order was placed outside the app; only the app that placed it can change it."));
             return out;
         }
+        if (target->changed_outside && d.kind == market::OrderOp::Amend) {
+            add(Issue::Refusal, "order.changed_outside",
+                tr("This order was changed outside the app to another type (%1). Change it where it was changed, or cancel it here.")
+                    .arg(market::order_type_code(target->request.type)));
+            return out;
+        }
         // An amend or cancel goes by the broker's order id, which names the order only for the client that placed it: sent as
         // another client (the client id was changed since), it would reach that client's order with the same id, or none.
         if (const auto* tb = broker(target->broker); tb && tb->router && !target->client_id.isEmpty()) {
@@ -688,8 +708,8 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
             add(Issue::Refusal, "amend.quantity",
                 tr("The total quantity must be more than the %1 already filled.").arg(qty_text(filled)));
         }
-        const bool same_price = (std::isnan(r.limit_price) && std::isnan(target->request.limit_price)) ||
-                                std::abs(r.limit_price - target->request.limit_price) < kEps;
+        auto same = [](double a, double b) { return (std::isnan(a) && std::isnan(b)) || std::abs(a - b) < kEps; };
+        const bool same_price = same(r.limit_price, target->request.limit_price) && same(r.stop_price, target->request.stop_price);
         if (std::abs(r.quantity - target->request.quantity) < kEps && same_price)
             add(Issue::Refusal, "amend.nochange", tr("Nothing to change: the quantity and price are the same."));
     }
@@ -719,20 +739,69 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
     const Millis t = now();
     const auto q = quote(r.instrument);
     std::optional<double> price;
-    if (r.type == market::OrderType::Limit) {
-        if (!(std::isfinite(r.limit_price) && r.limit_price > 0)) {
-            add(Issue::Refusal, "price", tr("Enter a limit price above zero."));
+    // A price above zero on the contract's tick ladder: the limit price under the codes "price", "price.ladder" and
+    // "price.tick", the stop price (B1) under "stop", "stop.ladder" and "stop.tick".
+    auto ladder_check = [&](double v, const QString& code, const QString& enter, const QString& pass) {
+        if (!(std::isfinite(v) && v > 0)) {
+            add(Issue::Refusal, code, enter);
         } else if (r.contract.ladder.tiers.isEmpty()) {
-            add(Issue::Refusal, "price.ladder", tr("No tick rule is known for this contract, so the price can't be checked."));
-        } else if (!r.contract.ladder.on_ladder(r.limit_price)) {
-            const double down = r.contract.ladder.step(r.limit_price, -1), up = r.contract.ladder.step(r.limit_price, 1);
-            add(Issue::Refusal, "price.tick", tr("%1 is not a valid price for this contract (nearest: %2 or %3).")
-                                                  .arg(r.limit_price).arg(down).arg(up));
+            add(Issue::Refusal, code + ".ladder", tr("No tick rule is known for this contract, so the price can't be checked."));
+        } else if (!r.contract.ladder.on_ladder(v)) {
+            const double down = r.contract.ladder.step(v, -1), up = r.contract.ladder.step(v, 1);
+            add(Issue::Refusal, code + ".tick", tr("%1 is not a valid price for this contract (nearest: %2 or %3).").arg(v).arg(down).arg(up));
         } else {
-            add(Issue::Pass, "price.tick", tr("Limit price on the contract's tick ladder"));
-            price = r.limit_price;
+            add(Issue::Pass, code + ".tick", pass);
+            return true;
         }
-    } else {
+        return false;
+    };
+    bool limit_ok = false, stop_ok = false;
+    if (market::has_limit(r.type)) {
+        limit_ok = ladder_check(r.limit_price, "price", tr("Enter a limit price above zero."), tr("Limit price on the contract's tick ladder"));
+        if (limit_ok) price = r.limit_price;
+    }
+    if (market::has_stop(r.type)) {
+        stop_ok = ladder_check(r.stop_price, "stop", tr("Enter a stop price above zero."), tr("Stop price on the contract's tick ladder"));
+        // A stop fills at the market once touched: its value is estimated at the stop. A stop-limit's at its limit.
+        if (stop_ok && r.type == market::OrderType::Stop) price = r.stop_price;
+    }
+    if (r.type == market::OrderType::StopLimit && limit_ok && stop_ok) {
+        // A buy stop-limit buys at most at its limit once the stop is touched, so the limit can't be below the stop; a sell's
+        // can't be above it. How far the other way is the owner's choice.
+        const bool wrong = r.side == Side::Buy ? r.limit_price < r.stop_price - kEps : r.limit_price > r.stop_price + kEps;
+        if (wrong)
+            add(Issue::Refusal, "stoplimit.side",
+                r.side == Side::Buy ? tr("A buy stop-limit's limit (%1) can't be below its stop (%2).").arg(r.limit_price).arg(r.stop_price)
+                                    : tr("A sell stop-limit's limit (%1) can't be above its stop (%2).").arg(r.limit_price).arg(r.stop_price));
+    }
+    // An amend that keeps the stop isn't checked against the market again: the stop was checked when it was set, and the
+    // market may since have touched it (a triggered stop-limit is a working limit order whose limit can still change).
+    const bool stop_unchanged = target && market::has_stop(target->request.type) && std::abs(r.stop_price - target->request.stop_price) < kEps;
+    if (stop_ok && !stop_unchanged) {
+        // A stop on the wrong side of the market would trigger at once: a buy stop must be above the ask, a sell stop below
+        // the bid. A stop that triggers becomes a market order, so a live one is checked against a fresh real-time quote by
+        // the live market order's own age limit (a delayed or old quote could hide that the market is already past it),
+        // and refused without one. A paper one uses the estimate and gets a notice without a quote.
+        const bool live = paper == market::PaperFlag::Live;
+        const auto check = !q ? market::PriceCheck{std::nullopt, tr("No quote")}
+                         : live ? market::price_for(*q, r.side, market::Strictness::Strict, t, limits_.market_quote_max_age_s * 1000)
+                                : market::price_for(*q, r.side, market::Strictness::Estimate, t, freshness_ms_);
+        const auto mkt = check.price;
+        if (!mkt) {
+            if (live)
+                add(Issue::Refusal, "stop.quote",
+                    tr("A live stop needs a fresh real-time quote to check that it won't trigger at once: %1.").arg(check.reason));
+            else
+                add(Issue::Notice, "stop.quote", tr("No quote to check the stop price against: it may trigger at once."));
+        } else if (r.side == Side::Buy ? r.stop_price <= *mkt + kEps : r.stop_price >= *mkt - kEps) {
+            add(Issue::Refusal, "stop.side",
+                r.side == Side::Buy ? tr("A buy stop at %1 is at or below the ask (%2), so it would trigger at once.").arg(r.stop_price).arg(*mkt)
+                                    : tr("A sell stop at %1 is at or above the bid (%2), so it would trigger at once.").arg(r.stop_price).arg(*mkt));
+        } else {
+            add(Issue::Pass, "stop.side", tr("Stop on the right side of the market"));
+        }
+    }
+    if (r.type == market::OrderType::Market) {
         const auto session = env_.regular_session ? env_.regular_session(r.instrument, t) : std::nullopt;
         if (!session || !*session) add(Issue::Refusal, "market.session", tr("Market orders are taken during the regular session only."));
         if (paper == market::PaperFlag::Live) {
@@ -791,7 +860,8 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
         if (r.quantity > max_qty + kEps)
             add(Issue::Refusal, "limit.quantity", tr("Above the %1 %2 limit per order.").arg(max_qty).arg(option ? tr("contract") : tr("share")), "trading");
         if (!price) {
-            if (r.type == market::OrderType::Market || std::isfinite(r.limit_price))
+            if (r.type == market::OrderType::Market || (market::has_limit(r.type) && std::isfinite(r.limit_price)) ||
+                (market::has_stop(r.type) && std::isfinite(r.stop_price)))
                 add(Issue::Refusal, "limit.notional.unknown", tr("No price to estimate the order's value against the limit."));
         } else {
             const double notional = r.quantity * *price * mult;
@@ -832,7 +902,7 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
     // The same order again within 5 s asks first.
     if (d.kind == market::OrderOp::Place) {
         const QString key = QString("%1|%2|%3|%4|%5|%6").arg(broker_id, account, r.instrument.code, side_text(r.side), qty_text(r.quantity))
-                                .arg(r.type == market::OrderType::Market ? QString("MKT") : QString::number(r.limit_price, 'g', 12));
+                                .arg(price_key(r));
         for (const auto& rec : recent_)
             if (rec.key == key && t - rec.at < kDuplicateMs) {
                 add(Issue::Warning, "duplicate", tr("The same order was just sent. Send it again?"));  // no age: the text must not change every second
@@ -944,7 +1014,9 @@ std::function<QString()> OrderService::transmit_check(const Draft& d, market::Pa
     // Captured now, after the local changes of this send: any change from here on refuses the op. What the router may read
     // later is a copy of the quote and the clock, and the epoch, which is atomic.
     const quint64 seen = epoch_->load();
-    const bool live_market = d.request.type == market::OrderType::Market && paper == market::PaperFlag::Live;
+    // A live stop too (B1): it becomes a market order when touched, and its side of the market was checked on this quote.
+    const bool live_market = (d.request.type == market::OrderType::Market || d.request.type == market::OrderType::Stop) &&
+                             paper == market::PaperFlag::Live;
     std::optional<market::MarketQuote> quote_copy;
     if (live_market) quote_copy = quote(d.request.instrument);
     const Side side = d.request.side;
@@ -1042,7 +1114,7 @@ SubmitResult OrderService::send(const Draft& d, const QJsonObject& acks, const Q
     if (d.kind == market::OrderOp::Place) {
         const auto& r = op.request;
         recent_.push_back({QString("%1|%2|%3|%4|%5|%6").arg(broker_id, op.account, r.instrument.code, side_text(r.side), qty_text(r.quantity))
-                               .arg(r.type == market::OrderType::Market ? QString("MKT") : QString::number(r.limit_price, 'g', 12)),
+                               .arg(price_key(r)),
                            t});
         recent_.erase(std::remove_if(recent_.begin(), recent_.end(), [t](const Recent& x) { return t - x.at > kDuplicateMs; }), recent_.end());
     }
@@ -1138,7 +1210,7 @@ void OrderService::preview(const market::OrderRequest& r, std::function<void(mar
     });
 }
 
-std::optional<Draft> OrderService::amend_draft(const QString& order_ref, double total_quantity, double limit_price) const {
+std::optional<Draft> OrderService::amend_draft(const QString& order_ref, double total_quantity, double limit_price, double stop_price) const {
     const auto* o = order(order_ref);
     if (!o) return std::nullopt;
     Draft d;
@@ -1146,7 +1218,9 @@ std::optional<Draft> OrderService::amend_draft(const QString& order_ref, double 
     d.target_ref = order_ref;
     d.request = o->request;
     d.request.quantity = total_quantity;
-    if (o->request.type == market::OrderType::Limit) d.request.limit_price = limit_price;
+    if (market::has_limit(o->request.type)) d.request.limit_price = limit_price;
+    // A stop price given changes the stop; none keeps it (B1).
+    if (market::has_stop(o->request.type) && std::isfinite(stop_price)) d.request.stop_price = stop_price;
     return d;
 }
 
@@ -1326,7 +1400,18 @@ bool amend_landed(const TrackedOrder& o, const market::OrderUpdate& u) {
     if (!o.pending_amend || !u.details) return false;
     const auto& a = *o.pending_amend;
     return std::abs(u.details->quantity - a.quantity) < kEps &&
-           (a.type != market::OrderType::Limit || std::abs(u.details->limit_price - a.limit_price) < kEps);
+           (!market::has_limit(a.type) || std::abs(u.details->limit_price - a.limit_price) < kEps) &&
+           (!market::has_stop(a.type) || std::abs(u.details->stop_price - a.stop_price) < kEps);
+}
+
+// An app order changed outside the app to another type: it takes the broker's type, prices and quantity (never its symbol
+// or side, which the broker can't change), and from now on the app keeps its hands off but for a cancel.
+void adopt_changed_type(TrackedOrder& o, const market::OrderDetails& d) {
+    o.request.type = d.type;
+    o.request.limit_price = market::has_limit(d.type) ? d.limit_price : kNaN;
+    o.request.stop_price = market::has_stop(d.type) ? d.stop_price : kNaN;
+    if (d.quantity > 0) o.request.quantity = d.quantity;
+    o.changed_outside = true;
 }
 
 // What an outside order's details tell: the whole of them, every time they arrive (an order changed in TWS keeps
@@ -1337,6 +1422,7 @@ void apply_outside_details(TrackedOrder& o, const market::OrderDetails& d) {
     o.request.quantity = d.quantity;
     o.request.type = d.type;
     o.request.limit_price = d.limit_price;
+    o.request.stop_price = d.stop_price;
     o.request.tif = d.tif;
 }
 
@@ -1494,6 +1580,12 @@ void OrderService::on_update(const QString& broker_id, const market::OrderUpdate
         // the netting, as the larger quantity) until the details match it, the order ends, or an error refuses it.
         if (terminal(next)) {
             clear_pending_amend(*o);
+        } else if (o->app_owned && u.details && live_next && u.details->quantity > 0 && u.details->type != o->request.type) {
+            // The broker reports another type than the app sent: the order was changed outside the app (an app amend
+            // never changes the type). Show the broker's order and stop amending it; a pending amend can't land now.
+            adopt_changed_type(*o, *u.details);
+            o->message = tr("Changed outside the app to %1: the app no longer modifies it, but can cancel it.")
+                             .arg(market::order_type_code(u.details->type));
         } else if (o->app_owned && u.details && live_next && u.details->quantity > 0 && u.details->type == o->request.type) {
             if (amend_landed(*o, u)) {
                 o->request = *o->pending_amend;
@@ -1501,6 +1593,7 @@ void OrderService::on_update(const QString& broker_id, const market::OrderUpdate
             } else {
                 o->request.quantity = u.details->quantity;  // what is shown; the netting still counts the amend
                 if (std::isfinite(u.details->limit_price)) o->request.limit_price = u.details->limit_price;
+                if (std::isfinite(u.details->stop_price)) o->request.stop_price = u.details->stop_price;
             }
         }
     }
@@ -1746,6 +1839,8 @@ TrackedOrder OrderService::from_journal(const JournalOrder& j) const {
     o.dispatched = j.last_op_dispatched;
     o.final_from_error = j.state_from_error;
     for (const auto& x : j.executions) o.executions[x.exec_id] = x;
+    // The broker last described it as another type: it was changed outside the app before the restart.
+    if (j.reported && j.reported->type != o.request.type) adopt_changed_type(o, *j.reported);
     const auto st = j.state.value_or(OrderState::Submitting);
     if (terminal(st)) {
         o.state = st;

@@ -47,3 +47,17 @@ What the brokers document (checked 2026-12-16):
 - The chart gains an order overlay built in `swa_ui`, as the Trades layer is (0016).
 - Option brackets depend on a paper check (B9): whether IB accepts price conditions on attached orders. If it doesn't, the
   plan comes back for review.
+
+## B1 as built (2026-12-16)
+
+- Stop and stop-limit are `OrderType::Stop` and `StopLimit` with `OrderRequest::stop_price`. A router lists them in
+  `BrokerCapabilities::order_types`. There is no separate `stop_orders` flag: the type list already says what a router
+  takes.
+- A stop is never held to the regular session. Its side of the market is checked: a buy stop above the ask, a sell
+  stop below the bid.
+  - **Live:** the check uses a strict quote, fresh and real-time within the live market order's age limit, and is
+    refused without one. The order is refused at the write if the quote went stale.
+  - **Paper:** the check uses the estimate, and a missing quote is only a notice.
+- The Alpaca router refuses a live stop without the SIP or OPRA feed, as it does a live market order. A stop-limit
+  isn't held to that.
+- The order ticket doesn't place or modify stop types. Brackets on the chart are their way in (B6, B7).

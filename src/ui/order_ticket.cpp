@@ -291,7 +291,15 @@ OrderConfirmDialog::OrderConfirmDialog(const orders::Confirmation& c, const Conf
         rows->addWidget(val, row, 1);
         ++row;
     };
-    add_row("Order", QString("%1 · %2").arg(r.type == OrderType::Limit ? "Limit " + price_text(r.limit_price) : QString("Market"), tif_text(r.tif)));
+    // Every type by its own name and prices, so a confirmation never shows a stop as a limit or market order.
+    QString what;
+    switch (r.type) {
+    case OrderType::Limit: what = "Limit " + price_text(r.limit_price); break;
+    case OrderType::Market: what = "Market"; break;
+    case OrderType::Stop: what = "Stop " + price_text(r.stop_price); break;
+    case OrderType::StopLimit: what = "Stop " + price_text(r.stop_price) + ", limit " + price_text(r.limit_price); break;
+    }
+    add_row("Order", QString("%1 · %2").arg(what, tif_text(r.tif)));
     add_row("Est. notional", details.notional);
     add_row("Quote now", details.quote_now);
     rows->setColumnStretch(1, 1);
@@ -931,6 +939,9 @@ void OrderTicket::open_amend(const QString& order_ref) {
     if (!svc_) return;
     const auto* o = svc_->order(order_ref);
     if (!o) return;
+    // The ticket edits only the types it offers, limit and market. A stop is changed from the chart (bracket plan B7);
+    // opening one here would show it under another type.
+    if (o->request.type != OrderType::Limit && o->request.type != OrderType::Market) return;
     loading_ = true;
     target_ref_ = order_ref;
     release_follow();

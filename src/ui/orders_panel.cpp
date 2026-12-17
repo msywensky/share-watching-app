@@ -145,8 +145,9 @@ QString OrdersModel::cell_text(int row, const QString& col) const {
     if (col == "Symbol") return r.instrument.code.isEmpty() ? r.instrument.display_name() : r.instrument.display_name();
     if (col == "Side") return r.side == market::Side::Sell ? "Sell" : "Buy";
     if (col == "Qty") return num(r.quantity);
-    if (col == "Type") return r.type == market::OrderType::Market ? "MKT" : "LMT";
-    if (col == "Limit") return r.type == market::OrderType::Limit ? price(r.limit_price) : QString();
+    // A stop type shows its stop with the type ("STP 582.50", "STP LMT 582.50"): the Limit column keeps the limit (B1).
+    if (col == "Type") return market::has_stop(r.type) ? market::order_type_code(r.type) + " " + price(r.stop_price) : market::order_type_code(r.type);
+    if (col == "Limit") return market::has_limit(r.type) ? price(r.limit_price) : QString();
     if (col == "Status") {
         QString s = market::order_state_name(o->state);
         if (o->state == OrderState::Unknown && o->resolved) s += " (resolved)";
@@ -385,7 +386,10 @@ QString OrdersPanel::selected_ref() const {
 void OrdersPanel::update_actions() {
     const auto* o = svc_ ? svc_->order(selected_ref()) : nullptr;
     const bool own_working = o && o->app_owned && o->working() && o->state != OrderState::Unknown;
-    amend_->setEnabled(own_working && !o->pending_amend && ctx_.open_ticket);
+    // The ticket edits limit and market orders only. A stop or stop-limit is changed from the chart (bracket plan B7)
+    // and cancelled here; until then Modify is off for it, so the ticket never shows one as a limit order.
+    amend_->setEnabled(own_working && !o->pending_amend && ctx_.open_ticket && !market::has_stop(o->request.type) &&
+                        !o->changed_outside);  // changed in TWS: only cancelled from here
     cancel_->setEnabled(o && o->cancellable());
     const bool unknown_tab = tabs_->currentIndex() == OrdersModel::Unknown;
     check_->setVisible(unknown_tab);

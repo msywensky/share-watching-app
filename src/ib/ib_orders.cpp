@@ -120,7 +120,7 @@ QString IbOrderRouter::broker_id() const { return kId; }
 
 market::BrokerCapabilities IbOrderRouter::capabilities() const {
     market::BrokerCapabilities c;
-    c.order_types = {market::OrderType::Limit, market::OrderType::Market};
+    c.order_types = {market::OrderType::Limit, market::OrderType::Market, market::OrderType::Stop, market::OrderType::StopLimit};
     c.tifs = {market::Tif::Day};
     c.preview = true;
     c.fractional_shares = false;
@@ -189,8 +189,10 @@ ibproto::OrderParams IbOrderRouter::params_for(const market::OrderRequest& r) co
     ibproto::OrderParams p;
     p.action = r.side == market::Side::Buy ? "BUY" : "SELL";
     p.quantity = r.quantity;
-    p.order_type = r.type == market::OrderType::Market ? "MKT" : "LMT";
-    if (r.type == market::OrderType::Limit) p.lmt_price = r.limit_price;
+    // IB's order type names are the journal's codes: LMT, MKT, STP, STP LMT. The stop price goes in auxPrice.
+    p.order_type = market::order_type_code(r.type);
+    if (market::has_limit(r.type)) p.lmt_price = r.limit_price;
+    if (market::has_stop(r.type)) p.aux_price = r.stop_price;
     p.tif = "DAY";
     p.account = r.account;
     p.order_ref = r.order_ref;
@@ -560,8 +562,10 @@ void IbOrderRouter::on_open_order(const ibproto::OpenOrder& oo, bool completed) 
     d.symbol = IbAccount::symbol_of(o.contract).symbol;
     d.side = o.action == "SELL" ? market::Side::Sell : market::Side::Buy;
     d.quantity = o.quantity;
-    d.type = o.order_type == "MKT" ? market::OrderType::Market : market::OrderType::Limit;
-    d.limit_price = o.lmt_price.value_or(kNaN);
+    // Other IB types (trailing, pegged, ...) read as a limit order, as before B1: shown, never changed by the app.
+    d.type = market::order_type_from_code(o.order_type).value_or(market::OrderType::Limit);
+    d.limit_price = d.type == market::OrderType::Stop ? kNaN : o.lmt_price.value_or(kNaN);
+    if (market::has_stop(d.type)) d.stop_price = o.aux_price.value_or(kNaN);
     u.details = d;
     if (o.has_conditions) u.message = tr("Has conditions the app doesn't read: change it in TWS.");
     u.source = completed ? "completed_order" : "open_order";

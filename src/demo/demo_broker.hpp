@@ -82,6 +82,8 @@ public:
     void set_position(const QString& symbol, double qty, double avg_cost, double multiplier = 1, bool option = false);
     void publish_positions_incomplete();           // as after a disconnect, before the reload
     void correct_execution(const QString& exec_id, double qty);  // a broker correction of an earlier execution
+    // The order changed outside the app, as in TWS: a new type and prices, reported with its details.
+    void change_outside(const QString& broker_order_id, market::OrderType type, double limit, double stop);
     int open_orders() const;
     int dispatched() const { return dispatched_; }
     QString last_broker_order_id() const { return last_id_; }
@@ -96,6 +98,7 @@ private:
         market::OrderState state{market::OrderState::Working};
         double filled{0}, value{0};
         QString replaced_by;
+        bool triggered{false};  // a stop or stop-limit whose stop the market has touched (B1)
     };
     struct Holding {
         double qty{0}, avg_cost{0}, multiplier{1};

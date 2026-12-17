@@ -33,6 +33,7 @@ void run_demo(bool replace_mode) {
     t.stock.code = "AAA";
     t.stock.id = 1;
     t.working_price = 9.50;
+    t.stop_working_price = 11.00;
     t.option.code = "AAA260116C00010000";
     t.option.id = 2;
     t.option.kind = InstrumentKind::Option;
@@ -144,6 +145,7 @@ TEST_CASE("the IB router conforms over a scripted TWS", "[trading][conformance][
     t.stock.code = "TESTA";
     t.stock.primary_exchange = "NYSE";
     t.working_price = 1.5;
+    t.stop_working_price = 2.5;
     const QDate expiry(2027, 1, 15);
     t.option.code = market::symbology::occ_compact({"TESTA", expiry, 'C', 100.0});
     t.option.id = 41;

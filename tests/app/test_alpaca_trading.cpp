@@ -1281,6 +1281,54 @@ TEST_CASE("a live market order is refused at the write on an IEX plan; paper tak
     CHECK(rig.lane_shared->count() == 1);
 }
 
+TEST_CASE("a live stop needs the SIP feed at the write; a live stop-limit and a paper stop don't", "[alpaca][trading][orders][quotes][stop]") {
+    OrderRig rig("basic");
+    rig.open();
+    REQUIRE(rig.router->listening());
+    REQUIRE(rig.rest->config().effective_feed() == "iex");
+    auto live = place_op(rig, 2, 0);
+    live.request.type = market::OrderType::Stop;
+    live.request.limit_price = kNaN;
+    live.request.stop_price = 160.00;
+    live.paper = market::PaperFlag::Live;
+    const auto refused = dispatch_now(rig, live);
+    CHECK_FALSE(refused.sent);
+    CHECK(refused.message.contains("live stop order needs the SIP feed"));
+    CHECK(rig.lane_shared->count() == 0);
+    // A stop-limit becomes a limit order when touched: no feed rule.
+    auto sl = live;
+    sl.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    sl.request.order_ref = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    sl.request.type = market::OrderType::StopLimit;
+    sl.request.limit_price = 160.50;
+    CHECK(dispatch_now(rig, sl).sent);
+    auto paper = live;
+    paper.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    paper.request.order_ref = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    paper.paper = market::PaperFlag::Paper;
+    CHECK(dispatch_now(rig, paper).sent);
+    CHECK(rig.lane_shared->count() == 2);
+}
+
+TEST_CASE("an amend of a live stop needs the SIP feed too: Alpaca replaces it with a new order", "[alpaca][trading][orders][quotes][stop]") {
+    OrderRig rig("basic");
+    rig.open();
+    REQUIRE(rig.router->listening());
+    auto op = place_op(rig, 2, 0);
+    op.kind = market::OrderOp::Amend;
+    op.broker_order_id = "alpaca-order-1";
+    op.replaces_ref = op.request.order_ref;
+    op.request.order_ref = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    op.request.type = market::OrderType::Stop;
+    op.request.limit_price = kNaN;
+    op.request.stop_price = 159.00;
+    op.paper = market::PaperFlag::Live;
+    const auto r = dispatch_now(rig, op);
+    CHECK_FALSE(r.sent);
+    CHECK(r.message.contains("live stop order needs the SIP feed"));
+    CHECK(rig.lane_shared->count() == 0);
+}
+
 TEST_CASE("an op prepared before a reconnect is refused and nothing is sent", "[alpaca][trading][orders]") {
     OrderRig rig;
     rig.open();
@@ -1369,6 +1417,7 @@ TEST_CASE("the Alpaca router passes the broker conformance suite over its fake",
     t.stock.kind = InstrumentKind::Stock;
     t.stock.exchange = "NASDAQ";
     t.working_price = 150.00;
+    t.stop_working_price = 190.00;
     t.option = option_instrument(kOCC);
     t.option_working_price = 2.00;
     t.fill = [&rig](const QString& id, const QString&, double qty, double price) { rig.book.fill(id, qty, price); };
@@ -1664,6 +1713,35 @@ TEST_CASE("an app order ref is a UUID; the order bodies carry the fields Alpaca 
     CHECK(alp_trading::place_body(r).value("limit_price").toString() == "10.5000");
     CHECK(alp_trading::amend_body(r).value("client_order_id").toString() == "swa-ref-1");
     CHECK(alp_trading::place_body(r).value("client_order_id").toString() == "swa-ref-1");
+}
+
+TEST_CASE("Alpaca stop and stop-limit orders: the bodies, the type names and the stop read back", "[alpaca][trading][orders][stop]") {
+    market::OrderRequest r;
+    r.instrument.code = "AAPL";
+    r.quantity = 5;
+    r.side = market::Side::Sell;
+    r.order_ref = "ref-2";
+    r.type = market::OrderType::Stop;
+    r.stop_price = 148.5;
+    auto b = alp_trading::place_body(r);
+    CHECK(b.value("type").toString() == "stop");
+    CHECK(b.value("stop_price").toString() == "148.5000");
+    CHECK_FALSE(b.contains("limit_price"));
+    r.type = market::OrderType::StopLimit;
+    r.limit_price = 148.25;
+    b = alp_trading::place_body(r);
+    CHECK(b.value("type").toString() == "stop_limit");
+    CHECK(b.value("stop_price").toString() == "148.5000");
+    CHECK(b.value("limit_price").toString() == "148.2500");
+    const auto a = alp_trading::amend_body(r);
+    CHECK(a.value("stop_price").toString() == "148.5000");
+    CHECK(a.value("limit_price").toString() == "148.2500");
+
+    CHECK(alp_trading::order_type_from_alpaca("stop_limit") == market::OrderType::StopLimit);
+    CHECK_FALSE(alp_trading::order_type_from_alpaca("trailing_stop").has_value());
+    const auto o = alp_trading::parse_trade_order(QJsonObject{{"id", "x"}, {"type", "stop"}, {"stop_price", "148.5"}});
+    CHECK(o.type == "stop");
+    CHECK(o.stop_price == Catch::Approx(148.5));
 }
 
 TEST_CASE("a fill the stream published is not published again by reconcile, though the activity id differs", "[alpaca][trading][orders]") {

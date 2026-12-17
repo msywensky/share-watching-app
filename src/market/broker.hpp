@@ -22,7 +22,15 @@
 namespace swa::market {
 
 enum class Side : std::uint8_t { Buy, Sell };
-enum class OrderType : std::uint8_t { Limit, Market };
+// Stop and StopLimit (docs/bracket-orders-plan.md, B1): a stop becomes a market order when the market touches its stop
+// price; a stop-limit becomes a limit order at its limit price. Both carry OrderRequest::stop_price.
+enum class OrderType : std::uint8_t { Limit, Market, Stop, StopLimit };
+// The order type has a limit price (Limit, StopLimit) / a stop price (Stop, StopLimit).
+inline bool has_limit(OrderType t) { return t == OrderType::Limit || t == OrderType::StopLimit; }
+inline bool has_stop(OrderType t) { return t == OrderType::Stop || t == OrderType::StopLimit; }
+// The journal's and the UI's short name: LMT, MKT, STP, STP LMT (IB's names; the journal stores them).
+QString order_type_code(OrderType t);
+std::optional<OrderType> order_type_from_code(const QString& code);
 enum class Tif : std::uint8_t { Day };
 // Whether an order opens or closes a position (Alpaca's position_intent, with the side). Decided by OrderService at the
 // confirmation from the complete positions, net of the open closing orders, and pinned by the confirmation's hash. Unset
@@ -143,6 +151,7 @@ struct OrderDetails {
     OrderType type{OrderType::Limit};
     double limit_price{kNaN};
     Tif tif{Tif::Day};
+    double stop_price{kNaN};  // Stop and StopLimit (last, so brace initialisers written before B1 keep their meaning)
 };
 
 struct OrderUpdate {
@@ -189,7 +198,8 @@ struct OrderRequest {
     Side side{Side::Buy};
     double quantity{0};       // contracts or shares; for an amend, the new total (filled + remaining)
     OrderType type{OrderType::Limit};
-    double limit_price{kNaN};
+    double limit_price{kNaN};  // Limit and StopLimit
+    double stop_price{kNaN};   // Stop and StopLimit: the trigger price
     Tif tif{Tif::Day};
     QString order_ref;        // the app's UUID for the order, stable across amends
     PositionEffect effect{PositionEffect::Unset};  // open or close; an amend keeps the original's

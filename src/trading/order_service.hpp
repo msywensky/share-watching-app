@@ -115,6 +115,9 @@ struct TrackedOrder {
     bool maybe_sent{false};    // recorded, but the app stopped before the transmit was confirmed
     bool resolved{false};      // Unknown, marked resolved by the user (kept, but no longer blocks or alerts)
     bool dispatched{false};
+    // An app order whose type the broker now reports differently (changed in TWS, say). It shows the broker's order, and
+    // the app refuses to amend it: an amend from the app would send the old type back. Cancel still works.
+    bool changed_outside{false};
     QStringList checked;       // sources the last reconciliation checked
     Millis created{0}, updated{0};
     bool working() const;
@@ -200,7 +203,8 @@ public:
     QStringList cancel_all_working(const QString& broker, const QString& account);
     void preview(const market::OrderRequest& r, std::function<void(market::OrderPreview)> done);
     // Builds an amend draft from an order (new total quantity and price).
-    std::optional<Draft> amend_draft(const QString& order_ref, double total_quantity, double limit_price) const;
+    // A stop price given changes a stop order's stop (B1); NaN keeps it. The limit price applies to Limit and StopLimit.
+    std::optional<Draft> amend_draft(const QString& order_ref, double total_quantity, double limit_price, double stop_price = kNaN) const;
 
     // ---- orders
     const std::deque<TrackedOrder>& orders() const { return orders_; }

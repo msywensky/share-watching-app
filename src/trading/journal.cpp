@@ -107,8 +107,10 @@ QJsonObject request_to_json(const market::OrderRequest& r) {
     o["contract"] = c;
     o["side"] = r.side == market::Side::Buy ? "BUY" : "SELL";
     o["quantity"] = r.quantity;
-    o["type"] = r.type == market::OrderType::Market ? "MKT" : "LMT";
+    o["type"] = market::order_type_code(r.type);
     o["limit"] = num(r.limit_price);
+    // Written only for a stop type (B1), so an order without one hashes as it did before.
+    if (market::has_stop(r.type)) o["stop"] = num(r.stop_price);
     o["tif"] = "DAY";
     o["order_ref"] = r.order_ref;
     // Written only when decided (A4), so a request without it hashes as it did before.
@@ -147,8 +149,9 @@ market::OrderRequest request_from_json(const QJsonObject& o) {
     }
     r.side = o["side"].toString() == "SELL" ? market::Side::Sell : market::Side::Buy;
     r.quantity = o["quantity"].toDouble();
-    r.type = o["type"].toString() == "MKT" ? market::OrderType::Market : market::OrderType::Limit;
+    r.type = market::order_type_from_code(o["type"].toString()).value_or(market::OrderType::Limit);
     r.limit_price = num_from(o["limit"]);
+    r.stop_price = num_from(o["stop"]);
     r.tif = market::Tif::Day;
     r.order_ref = o["order_ref"].toString();
     const QString effect = o["effect"].toString();
@@ -219,8 +222,9 @@ void OrderJournal::append_update(const QString& order_ref, const market::OrderUp
         raw["symbol"] = u.details->symbol;
         raw["side"] = u.details->side == market::Side::Buy ? "BUY" : "SELL";
         raw["quantity"] = u.details->quantity;
-        raw["type"] = u.details->type == market::OrderType::Market ? "MKT" : "LMT";
+        raw["type"] = market::order_type_code(u.details->type);
         raw["limit"] = num(u.details->limit_price);
+        if (market::has_stop(u.details->type)) raw["stop"] = num(u.details->stop_price);
     }
     const QString source = u.source.isEmpty() ? QString("order_status") : u.source;
     const Millis at = u.time ? u.time : QDateTime::currentMSecsSinceEpoch();
@@ -407,6 +411,15 @@ QVector<JournalOrder> OrderJournal::load(Millis since, const QString& order_ref)
                 if (!s.is_null(3)) o.broker_status = s.text(3);
                 const auto raw = obj_of(s.text(9));
                 if (raw.contains("message")) o.message = raw["message"].toString();
+                // The broker's own description, as append_update wrote it (a code it doesn't know is skipped).
+                if (const auto type = market::order_type_from_code(raw["type"].toString()); type && raw["quantity"].isDouble()) {
+                    market::OrderDetails d;
+                    d.type = *type;
+                    d.quantity = raw["quantity"].toDouble();
+                    d.limit_price = num_from(raw["limit"]);
+                    d.stop_price = num_from(raw["stop"]);
+                    o.reported = d;
+                }
             }
         }
         for (auto& [ref, list] : execs) {
