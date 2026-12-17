@@ -112,10 +112,20 @@ void PositionsModel::rebuild() {
     beginResetModel();
     rows_.clear();
     if (svc_)
-        for (int i = 0; i < int(svc_->rows().size()); ++i)
-            if (svc_->in_view(svc_->rows()[size_t(i)])) rows_.push_back(i);
+        for (int i = 0; i < int(svc_->rows().size()); ++i) {
+            const auto& r = svc_->rows()[size_t(i)];
+            if (account_ ? portfolio::BrokerPortfolioService::in_account(r, *account_) : svc_->in_view(r)) rows_.push_back(i);
+        }
     endResetModel();
 }
+
+void PositionsModel::set_account(std::optional<QString> key) {
+    if (key == account_) return;
+    account_ = std::move(key);
+    rebuild();
+}
+
+bool PositionsModel::all_accounts() const { return account_ ? account_->isEmpty() : svc_ && svc_->all_view(); }
 
 void PositionsModel::on_row_changed(int service_index) {
     for (int r = 0; r < int(rows_.size()); ++r)
@@ -260,6 +270,127 @@ QVariant TransactionsModel::data(const QModelIndex& idx, int role) const {
     }
 }
 
+// ================================================================ PositionsTable
+PositionsTable::PositionsTable(AppContext& ctx, const QString& layout_key, QWidget* parent) : QTableView(parent), ctx_(ctx) {
+    auto* svc = ctx_.portfolio;
+    model_ = new PositionsModel(svc, this);
+    setModel(model_);
+    setItemDelegate(new LiveDotDelegate(this));
+    setSelectionBehavior(QAbstractItemView::SelectRows);
+    setSelectionMode(QAbstractItemView::SingleSelection);
+    verticalHeader()->hide();
+    setWordWrap(false);
+    setContextMenuPolicy(Qt::CustomContextMenu);
+    ColumnChooser::Options options;
+    options.view_dependent = {{"Account", "All view only"}};
+    cols_ = new ColumnChooser(this, ctx_.user, layout_key, options);
+    connect(this, &QTableView::customContextMenuRequested, this, &PositionsTable::context_menu);
+    connect(this, &QTableView::doubleClicked, this, [this](const QModelIndex& i) {
+        if (const auto* r = model_->row(i.row()); r && r->instrument) {
+            const Instrument t = chart_target(*r->instrument);
+            if (t.valid()) Q_EMIT open_symbol(t, false);
+        }
+    });
+    if (svc) {
+        // The service's selected view changing (the Portfolio panel's account choice) rebuilds too.
+        connect(svc, &portfolio::BrokerPortfolioService::positions_changed, this, &PositionsTable::rebuild);
+        connect(svc, &portfolio::BrokerPortfolioService::row_changed, model_, &PositionsModel::on_row_changed);
+    }
+    rebuild();
+}
+
+void PositionsTable::rebuild() {
+    model_->rebuild();
+    // The Account column only when every account's rows show (the user's choice of columns is kept apart from this).
+    cols_->set_forced_hidden("Account", !model_->all_accounts());
+}
+
+void PositionsTable::set_account(std::optional<QString> key) {
+    if (key == model_->account()) return;
+    model_->set_account(std::move(key));
+    rebuild();
+}
+
+Instrument PositionsTable::chart_target(const Instrument& in) const {
+    if (!in.is_option()) return in;
+    if (in.underlying)
+        if (auto u = ctx_.master->by_id(in.underlying)) return *u;
+    // Else the stock its root names by the shared rule (0016 C2), as the chart and the trade markers do: DEMO1's options
+    // under DEMO1, SPXW's under SPX, AAPL1's under AAPL.
+    if (!in.option_root.isEmpty())
+        if (auto u = ctx_.master->resolve(ctx_.master->underlying_of_root(in.option_root))) return *u;
+    return {};
+}
+
+void PositionsTable::context_menu(const QPoint& p) {
+    const auto* r = model_->row(rowAt(p.y()));
+    if (!r || !r->instrument) return;  // other kinds of position: no chart, no watchlist
+    const Instrument in = *r->instrument;
+    const Instrument target = chart_target(in);
+    QMenu m(this);
+    auto* open = m.addAction(in.is_option() ? "Chart the underlying" : "Open in active window");
+    auto* open_new = m.addAction(in.is_option() ? "Chart the underlying in a new window" : "Open in new window");
+    open->setEnabled(target.valid());
+    open_new->setEnabled(target.valid());
+    m.addSeparator();
+    auto* watch = m.addAction("Add to watchlist");
+    QAction* trade = nullptr;
+    QAction* close = nullptr;
+    if (trading_available(ctx_)) {
+        m.addSeparator();
+        trade = m.addAction("Trade…");
+        close = m.addAction("Close position…");
+        close->setEnabled(r->pos.qty != 0);
+    }
+    const QString broker = r->broker, account = r->pos.account;
+    const double qty = r->pos.qty;
+    auto* chosen = m.exec(viewport()->mapToGlobal(p));
+    if (!chosen) return;
+    if (chosen == open) Q_EMIT open_symbol(target, false);
+    else if (chosen == open_new) Q_EMIT open_symbol(target, true);
+    else if (chosen == watch) Q_EMIT add_to_watchlist(in);
+    else if (chosen == trade || chosen == close) {
+        TicketRequest t;
+        t.instrument = in;
+        t.broker = broker;
+        t.account = account;
+        if (chosen == close) {
+            t.side = qty > 0 ? TicketRequest::Side::Sell : TicketRequest::Side::Buy;
+            t.quantity = std::fabs(qty);
+        }
+        ctx_.open_ticket(t);
+    }
+}
+
+// ================================================================ TransactionsTable
+TransactionsTable::TransactionsTable(AppContext& ctx, const QString& layout_key, QWidget* parent)
+    : QTableView(parent), svc_(ctx.portfolio) {
+    model_ = new TransactionsModel(this);
+    setModel(model_);
+    setSelectionBehavior(QAbstractItemView::SelectRows);
+    verticalHeader()->hide();
+    setWordWrap(false);
+    setToolTip("The executions the broker reports (how many days back depends on the broker)");
+    ColumnChooser::Options options;
+    options.view_dependent = {{"Account", "All view only"}};
+    options.fit_to_contents = true;
+    cols_ = new ColumnChooser(this, ctx.user, layout_key, options);
+    if (svc_) connect(svc_, &portfolio::BrokerPortfolioService::executions_changed, this, &TransactionsTable::refresh);
+    refresh();
+}
+
+void TransactionsTable::set_account(const QString& key) {
+    if (key == account_) return;
+    account_ = key;
+    refresh();
+}
+
+void TransactionsTable::refresh() {
+    model_->set_executions(svc_ ? svc_->executions_in(account_) : QVector<market::Execution>());
+    cols_->set_forced_hidden("Account", !account_.isEmpty());
+    cols_->refit();
+}
+
 // ================================================================ PortfolioPanel
 PortfolioPanel::PortfolioPanel(AppContext& ctx, QWidget* parent) : QWidget(parent), ctx_(ctx), svc_(ctx.portfolio) {
     auto* v = new QVBoxLayout(this);
@@ -306,51 +437,20 @@ PortfolioPanel::PortfolioPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
     }
     pv->addLayout(grid);
     tabs_ = new QTabWidget(page);
-    table_ = new QTableView(page);
+    table_ = new PositionsTable(ctx_, "portfolio_positions_layout", page);
     table_->setObjectName("portfolioPositions");
-    model_ = new PositionsModel(svc_, this);
-    table_->setModel(model_);
-    table_->setItemDelegate(new LiveDotDelegate(table_));
-    table_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    table_->setSelectionMode(QAbstractItemView::SingleSelection);
-    table_->verticalHeader()->hide();
-    table_->setWordWrap(false);
-    table_->setContextMenuPolicy(Qt::CustomContextMenu);
-    ColumnChooser::Options position_options;
-    position_options.view_dependent = {{"Account", "All view only"}};
-    position_cols_ = new ColumnChooser(table_, ctx_.user, "portfolio_positions_layout", position_options);
-    connect(table_, &QTableView::customContextMenuRequested, this, &PortfolioPanel::context_menu);
-    connect(table_, &QTableView::doubleClicked, this, [this](const QModelIndex& i) {
-        if (const auto* r = model_->row(i.row()); r && r->instrument) {
-            const Instrument t = chart_target(*r->instrument);
-            if (t.valid()) Q_EMIT open_symbol(t, false);
-        }
-    });
+    connect(table_, &PositionsTable::open_symbol, this, &PortfolioPanel::open_symbol);
+    connect(table_, &PositionsTable::add_to_watchlist, this, &PortfolioPanel::add_to_watchlist);
     tabs_->addTab(table_, "Positions");
-    transactions_ = new QTableView(page);
-    transactions_->setObjectName("portfolioTransactions");
-    txn_model_ = new TransactionsModel(this);
-    transactions_->setModel(txn_model_);
-    transactions_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    transactions_->verticalHeader()->hide();
-    transactions_->setWordWrap(false);
-    transactions_->setToolTip("The executions the broker reports (how many days back depends on the broker)");
-    ColumnChooser::Options transaction_options;
-    transaction_options.view_dependent = {{"Account", "All view only"}};
-    transaction_options.fit_to_contents = true;
-    transaction_cols_ = new ColumnChooser(transactions_, ctx_.user, "portfolio_transactions_layout", transaction_options);
-    tabs_->addTab(transactions_, "Transactions");
-    // The columns of the tab that is showing, from the end of the tab bar (the header's right-click menu does the same).
+    // The table's columns, from the end of the tab bar (the header's right-click menu does the same).
     columns_btn_ = new QToolButton(tabs_);
     columns_btn_->setObjectName("portfolioColumns");
     columns_btn_->setText(QString::fromUtf8("\xE2\x9A\x99"));  // ⚙
     columns_btn_->setAutoRaise(true);
     columns_btn_->setToolTip("Choose the columns of this tab");
     tabs_->setCornerWidget(columns_btn_, Qt::TopRightCorner);
-    connect(columns_btn_, &QToolButton::clicked, this, [this] {
-        auto* cols = tabs_->currentWidget() == transactions_ ? transaction_cols_ : position_cols_;
-        cols->show_menu(columns_btn_->mapToGlobal(QPoint(0, columns_btn_->height())));
-    });
+    connect(columns_btn_, &QToolButton::clicked, this,
+            [this] { table_->columns()->show_menu(columns_btn_->mapToGlobal(QPoint(0, columns_btn_->height()))); });
     pv->addWidget(tabs_, 1);
     pages_->addWidget(page);
 
@@ -365,19 +465,11 @@ PortfolioPanel::PortfolioPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
             refresh_accounts();
             refresh_page();
         });
-        connect(svc_, &portfolio::BrokerPortfolioService::positions_changed, this, [this] {
-            model_->rebuild();
-            apply_view();
-        });
-        connect(svc_, &portfolio::BrokerPortfolioService::row_changed, model_, &PositionsModel::on_row_changed);
         connect(svc_, &portfolio::BrokerPortfolioService::summary_changed, this, [this] { refresh_summary(); });
-        connect(svc_, &portfolio::BrokerPortfolioService::executions_changed, this, [this] { refresh_transactions(); });
     }
     set_link_group(0);
     refresh_accounts();
     refresh_summary();
-    refresh_transactions();
-    apply_view();
     refresh_page();
 }
 
@@ -410,13 +502,6 @@ void PortfolioPanel::refresh_accounts() {
     if (want > 0 && svc_->selected() != wanted_account_) svc_->set_selected(wanted_account_);
     const int cur = accounts_->findData(svc_->selected());
     accounts_->setCurrentIndex(cur >= 0 ? cur : 0);
-}
-
-void PortfolioPanel::apply_view() {
-    // The Account column only in the All view (the user's choice of columns is kept apart from this).
-    const bool all = svc_ && svc_->all_view();
-    position_cols_->set_forced_hidden("Account", !all);
-    transaction_cols_->set_forced_hidden("Account", !all);
 }
 
 QString PortfolioPanel::summary_text(const QString& field) const {
@@ -454,70 +539,14 @@ void PortfolioPanel::refresh_summary() {
     }
 }
 
-void PortfolioPanel::refresh_transactions() {
-    txn_model_->set_executions(svc_ ? svc_->executions() : QVector<market::Execution>());
-    transaction_cols_->refit();
-}
-
-Instrument PortfolioPanel::chart_target(const Instrument& in) const {
-    if (!in.is_option()) return in;
-    if (in.underlying)
-        if (auto u = ctx_.master->by_id(in.underlying)) return *u;
-    // Else the stock its root names by the shared rule (0016 C2), as the chart and the trade markers do: DEMO1's options
-    // under DEMO1, SPXW's under SPX, AAPL1's under AAPL.
-    if (!in.option_root.isEmpty())
-        if (auto u = ctx_.master->resolve(ctx_.master->underlying_of_root(in.option_root))) return *u;
-    return {};
-}
-
-void PortfolioPanel::context_menu(const QPoint& p) {
-    const auto* r = model_->row(table_->rowAt(p.y()));
-    if (!r || !r->instrument) return;  // other kinds of position: no chart, no watchlist
-    const Instrument in = *r->instrument;
-    const Instrument target = chart_target(in);
-    QMenu m(this);
-    auto* open = m.addAction(in.is_option() ? "Chart the underlying" : "Open in active window");
-    auto* open_new = m.addAction(in.is_option() ? "Chart the underlying in a new window" : "Open in new window");
-    open->setEnabled(target.valid());
-    open_new->setEnabled(target.valid());
-    m.addSeparator();
-    auto* watch = m.addAction("Add to watchlist");
-    QAction* trade = nullptr;
-    QAction* close = nullptr;
-    if (trading_available(ctx_)) {
-        m.addSeparator();
-        trade = m.addAction("Trade…");
-        close = m.addAction("Close position…");
-        close->setEnabled(r->pos.qty != 0);
-    }
-    const QString broker = r->broker, account = r->pos.account;
-    const double qty = r->pos.qty;
-    auto* chosen = m.exec(table_->viewport()->mapToGlobal(p));
-    if (!chosen) return;
-    if (chosen == open) Q_EMIT open_symbol(target, false);
-    else if (chosen == open_new) Q_EMIT open_symbol(target, true);
-    else if (chosen == watch) Q_EMIT add_to_watchlist(in);
-    else if (chosen == trade || chosen == close) {
-        TicketRequest t;
-        t.instrument = in;
-        t.broker = broker;
-        t.account = account;
-        if (chosen == close) {
-            t.side = qty > 0 ? TicketRequest::Side::Sell : TicketRequest::Side::Buy;
-            t.quantity = std::fabs(qty);
-        }
-        ctx_.open_ticket(t);
-    }
-}
-
 void PortfolioPanel::showEvent(QShowEvent* e) {
     QWidget::showEvent(e);
-    if (svc_) svc_->set_live(true);
+    if (svc_) svc_->hold_live(this, true);
 }
 
 void PortfolioPanel::hideEvent(QHideEvent* e) {
     QWidget::hideEvent(e);
-    if (svc_) svc_->set_live(false);  // hidden means no demand
+    if (svc_) svc_->hold_live(this, false);  // hidden means no demand
 }
 
 int PortfolioPanel::link_group() const { return link_btn_->group(); }

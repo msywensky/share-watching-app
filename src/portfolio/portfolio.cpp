@@ -183,10 +183,6 @@ void BrokerPortfolioService::rebuild_rows() {
     Q_EMIT summary_changed();
 }
 
-bool BrokerPortfolioService::in_view(const PositionRow& r) const {
-    return selected_.isEmpty() || r.broker + "/" + r.pos.account == selected_;
-}
-
 void BrokerPortfolioService::set_selected(const QString& key) {
     if (key == selected_) return;
     selected_ = key;
@@ -256,17 +252,23 @@ SummaryView BrokerPortfolioService::summary() const {
     return v;
 }
 
-QVector<market::Execution> BrokerPortfolioService::executions() const {
+QVector<market::Execution> BrokerPortfolioService::executions_in(const QString& key) const {
     QVector<market::Execution> out;
     if (!executions_source_) return out;
     for (const auto& b : brokers_)
         for (const auto& e : executions_source_(b->id))
-            if (selected_.isEmpty() || b->id + "/" + e.account == selected_) out.push_back(e);
+            if (key.isEmpty() || b->id + "/" + e.account == key) out.push_back(e);
     std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.time != b.time ? a.time > b.time : a.exec_id > b.exec_id; });
     return out;
 }
 
 // ================================================================ live marks
+void BrokerPortfolioService::hold_live(const void* holder, bool on) {
+    if (on) live_holders_.insert(holder);
+    else live_holders_.remove(holder);
+    set_live(!live_holders_.isEmpty());
+}
+
 void BrokerPortfolioService::set_live(bool on) {
     if (on == live_) return;
     live_ = on;
