@@ -773,11 +773,18 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
     const bool stop_unchanged = target && market::has_stop(target->request.type) && std::abs(r.stop_price - target->request.stop_price) < kEps;
     if (stop_ok && !stop_unchanged) {
         // A stop on the wrong side of the market would trigger at once: a buy stop must be above the ask, a sell stop below
-        // the bid. A live order with no quote to check it against is refused; a paper one gets a notice.
-        const auto mkt = q ? market::price_for(*q, r.side, market::Strictness::Estimate, t, freshness_ms_).price : std::nullopt;
+        // the bid. A stop that triggers becomes a market order, so a live one is checked against a fresh real-time quote by
+        // the live market order's own age limit (a delayed or old quote could hide that the market is already past it),
+        // and refused without one. A paper one uses the estimate and gets a notice without a quote.
+        const bool live = paper == market::PaperFlag::Live;
+        const auto check = !q ? market::PriceCheck{std::nullopt, tr("No quote")}
+                         : live ? market::price_for(*q, r.side, market::Strictness::Strict, t, limits_.market_quote_max_age_s * 1000)
+                                : market::price_for(*q, r.side, market::Strictness::Estimate, t, freshness_ms_);
+        const auto mkt = check.price;
         if (!mkt) {
-            if (paper == market::PaperFlag::Live)
-                add(Issue::Refusal, "stop.quote", tr("No quote to check the stop price against, so it might trigger at once."));
+            if (live)
+                add(Issue::Refusal, "stop.quote",
+                    tr("A live stop needs a fresh real-time quote to check that it won't trigger at once: %1.").arg(check.reason));
             else
                 add(Issue::Notice, "stop.quote", tr("No quote to check the stop price against: it may trigger at once."));
         } else if (r.side == Side::Buy ? r.stop_price <= *mkt + kEps : r.stop_price >= *mkt - kEps) {
@@ -1001,7 +1008,9 @@ std::function<QString()> OrderService::transmit_check(const Draft& d, market::Pa
     // Captured now, after the local changes of this send: any change from here on refuses the op. What the router may read
     // later is a copy of the quote and the clock, and the epoch, which is atomic.
     const quint64 seen = epoch_->load();
-    const bool live_market = d.request.type == market::OrderType::Market && paper == market::PaperFlag::Live;
+    // A live stop too (B1): it becomes a market order when touched, and its side of the market was checked on this quote.
+    const bool live_market = (d.request.type == market::OrderType::Market || d.request.type == market::OrderType::Stop) &&
+                             paper == market::PaperFlag::Live;
     std::optional<market::MarketQuote> quote_copy;
     if (live_market) quote_copy = quote(d.request.instrument);
     const Side side = d.request.side;

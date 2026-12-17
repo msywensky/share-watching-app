@@ -713,6 +713,32 @@ TEST_CASE("the confirmation shows a limit far through the market as a caution li
     CHECK(u.ticket->submit_button()->toolTip().contains("through the market"));
 }
 
+TEST_CASE("the Orders panel shows a stop with its price and doesn't offer Modify for it", "[trading][ui][stop]") {
+    TradeUi u;
+    ui::OrdersPanel p(u.ctx);
+    p.resize(900, 400);
+    p.show();
+    orders::Draft d;
+    d.request.broker = u.broker->broker_id();
+    d.request.account = demo::DemoBroker::Options{}.account;
+    d.request.instrument = u.aaa;
+    u.broker->resolve(d.request.instrument, [&](market::BrokerContract c) { d.request.contract = c; });
+    d.request.side = market::Side::Buy;
+    d.request.quantity = 2;
+    d.request.type = market::OrderType::Stop;
+    d.request.stop_price = 11.00;
+    auto c = u.svc->confirm(d, {});
+    REQUIRE(c);
+    REQUIRE(u.svc->submit(*c).sent);
+    REQUIRE(wait_for([&] { return u.only_order() && u.only_order()->state == market::OrderState::Working; }));
+    REQUIRE(wait_for([&] { return p.model()->rowCount() == 1; }));
+    CHECK(p.model()->cell_text(0, "Type") == "STP 11.00");
+    CHECK(p.model()->cell_text(0, "Limit").isEmpty());
+    p.select_row(0);
+    CHECK_FALSE(p.amend_button()->isEnabled());
+    CHECK(p.cancel_button()->isEnabled());
+}
+
 TEST_CASE("the Orders panel lists, amends, cancels and resolves orders", "[trading][ui]") {
     TradeUi u;
     ui::OrdersPanel p(u.ctx);

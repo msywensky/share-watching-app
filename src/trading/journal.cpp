@@ -222,8 +222,9 @@ void OrderJournal::append_update(const QString& order_ref, const market::OrderUp
         raw["symbol"] = u.details->symbol;
         raw["side"] = u.details->side == market::Side::Buy ? "BUY" : "SELL";
         raw["quantity"] = u.details->quantity;
-        raw["type"] = u.details->type == market::OrderType::Market ? "MKT" : "LMT";
+        raw["type"] = market::order_type_code(u.details->type);
         raw["limit"] = num(u.details->limit_price);
+        if (market::has_stop(u.details->type)) raw["stop"] = num(u.details->stop_price);
     }
     const QString source = u.source.isEmpty() ? QString("order_status") : u.source;
     const Millis at = u.time ? u.time : QDateTime::currentMSecsSinceEpoch();

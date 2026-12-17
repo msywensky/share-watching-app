@@ -162,3 +162,44 @@ TEST_CASE("a triggered stop-limit's limit can be amended though the market is pa
     i = rig.issues(*rig.svc->amend_draft(s.order_ref, 10, 10.30, 10.26));
     CHECK(has(i, "stop.side", Issue::Refusal));
 }
+
+TEST_CASE("a live stop is checked against a fresh real-time quote, as a live market order is", "[trading][stop][validate]") {
+    TradeRig rig;  // bid 10.00, ask 10.05
+    rig.go_live();
+    SECTION("a fresh stream quote: checked and passed") {
+        CHECK(has(rig.issues(stop_draft(rig, Side::Sell, 10, 9.80)), "stop.side", Issue::Pass));
+    }
+    SECTION("a delayed quote can't show the market is already past the stop") {
+        rig.delayed = true;
+        const auto i = rig.issues(stop_draft(rig, Side::Sell, 10, 9.80));
+        CHECK(has(i, "stop.quote", Issue::Refusal));
+        CHECK_FALSE(has(i, "stop.side", Issue::Pass));
+    }
+    SECTION("a quote older than the live market order's limit is refused, though display-fresh") {
+        rig.quote_age = 10'000;  // above the default 5 s
+        CHECK(has(rig.issues(stop_draft(rig, Side::Sell, 10, 9.80)), "stop.quote", Issue::Refusal));
+    }
+    SECTION("paper still uses the estimate") {
+        rig.set_paper_flag(market::PaperFlag::Paper);
+        rig.delayed = true;
+        CHECK(has(rig.issues(stop_draft(rig, Side::Sell, 10, 9.80)), "stop.side", Issue::Pass));
+    }
+}
+
+TEST_CASE("a live stop is not sent when its quote went stale between the submit and the write", "[trading][stop][gate]") {
+    TradeRig rig;
+    rig.go_live();
+    demo::DemoBroker::Faults f;
+    f.delay_dispatch_ms = 60;  // the router waits before it writes
+    rig.broker->set_faults(f);
+    QString failed;
+    QObject::connect(rig.svc.get(), &swa::orders::OrderService::dispatch_failed, [&](const QString&, const QString& m) { failed = m; });
+    auto c = rig.svc->confirm(stop_draft(rig, Side::Sell, 10, 9.80), {});
+    REQUIRE(c);
+    const int before = rig.broker->dispatched();
+    rig.svc->submit(*c);
+    rig.clock += 10'000;  // the quote the op was checked on is now older than the live limit
+    REQUIRE(rig.spin_until([&] { return !failed.isEmpty(); }));
+    CHECK(failed.contains("quote went stale"));
+    CHECK(rig.broker->dispatched() == before);
+}

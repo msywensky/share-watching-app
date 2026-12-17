@@ -276,6 +276,8 @@ public:
 private:
     void place(const market::OrderOp& op, std::function<void(market::DispatchResult)> done);
     void amend(const market::OrderOp& op, std::function<void(market::DispatchResult)> done);
+    // Why a live market or stop order can't go out on this feed; empty when it can (place and amend).
+    QString live_feed_problem(const market::OrderOp& op) const;
     void cancel(const market::OrderOp& op, std::function<void(market::DispatchResult)> done);
     // GET /v2/orders:by_client_order_id for an order whose answer was unclear. found = true when Alpaca has it (published).
     void lookup(const QString& ref, std::function<void(bool found, int status)> done);  // by client order id; status: HTTP

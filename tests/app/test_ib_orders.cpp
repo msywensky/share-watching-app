@@ -392,6 +392,18 @@ TEST_CASE("IB stop and stop-limit orders go out as STP and STP LMT with the stop
     CHECK(d.type == market::OrderType::StopLimit);
     CHECK(d.limit_price == Catch::Approx(1.4));
     CHECK(d.stop_price == Catch::Approx(1.45));
+
+    // A plain STP: the stop comes back, and whatever TWS puts in lmtPrice isn't read as a limit.
+    auto g = open_order_frame(r.broker_order_id.toInt(), rig.client_id, "ref-s", "Submitted");
+    g[15] = "STP";
+    g[16] = "1.5";
+    g[17] = "1.45";
+    rig.server.send_frame(g);
+    REQUIRE(wait_for([&] { return rig.last_update("ref-s") && rig.last_update("ref-s")->details.has_value(); }));
+    const auto& sd = *rig.last_update("ref-s")->details;
+    CHECK(sd.type == market::OrderType::Stop);
+    CHECK(std::isnan(sd.limit_price));
+    CHECK(sd.stop_price == Catch::Approx(1.45));
 }
 
 TEST_CASE("IB trading is blocked by Read-Only API and by TWS losing its link", "[ib][orders]") {

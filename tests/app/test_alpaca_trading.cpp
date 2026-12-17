@@ -1281,6 +1281,54 @@ TEST_CASE("a live market order is refused at the write on an IEX plan; paper tak
     CHECK(rig.lane_shared->count() == 1);
 }
 
+TEST_CASE("a live stop needs the SIP feed at the write; a live stop-limit and a paper stop don't", "[alpaca][trading][orders][quotes][stop]") {
+    OrderRig rig("basic");
+    rig.open();
+    REQUIRE(rig.router->listening());
+    REQUIRE(rig.rest->config().effective_feed() == "iex");
+    auto live = place_op(rig, 2, 0);
+    live.request.type = market::OrderType::Stop;
+    live.request.limit_price = kNaN;
+    live.request.stop_price = 160.00;
+    live.paper = market::PaperFlag::Live;
+    const auto refused = dispatch_now(rig, live);
+    CHECK_FALSE(refused.sent);
+    CHECK(refused.message.contains("live stop order needs the SIP feed"));
+    CHECK(rig.lane_shared->count() == 0);
+    // A stop-limit becomes a limit order when touched: no feed rule.
+    auto sl = live;
+    sl.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    sl.request.order_ref = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    sl.request.type = market::OrderType::StopLimit;
+    sl.request.limit_price = 160.50;
+    CHECK(dispatch_now(rig, sl).sent);
+    auto paper = live;
+    paper.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    paper.request.order_ref = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    paper.paper = market::PaperFlag::Paper;
+    CHECK(dispatch_now(rig, paper).sent);
+    CHECK(rig.lane_shared->count() == 2);
+}
+
+TEST_CASE("an amend of a live stop needs the SIP feed too: Alpaca replaces it with a new order", "[alpaca][trading][orders][quotes][stop]") {
+    OrderRig rig("basic");
+    rig.open();
+    REQUIRE(rig.router->listening());
+    auto op = place_op(rig, 2, 0);
+    op.kind = market::OrderOp::Amend;
+    op.broker_order_id = "alpaca-order-1";
+    op.replaces_ref = op.request.order_ref;
+    op.request.order_ref = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    op.request.type = market::OrderType::Stop;
+    op.request.limit_price = kNaN;
+    op.request.stop_price = 159.00;
+    op.paper = market::PaperFlag::Live;
+    const auto r = dispatch_now(rig, op);
+    CHECK_FALSE(r.sent);
+    CHECK(r.message.contains("live stop order needs the SIP feed"));
+    CHECK(rig.lane_shared->count() == 0);
+}
+
 TEST_CASE("an op prepared before a reconnect is refused and nothing is sent", "[alpaca][trading][orders]") {
     OrderRig rig;
     rig.open();

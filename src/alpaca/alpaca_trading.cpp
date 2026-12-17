@@ -1049,14 +1049,7 @@ void AlpacaOrderRouter::place(const market::OrderOp& op, std::function<void(mark
             // The app decides open or close for every option (plan A4, item 2); none would leave Alpaca to guess.
             if (option && position_intent(op.request).isEmpty())
                 return tr("The order doesn't say whether it opens or closes a position. Not sent.");
-            // A live market order needs a real-time feed (plan A2, item 4; A4, item 3): SIP for a stock, OPRA for an option.
-            // So does a live stop, which becomes a market order when touched (B1). A stop-limit becomes a limit order.
-            const QString feed = option ? rest_.config().option_feed() : rest_.config().effective_feed();
-            const auto type = op.request.type;
-            if ((type == market::OrderType::Market || type == market::OrderType::Stop) && op.paper == market::PaperFlag::Live &&
-                !market_order_feed_ok(feed, false, option))
-                return tr("A live %1 order needs the %2 feed; this account reads %3. Not sent.")
-                    .arg(type == market::OrderType::Stop ? tr("stop") : tr("market"), option ? "OPRA" : "SIP", feed);
+            if (const QString f = live_feed_problem(op); !f.isEmpty()) return f;
             return write_problem(op, generation_, write_gate());
         },
         [done](bool sent, QString message) { done({sent, {}, message}); },
@@ -1089,6 +1082,19 @@ void AlpacaOrderRouter::place(const market::OrderOp& op, std::function<void(mark
         });
 }
 
+// A live market order needs a real-time feed (plan A2, item 4; A4, item 3): SIP for a stock, OPRA for an option. So does
+// a live stop, which becomes a market order when touched (B1), on a place and on an amend. A stop-limit becomes a limit
+// order. Empty when the feed is fine.
+QString AlpacaOrderRouter::live_feed_problem(const market::OrderOp& op) const {
+    const auto type = op.request.type;
+    if (op.paper != market::PaperFlag::Live || (type != market::OrderType::Market && type != market::OrderType::Stop)) return {};
+    const bool option = op.request.instrument.is_option();
+    const QString feed = option ? rest_.config().option_feed() : rest_.config().effective_feed();
+    if (market_order_feed_ok(feed, false, option)) return {};
+    return tr("A live %1 order needs the %2 feed; this account reads %3. Not sent.")
+        .arg(type == market::OrderType::Stop ? tr("stop") : tr("market"), option ? "OPRA" : "SIP", feed);
+}
+
 void AlpacaOrderRouter::amend(const market::OrderOp& op, std::function<void(market::DispatchResult)> done) {
     market::HttpRequest h;
     h.method = "PATCH";
@@ -1104,6 +1110,8 @@ void AlpacaOrderRouter::amend(const market::OrderOp& op, std::function<void(mark
         [this, op]() -> QString {
             // Alpaca names the order in its reply: until then an empty id would make the PATCH go to /v2/orders/.
             if (op.broker_order_id.isEmpty()) return tr("Alpaca hasn't confirmed this order yet, so it can't be changed. Not sent.");
+            // An amend is a replace: Alpaca makes a new order, so a live stop's new price needs the same feed as a new one.
+            if (const QString f = live_feed_problem(op); !f.isEmpty()) return f;
             return write_problem(op, generation_, write_gate());
         },
         [done](bool sent, QString message) { done({sent, {}, message}); },
