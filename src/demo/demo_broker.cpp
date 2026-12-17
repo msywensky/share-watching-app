@@ -291,6 +291,17 @@ void DemoBroker::fill(const QString& broker_order_id, double qty, double price) 
     if (it != orders_.end()) execute(it->second, qty, price);
 }
 
+void DemoBroker::change_outside(const QString& broker_order_id, market::OrderType type, double limit, double stop) {
+    auto it = orders_.find(broker_order_id);
+    if (it == orders_.end()) return;
+    auto& r = it->second.request;
+    r.type = type;
+    r.limit_price = market::has_limit(type) ? limit : kNaN;
+    r.stop_price = market::has_stop(type) ? stop : kNaN;
+    it->second.triggered = false;
+    publish_order(it->second);
+}
+
 void DemoBroker::execute(Order& o, double qty, double price) {
     o.filled += qty;
     o.value += qty * price;

@@ -411,6 +411,15 @@ QVector<JournalOrder> OrderJournal::load(Millis since, const QString& order_ref)
                 if (!s.is_null(3)) o.broker_status = s.text(3);
                 const auto raw = obj_of(s.text(9));
                 if (raw.contains("message")) o.message = raw["message"].toString();
+                // The broker's own description, as append_update wrote it (a code it doesn't know is skipped).
+                if (const auto type = market::order_type_from_code(raw["type"].toString()); type && raw["quantity"].isDouble()) {
+                    market::OrderDetails d;
+                    d.type = *type;
+                    d.quantity = raw["quantity"].toDouble();
+                    d.limit_price = num_from(raw["limit"]);
+                    d.stop_price = num_from(raw["stop"]);
+                    o.reported = d;
+                }
             }
         }
         for (auto& [ref, list] : execs) {

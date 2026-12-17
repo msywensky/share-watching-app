@@ -115,6 +115,9 @@ struct TrackedOrder {
     bool maybe_sent{false};    // recorded, but the app stopped before the transmit was confirmed
     bool resolved{false};      // Unknown, marked resolved by the user (kept, but no longer blocks or alerts)
     bool dispatched{false};
+    // An app order whose type the broker now reports differently (changed in TWS, say). It shows the broker's order, and
+    // the app refuses to amend it: an amend from the app would send the old type back. Cancel still works.
+    bool changed_outside{false};
     QStringList checked;       // sources the last reconciliation checked
     Millis created{0}, updated{0};
     bool working() const;

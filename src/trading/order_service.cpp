@@ -641,6 +641,12 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
             add(Issue::Refusal, "order.outside", tr("This order was placed outside the app; only the app that placed it can change it."));
             return out;
         }
+        if (target->changed_outside && d.kind == market::OrderOp::Amend) {
+            add(Issue::Refusal, "order.changed_outside",
+                tr("This order was changed outside the app to another type (%1). Change it where it was changed, or cancel it here.")
+                    .arg(market::order_type_code(target->request.type)));
+            return out;
+        }
         // An amend or cancel goes by the broker's order id, which names the order only for the client that placed it: sent as
         // another client (the client id was changed since), it would reach that client's order with the same id, or none.
         if (const auto* tb = broker(target->broker); tb && tb->router && !target->client_id.isEmpty()) {
@@ -1398,6 +1404,16 @@ bool amend_landed(const TrackedOrder& o, const market::OrderUpdate& u) {
            (!market::has_stop(a.type) || std::abs(u.details->stop_price - a.stop_price) < kEps);
 }
 
+// An app order changed outside the app to another type: it takes the broker's type, prices and quantity (never its symbol
+// or side, which the broker can't change), and from now on the app keeps its hands off but for a cancel.
+void adopt_changed_type(TrackedOrder& o, const market::OrderDetails& d) {
+    o.request.type = d.type;
+    o.request.limit_price = market::has_limit(d.type) ? d.limit_price : kNaN;
+    o.request.stop_price = market::has_stop(d.type) ? d.stop_price : kNaN;
+    if (d.quantity > 0) o.request.quantity = d.quantity;
+    o.changed_outside = true;
+}
+
 // What an outside order's details tell: the whole of them, every time they arrive (an order changed in TWS keeps
 // its row, so a later update must change the row).
 void apply_outside_details(TrackedOrder& o, const market::OrderDetails& d) {
@@ -1564,6 +1580,12 @@ void OrderService::on_update(const QString& broker_id, const market::OrderUpdate
         // the netting, as the larger quantity) until the details match it, the order ends, or an error refuses it.
         if (terminal(next)) {
             clear_pending_amend(*o);
+        } else if (o->app_owned && u.details && live_next && u.details->quantity > 0 && u.details->type != o->request.type) {
+            // The broker reports another type than the app sent: the order was changed outside the app (an app amend
+            // never changes the type). Show the broker's order and stop amending it; a pending amend can't land now.
+            adopt_changed_type(*o, *u.details);
+            o->message = tr("Changed outside the app to %1: the app no longer modifies it, but can cancel it.")
+                             .arg(market::order_type_code(u.details->type));
         } else if (o->app_owned && u.details && live_next && u.details->quantity > 0 && u.details->type == o->request.type) {
             if (amend_landed(*o, u)) {
                 o->request = *o->pending_amend;
@@ -1817,6 +1839,8 @@ TrackedOrder OrderService::from_journal(const JournalOrder& j) const {
     o.dispatched = j.last_op_dispatched;
     o.final_from_error = j.state_from_error;
     for (const auto& x : j.executions) o.executions[x.exec_id] = x;
+    // The broker last described it as another type: it was changed outside the app before the restart.
+    if (j.reported && j.reported->type != o.request.type) adopt_changed_type(o, *j.reported);
     const auto st = j.state.value_or(OrderState::Submitting);
     if (terminal(st)) {
         o.state = st;

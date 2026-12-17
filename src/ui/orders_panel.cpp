@@ -388,7 +388,8 @@ void OrdersPanel::update_actions() {
     const bool own_working = o && o->app_owned && o->working() && o->state != OrderState::Unknown;
     // The ticket edits limit and market orders only. A stop or stop-limit is changed from the chart (bracket plan B7)
     // and cancelled here; until then Modify is off for it, so the ticket never shows one as a limit order.
-    amend_->setEnabled(own_working && !o->pending_amend && ctx_.open_ticket && !market::has_stop(o->request.type));
+    amend_->setEnabled(own_working && !o->pending_amend && ctx_.open_ticket && !market::has_stop(o->request.type) &&
+                        !o->changed_outside);  // changed in TWS: only cancelled from here
     cancel_->setEnabled(o && o->cancellable());
     const bool unknown_tab = tabs_->currentIndex() == OrdersModel::Unknown;
     check_->setVisible(unknown_tab);

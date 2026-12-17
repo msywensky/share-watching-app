@@ -203,3 +203,67 @@ TEST_CASE("a live stop is not sent when its quote went stale between the submit 
     CHECK(failed.contains("quote went stale"));
     CHECK(rig.broker->dispatched() == before);
 }
+
+TEST_CASE("an app order whose type is changed outside the app shows the broker's order and can only be cancelled", "[trading][stop][outside]") {
+    TradeRig rig;  // bid 10.00, ask 10.05
+    const auto s = rig.send(rig.place(TradeRig::stock(), Side::Sell, 10, 10.40));
+    REQUIRE(s.sent);
+    REQUIRE(rig.spin_until([&] { return rig.order(s.order_ref).state == OrderState::Working; }));
+    CHECK_FALSE(rig.order(s.order_ref).changed_outside);
+
+    // The owner turns the limit sell into a stop at 9.80 in TWS: the broker's details now say STP.
+    const QString id = rig.order(s.order_ref).broker_order_id;
+    rig.broker->change_outside(id, OrderType::Stop, kNaN, 9.80);
+    spin(30);
+    {
+        const auto& o = rig.order(s.order_ref);
+        CHECK(o.changed_outside);
+        CHECK(o.request.type == OrderType::Stop);
+        CHECK(o.request.stop_price == Catch::Approx(9.80));
+        CHECK(std::isnan(o.request.limit_price));
+        CHECK(o.app_owned);  // still the app's order: its fills and netting are the app's
+    }
+    // An amend from the app would send LMT back: refused, whatever it asks.
+    auto amend = rig.svc->amend_draft(s.order_ref, 10, kNaN, 9.70);
+    REQUIRE(amend);
+    CHECK(has(rig.issues(*amend), "order.changed_outside", Issue::Refusal));
+    // A later report of the same type is ordinary: the stop the broker reports is shown.
+    rig.broker->change_outside(id, OrderType::Stop, kNaN, 9.75);
+    spin(30);
+    CHECK(rig.order(s.order_ref).request.stop_price == Catch::Approx(9.75));
+
+    SECTION("the mark survives a restart") {
+        // Read straight from the journal, before the broker's reconciliation reports the order again.
+        rig.svc.reset();
+        rig.journal->flush();
+        rig.journal.reset();
+        rig.make_service();
+        const auto* restored = rig.svc->order(s.order_ref);
+        REQUIRE(restored);
+        CHECK(restored->changed_outside);
+        CHECK(restored->request.type == OrderType::Stop);
+        CHECK(restored->request.stop_price == Catch::Approx(9.75));
+        rig.spin_until([&] { return rig.svc->paper_of(rig.broker_id, rig.account) != market::PaperFlag::Unknown; });
+        const auto& o = rig.order(s.order_ref);
+        CHECK(o.changed_outside);
+        CHECK(o.request.type == OrderType::Stop);
+        CHECK(o.request.stop_price == Catch::Approx(9.75));
+        CHECK(has(rig.issues(*rig.svc->amend_draft(s.order_ref, 10, kNaN, 9.70)), "order.changed_outside", Issue::Refusal));
+    }
+    SECTION("it can still be cancelled") {
+        CHECK(rig.svc->cancel(s.order_ref).sent);
+    }
+}
+
+TEST_CASE("an order the broker reports with its own type again is not marked changed", "[trading][stop][outside]") {
+    TradeRig rig;
+    const auto s = rig.send(stop_draft(rig, Side::Sell, 10, 9.80));
+    REQUIRE(s.sent);
+    REQUIRE(rig.spin_until([&] { return rig.order(s.order_ref).state == OrderState::Working; }));
+    auto u = update_for(rig, s.order_ref, OrderState::Working);
+    u.details = market::OrderDetails{"DEMO1", Side::Sell, 10, OrderType::Stop, kNaN, market::Tif::Day, 9.80};
+    publish(rig, u);
+    CHECK_FALSE(rig.order(s.order_ref).changed_outside);
+    rig.restart();
+    CHECK_FALSE(rig.order(s.order_ref).changed_outside);
+}

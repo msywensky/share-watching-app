@@ -301,14 +301,17 @@ After the code review:
 - **The demo broker** triggers a stop on its quote: a buy stop when the ask reaches it, a sell stop when the bid does.
 - **Alpaca** applies the live feed rule to an amend of a stop too: an amend there is a replace, which makes a new order.
 - **The ticket** won't open Modify for a stop type, and its confirmation names every type with its prices.
+- **A type changed outside the app** (found by the trading-safety review; the gap predates B1). An app order whose type
+  the broker reports differently was changed outside the app, for example from LMT to STP in TWS. An amend from the app
+  never changes the type. The app now takes the broker's type, prices and quantity, marks the order
+  `TrackedOrder::changed_outside` and refuses amends with `order.changed_outside`; Cancel still works. Restore keeps the
+  mark: the journal's status events record the broker's type (`order_event.raw_json.type`), and a last reported type
+  that differs from the op's marks the order again. The demo broker's `change_outside` stands in for TWS in tests.
 
 Left open by the trading-safety review, for later phases:
 - **Trigger method (B3).** IB triggers a US stock stop on the last trade by default (`triggerMethod` 0), but the app
   checks the side against bid and ask. A print inside the spread can trigger a stop the check passed. Decide in B3,
   with the paper check: send a trigger method that matches the check, or also check against the last trade.
-- **A type changed outside the app (from before B1).** If an app order's type is changed in TWS, for example from LMT
-  to STP, the app keeps the old type. B1 now detects the mismatch but still ignores it. Before B7 lets the app amend
-  stops, mark such an order as changed outside the app and refuse amends from the app.
 - **Demo only.** An amend in place keeps `triggered`, and a replaced stop-limit starts untriggered.
 
 Tests: each type through the demo broker, the IB fake server and the Alpaca fake; a stop on the wrong side is refused; a

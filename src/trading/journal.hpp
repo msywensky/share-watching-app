@@ -70,6 +70,9 @@ struct JournalOrder {
     bool last_op_dispatched{false};        // false: the process may have died before or during the transmit
     Millis created_at{0}, updated_at{0};
     QVector<market::Execution> executions;  // nothing a correction replaced
+    // The broker's last description of the order (type, prices, quantity), from its status events' raw_json; none when no
+    // event carried one. Restore compares its type with the request's to find an order changed outside the app.
+    std::optional<market::OrderDetails> reported;
 };
 
 // One execution or commission row of the journal, as the trade history reads it (docs/trade-history-plan.md, H1). A read
