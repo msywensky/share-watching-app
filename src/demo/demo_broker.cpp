@@ -65,6 +65,8 @@ market::BrokerCapabilities DemoBroker::capabilities() const {
     c.position_intent = opts_.position_intent;
     c.reports_commission = !opts_.replace_mode;
     c.modify_keeps_id = !opts_.replace_mode;
+    c.brackets = true;
+    c.bracket_leg_modify = !opts_.replace_mode;  // a replacing broker may not replace a bracket's legs (D8)
     return c;
 }
 
@@ -149,14 +151,7 @@ void DemoBroker::dispatch_now(const market::OrderOp& op, std::function<void(mark
     const bool ack = !faults_.drop_acks;
     switch (op.kind) {
     case market::OrderOp::Place: {
-        Order o;
-        o.id = QString::number(next_id_++);
-        o.order_ref = op.request.order_ref;
-        o.account = op.account;
-        o.client_id = opts_.client_id;
-        o.request = op.request;
-        orders_[o.id] = o;
-        last_id_ = o.id;
+        const Order o = place_order(op);
         done({true, o.id, {}});
         if (ack) {
             const QString id = o.id;
@@ -191,6 +186,8 @@ void DemoBroker::dispatch_now(const market::OrderOp& op, std::function<void(mark
             n.account = op.account;
             n.client_id = opts_.client_id;
             n.request = op.request;
+            n.parent_id = it->second.parent_id;
+            n.oca = it->second.oca;
             it->second.state = OrderState::Replaced;
             it->second.replaced_by = n.id;
             const QString old_id = it->first;
@@ -217,6 +214,7 @@ void DemoBroker::dispatch_now(const market::OrderOp& op, std::function<void(mark
         done({true, it->first, {}});
         const bool live = it->second.state == OrderState::Working || it->second.state == OrderState::PartiallyFilled;
         if (live) it->second.state = OrderState::Cancelled;
+        if (live) parent_ended(it->second);
         if (ack) {
             const QString id = it->first;
             later([this, id, live] {
@@ -271,6 +269,9 @@ void DemoBroker::tick() {
         const auto [bid, ask] = *q;
         const double remaining = o.request.quantity - o.filled;
         if (remaining <= kEps) continue;
+        if (held(o)) continue;  // a bracket exit waits for its entry
+        const double can = std::min(remaining, exit_capacity(o));
+        if (can <= kEps) continue;
         const bool buy = o.request.side == Side::Buy;
         const double exec = buy ? ask : bid;
         if (!(std::isfinite(exec) && exec > 0)) continue;
@@ -281,8 +282,8 @@ void DemoBroker::tick() {
             o.triggered = true;
         }
         const auto type = o.request.type;
-        if (type == market::OrderType::Market || type == market::OrderType::Stop) execute(o, remaining, exec);
-        else if (buy ? exec <= o.request.limit_price + kEps : exec >= o.request.limit_price - kEps) execute(o, remaining, exec);
+        if (type == market::OrderType::Market || type == market::OrderType::Stop) execute(o, can, exec);
+        else if (buy ? exec <= o.request.limit_price + kEps : exec >= o.request.limit_price - kEps) execute(o, can, exec);
     }
 }
 
@@ -300,6 +301,118 @@ void DemoBroker::change_outside(const QString& broker_order_id, market::OrderTyp
     r.stop_price = market::has_stop(type) ? stop : kNaN;
     it->second.triggered = false;
     publish_order(it->second);
+}
+
+DemoBroker::Order DemoBroker::place_order(const market::OrderOp& op) {
+    Order o;
+    o.id = QString::number(next_id_++);
+    o.order_ref = op.request.order_ref;
+    o.account = op.account;
+    o.client_id = opts_.client_id;
+    o.request = op.request;
+    orders_[o.id] = o;
+    last_id_ = o.id;
+    return o;
+}
+
+void DemoBroker::dispatch_bracket(const market::OrderOp& entry, const market::OrderOp& take_profit, const market::OrderOp& stop_loss,
+                                  std::function<void(QVector<market::DispatchResult>)> done) {
+    QVector<market::OrderOp> ops{entry, take_profit, stop_loss};
+    auto all = [](const QString& why) {
+        const market::DispatchResult no{false, {}, why};
+        return QVector<market::DispatchResult>{no, no, no};
+    };
+    if (faults_.refuse_dispatch) {
+        done(all("refused by the demo broker (test)"));
+        return;
+    }
+    if (faults_.hold_dispatch) return;
+    if (faults_.delay_dispatch_ms > 0) {
+        QTimer::singleShot(faults_.delay_dispatch_ms, this, [this, ops, done] { dispatch_bracket_now(ops, done); });
+        return;
+    }
+    dispatch_bracket_now(ops, done);
+}
+
+void DemoBroker::dispatch_bracket_now(QVector<market::OrderOp> ops, std::function<void(QVector<market::DispatchResult>)> done) {
+    auto all = [](const QString& why) {
+        const market::DispatchResult no{false, {}, why};
+        return QVector<market::DispatchResult>{no, no, no};
+    };
+    if (!running_) {
+        done(all("not connected"));
+        return;
+    }
+    // All three or none: the first leg that can't be written refuses the three, with its reason.
+    for (const auto& op : ops)
+        if (const QString why = market::op_problem(op, generation_, {}, now_ms(), op.deadline,
+                                                   QObject::tr("The order waited too long and was not sent."));
+            !why.isEmpty()) {
+            done(all(why));
+            return;
+        }
+    dispatched_ += 3;
+    Order e = place_order(ops[0]);
+    QVector<market::DispatchResult> rs{{true, e.id, {}}};
+    QStringList ids{e.id};
+    for (int k = 1; k < 3; ++k) {
+        Order x = place_order(ops[k]);
+        auto& stored = orders_[x.id];
+        stored.parent_id = e.id;
+        stored.oca = ops[k].request.bracket_id;
+        rs.push_back({true, x.id, {}});
+        ids << x.id;
+    }
+    done(rs);
+    if (!faults_.drop_acks)
+        later([this, ids] {
+            for (const auto& id : ids)
+                if (auto it = orders_.find(id); it != orders_.end()) publish_order(it->second);
+        });
+    if (ops[0].request.type == market::OrderType::Market) tick();
+}
+
+bool DemoBroker::held(const Order& o) const {
+    if (o.parent_id.isEmpty()) return false;
+    const auto p = orders_.find(o.parent_id);
+    return p == orders_.end() || p->second.filled < kEps;
+}
+
+double DemoBroker::exit_capacity(const Order& o) const {
+    if (o.parent_id.isEmpty()) return o.request.quantity - o.filled;
+    const auto p = orders_.find(o.parent_id);
+    if (p == orders_.end()) return 0;
+    double exits_filled = 0;
+    for (const auto& [id, x] : orders_)
+        if (x.parent_id == o.parent_id) exits_filled += x.filled;
+    return std::max(0.0, p->second.filled - exits_filled);
+}
+
+void DemoBroker::parent_ended(const Order& parent) {
+    // A bracket entry ended. Unfilled: its held exits are cancelled with it (as IB and Alpaca are expected to), unless a test
+    // asks for the broker that leaves them. Partly filled: the exits shrink to what it filled (D4).
+    for (auto& [id, x] : orders_) {
+        if (x.parent_id != parent.id) continue;
+        if (!(x.state == OrderState::Working || x.state == OrderState::PartiallyFilled)) continue;
+        if (parent.filled < kEps) {
+            if (faults_.keep_orphan_exits) continue;
+            x.state = OrderState::Cancelled;
+        } else {
+            x.request.quantity = std::max(x.filled, parent.filled);
+            if (x.filled + kEps >= x.request.quantity) x.state = OrderState::Filled;
+        }
+        const Order snapshot = x;
+        later([this, snapshot] { publish_order(snapshot); });
+    }
+}
+
+void DemoBroker::cancel_outside(const QString& broker_order_id) {
+    auto it = orders_.find(broker_order_id);
+    if (it == orders_.end()) return;
+    if (!(it->second.state == OrderState::Working || it->second.state == OrderState::PartiallyFilled)) return;
+    it->second.state = OrderState::Cancelled;
+    publish_order(it->second);
+    parent_ended(it->second);
 }
 
 void DemoBroker::execute(Order& o, double qty, double price) {
@@ -345,6 +458,14 @@ void DemoBroker::execute(Order& o, double qty, double price) {
         publish_order(snapshot);
         publish_positions();
     });
+    // One exit filled cancels the other (OCO), reported after the fill.
+    if (o.state == OrderState::Filled && !o.oca.isEmpty())
+        for (auto& [id, x] : orders_)
+            if (x.id != o.id && x.oca == o.oca && (x.state == OrderState::Working || x.state == OrderState::PartiallyFilled)) {
+                x.state = OrderState::Cancelled;
+                const Order snapshot = x;
+                later([this, snapshot] { publish_order(snapshot); });
+            }
 }
 
 void DemoBroker::correct_execution(const QString& exec_id, double qty) {
@@ -401,7 +522,7 @@ void DemoBroker::publish_order(const Order& o, const QString& source) {
         const auto n = orders_.find(o.replaced_by);
         u.replaced_by = market::OrderHandle{opts_.id, n != orders_.end() ? n->second.order_ref : QString(), o.replaced_by};
     }
-    u.broker_status = market::order_state_name(o.state);
+    u.broker_status = held(o) && o.state == OrderState::Working ? QStringLiteral("Held") : market::order_state_name(o.state);
     u.account = o.account;
     u.perm_ref = "p" + o.id;
     u.client_id = o.client_id;

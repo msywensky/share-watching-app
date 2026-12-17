@@ -31,6 +31,13 @@ inline bool has_stop(OrderType t) { return t == OrderType::Stop || t == OrderTyp
 // The journal's and the UI's short name: LMT, MKT, STP, STP LMT (IB's names; the journal stores them).
 QString order_type_code(OrderType t);
 std::optional<OrderType> order_type_from_code(const QString& code);
+
+// A bracket's legs (decision 0018, B2): an entry and two exits, a take profit and a stop loss, that share a bracket id.
+// The exits wait for the entry to fill, and one exit's fill cancels the other (OCO). None: a single order.
+enum class BracketRole : std::uint8_t { None, Entry, TakeProfit, StopLoss };
+inline bool is_exit(BracketRole r) { return r == BracketRole::TakeProfit || r == BracketRole::StopLoss; }
+QString bracket_role_key(BracketRole r);                          // "entry", "take_profit", "stop_loss"; "" for None
+BracketRole bracket_role_from_key(const QString& key);            // None for anything else
 enum class Tif : std::uint8_t { Day };
 // Whether an order opens or closes a position (Alpaca's position_intent, with the side). Decided by OrderService at the
 // confirmation from the complete positions, net of the open closing orders, and pinned by the confirmation's hash. Unset
@@ -71,6 +78,10 @@ struct BrokerCapabilities {
     bool multi_leg{false};
     bool reports_commission{false};
     bool modify_keeps_id{true};  // IB: true (same id re-sent); Alpaca: false (replace makes a new order)
+    // Brackets (decision 0018, B2): the router takes an entry and two exits in one dispatch_bracket, holds the exits until
+    // the entry fills, cancels the other exit when one fills, and cancels the exits with an entry cancelled unfilled.
+    bool brackets{false};
+    bool bracket_leg_modify{false};  // a working leg can be amended (IB re-sends it; Alpaca may not: D8)
     // The broker takes an open-or-close intent with each option order (Alpaca's position_intent). The order service then
     // never guesses one: an option order is refused while the positions aren't loaded, or are older than a fill on that
     // contract (Alpaca plan, decision 7).
@@ -203,6 +214,11 @@ struct OrderRequest {
     Tif tif{Tif::Day};
     QString order_ref;        // the app's UUID for the order, stable across amends
     PositionEffect effect{PositionEffect::Unset};  // open or close; an amend keeps the original's
+    // A bracket's leg (B2): the id its three legs share (empty for a single order), its role, and on an exit the entry's
+    // order_ref. Set by OrderService::submit_bracket; carried in the journal payload, so a restart knows the bracket.
+    QString bracket_id;
+    BracketRole bracket_role{BracketRole::None};
+    QString parent_ref;
 };
 
 struct OrderPreview {
@@ -357,6 +373,15 @@ public:
     // connection_generation is no longer current, or whose deadline has passed, is refused, not sent. `done` reports the
     // transmit, exactly once, and no later than the op's deadline: sent (bytes written) or refused (nothing was written).
     virtual void dispatch(const OrderOp& op, std::function<void(DispatchResult)> done) = 0;
+    // A bracket (B2): the entry and its two exits, as one unit. All three are written or none: the op_problem checks run on
+    // every leg first, and one that fails refuses all three with its reason. `done` is called once, with the three results
+    // in the order entry, take profit, stop loss. Default (a router without capabilities().brackets): all three refused.
+    virtual void dispatch_bracket(const OrderOp& entry, const OrderOp& take_profit, const OrderOp& stop_loss,
+                                  std::function<void(QVector<DispatchResult>)> done) {
+        (void)entry, (void)take_profit, (void)stop_loss;
+        const DispatchResult no{false, {}, QStringLiteral("This broker doesn't take bracket orders here.")};
+        done({no, no, no});
+    }
     // Open orders, completed orders (where supported) and executions, published on the topics; then `done`.
     virtual void reconcile(std::function<void(ReconcileResult)> done) = 0;
     // The app's orders that OrderService holds as not ended on this broker (working, pending, or Unknown and unresolved;

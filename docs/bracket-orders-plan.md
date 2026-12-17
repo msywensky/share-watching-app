@@ -338,6 +338,34 @@ while a partly filled one keeps them; a sell from the ticket under working exits
 larger than the position raise the flag; a restart restores the three orders with their roles and the bracket index, and
 runs the orphan rule.
 
+As built (2026-12-17):
+- **The draft** is `BracketDraft`: the entry as a complete request, plus the target, the stop type and price, and a
+  stop-limit's limit. The exits are built from the entry (`BracketDraft::legs`): the other side, the same quantity,
+  contract and account, Day. So the quantities can't differ.
+- **The confirmation's hash** covers the three legs as confirmed, before ids and refs exist. `submit_bracket` gives the
+  three ids and refs, and each op stores the bracket's hash as its `payload_hash`.
+- **An exit's checks** are those that apply to an order held until its entry fills:
+  - the account, the broker's types, the contract, the quantity, the price ladder and a stop-limit's side;
+  - not the market, the position, the limits, the cover warnings or the duplicate guard, which are the entry's;
+  - a held exit's stop isn't checked against the market, and a working one's is.
+
+  An exit's refusals and warnings carry its role (`take_profit.price.tick`), and what the entry already said isn't
+  repeated.
+- **The price rule** compares the target and the stop with the entry's price range: a limit's or a stop's price, a
+  stop-limit's stop and limit, or a market entry's executable side now (re-checked at submit). Once the entry has
+  filled anything, an amend checks only that the exits don't cross, so a stop can be moved past the entry to lock in a
+  gain.
+- **A leg amend** is refused when the broker lacks `bracket_leg_modify` (`bracket.modify`), and when it changes the
+  quantity (`bracket.quantity`).
+- **The automatic cancel** of exits whose entry ended unfilled is queued from `changed()` and runs on the next
+  event-loop turn. After a restart it runs once the broker reports the exits (reconcile). The demo's
+  `keep_orphan_exits` switch tests it.
+- **The flag** counts what the working entry may still add, and the bracket's own fills that the positions list
+  doesn't show yet, so a fresh or just-filled bracket isn't flagged.
+- **Alpaca's own bracket rules** (for example, the target at least 0.01 from the entry) are left to B4, as a
+  capability or the router's write check. `validate` doesn't branch on a broker. The strict price order already
+  refuses equal prices.
+
 ### B3. IB stock brackets
 
 - `dispatch_bracket`: one feed-thread step takes three ids and writes the entry (`transmit` false), the target

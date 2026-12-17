@@ -115,6 +115,11 @@ QJsonObject request_to_json(const market::OrderRequest& r) {
     o["order_ref"] = r.order_ref;
     // Written only when decided (A4), so a request without it hashes as it did before.
     if (r.effect != market::PositionEffect::Unset) o["effect"] = r.effect == market::PositionEffect::Close ? "close" : "open";
+    // A bracket's leg (B2), written only on one, so a single order hashes as it did before. The id and the parent are set
+    // when the bracket is sent, after its confirmation's hash: the hash binds the role, the payload records all three.
+    if (r.bracket_role != market::BracketRole::None) o["bracket_role"] = market::bracket_role_key(r.bracket_role);
+    if (!r.bracket_id.isEmpty()) o["bracket_id"] = r.bracket_id;
+    if (!r.parent_ref.isEmpty()) o["parent_ref"] = r.parent_ref;
     return o;
 }
 
@@ -156,6 +161,9 @@ market::OrderRequest request_from_json(const QJsonObject& o) {
     r.order_ref = o["order_ref"].toString();
     const QString effect = o["effect"].toString();
     r.effect = effect == "close" ? market::PositionEffect::Close : effect == "open" ? market::PositionEffect::Open : market::PositionEffect::Unset;
+    r.bracket_role = market::bracket_role_from_key(o["bracket_role"].toString());
+    r.bracket_id = o["bracket_id"].toString();
+    r.parent_ref = o["parent_ref"].toString();
     return r;
 }
 
@@ -170,19 +178,39 @@ QByteArray payload_hash(market::OrderOp::Kind kind, const market::OrderRequest& 
 // ================================================================ OrderJournal
 OrderJournal::OrderJournal(store::UserStore& user) : user_(user) {}
 
-bool OrderJournal::record_op(const market::OrderOp& op, Millis now, const QJsonObject& acks) {
+bool OrderJournal::record_op(const market::OrderOp& op, Millis now, const QJsonObject& acks) { return record_ops({op}, now, acks); }
+
+bool OrderJournal::record_ops(const QVector<market::OrderOp>& ops, Millis now, const QJsonObject& acks) {
     if (fail_next_) {
         fail_next_ = false;
         return false;
     }
+    // All of them or none (a bracket's three legs, B2): one job, inside a savepoint, so a failed insert rolls back the ones
+    // before it without touching the other jobs of the writer's batch.
+    bool all = true;
+    const bool committed = user_.writer().run([&](store::Db& db) {
+        db.exec("SAVEPOINT record_ops");
+        for (const auto& op : ops)
+            if (!insert_op(db, op, now, acks)) {
+                all = false;
+                break;
+            }
+        if (all) db.exec("RELEASE record_ops");
+        else {
+            db.exec("ROLLBACK TO record_ops");
+            db.exec("RELEASE record_ops");
+        }
+    });
+    return all && committed;
+}
+
+bool OrderJournal::insert_op(store::Db& db, const market::OrderOp& op, Millis now, const QJsonObject& acks) {
     QJsonObject payload;
     payload["kind"] = op_kind_name(op.kind);
     payload["request"] = request_to_json(op.request);
     payload["broker_order_id"] = op.broker_order_id;
     payload["replaces_ref"] = op.replaces_ref;
-    bool inserted = false;
-    const bool committed = user_.writer().run([&](store::Db& db) {
-        auto s = db.prepare(
+    auto s = db.prepare(
             "INSERT INTO order_op (op_id, kind, order_ref, replaces_ref, profile, broker, account, paper, broker_order_id, "
             "connection_generation, payload_json, payload_hash, acks_json, created_at, client_id) "
             "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)");
@@ -197,9 +225,7 @@ bool OrderJournal::record_op(const market::OrderOp& op, Millis now, const QJsonO
         // An integer column: IB's client id is a number, and SQLite stores the text as one.
         if (op.client_id.isEmpty()) s.bind_null(15);
         else s.bind(15, op.client_id);
-        inserted = s.run();
-    });
-    return inserted && committed;
+        return s.run();
 }
 
 void OrderJournal::mark_dispatched(const QString& op_id, Millis at, const QString& broker_order_id) {

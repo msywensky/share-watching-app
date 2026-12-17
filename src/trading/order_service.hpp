@@ -13,6 +13,7 @@
 #include <QTimer>
 #include <QVector>
 
+#include <array>
 #include <atomic>
 #include <functional>
 #include <deque>
@@ -67,6 +68,41 @@ struct Confirmation {
     market::PaperFlag paper{market::PaperFlag::Unknown};
     QSet<QString> acks;
     Millis expires_at{0};
+};
+
+// A bracket being prepared (decision 0018, B2): the entry as a complete request (account, contract, side, quantity, type
+// and prices), the take profit's limit, and the stop loss as a stop or a stop-limit. The exits are built from the entry:
+// the other side, the same quantity, contract and account, Day.
+struct BracketDraft {
+    market::OrderRequest entry;
+    double target_price{kNaN};
+    market::OrderType stop_type{market::OrderType::Stop};  // Stop or StopLimit
+    double stop_price{kNaN};
+    double stop_limit_price{kNaN};  // StopLimit only
+    // The three requests (entry, take profit, stop loss) with their roles; no ids or refs yet.
+    std::array<market::OrderRequest, 3> legs() const;
+};
+
+// One confirmation for the three legs: bound to the three payloads by one hash, and to the account, its paper flag and
+// the connection generation, like a single order's. The entry's effect is pinned as a single order's is; the exits' is
+// Close, by rule.
+struct BracketConfirmation {
+    BracketDraft draft;
+    std::array<market::OrderRequest, 3> legs;  // as confirmed, effects pinned
+    QByteArray hash;
+    quint64 generation{0};
+    QString account;
+    market::PaperFlag paper{market::PaperFlag::Unknown};
+    QSet<QString> acks;
+    Millis expires_at{0};
+};
+
+struct BracketSubmitResult {
+    bool sent{false};            // the three handed to the router after one journal commit, none refused while handed over
+    QString bracket_id;
+    std::array<QString, 3> order_refs;  // entry, take profit, stop loss
+    QString message;
+    QVector<Issue> issues;
 };
 
 struct SubmitResult {
@@ -206,6 +242,24 @@ public:
     // A stop price given changes a stop order's stop (B1); NaN keeps it. The limit price applies to Limit and StopLimit.
     std::optional<Draft> amend_draft(const QString& order_ref, double total_quantity, double limit_price, double stop_price = kNaN) const;
 
+    // ---- brackets (decision 0018, B2)
+    // Each leg's checks (an exit's are the ones that apply to an order held until the entry fills) and the bracket's own:
+    // the prices in order (a buy's stop < entry < target), the broker's capabilities, a stop-limit exit's warning. An
+    // exit's issues carry its role in their code ("take_profit.price.tick") and text.
+    QVector<Issue> validate_bracket(const BracketDraft& d, const QSet<QString>& acks = {}) const;
+    std::optional<BracketConfirmation> confirm_bracket(const BracketDraft& d, const QSet<QString>& acks, QVector<Issue>* issues = nullptr);
+    // Re-checks everything, records the three ops in one journal transaction (none sent if it fails), then hands them to
+    // the router in one dispatch_bracket.
+    BracketSubmitResult submit_bracket(const BracketConfirmation& c);
+    // The refs of a bracket's legs, as the orders hold them (derived: rebuilt from the orders at load, never stored).
+    QStringList bracket_orders(const QString& bracket_id) const;
+    // An exit waiting for its entry: the entry isn't final and hasn't filled anything. A label, not a state (the order is
+    // Working).
+    bool held(const TrackedOrder& o) const;
+    // "Position 40, exits for 100" when the positions are complete and the bracket's working exits (counted once) are more
+    // than the position plus what its working entry may still add; empty otherwise. The app never resizes the exits.
+    QString bracket_flag(const QString& bracket_id) const;
+
     // ---- orders
     const std::deque<TrackedOrder>& orders() const { return orders_; }
     // Every execution of a broker's orders, as the orders hold them (corrections applied, commissions merged).
@@ -330,6 +384,8 @@ private:
     void watch_open_orders(Broker& b) const;
     SubmitResult send(const Draft& d, const QJsonObject& acks, const QByteArray& hash, quint64 generation,
                       market::PaperFlag paper);
+    BracketSubmitResult send_bracket(std::array<market::OrderRequest, 3> legs, const QJsonObject& acks, const QByteArray& hash,
+                                     quint64 generation, market::PaperFlag paper);
 
     hub::DataHub& hub_;
     OrderJournal& journal_;
@@ -361,6 +417,22 @@ private:
         Millis at{0};
     };
     std::vector<Recent> recent_;
+    // Brackets (B2): bracket id -> its legs' refs, kept by add_order (orders are never removed).
+    QHash<QString, QStringList> brackets_;
+    const TrackedOrder* bracket_leg(const QString& bracket_id, market::BracketRole role) const;
+    // The entry's price range for the bracket's price rule: a limit's or a stop's price, a stop-limit's stop and limit, a
+    // market order's executable side now. nullopt: none to check against.
+    std::optional<std::pair<double, double>> entry_range(const market::OrderRequest& entry) const;
+    // The price rule over a bracket's legs (entry range, target, stop trigger); `entry_filled` drops the entry from it.
+    void bracket_price_issues(QVector<Issue>& out, const market::OrderRequest& entry, const market::OrderRequest& tp,
+                              const market::OrderRequest& sl, bool entry_filled) const;
+    // How much a symbol's working bracket exits hold back, counted once per bracket at the larger remaining of its exits.
+    double bracket_exit_hold(const QString& broker_id, const QString& account, const QString& symbol, market::Side side,
+                             const QString& exclude_bracket = {}) const;
+    // Exits whose entry ended with nothing filled are cancelled by the app (queued: checked once the event loop turns).
+    void schedule_orphan_check(const QString& bracket_id);
+    void cancel_orphans(const QString& bracket_id);
+    QSet<QString> orphan_checks_;
 };
 
 }  // namespace swa::orders

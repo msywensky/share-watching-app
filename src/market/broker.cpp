@@ -107,6 +107,23 @@ std::optional<OrderType> order_type_from_code(const QString& code) {
     return std::nullopt;
 }
 
+QString bracket_role_key(BracketRole r) {
+    switch (r) {
+    case BracketRole::Entry: return QStringLiteral("entry");
+    case BracketRole::TakeProfit: return QStringLiteral("take_profit");
+    case BracketRole::StopLoss: return QStringLiteral("stop_loss");
+    case BracketRole::None: break;
+    }
+    return {};
+}
+
+BracketRole bracket_role_from_key(const QString& key) {
+    if (key == QLatin1String("entry")) return BracketRole::Entry;
+    if (key == QLatin1String("take_profit")) return BracketRole::TakeProfit;
+    if (key == QLatin1String("stop_loss")) return BracketRole::StopLoss;
+    return BracketRole::None;
+}
+
 QString order_state_name(OrderState s) { return QString::fromLatin1(name_of(s).label); }
 
 QString order_state_key(OrderState s) { return QString::fromLatin1(name_of(s).key); }
