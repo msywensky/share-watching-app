@@ -832,6 +832,9 @@ SeriesKey ChartWindow::key() const {
 void ChartWindow::close_series() {
     if (series_open_) ctx_.history->close(open_key_);
     series_open_ = false;
+    quote_sub_.reset();
+    quote_hold_.release();
+    view_->set_previous_close({}, kNaN);
 }
 
 void ChartWindow::update_empty_hint() {
@@ -865,6 +868,20 @@ void ChartWindow::open_series() {
                       snap && last_real(snap->bars) ? auto_decimals(last_real(snap->bars)->c) : 2);
     view_->set_drawings_read_only(false, {});
     view_->set_price_converter(nullptr);
+    // The legend's day's change: trading dates from the market calendar, and the quote's previous close (what the
+    // watchlist's Chg % uses) for the session of its latest price.
+    if (ctx_.calendar)
+        view_->set_trading_date([cal = ctx_.calendar, ex = in_.exchange](Millis t) { return cal->trading_date(ex, t); });
+    else
+        view_->set_trading_date(nullptr);
+    view_->set_previous_close({}, kNaN);
+    if (ctx_.hub && ctx_.quotes) {
+        quote_hold_ = ctx_.quotes->hold(in_);
+        quote_sub_ = ctx_.hub->subscribe(hub::SnapshotTopic{in_.id}, this, [this](const hub::QuoteSnapshot& q) {
+            const QDate session = q.time > 0 && ctx_.calendar ? ctx_.calendar->trading_date(in_.exchange, q.time) : QDate();
+            view_->set_previous_close(session, q.previous_close);
+        }, hub::Throttle::latest(250));
+    }
     setProperty("swaLiveUser", "Chart: " + title());  // named in the Live symbols panel
     update_live_demand();
     feed_sub_ = ctx_.hub->subscribe(hub::FeedStatusTopic{in_.id}, this, [this](const hub::FeedStatus& f) {
