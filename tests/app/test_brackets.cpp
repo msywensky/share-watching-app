@@ -362,3 +362,163 @@ TEST_CASE("the bracket fields are in the journal payload only on a bracket's leg
     CHECK(back.bracket_id == "b1");
     CHECK(back.parent_ref == "e1");
 }
+
+// ---------------------------------------------------------------- review fixes (B2)
+
+TEST_CASE("a bracket opens a position: an entry that would close one is refused, and so is one with no positions", "[trading][bracket][validate]") {
+    TradeRig rig;
+    rig.broker->set_position("DEMO1", 100, 9.00);
+    REQUIRE(rig.spin_until([&] { return rig.svc->position("demo", "DEMO001", "DEMO1") == 100; }));
+    // A sell bracket against the long: its buy exits would open a long once it filled.
+    CHECK(has(rig.svc->validate_bracket(bracket(rig, Side::Sell, 50, 10.20, 9.80, 10.50)), "bracket.entry.closes", Issue::Refusal));
+    // A buy bracket adds to the long: it opens.
+    CHECK_FALSE(has(rig.svc->validate_bracket(bracket(rig, Side::Buy, 10, 9.90, 10.40, 9.60)), "bracket.entry.closes", Issue::Refusal));
+    rig.broker->publish_positions_incomplete();
+    rig.wait_positions_incomplete();
+    CHECK(has(rig.svc->validate_bracket(bracket(rig, Side::Buy, 10, 9.90, 10.40, 9.60)), "bracket.positions", Issue::Refusal));
+}
+
+TEST_CASE("an entry that fills at once needs its stop loss on the right side of the market now", "[trading][bracket][validate]") {
+    TradeRig rig;  // bid 10.00, ask 10.05
+    // A market entry with the stop between the bid and the ask: it would trigger as the entry fills.
+    CHECK(has(rig.svc->validate_bracket(bracket(rig, Side::Buy, 10, kNaN, 10.40, 10.02, OrderType::Stop, kNaN, OrderType::Market)),
+              "stop_loss.stop.side", Issue::Refusal));
+    // A limit through the market is the same.
+    CHECK(has(rig.svc->validate_bracket(bracket(rig, Side::Buy, 10, 10.10, 10.40, 10.02)), "stop_loss.stop.side", Issue::Refusal));
+    // A limit that waits isn't: its exits are held until it fills, wherever the market is then.
+    CHECK_FALSE(has(rig.svc->validate_bracket(bracket(rig, Side::Buy, 10, 9.95, 10.40, 9.94)), "stop_loss.stop.side", Issue::Refusal));
+    CHECK(has(rig.svc->validate_bracket(bracket(rig, Side::Buy, 10, kNaN, 10.40, 9.90, OrderType::Stop, kNaN, OrderType::Market)),
+              "bracket.order", Issue::Pass));
+}
+
+TEST_CASE("a bracket's leg can't be placed alone", "[trading][bracket][validate]") {
+    TradeRig rig;
+    auto d = rig.place(TradeRig::stock(), Side::Sell, 10, 10.40);
+    d.request.bracket_role = BracketRole::TakeProfit;
+    CHECK(has(rig.issues(d), "bracket.single", Issue::Refusal));
+    d.request.bracket_role = BracketRole::None;
+    d.request.parent_ref = "someone";
+    CHECK(has(rig.issues(d), "bracket.single", Issue::Refusal));
+}
+
+TEST_CASE("a broker that takes only part of a bracket: the app cancels what it took", "[trading][bracket][dispatch]") {
+    TradeRig rig;
+    demo::DemoBroker::Faults f;
+    f.bracket_refuse_leg = 2;  // the stop loss refused, the entry and the target written
+    rig.broker->set_faults(f);
+    const auto r = send_bracket(rig, bracket(rig, Side::Buy, 10, 9.90, 10.40, 9.60));
+    CHECK_FALSE(r.sent);
+    CHECK(r.message.contains("only part of the bracket"));
+    REQUIRE(rig.spin_until([&] {
+        return leg(rig, r, 0).state == OrderState::Cancelled && leg(rig, r, 1).state == OrderState::Cancelled;
+    }));
+    CHECK(leg(rig, r, 2).state == OrderState::Rejected);
+    CHECK(leg(rig, r, 0).message.contains("rejected"));
+}
+
+TEST_CASE("a leg the broker gave no answer for is Unknown, not Rejected", "[trading][bracket][dispatch]") {
+    TradeRig rig;
+    demo::DemoBroker::Faults f;
+    f.bracket_short_results = true;
+    f.drop_acks = true;
+    rig.broker->set_faults(f);
+    const auto r = send_bracket(rig, bracket(rig, Side::Buy, 10, 9.90, 10.40, 9.60));
+    CHECK_FALSE(r.sent);
+    spin(30);
+    CHECK(leg(rig, r, 2).state == OrderState::Unknown);
+    CHECK(leg(rig, r, 2).maybe_sent);
+}
+
+TEST_CASE("exits of a rejected entry are cancelled; a rejection only an error report said waits for the broker", "[trading][bracket][orphan]") {
+    TradeRig rig;
+    demo::DemoBroker::Faults f;
+    f.keep_orphan_exits = true;
+    rig.broker->set_faults(f);
+    const auto r = send_bracket(rig, bracket(rig, Side::Buy, 10, 9.90, 10.40, 9.60));
+    REQUIRE(r.sent);
+    REQUIRE(rig.spin_until([&] { return all_working(rig, r); }));
+    SECTION("an error report") {
+        auto u = update_for(rig, r.order_refs[0], OrderState::Rejected, "error");
+        u.message = "rejected (test)";
+        publish(rig, u);
+        // An error report isn't the broker's word that the entry ended (on an acknowledged order it doesn't end it at all;
+        // before the acknowledgement it is a Rejected the broker's evidence may override, final_from_error): the exits stay.
+        spin(50);
+        CHECK_FALSE((leg(rig, r, 0).state == OrderState::Rejected && !leg(rig, r, 0).final_from_error));
+        CHECK(leg(rig, r, 1).state == OrderState::Working);
+        CHECK(leg(rig, r, 2).state == OrderState::Working);
+    }
+    SECTION("the broker's own status") {
+        publish(rig, update_for(rig, r.order_refs[0], OrderState::Rejected));
+        REQUIRE(rig.spin_until([&] {
+            return leg(rig, r, 1).state == OrderState::Cancelled && leg(rig, r, 2).state == OrderState::Cancelled;
+        }));
+    }
+}
+
+TEST_CASE("a cancel of orphan exits that fails is made again at the next reconcile", "[trading][bracket][orphan]") {
+    TradeRig rig;
+    demo::DemoBroker::Faults f;
+    f.keep_orphan_exits = true;
+    rig.broker->set_faults(f);
+    const auto r = send_bracket(rig, bracket(rig, Side::Buy, 10, 9.90, 10.40, 9.60));
+    REQUIRE(r.sent);
+    REQUIRE(rig.spin_until([&] { return all_working(rig, r); }));
+    rig.broker->set_blocked("link down (test)");  // cancels are refused
+    rig.broker->cancel_outside(leg(rig, r, 0).broker_order_id);
+    REQUIRE(rig.spin_until([&] { return leg(rig, r, 0).state == OrderState::Cancelled; }));
+    REQUIRE(rig.spin_until([&] { return leg(rig, r, 1).message.contains("tries again"); }));
+    CHECK(leg(rig, r, 1).state == OrderState::Working);
+
+    SECTION("after a reconnect") {
+        rig.broker->set_blocked({});
+        rig.svc->reconcile();
+    }
+    SECTION("after a restart: the journal already says the entry ended, and the broker's report is an echo") {
+        rig.broker->set_blocked({});
+        rig.restart();
+    }
+    REQUIRE(rig.spin_until([&] {
+        return rig.order(r.order_refs[1]).state == OrderState::Cancelled && rig.order(r.order_refs[2]).state == OrderState::Cancelled;
+    }));
+}
+
+TEST_CASE("the reduced-position flag counts every bracket on the symbol", "[trading][bracket][flag]") {
+    TradeRig rig;
+    const auto a = send_bracket(rig, bracket(rig, Side::Buy, 10, 9.90, 10.40, 9.60));
+    const auto b = send_bracket(rig, bracket(rig, Side::Buy, 10, 9.89, 10.41, 9.59), {"duplicate"});
+    REQUIRE(a.sent);
+    REQUIRE(b.sent);
+    rig.ask = 9.85;
+    rig.broker->tick();
+    REQUIRE(rig.spin_until([&] { return leg(rig, a, 0).state == OrderState::Filled && leg(rig, b, 0).state == OrderState::Filled; }));
+    REQUIRE(rig.spin_until([&] { return rig.svc->position("demo", "DEMO001", "DEMO1") == 20; }));
+    CHECK(rig.svc->bracket_flag(a.bracket_id).isEmpty());
+    rig.broker->set_position("DEMO1", 10, 9.90);
+    REQUIRE(rig.spin_until([&] { return rig.svc->position("demo", "DEMO001", "DEMO1") == 10; }));
+    // Each bracket's exits fit the 10 alone; together they are 20.
+    CHECK(rig.svc->bracket_flag(a.bracket_id) == "Position 10, exits for 20");
+    CHECK(rig.svc->bracket_flag(b.bracket_id) == "Position 10, exits for 20");
+}
+
+TEST_CASE("a leg amend waits for a sibling's unconfirmed amend; a partly filled entry stays inside its exits", "[trading][bracket][amend]") {
+    TradeRig rig;
+    const auto r = send_bracket(rig, bracket(rig, Side::Buy, 10, 9.90, 10.40, 9.60));
+    REQUIRE(r.sent);
+    REQUIRE(rig.spin_until([&] { return all_working(rig, r); }));
+    SECTION("a sibling's amend not confirmed yet") {
+        demo::DemoBroker::Faults f;
+        f.drop_acks = true;
+        rig.broker->set_faults(f);
+        REQUIRE(rig.send(*rig.svc->amend_draft(r.order_refs[1], 10, 10.30)).sent);
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_refs[1]).pending_amend.has_value(); }));
+        CHECK(has(rig.issues(*rig.svc->amend_draft(r.order_refs[2], 10, kNaN, 9.70)), "bracket.amend.pending", Issue::Refusal));
+    }
+    SECTION("the entry partly filled: its own amend keeps the rule") {
+        rig.broker->fill(leg(rig, r, 0).broker_order_id, 4, 9.90);
+        REQUIRE(rig.spin_until([&] { return leg(rig, r, 0).filled() == Catch::Approx(4); }));
+        CHECK(has(rig.issues(*rig.svc->amend_draft(r.order_refs[0], 10, 10.45)), "bracket.target", Issue::Refusal));
+        // The exits' own amend: only their order (the stop may pass the entry).
+        CHECK_FALSE(has(rig.issues(*rig.svc->amend_draft(r.order_refs[2], 10, kNaN, 9.95)), "bracket.stop", Issue::Refusal));
+    }
+}

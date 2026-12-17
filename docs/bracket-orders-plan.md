@@ -366,6 +366,31 @@ As built (2026-12-17):
   capability or the router's write check. `validate` doesn't branch on a broker. The strict price order already
   refuses equal prices.
 
+After the code review and the trading-safety review:
+- **A bracket opens a position.** An entry that would close one is refused (`bracket.entry.closes`), and so is any
+  entry while the positions aren't loaded (`bracket.positions`). Its exits are pinned Close and skip the limits and the
+  cover checks, so they would otherwise open a position the other way, unchecked. `submit_bracket` requires Open again,
+  for stocks too.
+- **An entry that trades at once** is a market order, or a limit through the market. Its stop loss is checked against
+  the market now (`stop_loss.stop.side`, strict on a live account), or it would trigger as the entry fills. An exit
+  whose entry is Unknown isn't Held, so its stop is checked. `transmit_check` exempts only held exits.
+- **The exit rule is durable.** It runs on every change of a leg and for every bracket after each reconcile, which
+  happens on every connect and so after a restart. A cancel it couldn't send stays on the exit's message and is tried
+  again at the next reconcile. Its own changes don't queue another check, so a refused cancel doesn't retry on every
+  turn of the event loop. It acts only on the broker's word: an entry Rejected only by an error report is left alone.
+- **A broker that takes only part of a bracket.** The rule also cancels the rest of a bracket when an exit is
+  Rejected while the entry has filled nothing. The submit result says the app is cancelling what the broker took. A
+  leg with no answer is Unknown and maybe sent, never Rejected. The demo's `bracket_refuse_leg` and
+  `bracket_short_results` faults test both.
+- **A leg can't be placed alone** (`bracket.single`). Only `submit_bracket` places orders that carry bracket fields.
+- **Leg amends.** An amend is refused while a sibling's amend is unconfirmed (`bracket.amend.pending`). The partly
+  filled entry's own amend keeps the full price rule.
+- **The flag is computed over the symbol.** It compares every bracket's exits and the other working closing orders
+  with the position, plus the unseen fills and what the working entries may still add.
+- **`bracket_leg` follows a replace chain** to its live leg, and `role_filled` sums the chain's fills.
+- **The demo broker** re-points the exits to a replaced entry, and a shrink that fills one exit cancels its sibling.
+- **An exit's refusals** are hidden only when they repeat the entry's account or broker refusals.
+
 ### B3. IB stock brackets
 
 - `dispatch_bracket`: one feed-thread step takes three ids and writes the entry (`transmit` false), the target

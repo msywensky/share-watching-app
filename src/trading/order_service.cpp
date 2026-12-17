@@ -648,12 +648,19 @@ std::optional<Issue> OrderService::account_refusal(const QString& broker_id, con
     return std::nullopt;
 }
 
-QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>& acks) const {
+QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>& acks, bool as_leg) const {
     (void)acks;
     QVector<Issue> out;
     auto add = [&](Issue::Level level, const QString& code, const QString& text, const QString& setting = {}, bool hl = false) {
         out.push_back(Issue{level, code, text, setting, hl});
     };
+    // A bracket's leg is placed only with its bracket (submit_bracket): alone it would skip the checks an exit leaves to its
+    // entry, join the bracket and be netted as its exit (B2).
+    if (d.kind == market::OrderOp::Place && !as_leg &&
+        (d.request.bracket_role != market::BracketRole::None || !d.request.bracket_id.isEmpty() || !d.request.parent_ref.isEmpty())) {
+        add(Issue::Refusal, "bracket.single", tr("A bracket's order can only be placed with its bracket."));
+        return out;
+    }
     const TrackedOrder* target = nullptr;
     if (d.kind != market::OrderOp::Place) {
         target = order(d.target_ref);
@@ -744,8 +751,19 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
         const auto* tp = bracket_leg(target->request.bracket_id, market::BracketRole::TakeProfit);
         const auto* sl = bracket_leg(target->request.bracket_id, market::BracketRole::StopLoss);
         if (e && tp && sl) {
+            // A sibling's amend that isn't confirmed yet may still land: the rule holds against both its prices.
+            for (const TrackedOrder* other : {e, tp, sl})
+                if (other->order_ref != target->order_ref && other->pending_amend) {
+                    add(Issue::Refusal, "bracket.amend.pending",
+                        tr("Another order of this bracket has a change the broker hasn't confirmed yet. Wait for it, then try again."));
+                    break;
+                }
             auto pick = [&](const TrackedOrder* o) { return o->order_ref == target->order_ref ? r : o->request; };
-            bracket_price_issues(out, pick(e), pick(tp), pick(sl), e->filled() > kEps);
+            // Once the entry has filled anything, only the exits' order holds, unless it is the entry being changed with
+            // quantity still to buy: that part must stay inside the exits.
+            const bool entry_target = target->order_ref == e->order_ref;
+            const bool filled = role_filled(target->request.bracket_id, market::BracketRole::Entry) > kEps;
+            bracket_price_issues(out, pick(e), pick(tp), pick(sl), filled && !entry_target);
         }
     }
     if (target) {
@@ -1074,9 +1092,15 @@ std::function<QString()> OrderService::transmit_check(const Draft& d, market::Pa
     // later is a copy of the quote and the clock, and the epoch, which is atomic.
     const quint64 seen = epoch_->load();
     // A live stop too (B1): it becomes a market order when touched, and its side of the market was checked on this quote.
-    // Not a bracket's exit: it waits for its entry, and its stop isn't checked against the market (B2).
+    // Not a bracket's exit while it waits for its entry: its stop isn't checked against the market then (B2). A working
+    // exit's amend is.
+    bool held_exit = false;
+    if (market::is_exit(d.request.bracket_role)) {
+        const TrackedOrder* t = d.kind == market::OrderOp::Place ? nullptr : order(d.target_ref);
+        held_exit = !t || held(*t);
+    }
     const bool live_market = (d.request.type == market::OrderType::Market || d.request.type == market::OrderType::Stop) &&
-                             paper == market::PaperFlag::Live && !market::is_exit(d.request.bracket_role);
+                             paper == market::PaperFlag::Live && !held_exit;
     std::optional<market::MarketQuote> quote_copy;
     if (live_market) quote_copy = quote(d.request.instrument);
     const Side side = d.request.side;
@@ -1323,14 +1347,17 @@ std::array<market::OrderRequest, 3> BracketDraft::legs() const {
 }
 
 const TrackedOrder* OrderService::bracket_leg(const QString& bracket_id, market::BracketRole role) const {
-    // The last leg in that role that wasn't replaced (a replace makes a new order with the same role), else the last.
-    const TrackedOrder* found = nullptr;
+    // The live leg of the replace chain in that role (a replace makes a new order with the same role): one working,
+    // pending or Unknown; else the last that isn't a refused replacement; else the last.
+    const TrackedOrder *live = nullptr, *settled = nullptr, *last = nullptr;
     for (const auto& ref : brackets_.value(bracket_id)) {
         const auto* o = order(ref);
         if (!o || o->request.bracket_role != role) continue;
-        if (!found || o->state != OrderState::Replaced || found->state == OrderState::Replaced) found = o;
+        last = o;
+        if (pending_or_working(o->state) || o->state == OrderState::Unknown) live = o;
+        else if (!(o->state == OrderState::Rejected && !o->replaces.isEmpty()) && o->state != OrderState::Replaced) settled = o;
     }
-    return found;
+    return live ? live : settled ? settled : last;
 }
 
 QStringList OrderService::bracket_orders(const QString& bracket_id) const { return brackets_.value(bracket_id); }
@@ -1338,7 +1365,15 @@ QStringList OrderService::bracket_orders(const QString& bracket_id) const { retu
 bool OrderService::held(const TrackedOrder& o) const {
     if (!market::is_exit(o.request.bracket_role)) return false;
     const auto* e = bracket_leg(o.request.bracket_id, market::BracketRole::Entry);
-    return e && !terminal(e->state) && e->filled() < kEps;
+    // An Unknown entry may have filled: its exits aren't held, so their stops are checked against the market.
+    return e && !terminal(e->state) && e->state != OrderState::Unknown && role_filled(o.request.bracket_id, market::BracketRole::Entry) < kEps;
+}
+
+double OrderService::role_filled(const QString& bracket_id, market::BracketRole role) const {
+    double f = 0;
+    for (const auto& ref : brackets_.value(bracket_id))
+        if (const auto* o = order(ref); o && o->request.bracket_role == role) f += o->filled();
+    return f;
 }
 
 std::optional<std::pair<double, double>> OrderService::entry_range(const market::OrderRequest& e) const {
@@ -1397,20 +1432,35 @@ void OrderService::bracket_price_issues(QVector<Issue>& out, const market::Order
 QVector<Issue> OrderService::validate_bracket(const BracketDraft& d, const QSet<QString>& acks) const {
     const auto legs = d.legs();
     // The entry's checks are a single order's: the account, the limits, the position, the market.
-    QVector<Issue> out = validate_order(Draft{market::OrderOp::Place, legs[0], {}}, acks);
+    QVector<Issue> out = validate_order(Draft{market::OrderOp::Place, legs[0], {}}, acks, true);
+    // The entry must open a position: the exits are pinned Close and skip the limits and the cover checks, so an entry that
+    // closes would leave exits that open the other way, unchecked.
+    if (!positions_complete(legs[0].broker))
+        out.push_back(Issue{Issue::Refusal, "bracket.positions",
+                            tr("The broker's positions aren't loaded, so the app can't tell whether the entry opens a position. "
+                               "Wait for them, then try again."), {}, false});
+    else if (position_effect(Draft{market::OrderOp::Place, legs[0], {}}) != market::PositionEffect::Open)
+        out.push_back(Issue{Issue::Refusal, "bracket.entry.closes",
+                            tr("The entry would close a position, and its exits would then open one the other way. A bracket "
+                               "opens a position."), {}, false});
     auto* b = broker(legs[0].broker);
     if (b && b->router && !b->router->capabilities().brackets)
         out.push_back(Issue{Issue::Refusal, "bracket.unsupported", tr("This broker doesn't take bracket orders here."), {}, false});
     if (!market::has_stop(d.stop_type))
         out.push_back(Issue{Issue::Refusal, "bracket.stop.type", tr("The stop loss must be a stop or a stop-limit order."), {}, false});
     // The exits' own checks, named by their role. What the entry already said (the account, the broker) isn't said twice.
+    // Only the codes about the account and the broker, which are the same for the three legs; a price or a ladder refusal of
+    // an exit is its own.
+    static const QSet<QString> shared{"account.off", "account.unknown", "account.live", "account.missing", "broker.none", "broker.blocked",
+                                      "type", "tif", "options", "contract.unresolved", "contract.untradable", "contract.adjusted"};
     QSet<QString> said;
     for (const auto& i : out)
-        if (i.level == Issue::Refusal || i.level == Issue::Warning) said.insert(i.code);
+        if ((i.level == Issue::Refusal || i.level == Issue::Warning) && (shared.contains(i.code) || i.code.startsWith("account")))
+            said.insert(i.code);
     for (int k = 1; k < 3; ++k) {
         const QString role = market::bracket_role_key(legs[k].bracket_role);
         const QString name = k == 1 ? tr("Take profit") : tr("Stop loss");
-        for (auto i : validate_order(Draft{market::OrderOp::Place, legs[k], {}}, acks)) {
+        for (auto i : validate_order(Draft{market::OrderOp::Place, legs[k], {}}, acks, true)) {
             if (i.level != Issue::Refusal && i.level != Issue::Warning) continue;
             if (said.contains(i.code)) continue;
             i.code = role + "." + i.code;
@@ -1419,6 +1469,32 @@ QVector<Issue> OrderService::validate_bracket(const BracketDraft& d, const QSet<
         }
     }
     bracket_price_issues(out, legs[0], legs[1], legs[2], false);
+    // An entry that trades at once (a market order, or a limit through the market) fills now: its stop loss must already
+    // be on the right side of the market, or it triggers as soon as the entry fills. Strict on a live account.
+    const auto& e = legs[0];
+    const auto& sl = legs[2];
+    if (const auto q = quote(e.instrument); q && market::valid_price(sl.stop_price)) {
+        const bool live = paper_of(e.broker, e.account) == market::PaperFlag::Live;
+        const Millis t = now();
+        const auto entry_side = market::price_for(*q, e.side, market::Strictness::Estimate, t, freshness_ms_).price;
+        const bool marketable = e.type == market::OrderType::Market ||
+                                (e.type == market::OrderType::Limit && entry_side &&
+                                 (e.side == Side::Buy ? e.limit_price >= *entry_side - kEps : e.limit_price <= *entry_side + kEps));
+        if (marketable) {
+            const auto check = live ? market::price_for(*q, sl.side, market::Strictness::Strict, t, limits_.market_quote_max_age_s * 1000)
+                                    : market::price_for(*q, sl.side, market::Strictness::Estimate, t, freshness_ms_);
+            if (!check.price) {
+                if (live)
+                    out.push_back(Issue{Issue::Refusal, "stop_loss.stop.quote",
+                                        tr("Stop loss: the entry fills at once, and a live stop needs a fresh real-time quote to "
+                                           "check that it won't trigger with it: %1.").arg(check.reason), {}, false});
+            } else if (sl.side == Side::Sell ? sl.stop_price >= *check.price - kEps : sl.stop_price <= *check.price + kEps) {
+                out.push_back(Issue{Issue::Refusal, "stop_loss.stop.side",
+                                    tr("Stop loss: at %1 it is at or through the market (%2), so it would trigger as soon as the "
+                                       "entry fills.").arg(sl.stop_price).arg(*check.price), {}, false});
+            }
+        }
+    }
     if (d.stop_type == market::OrderType::StopLimit)
         out.push_back(Issue{Issue::Warning, "bracket.stoplimit",
                             tr("A stop-limit may not fill if the price gaps through it. The position then has no stop."), {}, false});
@@ -1479,9 +1555,9 @@ BracketSubmitResult OrderService::submit_bracket(const BracketConfirmation& c) {
         res.message = tr("The bracket changed since you confirmed.") + " " + nothing;
         return res;
     }
-    if (legs[0].instrument.is_option() && position_effect(Draft{market::OrderOp::Place, legs[0], {}}) != legs[0].effect) {
-        res.message = tr("Whether the entry opens or closes a position changed since you confirmed (a position or an order "
-                         "changed).") + " " + nothing;
+    if (legs[0].effect != market::PositionEffect::Open ||
+        position_effect(Draft{market::OrderOp::Place, legs[0], {}}) != market::PositionEffect::Open) {
+        res.message = tr("The entry no longer opens a position (a position or an order changed since you confirmed).") + " " + nothing;
         return res;
     }
     QJsonObject acks;
@@ -1565,8 +1641,20 @@ BracketSubmitResult OrderService::send_bracket(std::array<market::OrderRequest, 
     b->router->dispatch_bracket(ops[0], ops[1], ops[2], [self, refs, op_ids, in_call, refused_now](QVector<market::DispatchResult> rs) {
         if (!self) return;
         if (self->crash_ && self->crash_(CrashPoint::AfterTransmit)) return;
+        bool any_sent = false, any_refused = false;
         for (int k = 0; k < 3; ++k) {
-            const market::DispatchResult r = k < rs.size() ? rs[k] : market::DispatchResult{false, {}, tr("the broker gave no answer for it")};
+            if (k >= rs.size()) {
+                // No answer for this leg: it may have been written. Unknown, never Rejected (a working order isn't lost).
+                if (auto* o = self->find(refs[k]); o && o->state == OrderState::Submitting) {
+                    o->maybe_sent = true;
+                    self->set_state(*o, OrderState::Unknown, tr("The broker gave no answer for this order; it may have been sent."));
+                }
+                any_refused = true;
+                continue;
+            }
+            const market::DispatchResult& r = rs[k];
+            any_sent = any_sent || r.sent;
+            any_refused = any_refused || !r.sent;
             if (r.sent) {
                 self->journal_.mark_dispatched(op_ids[k], self->now(), r.broker_order_id);
                 if (auto* o = self->find(refs[k])) {
@@ -1584,6 +1672,12 @@ BracketSubmitResult OrderService::send_bracket(std::array<market::OrderRequest, 
             if (*in_call && refused_now->isEmpty()) *refused_now = msg;
             Q_EMIT self->dispatch_failed(refs[k], msg);
         }
+        // A broker that broke the all-or-none rule: the legs it took are cancelled by the bracket rule (a leg rejected while
+        // the entry has filled nothing), once they can be named. Said, so the owner isn't told nothing went out.
+        if (any_sent && any_refused) {
+            qWarning().noquote() << "Bracket: the broker took only part of it; cancelling the rest" << refs[0];
+            if (*in_call) *refused_now = tr("The broker took only part of the bracket, so the app cancels the orders it took.");
+        }
     });
     *in_call = false;
     for (int k = 0; k < 3; ++k) res.order_refs[k] = refs[k];
@@ -1599,25 +1693,34 @@ QString OrderService::bracket_flag(const QString& bracket_id) const {
     const auto* e = bracket_leg(bracket_id, market::BracketRole::Entry);
     if (!e || !positions_complete(e->broker)) return {};
     const auto live = [](const TrackedOrder& o) { return pending_or_working(o.state) || (o.state == OrderState::Unknown && !o.resolved); };
-    double hold = 0;
+    const QString& sym = e->request.instrument.code;
+    const Side entry_side = e->request.side;
+    const Side exit_side = entry_side == Side::Buy ? Side::Sell : Side::Buy;
+    // This bracket's own working exits; nothing to flag without them.
+    bool has_exits = false;
     for (const auto& ref : brackets_.value(bracket_id))
-        if (const auto* o = order(ref); o && market::is_exit(o->request.bracket_role) && live(*o))
-            hold = std::max(hold, std::max(0.0, o->request.quantity - o->filled()));
-    if (hold < kEps) return {};
-    const auto pos = position(e->broker, e->account, e->request.instrument.code);
+        if (const auto* o = order(ref); o && market::is_exit(o->request.bracket_role) && live(*o)) has_exits = true;
+    if (!has_exits) return {};
+    const auto pos = position(e->broker, e->account, sym);
     if (!pos) return {};
-    // The position on the side the exits close, with the bracket's own fills the list doesn't show yet (it lags them).
-    const double sign = e->request.side == Side::Buy ? 1 : -1;
-    double held_qty = sign * *pos;
+    // Over the symbol, not the one bracket: every bracket's exits (once each) and the other working closing orders, against
+    // the position (with the fills the list doesn't show yet: it lags them) and what the working entries may still add.
+    double closing = bracket_exit_hold(e->broker, e->account, sym, exit_side);
+    double held_qty = (entry_side == Side::Buy ? 1 : -1) * *pos, to_come = 0;
     const Millis as_of = positions_of(e->broker).time;
-    for (const auto& ref : brackets_.value(bracket_id))
-        if (const auto* o = order(ref))
-            for (const auto& [id, x] : o->executions)
-                if (x.received > as_of) held_qty += o->request.bracket_role == market::BracketRole::Entry ? x.qty : -x.qty;
-    // What the entry may still add while it works.
-    const double to_come = live(*e) ? e->remaining() : 0;
-    if (hold <= held_qty + to_come + kEps) return {};
-    return tr("Position %1, exits for %2").arg(qty_text(held_qty), qty_text(hold));
+    for (const auto& o : orders_) {
+        if (o.broker != e->broker || o.account != e->account || o.request.instrument.code.compare(sym, Qt::CaseInsensitive) != 0) continue;
+        for (const auto& [id, x] : o.executions)
+            if (x.received > as_of) held_qty += o.request.side == entry_side ? x.qty : -x.qty;
+        if (!live(o) || market::is_exit(o.request.bracket_role)) continue;
+        double qty = std::max(o.request.quantity, o.net_floor);
+        if (o.pending_amend) qty = std::max(qty, o.pending_amend->quantity);
+        const double rest = std::max(0.0, qty - o.filled());
+        if (o.request.side == exit_side) closing += rest;
+        else if (o.request.bracket_role == market::BracketRole::Entry) to_come += rest;
+    }
+    if (closing <= held_qty + to_come + kEps) return {};
+    return tr("Position %1, exits for %2").arg(qty_text(held_qty), qty_text(closing));
 }
 
 void OrderService::schedule_orphan_check(const QString& bracket_id) {
@@ -1633,23 +1736,41 @@ void OrderService::schedule_orphan_check(const QString& bracket_id) {
 void OrderService::cancel_orphans(const QString& bracket_id) {
     // An entry that ended with nothing filled leaves exits that can only open a position nobody asked for. The brokers are
     // expected to cancel them with it; the app doesn't rely on that (B2). A partly filled entry keeps its exits (D4).
+    // Two rules, both only while the entry has filled nothing (a partly filled entry keeps its exits: they protect the
+    // filled shares, D4), and only on the broker's own word (a Rejected only an error report said may be overridden):
+    //  - the entry ended: its exits can only open a position nobody asked for;
+    //  - an exit was rejected (a broker that took only part of the bracket): the entry would fill with one exit or none.
     const auto* e = bracket_leg(bracket_id, market::BracketRole::Entry);
-    if (!e || !terminal(e->state) || e->state == OrderState::Replaced || e->state == OrderState::Filled || e->filled() > kEps) return;
-    const QString why = tr("The entry ended unfilled, so the app cancelled this exit.");
+    if (!e || role_filled(bracket_id, market::BracketRole::Entry) > kEps) return;
+    const bool entry_dead = terminal(e->state) && e->state != OrderState::Replaced && e->state != OrderState::Filled && !e->final_from_error;
+    bool exit_rejected = false;
+    for (auto role : {market::BracketRole::TakeProfit, market::BracketRole::StopLoss})
+        if (const auto* x = bracket_leg(bracket_id, role); x && x->state == OrderState::Rejected && !x->final_from_error) exit_rejected = true;
+    if (!entry_dead && !exit_rejected) return;
+    // Its own changes (the cancels, the messages) don't queue another check: a refused cancel is tried again at the next
+    // reconcile, not on every turn of the event loop. The broker's answers to the cancels do queue one, as any change does.
+    in_orphan_check_ = true;
+    const QString why = entry_dead ? tr("The entry ended unfilled, so the app cancelled this exit.")
+                                   : tr("An exit of this bracket was rejected, so the app cancelled the rest of the bracket.");
     for (const auto& ref : brackets_.value(bracket_id)) {
         const auto* x = order(ref);
-        if (!x || !market::is_exit(x->request.bracket_role) || !x->cancellable() || x->pending_cancel) continue;
-        const auto r = cancel(ref);
-        if (!r.sent) {
-            qWarning().noquote() << "Bracket: couldn't cancel the exit of an unfilled entry" << ref << r.message;
+        if (!x || x->pending_cancel || !x->app_owned) continue;
+        if (entry_dead && !market::is_exit(x->request.bracket_role)) continue;
+        if (!(x->working() || x->state == OrderState::Unknown)) continue;
+        if (!x->cancellable()) {
+            // Unknown, or not yet named by the broker: checked again when it reports the order, and at each reconcile.
             continue;
         }
+        const auto r = cancel(ref);
         if (auto* o = find(ref)) {
-            o->message = why;
-            journal_local(*o, o->state, why);
+            // A failed cancel stays on the order, and is tried again at the next check (each reconcile, each change).
+            o->message = r.sent ? why : tr("%1 The app couldn't send the cancel (%2); it tries again.").arg(why, r.message);
+            if (r.sent) journal_local(*o, o->state, why);
             changed(*o);
         }
+        if (!r.sent) qWarning().noquote() << "Bracket: couldn't cancel" << ref << r.message;
     }
+    in_orphan_check_ = false;
 }
 
 const TrackedOrder* OrderService::order(const QString& order_ref) const {
@@ -1717,7 +1838,7 @@ void OrderService::changed(const TrackedOrder& o) {
     }
     track_unknown(o);
     // A bracket's leg changed: its exits may be orphans now (B2). Checked once the event loop turns.
-    if (!o.request.bracket_id.isEmpty()) schedule_orphan_check(o.request.bracket_id);
+    if (!o.request.bracket_id.isEmpty() && !in_orphan_check_) schedule_orphan_check(o.request.bracket_id);
     Q_EMIT order_changed(o.order_ref);
     Q_EMIT orders_changed();
     Q_EMIT unknown_changed(unknown_count());
@@ -2176,6 +2297,10 @@ void OrderService::reconcile(const QString& broker_id) {
                     self->changed(o);
                 }
             qInfo().noquote() << "Orders reconciled with" << id << (r.ok ? "" : "(incomplete: " + r.message + ")") << r.sources.join(", ");
+            // Every bracket of this broker is checked again: a check lost to a restart (the journal already said the entry
+            // ended; the broker's report is an echo) or a cancel that failed is made here (B2).
+            for (auto it = self->brackets_.cbegin(); it != self->brackets_.cend(); ++it)
+                if (const auto* e = self->order(it.value().value(0)); e && e->broker == id) self->schedule_orphan_check(it.key());
         });
     }
 }

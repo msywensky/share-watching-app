@@ -365,7 +365,9 @@ private:
     // The account-level checks every order action shares (a cancel skips the trading switch and the live sign-off).
     std::optional<Issue> account_refusal(const QString& broker_id, const QString& account, bool for_cancel) const;
     void remember_account(const QString& broker, const QString& account);
-    QVector<Issue> validate_order(const Draft& d, const QSet<QString>& acks) const;
+    // `as_leg`: a leg checked by validate_bracket. A Place carrying bracket fields is refused otherwise: only
+    // submit_bracket places a bracket's legs (B2).
+    QVector<Issue> validate_order(const Draft& d, const QSet<QString>& acks, bool as_leg = false) const;
     // The covered-close rule's inputs for an order: whether it is against a complete position on the other side, how much
     // is held and still free to close, and how much the order would close (an amend: its new total less what has filled).
     struct CloseCheck {
@@ -432,7 +434,10 @@ private:
     // Exits whose entry ended with nothing filled are cancelled by the app (queued: checked once the event loop turns).
     void schedule_orphan_check(const QString& bracket_id);
     void cancel_orphans(const QString& bracket_id);
+    // What a bracket's legs in one role have filled, across a replace chain.
+    double role_filled(const QString& bracket_id, market::BracketRole role) const;
     QSet<QString> orphan_checks_;
+    bool in_orphan_check_{false};  // the check's own changes don't queue it again (a refused cancel would retry each turn)
 };
 
 }  // namespace swa::orders

@@ -188,6 +188,9 @@ void DemoBroker::dispatch_now(const market::OrderOp& op, std::function<void(mark
             n.request = op.request;
             n.parent_id = it->second.parent_id;
             n.oca = it->second.oca;
+            // A replaced bracket entry: its exits wait for the replacement now.
+            for (auto& [cid, c] : orders_)
+                if (c.parent_id == it->first) c.parent_id = n.id;
             it->second.state = OrderState::Replaced;
             it->second.replaced_by = n.id;
             const QString old_id = it->first;
@@ -355,7 +358,16 @@ void DemoBroker::dispatch_bracket_now(QVector<market::OrderOp> ops, std::functio
     Order e = place_order(ops[0]);
     QVector<market::DispatchResult> rs{{true, e.id, {}}};
     QStringList ids{e.id};
+    if (faults_.bracket_refuse_leg == 0) {
+        orders_.erase(e.id);
+        rs[0] = {false, {}, "refused by the demo broker (test)"};
+        ids.clear();
+    }
     for (int k = 1; k < 3; ++k) {
+        if (faults_.bracket_refuse_leg == k) {
+            rs.push_back({false, {}, "refused by the demo broker (test)"});
+            continue;
+        }
         Order x = place_order(ops[k]);
         auto& stored = orders_[x.id];
         stored.parent_id = e.id;
@@ -363,6 +375,7 @@ void DemoBroker::dispatch_bracket_now(QVector<market::OrderOp> ops, std::functio
         rs.push_back({true, x.id, {}});
         ids << x.id;
     }
+    if (faults_.bracket_short_results) rs.resize(2);
     done(rs);
     if (!faults_.drop_acks)
         later([this, ids] {
@@ -403,6 +416,16 @@ void DemoBroker::parent_ended(const Order& parent) {
         }
         const Order snapshot = x;
         later([this, snapshot] { publish_order(snapshot); });
+    }
+    // An exit the shrink filled cancels its sibling (OCO), as a fill would.
+    for (auto& [id, x] : orders_) {
+        if (x.parent_id != parent.id || x.state != OrderState::Filled) continue;
+        for (auto& [sid, y] : orders_)
+            if (sid != id && y.oca == x.oca && !y.oca.isEmpty() && (y.state == OrderState::Working || y.state == OrderState::PartiallyFilled)) {
+                y.state = OrderState::Cancelled;
+                const Order snapshot = y;
+                later([this, snapshot] { publish_order(snapshot); });
+            }
     }
 }
 
