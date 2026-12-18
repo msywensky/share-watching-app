@@ -155,6 +155,7 @@ struct TrackedOrder {
     // the app refuses to amend it: an amend from the app would send the old type back. Cancel still works.
     bool changed_outside{false};
     QStringList checked;       // sources the last reconciliation checked
+    quint64 reconcile_mark{0}; // the service's reconcile count when this order was added, then when it was sent (B3); 0 for one read from the journal
     Millis created{0}, updated{0};
     bool working() const;
     // A cancel can be sent for it: the app's own order, in a state a cancel applies to, that the broker can name. A cancel
@@ -312,6 +313,9 @@ private:
         QByteArray holdings_key;
         quint64 reconciled_generation{0};
         Millis last_reconcile{0};
+        // The number of the last reconcile that read everything it asks for (B3): a leg added before it was requested, that
+        // it didn't find, is absent from the broker.
+        quint64 reconciled_ok_seq{0};
         hub::Subscription status_sub, positions_sub, orders_sub, executions_sub;
     };
     Broker* broker(const QString& id) const;
@@ -438,6 +442,7 @@ private:
     double role_filled(const QString& bracket_id, market::BracketRole role) const;
     QSet<QString> orphan_checks_;
     bool in_orphan_check_{false};  // the check's own changes don't queue it again (a refused cancel would retry each turn)
+    quint64 reconcile_seq_{0};     // reconciles requested so far, all brokers (B3)
 };
 
 }  // namespace swa::orders

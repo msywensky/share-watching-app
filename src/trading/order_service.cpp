@@ -750,6 +750,17 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
         const auto* e = bracket_leg(target->request.bracket_id, market::BracketRole::Entry);
         const auto* tp = bracket_leg(target->request.bracket_id, market::BracketRole::TakeProfit);
         const auto* sl = bracket_leg(target->request.bracket_id, market::BracketRole::StopLoss);
+        // A change is sent only to a bracket the broker has confirmed whole: each leg reported by the broker itself, none
+        // in doubt or rejected. On IB a modify transmits, so a modify of an entry TWS holds untransmitted (its stop never
+        // arrived) would send the entry without its stop (B3).
+        auto confirmed = [](const TrackedOrder* o) {
+            return o && !o->broker_status.isEmpty() && o->state != OrderState::Unknown && o->state != OrderState::Submitting &&
+                   o->state != OrderState::Rejected;
+        };
+        if (!confirmed(e) || !confirmed(tp) || !confirmed(sl))
+            add(Issue::Refusal, "bracket.incomplete",
+                tr("The broker hasn't confirmed every order of this bracket, so none of them can be changed. Cancel it if it "
+                   "doesn't settle."));
         if (e && tp && sl) {
             // A sibling's amend that isn't confirmed yet may still land: the rule holds against both its prices.
             for (const TrackedOrder* other : {e, tp, sl})
@@ -1446,6 +1457,9 @@ QVector<Issue> OrderService::validate_bracket(const BracketDraft& d, const QSet<
     auto* b = broker(legs[0].broker);
     if (b && b->router && !b->router->capabilities().brackets)
         out.push_back(Issue{Issue::Refusal, "bracket.unsupported", tr("This broker doesn't take bracket orders here."), {}, false});
+    // Option brackets are their own phases (B9, B10: exits on the underlying's price); until then, stocks only.
+    if (legs[0].instrument.kind != InstrumentKind::Stock)
+        out.push_back(Issue{Issue::Refusal, "bracket.options", tr("Brackets are for stocks for now."), {}, false});
     if (!market::has_stop(d.stop_type))
         out.push_back(Issue{Issue::Refusal, "bracket.stop.type", tr("The stop loss must be a stop or a stop-limit order."), {}, false});
     // The exits' own checks, named by their role. What the entry already said (the account, the broker) isn't said twice.
@@ -1660,6 +1674,9 @@ BracketSubmitResult OrderService::send_bracket(std::array<market::OrderRequest, 
                 if (auto* o = self->find(refs[k])) {
                     o->dispatched = true;
                     if (!r.broker_order_id.isEmpty()) o->broker_order_id = r.broker_order_id;
+                    if (!r.message.isEmpty()) o->message = r.message;  // what the router knows about it (written untransmitted, say)
+                    // A reconcile requested from now on sees what was just written (it follows on the same link).
+                    o->reconcile_mark = self->reconcile_seq_;
                     self->changed(*o);
                 }
                 self->arm_ack_timer(refs[k]);
@@ -1736,22 +1753,34 @@ void OrderService::schedule_orphan_check(const QString& bracket_id) {
 void OrderService::cancel_orphans(const QString& bracket_id) {
     // An entry that ended with nothing filled leaves exits that can only open a position nobody asked for. The brokers are
     // expected to cancel them with it; the app doesn't rely on that (B2). A partly filled entry keeps its exits (D4).
-    // Two rules, both only while the entry has filled nothing (a partly filled entry keeps its exits: they protect the
+    // Three rules, all only while the entry has filled nothing (a partly filled entry keeps its exits: they protect the
     // filled shares, D4), and only on the broker's own word (a Rejected only an error report said may be overridden):
     //  - the entry ended: its exits can only open a position nobody asked for;
-    //  - an exit was rejected (a broker that took only part of the bracket): the entry would fill with one exit or none.
+    //  - an exit was rejected (a broker that took only part of the bracket): the entry would fill with one exit or none;
+    //  - an exit is absent (B3): never reported by the broker, and not found by a complete reconcile requested after it
+    //    was sent. On IB that is a bracket that reached TWS only in part (the app stopped between the writes, or the
+    //    connection dropped what the socket hadn't sent): TWS holds the legs it got untransmitted, and the entry is
+    //    cancelled rather than ever transmitted without its exits.
     const auto* e = bracket_leg(bracket_id, market::BracketRole::Entry);
     if (!e || role_filled(bracket_id, market::BracketRole::Entry) > kEps) return;
     const bool entry_dead = terminal(e->state) && e->state != OrderState::Replaced && e->state != OrderState::Filled && !e->final_from_error;
-    bool exit_rejected = false;
-    for (auto role : {market::BracketRole::TakeProfit, market::BracketRole::StopLoss})
-        if (const auto* x = bracket_leg(bracket_id, role); x && x->state == OrderState::Rejected && !x->final_from_error) exit_rejected = true;
-    if (!entry_dead && !exit_rejected) return;
+    const auto* br = broker(e->broker);
+    const quint64 reconciled = br ? br->reconciled_ok_seq : 0;
+    bool exit_rejected = false, exit_absent = false;
+    for (auto role : {market::BracketRole::TakeProfit, market::BracketRole::StopLoss}) {
+        const auto* x = bracket_leg(bracket_id, role);
+        if (x && x->state == OrderState::Rejected && !x->final_from_error) exit_rejected = true;
+        // Never reported by the broker at all, and not found by a complete reconcile requested after it was sent (or read
+        // from the journal): whatever its id, the broker doesn't have it.
+        if (x && x->state == OrderState::Unknown && x->broker_status.isEmpty() && reconciled > x->reconcile_mark) exit_absent = true;
+    }
+    if (!entry_dead && !exit_rejected && !exit_absent) return;
     // Its own changes (the cancels, the messages) don't queue another check: a refused cancel is tried again at the next
     // reconcile, not on every turn of the event loop. The broker's answers to the cancels do queue one, as any change does.
     in_orphan_check_ = true;
-    const QString why = entry_dead ? tr("The entry ended unfilled, so the app cancelled this exit.")
-                                   : tr("An exit of this bracket was rejected, so the app cancelled the rest of the bracket.");
+    const QString why = entry_dead      ? tr("The entry ended unfilled, so the app cancelled this exit.")
+                        : exit_rejected ? tr("An exit of this bracket was rejected, so the app cancelled the rest of the bracket.")
+                                        : tr("An exit of this bracket never reached the broker, so the app cancelled the rest of the bracket.");
     for (const auto& ref : brackets_.value(bracket_id)) {
         const auto* x = order(ref);
         if (!x || x->pending_cancel || !x->app_owned) continue;
@@ -1782,6 +1811,7 @@ const TrackedOrder* OrderService::order(const QString& order_ref) const {
 TrackedOrder& OrderService::add_order(TrackedOrder o) {
     orders_.push_back(std::move(o));
     TrackedOrder& added = orders_.back();
+    added.reconcile_mark = reconcile_seq_;
     if (!by_ref_.contains(added.order_ref)) by_ref_.insert(added.order_ref, &added);  // the first with a ref wins
     if (!added.request.bracket_id.isEmpty() && !brackets_[added.request.bracket_id].contains(added.order_ref))
         brackets_[added.request.bracket_id].append(added.order_ref);
@@ -2285,11 +2315,13 @@ void OrderService::reconcile(const QString& broker_id) {
         const QString id = b->id;
         watch_open_orders(*b);
         QPointer<OrderService> self(this);
-        b->router->reconcile([self, id](market::ReconcileResult r) {
+        const quint64 asked = ++reconcile_seq_;
+        b->router->reconcile([self, id, asked](market::ReconcileResult r) {
             if (!self) return;
             auto* br = self->broker(id);
             if (!br) return;
             br->last_reconcile = self->now();
+            if (r.ok) br->reconciled_ok_seq = std::max(br->reconciled_ok_seq, asked);
             for (auto& o : self->orders_)
                 if (o.broker == id && o.state == OrderState::Unknown) {
                     o.checked = r.sources;

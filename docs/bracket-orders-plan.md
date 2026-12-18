@@ -416,7 +416,66 @@ After the code review and the trading-safety review:
     from TWS.
   - A partial entry fill then a cancel of the entry: do the exits shrink to the filled quantity, stay at full size, or
     get cancelled? (D3, D4; decides whether B8 may relax the netting.)
+  - A stop loss's trigger: note whether TWS shows the default trigger method for the attached stop.
   - The results go in decision 0018.
+
+**As built (2026-12-17).**
+- **The write.** `dispatch_bracket` checks every leg (`op_problem`, which runs each `still_valid`) before the contract
+  lookup, again on the feed thread, and again when the rate limit takes the block. One leg that fails refuses all
+  three with its reason. The group's deadline is its earliest leg's. The three ids are taken in one feed-thread step,
+  and the entry's id is the children's `parentId`.
+- **The OCA group** is the bracket id, with OCA type 2: reduce the other exit by each fill, with overfill protection.
+  The paper check is to confirm that TWS keeps it on attached children.
+- **The rate limit.** `MessageBucket::push_block` queues the three as one item in the orders lane. It waits until the
+  rate allows all of them at once, never writes a subset, and orders behind it don't pass it. `still_valid` runs once,
+  before the first write.
+- **A bracket that reaches TWS only in part.** The three frames are written in one step, so the app's own writes don't
+  stop part way: `write_frame` only buffers. The real case is the connection dying while the socket's buffer still holds
+  the stop, after TWS got the entry (and maybe the target).
+  - The router keeps each bracket written on a connection whose stop TWS hasn't reported yet (`unconfirmed_`). When
+    that connection is lost, the entry and target of each one go to `inert_`. They are cancelled on the next connection,
+    but only if it reaches the same accounts. If the stop had in fact arrived, the bracket was transmitted. The entry's
+    cancel then cancels it whole while unfilled, or fails on a filled entry, and its exits stay.
+  - The order service's absent rule covers the same case after a restart.
+  - Any amend of a leg is refused until the broker has confirmed all three (`bracket.incomplete`). On IB a modify
+    transmits, so modifying an entry TWS holds untransmitted would send it without its stop. The router also refuses a
+    modify of an order in `inert_`, `cleaning_` or an unconfirmed bracket.
+- **A write that stops part way** (only with the test's write fault; defence in depth). The legs written are answered
+  sent (with their ids and a message, which the order shows) and the others refused. The order service then cancels what was taken (B2's rule);
+  the cancels fail while the connection is down and are retried at the reconcile. The router also keeps the written
+  ids (`inert_`) and cancels them first thing on the next connection. An error about one of those is only a notice,
+  unless it says cancelled.
+- **After the app stopped between the writes.** A restart restores the three as maybe sent. The order service's orphan
+  rule gains a third case. An exit that is Unknown and never reported by the broker, after a complete reconcile
+  requested after it was sent (a counter, not a clock; for a leg read from the journal, any reconcile of this run), is
+  absent, whatever its id.
+  - The IB router no longer merges a reconcile asked for while one runs into that one. The later caller gets the next
+    one, so a reconcile never answers for orders sent after its requests went out. The rest of its bracket is cancelled
+  while the entry has filled nothing. This acts only if TWS reports the untransmitted entry to the reconcile, which
+  the paper case checks. If TWS doesn't, the entry has no id the app could cancel by, and TWS erases it at logout.
+  The three stay Unknown for the owner to resolve.
+- **Reading children back.** `OrderDetails` gains `parent_broker_id` and `oca_group`. The router keeps each child's
+  parent and OCA group as TWS reports them (`legs_`, across connections). A child's modify re-sends them. A modify of a
+  child the router doesn't know (after a restart, before TWS reports it) is refused, never sent unattached. The service
+  doesn't use the two fields yet. An outside order's bracket isn't indexed, so the app never cancels one.
+- **Held.** A `PreSubmitted` child maps to Working, so Held is derived as in B2.
+- **Options.** `validate_bracket` refuses any instrument that isn't a stock (`bracket.options`) until B9 and B10, and
+  the IB router sends only STK contracts as a bracket. Its own check also wants the three roles, one bracket id, one
+  account, one quantity, and exits opposite the entry.
+- **The stop's trigger.** IB's default trigger (0) is the last trade for listed stocks, while the stop-side check uses
+  the bid and ask. A sell stop below the bid triggers only on a trade below the bid, a real move, so B3 keeps the
+  default. The paper checklist asks for one example; changing the trigger method is for B8 if needed.
+- **Cleanup errors.** An id leaves `cleaning_` on its first error or orderStatus. `legs_` drops a child when TWS
+  reports it Filled or Cancelled.
+- **Tests.**
+  - The scripted TWS of the conformance suite holds untransmitted orders until a transmitting one, keeps children
+    PreSubmitted until the parent fills, cancels the children with the parent, and cancels the siblings on a
+    child's full fill. So the conformance bracket section now runs on IB too.
+  - `IbClient::set_write_fault` (tests) fails a write, for the part-way cases.
+- **Paper case.** `[.ib-live]` "a real paper TWS takes a bracket…" places one AAPL share far from the market. It
+  prints what TWS reports for an untransmitted entry and whether `reqAllOpenOrders` lists it, checks the children's
+  parent and PreSubmitted, modifies the stop, and cancels the entry, which must cancel all three. The other checklist
+  items are by hand in TWS.
 
 ### B4. Alpaca stock brackets
 

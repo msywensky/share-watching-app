@@ -119,7 +119,7 @@ std::optional<FieldWriter> encode_place_order(int order_id, const Contract& c, c
     w.put_empty().put_empty().put_empty();    // faGroup, faMethod, faPercentage
     w.put_empty();                            // modelCode
     w.put_int(0).put_empty().put_int(-1);     // shortSaleSlot, designatedLocation, exemptCode
-    w.put_int(0).put_empty().put_empty();     // ocaType, rule80A, settlingFirm
+    w.put_int(o.oca_type).put_empty().put_empty();  // ocaType, rule80A, settlingFirm
     w.put_bool(false);                        // allOrNone
     w.put_empty().put_empty();                // minQty, percentOffset
     w.put_bool(false).put_bool(false);        // eTradeOnly, firmQuoteOnly

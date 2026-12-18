@@ -403,6 +403,7 @@ struct OrderParams {
     QString account;
     QString order_ref;
     QString oca_group;
+    int oca_type{0};                     // 0: none; 1 cancel, 2 reduce with overfill protection, 3 reduce without
     QString good_till_date;
     int parent_id{0};
     bool transmit{true};

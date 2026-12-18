@@ -8,6 +8,7 @@
 #include <QPointer>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 #include "base/base.hpp"
@@ -36,6 +37,27 @@ bool refuses_change(int code) { return code == 161 || code == 10147 || code == 1
 // IB's answers that say a modify was not made: can't modify a filled order (104), the modify doesn't match the order (105),
 // no such order (135), and the price and size rules (110, 111).
 bool refuses_modify(int code) { return code == 104 || code == 105 || code == 135 || code == 110 || code == 111; }
+
+// A bracket child's OCA type: reduce the other exit by each fill, with overfill protection (B3). Checked on paper.
+constexpr int kBracketOcaType = 2;
+
+// The answer is definite and in time: OrderService tells the owner "not sent" (or Unknown) at its acknowledgement
+// timeout, so an op that is still waiting (for a contract lookup, the feed thread, or the rate limit's queue) at its
+// deadline is refused, and nothing writes it afterwards. The gate decides, exactly once, between "refused" and
+// "being written": waiting -> queued (handed to the rate limit) -> writing, or -> refused from either of the first two.
+struct Gate {
+    std::atomic<int> state{0};  // 0 waiting, 1 queued, 2 refused, 3 writing
+    std::atomic<bool> answered{false};
+    bool claim_queue() { int w = 0; return state.compare_exchange_strong(w, 1); }
+    bool claim_write() { int q = 1; return state.compare_exchange_strong(q, 3); }
+    bool claim_refuse() {
+        int s = state.load();
+        while (s == 0 || s == 1)
+            if (state.compare_exchange_weak(s, 2)) return true;
+        return false;
+    }
+    bool first_answer() { return !answered.exchange(true); }
+};
 
 }  // namespace
 
@@ -92,7 +114,10 @@ IbOrderRouter::IbOrderRouter(IbClient& client, IbContracts& contracts, hub::Data
         if (decode_market_rule(r, rule)) on_market_rule(rule);
     });
     client_.on_error([this](const ErrorMsg& e) { on_error(e); });
-    client_.on_ready([this](Connection&) { read_only_ = false; });  // a new connection: TWS's settings may have changed
+    client_.on_ready([this](Connection& conn) {
+        read_only_ = false;  // a new connection: TWS's settings may have changed
+        cancel_inert(conn.accounts());
+    });
     client_.on_lost([this] {
         link_down_ = false;
         std::map<int, std::function<void(market::OrderPreview)>> previews;
@@ -100,6 +125,14 @@ IbOrderRouter::IbOrderRouter(IbClient& client, IbContracts& contracts, hub::Data
             std::lock_guard l(m_);
             previews.swap(previews_);
             preview_partial_.clear();
+            // A bracket whose stop TWS never reported on this connection may have reached TWS only in part (the socket
+            // took the entry, not the stop): TWS would hold the entry (and target) untransmitted. They are cancelled on
+            // the next connection, rather than left where a later transmitting write could send them without a stop.
+            for (const auto& g : std::as_const(unconfirmed_)) {
+                if (acked_.contains(g.ids[2])) continue;
+                for (int k = 0; k < 2; ++k) inert_.insert(g.ids[k], {g.refs[k], g.account});
+            }
+            unconfirmed_.clear();
             refs_.clear();  // open orders refill it when the next connection reports them
             acked_.clear();
         }
@@ -129,6 +162,8 @@ market::BrokerCapabilities IbOrderRouter::capabilities() const {
     c.multi_leg = false;
     c.reports_commission = true;
     c.modify_keeps_id = true;
+    c.brackets = true;            // B3: a parent and two attached children, only the last write transmitting
+    c.bracket_leg_modify = true;  // a child is modified by re-sending it with its id, parentId and OCA group
     return c;
 }
 
@@ -355,23 +390,7 @@ void IbOrderRouter::dispatch(const market::OrderOp& op, std::function<void(marke
         done({false, {}, why});
         return;
     }
-    // The answer is definite and in time: OrderService tells the owner "not sent" (or Unknown) at its acknowledgement
-    // timeout, so an op that is still waiting (for a contract lookup, the feed thread, or the rate limit's queue) at its
-    // deadline is refused here, and nothing writes it afterwards. The gate decides, exactly once, between "refused" and
-    // "being written": waiting -> queued (handed to the rate limit) -> writing, or -> refused from either of the first two.
-    struct Gate {
-        std::atomic<int> state{0};  // 0 waiting, 1 queued, 2 refused, 3 writing
-        std::atomic<bool> answered{false};
-        bool claim_queue() { int w = 0; return state.compare_exchange_strong(w, 1); }
-        bool claim_write() { int q = 1; return state.compare_exchange_strong(q, 3); }
-        bool claim_refuse() {
-            int s = state.load();
-            while (s == 0 || s == 1)
-                if (state.compare_exchange_weak(s, 2)) return true;
-            return false;
-        }
-        bool first_answer() { return !answered.exchange(true); }
-    };
+    // The gate (above) makes the answer definite and in time.
     auto gate = std::make_shared<Gate>();
     QPointer<IbOrderRouter> self(this);
     auto answer = [self, gate, done](market::DispatchResult r) {
@@ -413,9 +432,35 @@ void IbOrderRouter::dispatch(const market::OrderOp& op, std::function<void(marke
                 refused(tr("No valid order id."));
                 return;
             }
+            ibproto::OrderParams p = params;
+            std::optional<Leg> leg;
+            bool held_back = false;
+            if (op.kind == market::OrderOp::Amend) {
+                std::lock_guard l(self->m_);
+                if (auto it = self->legs_.constFind(id); it != self->legs_.cend()) leg = *it;
+                held_back = self->inert_.contains(id) || self->cleaning_.contains(id);
+                for (const auto& g : std::as_const(self->unconfirmed_))
+                    if (g.ids[0] == id || g.ids[1] == id) held_back = true;
+            }
+            if (held_back) {
+                // A modify transmits: of an order TWS may hold untransmitted, it would send the entry without its stop.
+                refused(tr("This order is part of a bracket TWS hasn't confirmed whole; it can't be changed (the app cancels it if it didn't arrive whole)."));
+                return;
+            }
+            if (op.kind == market::OrderOp::Amend && (leg || market::is_exit(op.request.bracket_role))) {
+                // A bracket child is modified with what TWS knows it by: its parent and its OCA group. Without them TWS
+                // would take it as a new, unattached order. (A child is known by what TWS reported, whatever the request says.)
+                if (!leg || leg->parent_id <= 0) {
+                    refused(tr("TWS hasn't reported this exit's bracket yet. Try again after the orders are checked."));
+                    return;
+                }
+                p.parent_id = leg->parent_id;
+                p.oca_group = leg->oca_group;
+                p.oca_type = kBracketOcaType;
+            }
             std::optional<ibproto::FieldWriter> msg;
             if (op.kind == market::OrderOp::Cancel) msg = ibproto::encode_cancel_order(id);
-            else if (c) msg = ibproto::encode_place_order(id, *c, params, false);
+            else if (c) msg = ibproto::encode_place_order(id, *c, p, false);
             if (!msg) {
                 refused(tr("The order can't be encoded (single-leg orders only)."));
                 return;
@@ -463,6 +508,177 @@ void IbOrderRouter::dispatch(const market::OrderOp& op, std::function<void(marke
     });
 }
 
+void IbOrderRouter::cancel_inert(const QStringList& accounts) {
+    // Orders TWS may hold untransmitted (a bracket that reached it only in part): cancelled on the next connection, before
+    // anything else is sent for them. Only on a connection to the same accounts: an id names an order of this client on
+    // that TWS, and another TWS on the same port would be a different one.
+    QHash<int, Inert> inert;
+    {
+        std::lock_guard l(m_);
+        for (auto it = inert_.cbegin(); it != inert_.cend(); ++it) {
+            if (!accounts.contains(it.value().account)) {
+                qWarning().noquote() << "IB orders: not cancelling untransmitted order" << it.key()
+                                     << "on this connection: its account isn't on it";
+                continue;
+            }
+            inert.insert(it.key(), it.value());
+            refs_.insert(it.key(), it.value().ref);  // its cancel's answer is about this order
+            cleaning_.insert(it.key());
+        }
+        inert_.clear();
+    }
+    for (auto it = inert.cbegin(); it != inert.cend(); ++it) {
+        qInfo().noquote() << "IB orders: cancelling untransmitted bracket order" << it.key();
+        client_.send_order(ibproto::encode_cancel_order(it.key()), [](bool) {});
+    }
+}
+
+void IbOrderRouter::dispatch_bracket(const market::OrderOp& entry, const market::OrderOp& take_profit, const market::OrderOp& stop_loss,
+                                     std::function<void(QVector<market::DispatchResult>)> done) {
+    const std::array<market::OrderOp, 3> ops{entry, take_profit, stop_loss};
+    const Millis start = now_ms();
+    // The group's deadline is its earliest leg's: every leg was confirmed together.
+    Millis deadline = 0;
+    for (const auto& op : ops) {
+        const Millis d = op.deadline > 0 ? op.deadline : start + dispatch_max_age_ms_;
+        deadline = deadline == 0 ? d : std::min(deadline, d);
+    }
+    const QString too_late = tr("The bracket waited too long for the broker and was not sent. Confirm it again.");
+    auto all = [](const QString& why) {
+        const market::DispatchResult r{false, {}, why};
+        return QVector<market::DispatchResult>{r, r, r};
+    };
+    // Every leg's checks, on whichever thread asks: one that fails refuses all three with its reason.
+    QPointer<IbOrderRouter> self(this);
+    auto problem = [self, ops, deadline, too_late]() -> QString {
+        if (!self) return tr("The broker connection was closed.");
+        for (const auto& op : ops)
+            if (QString why = market::op_problem(op, self->connection_generation(), self->trading_blocked(), now_ms(), deadline, too_late);
+                !why.isEmpty())
+                return why;
+        return {};
+    };
+    if (const QString why = problem(); !why.isEmpty()) {
+        done(all(why));
+        return;
+    }
+    bool shape = entry.request.bracket_role == market::BracketRole::Entry && take_profit.request.bracket_role == market::BracketRole::TakeProfit &&
+                 stop_loss.request.bracket_role == market::BracketRole::StopLoss && !entry.request.bracket_id.isEmpty() &&
+                 entry.request.instrument.kind == InstrumentKind::Stock;
+    for (const auto& op : ops) {
+        shape = shape && op.kind == market::OrderOp::Place && op.request.contract.ref == entry.request.contract.ref &&
+                op.request.bracket_id == entry.request.bracket_id && op.request.account == entry.request.account &&
+                std::abs(op.request.quantity - entry.request.quantity) < 1e-9;
+        if (&op != &ops[0]) shape = shape && op.request.side != entry.request.side;
+    }
+    if (!shape) {
+        done(all(tr("Not a bracket this router can send: a stock entry and its two exits, for one contract and quantity.")));
+        return;
+    }
+    auto gate = std::make_shared<Gate>();
+    auto answer = [self, gate, done](QVector<market::DispatchResult> rs) {
+        if (!gate->first_answer()) return;
+        QMetaObject::invokeMethod(self ? self.data() : static_cast<QObject*>(qApp), [done, rs] { done(rs); }, Qt::QueuedConnection);
+    };
+    auto refuse = [gate, answer, all](const QString& why) {
+        if (gate->claim_refuse()) answer(all(why));
+    };
+    QTimer::singleShot(std::max<Millis>(0, deadline - start), this, [gate, done, too_late, all] {
+        if (gate->claim_refuse() && gate->first_answer()) done(all(too_late));
+    });
+    with_contract(entry.request, [self, ops, refuse, answer, gate, problem, deadline, too_late](std::optional<ibproto::Contract> c) {
+        if (!self) return;
+        if (!c) {
+            refuse(tr("The contract couldn't be identified."));
+            return;
+        }
+        if (c->sec_type != QStringLiteral("STK")) {  // option brackets need price conditions (B9, B10)
+            refuse(tr("Brackets on IB are for stocks."));
+            return;
+        }
+        if (now_ms() > deadline) {
+            refuse(too_late);
+            return;
+        }
+        std::array<ibproto::OrderParams, 3> params{self->params_for(ops[0].request), self->params_for(ops[1].request),
+                                                   self->params_for(ops[2].request)};
+        const QString oca = ops[0].request.bracket_id;
+        for (int k = 0; k < 3; ++k) {
+            params[k].transmit = k == 2;  // only the last write transmits: TWS sends nothing to IB before the whole group is in
+            if (k > 0) {
+                params[k].oca_group = oca;
+                params[k].oca_type = kBracketOcaType;
+            }
+        }
+        self->client_.post([self, ops, c = *c, params, gate, answer, refuse, problem, oca](ibproto::Connection& conn) mutable {
+            if (!self) return;
+            if (const QString why = problem(); !why.isEmpty()) {
+                refuse(why);
+                return;
+            }
+            std::array<int, 3> ids{};
+            for (auto& id : ids) id = conn.next_request_id();
+            if (ids[0] <= 0 || ids[1] <= 0 || ids[2] <= 0) {
+                refuse(tr("No valid order id."));
+                return;
+            }
+            params[1].parent_id = params[2].parent_id = ids[0];
+            std::vector<ibproto::FieldWriter> msgs;
+            for (int k = 0; k < 3; ++k) {
+                auto m = ibproto::encode_place_order(ids[k], c, params[k], false);
+                if (!m) {
+                    refuse(tr("The order can't be encoded (single-leg orders only)."));
+                    return;
+                }
+                msgs.push_back(*m);
+            }
+            if (!gate->claim_queue()) return;  // the deadline timer refused it already
+            {
+                std::lock_guard l(self->m_);
+                for (int k = 0; k < 3; ++k) self->refs_.insert(ids[k], ops[k].request.order_ref);
+            }
+            self->client_.send_order_block(msgs, [self, ids, ops, answer, oca](int n) {
+                QVector<market::DispatchResult> rs;
+                if (self && n > 0) {
+                    std::lock_guard l(self->m_);
+                    for (int k = 1; k < n; ++k) self->legs_.insert(ids[k], {ids[0], oca});
+                    if (n == 3) {
+                        // Until TWS reports the stop, the bracket may have reached it only in part (on_lost).
+                        Group g;
+                        g.ids = ids;
+                        for (int k = 0; k < 3; ++k) g.refs[k] = ops[k].request.order_ref;
+                        g.account = ops[0].request.account;
+                        self->unconfirmed_.insert(ids[2], g);
+                    } else {
+                        // The connection closed part way: TWS holds what it got untransmitted (it can't fill). Cancelled
+                        // on the next connection; the order service cancels them too.
+                        for (int k = 0; k < n; ++k) self->inert_.insert(ids[k], {ops[k].request.order_ref, ops[k].request.account});
+                    }
+                }
+                for (int k = 0; k < 3; ++k) {
+                    if (k < n)
+                        rs.push_back({true, QString::number(ids[k]),
+                                      n < 3 ? tr("Written to TWS untransmitted: the connection closed before the bracket's last order. "
+                                                 "The app cancels it when TWS reconnects.")
+                                            : QString()});
+                    else
+                        rs.push_back({false, {}, n == 0 ? tr("The connection closed before the bracket was written.")
+                                                        : tr("The connection closed before this order was written.")});
+                }
+                answer(rs);
+            }, [self, gate, problem, answer, refuse]() {
+                if (!self) return false;
+                // The last look, at the write of the block: every leg's still_valid, the generation, the deadline.
+                if (const QString why = problem(); !why.isEmpty()) {
+                    refuse(why);
+                    return false;
+                }
+                return gate->claim_write();
+            });
+        }, [refuse] { refuse(tr("Not connected to TWS.")); });
+    });
+}
+
 // ================================================================ incoming (feed thread)
 void IbOrderRouter::on_order_status(const ibproto::OrderStatus& s) {
     // Every order id IB reports raises our next id, whichever client placed the order.
@@ -473,6 +689,9 @@ void IbOrderRouter::on_order_status(const ibproto::OrderStatus& s) {
     if (s.order_id > 0 && own(s.client_id)) {
         std::lock_guard l(m_);
         acked_.insert(s.order_id);  // IB knows this order: an error about it later is not a rejection
+        unconfirmed_.remove(s.order_id);  // a bracket's stop reported: TWS has the whole bracket
+        cleaning_.remove(s.order_id);     // TWS answered the cleanup (an error about the id later is about the order again)
+        if (s.status == "Filled" || s.status == "Cancelled" || s.status == "ApiCancelled") legs_.remove(s.order_id);
     }
     market::OrderUpdate u;
     u.handle = {kId, own(s.client_id) ? ref_of(s.order_id) : QString(), id_text(s.order_id, s.client_id)};
@@ -544,7 +763,9 @@ void IbOrderRouter::on_open_order(const ibproto::OpenOrder& oo, bool completed) 
     if (o.order_id > 0 && own(o.client_id)) {
         std::lock_guard l(m_);
         acked_.insert(o.order_id);
+        unconfirmed_.remove(o.order_id);
         if (!o.order_ref.isEmpty()) refs_.insert(o.order_id, o.order_ref);
+        if (o.parent_id > 0) legs_.insert(o.order_id, {o.parent_id, o.oca_group});  // as TWS has it, for a modify
     }
     market::OrderUpdate u;
     const bool mine = own(o.client_id) && !o.order_ref.isEmpty();
@@ -566,6 +787,8 @@ void IbOrderRouter::on_open_order(const ibproto::OpenOrder& oo, bool completed) 
     d.type = market::order_type_from_code(o.order_type).value_or(market::OrderType::Limit);
     d.limit_price = d.type == market::OrderType::Stop ? kNaN : o.lmt_price.value_or(kNaN);
     if (market::has_stop(d.type)) d.stop_price = o.aux_price.value_or(kNaN);
+    if (o.parent_id > 0) d.parent_broker_id = id_text(o.parent_id, o.client_id);
+    d.oca_group = o.oca_group;
     u.details = d;
     if (o.has_conditions) u.message = tr("Has conditions the app doesn't read: change it in TWS.");
     u.source = completed ? "completed_order" : "open_order";
@@ -598,6 +821,13 @@ void IbOrderRouter::on_error(const ibproto::ErrorMsg& e) {
             cb = it->second;
             previews_.erase(it);
             preview_partial_.erase(e.id);
+        } else if (cleaning_.contains(e.id)) {
+            // The router's own cancel of an untransmitted order (B3): TWS may no longer have it (logged out, or cancelled
+            // already). Only its cancel says something about the order.
+            cleaning_.remove(e.id);
+            ref = refs_.value(e.id);
+            if (ibproto::classify_error(e.code, e.text) != ibproto::ErrorClass::OrderCancelled || ref.isEmpty()) return;
+            acked = true;
         } else if (refs_.contains(e.id)) {
             ref = refs_.value(e.id);
             acked = acked_.contains(e.id);
@@ -655,8 +885,9 @@ void IbOrderRouter::reconcile(std::function<void(market::ReconcileResult)> done)
         done({false, {}, tr("Not connected to TWS.")});
         return;
     }
-    if (rec_) {  // one at a time; this caller gets the same answer
-        rec_->waiting.push_back(std::move(done));
+    if (rec_) {
+        // One at a time. This caller gets the next one, not this one's answer: this one's requests went out before it asked.
+        rec_next_.push_back(std::move(done));
         return;
     }
     rec_ = std::make_unique<Rec>();
@@ -695,6 +926,15 @@ void IbOrderRouter::finish_reconcile(bool ok, const QString& message) {
     if (rec->completed) r.sources << tr("completed orders (as far back as TWS keeps)");
     if (rec->execs) r.sources << tr("executions (today's, or as many days as TWS keeps)");
     for (auto& w : rec->waiting) w(r);
+    // Those that asked while it ran: a new reconcile (the first starts it, the rest join it before it sends anything).
+    auto next = std::move(rec_next_);
+    rec_next_.clear();
+    if (next.empty()) return;
+    reconcile(std::move(next.front()));
+    for (size_t i = 1; i < next.size(); ++i) {
+        if (rec_) rec_->waiting.push_back(std::move(next[i]));  // asked before this one went out: it covers them
+        else reconcile(std::move(next[i]));                      // it couldn't start (not connected): each is answered
+    }
 }
 
 void IbOrderRouter::finish_partial_preview(int order_id) {

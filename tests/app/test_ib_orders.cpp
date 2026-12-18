@@ -3,6 +3,10 @@
 // the shared outgoing message limit (market::MessageBucket). Synthetic only: made-up accounts, contract ids, symbols
 // and prices; no recorded IB traffic.
 #include <QDateTime>
+#include <QUuid>
+
+#include <array>
+#include <atomic>
 #include <QElapsedTimer>
 #include <QNetworkInterface>
 
@@ -1214,4 +1218,331 @@ TEST_CASE("an IB instance released with a contract lookup pending drops the look
     }
     swa_test::spin(200);  // the queued completions run now, after the cache is gone
     CHECK_FALSE(completed);
+}
+
+// ================================================================ brackets (B3)
+
+namespace {
+
+constexpr int kPlaceQty = 17, kPlaceOca = 22, kPlaceTransmit = 27, kPlaceParent = 28, kPlaceOcaType = 46;
+constexpr int kOpenSide = 13, kOpenType = 15, kOpenLmt = 16, kOpenAux = 17, kOpenOca = 19, kOpenParent = 57;
+
+std::array<market::OrderOp, 3> bracket_ops(OrderRig& rig, const market::BrokerContract& bc) {
+    const QString bid = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    std::array<market::OrderOp, 3> ops{rig.place_op(bc, "b-entry"), rig.place_op(bc, "b-target"), rig.place_op(bc, "b-stop")};
+    ops[0].request.bracket_role = market::BracketRole::Entry;
+    ops[1].request.bracket_role = market::BracketRole::TakeProfit;
+    ops[2].request.bracket_role = market::BracketRole::StopLoss;
+    for (int k = 0; k < 3; ++k) {
+        ops[k].op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        ops[k].request.bracket_id = bid;
+        if (k > 0) {
+            ops[k].request.parent_ref = "b-entry";
+            ops[k].request.side = market::Side::Sell;
+        }
+    }
+    ops[1].request.limit_price = 2.0;
+    ops[2].request.type = market::OrderType::Stop;
+    ops[2].request.limit_price = kNaN;
+    ops[2].request.stop_price = 1.2;
+    return ops;
+}
+
+QVector<market::DispatchResult> dispatch_bracket(OrderRig& rig, const std::array<market::OrderOp, 3>& ops) {
+    std::optional<QVector<market::DispatchResult>> r;
+    rig.router->dispatch_bracket(ops[0], ops[1], ops[2], [&](QVector<market::DispatchResult> d) { r = d; });
+    REQUIRE(wait_for([&] { return r.has_value(); }));
+    REQUIRE(r->size() == 3);
+    return *r;
+}
+
+// An openOrder for a child of `parent_id` in OCA group `oca`: a sell stop of 10 TESTA at 1.2.
+QList<QByteArray> child_open_frame(int order_id, int client_id, const QByteArray& ref, int parent_id, const QByteArray& oca) {
+    auto f = open_order_frame(order_id, client_id, ref, "PreSubmitted");
+    f[kOpenSide] = "SELL";
+    f[kOpenType] = "STP";
+    f[kOpenLmt] = "";
+    f[kOpenAux] = "1.2";
+    f[kOpenOca] = oca;
+    f[kOpenParent] = num(parent_id);
+    return f;
+}
+
+}  // namespace
+
+TEST_CASE("an IB bracket is a parent and two children written together, and only the last write transmits", "[ib][orders][bracket]") {
+    OrderRig rig;
+    CHECK(rig.router->capabilities().brackets);
+    CHECK(rig.router->capabilities().bracket_leg_modify);
+    const auto bc = rig.resolve("TESTA");
+    const auto ops = bracket_ops(rig, bc);
+    const int before = rig.log.size();
+    const auto rs = dispatch_bracket(rig, ops);
+    for (const auto& r : rs) REQUIRE(r.sent);
+    REQUIRE(wait_for([&] { return rig.sent("3").size() == 3; }));
+    // The three frames are adjacent: nothing else was written between them.
+    QList<QList<QByteArray>> frames;
+    for (int i = before; i < rig.log.size(); ++i)
+        if (rig.log[i].value(0) == "3" || !frames.isEmpty()) frames.push_back(rig.log[i]);
+    REQUIRE(frames.size() >= 3);
+    for (int k = 0; k < 3; ++k) REQUIRE(frames[k].value(0) == "3");
+    const QByteArray entry_id = rs[0].broker_order_id.toLatin1();
+    CHECK(frames[0].value(1) == entry_id);
+    CHECK(frames[0].value(kPlaceTransmit) == "0");
+    CHECK(frames[0].value(kPlaceParent) == "0");
+    CHECK(frames[0].value(kPlaceOca).isEmpty());
+    for (int k = 1; k < 3; ++k) {
+        CHECK(frames[k].value(1) == rs[k].broker_order_id.toLatin1());
+        CHECK(frames[k].value(kPlaceParent) == entry_id);
+        CHECK(frames[k].value(kPlaceOca) == ops[0].request.bracket_id.toLatin1());
+        CHECK(frames[k].value(kPlaceOcaType) == "2");
+        CHECK(frames[k].value(kPlaceRef) == ops[k].request.order_ref.toLatin1());
+    }
+    CHECK(frames[1].value(kPlaceTransmit) == "0");
+    CHECK(frames[2].value(kPlaceTransmit) == "1");
+    CHECK(frames[2].value(18) == "STP");
+
+    SECTION("a child is modified with its parent and OCA group") {
+        auto amend = ops[2];
+        amend.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        amend.kind = market::OrderOp::Amend;
+        amend.broker_order_id = rs[2].broker_order_id;
+        amend.request.stop_price = 1.25;
+        REQUIRE(rig.dispatch(amend).sent);
+        REQUIRE(wait_for([&] { return rig.sent("3").size() == 4; }));
+        const auto f = rig.sent("3").back();
+        CHECK(f.value(1) == rs[2].broker_order_id.toLatin1());
+        CHECK(f.value(kPlaceParent) == entry_id);
+        CHECK(f.value(kPlaceOca) == ops[0].request.bracket_id.toLatin1());
+        CHECK(f.value(kPlaceTransmit) == "1");
+    }
+}
+
+TEST_CASE("an IB bracket is refused whole when one leg fails its checks, and nothing is written", "[ib][orders][bracket]") {
+    OrderRig rig;
+    const auto bc = rig.resolve("TESTA");
+    auto ops = bracket_ops(rig, bc);
+    SECTION("before the feed thread") { ops[1].connection_generation = rig.router->connection_generation() - 1; }
+    SECTION("at the write: one leg's draft was discarded") {
+        ops[2].still_valid = [] { return QString("changed while it waited (test)"); };
+    }
+    const auto rs = dispatch_bracket(rig, ops);
+    for (const auto& r : rs) CHECK_FALSE(r.sent);
+    CHECK(rs[0].message == rs[2].message);
+    swa_test::spin(100);
+    CHECK(rig.sent("3").isEmpty());
+}
+
+TEST_CASE("an IB bracket waits for room for all three writes in the outgoing limit", "[ib][orders][bracket]") {
+    // The bucket on its own: a block never goes out in part because of the rate.
+    Millis now = 1000;
+    QList<QByteArray> written;
+    market::MessageBucket b(3, [&](const QByteArray& f) {
+        written << f;
+        return true;
+    });
+    b.set_clock([&] { return now; });
+    b.push("o1", market::MessageBucket::Orders, [](bool) {});  // 2 tokens left
+    std::optional<int> n;
+    b.push_block({"e", "t", "s"}, [&](int k) { n = k; });
+    b.push("o2", market::MessageBucket::Orders, [](bool) {});  // behind the block: not ahead of it
+    CHECK_FALSE(n);
+    CHECK(written == QList<QByteArray>{"o1"});
+    now += 200;  // 2.6 tokens: still not three
+    swa_test::spin(20);
+    CHECK_FALSE(n);
+    CHECK(written.size() == 1);
+    now += 300;  // three
+    REQUIRE(wait_for([&] { return n.has_value(); }, 2000));
+    CHECK(*n == 3);
+    CHECK(written.mid(1, 3) == QList<QByteArray>{"e", "t", "s"});
+    now += 1000;
+    REQUIRE(wait_for([&] { return written.size() == 5; }, 2000));
+    CHECK(written.back() == "o2");  // after the block
+
+    SECTION("a block whose check fails is dropped whole and costs nothing") {
+        std::optional<int> m;
+        now += 5000;
+        b.push_block({"e2", "t2", "s2"}, [&](int k) { m = k; }, [] { return false; });
+        REQUIRE(m.has_value());
+        CHECK(*m == 0);
+        CHECK_FALSE(written.contains("e2"));
+    }
+    SECTION("a connection that fails part way reports how many went") {
+        int left = 1;
+        market::MessageBucket c(10, [&](const QByteArray&) { return left-- > 0; });
+        std::optional<int> m;
+        c.push_block({"e", "t", "s"}, [&](int k) { m = k; });
+        REQUIRE(m.has_value());
+        CHECK(*m == 1);
+    }
+    SECTION("clear() drops a waiting block") {
+        std::optional<int> m3, m4;
+        b.push_block({"e3", "t3", "s3"}, [&](int k) { m3 = k; });
+        b.push_block({"e4", "t4", "s4"}, [&](int k) { m4 = k; });
+        CHECK_FALSE(m3);  // no room yet: both wait
+        b.clear();
+        REQUIRE(m3.has_value());
+        REQUIRE(m4.has_value());
+        CHECK(*m3 == 0);
+        CHECK(*m4 == 0);
+        now += 5000;
+        swa_test::spin(50);
+        for (const char* f : {"e3", "t3", "s3", "e4", "t4", "s4"}) CHECK_FALSE(written.contains(f));
+    }
+}
+
+TEST_CASE("an IB bracket whose writes stop part way leaves untransmitted orders, cancelled on the next connection", "[ib][orders][bracket]") {
+    OrderRig rig;
+    const auto bc = rig.resolve("TESTA");
+    const auto ops = bracket_ops(rig, bc);
+    std::atomic<int> places{0};
+    int fail_at = 0;
+    SECTION("after the entry") { fail_at = 2; }
+    SECTION("after the take profit") { fail_at = 3; }
+    rig.client->set_write_fault([&](const QByteArray& f) {
+        // After the 4-byte length, the frame's first field is the message id; a place is "3".
+        if (f.size() > 4 && f.mid(4, 2) == QByteArray("3\0", 2)) ++places;
+        return places < fail_at;  // that write fails, and every one after it
+    });
+    const auto rs = dispatch_bracket(rig, ops);
+    const int written = fail_at - 1;
+    for (int k = 0; k < 3; ++k) CHECK(rs[k].sent == (k < written));
+    CHECK(rs[0].message.contains("untransmitted"));
+    rig.client->set_write_fault({});
+    // The connection drops (the write failing is how it starts) and comes back.
+    rig.server.drop();
+    REQUIRE(wait_for([&] { return rig.server.connections >= 2 && rig.client->connected(); }));
+    REQUIRE(wait_for([&] { return rig.sent("4").size() >= written; }));
+    QSet<QByteArray> cancelled;
+    for (const auto& f : rig.sent("4")) cancelled.insert(f.value(2));
+    for (int k = 0; k < written; ++k) CHECK(cancelled.contains(rs[k].broker_order_id.toLatin1()));
+    CHECK(cancelled.size() == written);
+    // TWS's answer to the cleanup names the order; an error about one it no longer has is only a notice.
+    rig.server.send_frame(error_frame(rs[0].broker_order_id.toInt(), 202, "Order Canceled - reason:"));
+    REQUIRE(wait_for([&] {
+        const auto* u = rig.last_update("b-entry");
+        return u && u->state == market::OrderState::Cancelled;
+    }));
+    if (written == 2) {
+        rig.server.send_frame(error_frame(rs[1].broker_order_id.toInt(), 10147, "OrderId that needs to be cancelled is not found."));
+        swa_test::spin(100);
+        const auto* u = rig.last_update("b-target");
+        CHECK((u == nullptr || u->warning_only || u->state != market::OrderState::Rejected));
+    }
+}
+
+TEST_CASE("an IB bracket child is read back with its parent and OCA group, and modified as TWS has it", "[ib][orders][bracket]") {
+    OrderRig rig;
+    const auto bc = rig.resolve("TESTA");
+    // A child TWS reports (after a restart, say): the router hasn't written it on this run.
+    rig.server.send_frame(child_open_frame(300, rig.client_id, "b-stop", 298, "grp-1"));
+    REQUIRE(wait_for([&] { return rig.last_update("b-stop") != nullptr; }));
+    const auto* u = rig.last_update("b-stop");
+    REQUIRE(u->details);
+    CHECK(u->details->parent_broker_id == "298");
+    CHECK(u->details->oca_group == "grp-1");
+    CHECK(u->state == market::OrderState::Working);  // PreSubmitted: held until its parent fills
+    auto ops = bracket_ops(rig, bc);
+    auto amend = ops[2];
+    amend.kind = market::OrderOp::Amend;
+    amend.broker_order_id = "300";
+    amend.request.stop_price = 1.25;
+    REQUIRE(rig.dispatch(amend).sent);
+    REQUIRE(wait_for([&] { return !rig.sent("3").isEmpty(); }));
+    CHECK(rig.sent("3").back().value(kPlaceParent) == "298");
+    CHECK(rig.sent("3").back().value(kPlaceOca) == "grp-1");
+
+    SECTION("a child TWS hasn't reported is refused, not sent unattached") {
+        amend.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        amend.broker_order_id = "777";
+        const auto r = rig.dispatch(amend);
+        CHECK_FALSE(r.sent);
+        CHECK(r.message.contains("hasn't reported"));
+    }
+}
+
+TEST_CASE("a bracket whose stop TWS never reported, on a lost connection, has its entry and target cancelled on the next one", "[ib][orders][bracket]") {
+    // The socket can take the entry and lose the rest when the connection dies: TWS would hold the entry untransmitted.
+    OrderRig rig;
+    const auto bc = rig.resolve("TESTA");
+    const auto rs = dispatch_bracket(rig, bracket_ops(rig, bc));
+    for (const auto& r : rs) REQUIRE(r.sent);
+    bool stop_reported = false;
+    SECTION("the stop was never reported") {}
+    SECTION("TWS reported the stop: the bracket is whole") {
+        stop_reported = true;
+        rig.server.send_frame(status_frame(rs[2].broker_order_id.toInt(), "PreSubmitted", 0, rig.client_id));
+        REQUIRE(wait_for([&] { return rig.last_update("b-stop") != nullptr; }));
+    }
+    SECTION("an amend is refused until TWS has confirmed the bracket") {
+        auto amend = bracket_ops(rig, bc)[1];
+        amend.kind = market::OrderOp::Amend;
+        amend.broker_order_id = rs[1].broker_order_id;
+        const auto r = rig.dispatch(amend);
+        CHECK_FALSE(r.sent);
+        CHECK(r.message.contains("hasn't confirmed"));
+        amend.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        amend.broker_order_id = rs[0].broker_order_id;  // the entry too: its modify would transmit it
+        amend.request.bracket_role = market::BracketRole::Entry;
+        CHECK_FALSE(rig.dispatch(amend).sent);
+        return;
+    }
+    const int cancels_before = rig.sent("4").size();
+    rig.server.drop();
+    REQUIRE(wait_for([&] { return rig.server.connections >= 2 && rig.client->connected(); }));
+    swa_test::spin(200);
+    QSet<QByteArray> cancelled;
+    for (int i = cancels_before; i < rig.sent("4").size(); ++i) cancelled.insert(rig.sent("4")[i].value(2));
+    if (stop_reported) {
+        CHECK(cancelled.isEmpty());
+    } else {
+        CHECK(cancelled == QSet<QByteArray>{rs[0].broker_order_id.toLatin1(), rs[1].broker_order_id.toLatin1()});
+    }
+}
+
+TEST_CASE("the IB router sends no option bracket and no bracket that isn't one", "[ib][orders][bracket]") {
+    OrderRig rig;
+    const auto bc = rig.resolve("TESTA");
+    SECTION("an option") {
+        auto ops = bracket_ops(rig, bc);
+        for (auto& op : ops) op.request.instrument.kind = InstrumentKind::Option;
+        for (const auto& r : dispatch_bracket(rig, ops)) CHECK_FALSE(r.sent);
+    }
+    SECTION("an exit on the entry's side") {
+        auto ops = bracket_ops(rig, bc);
+        ops[2].request.side = market::Side::Buy;
+        for (const auto& r : dispatch_bracket(rig, ops)) CHECK_FALSE(r.sent);
+    }
+    SECTION("another quantity") {
+        auto ops = bracket_ops(rig, bc);
+        ops[1].request.quantity = 5;
+        for (const auto& r : dispatch_bracket(rig, ops)) CHECK_FALSE(r.sent);
+    }
+    swa_test::spin(50);
+    CHECK(rig.sent("3").isEmpty());
+}
+
+TEST_CASE("an IB reconcile asked for while one runs gets its own, not the earlier answer", "[ib][orders][bracket]") {
+    OrderRig rig;
+    QList<QByteArray> held;  // the first reconcile's executions request, answered later
+    rig.script = [&](const QList<QByteArray>& f) {
+        const QByteArray id = f.value(0);
+        if (id == "16") rig.server.send_frame({"53", "1"});
+        else if (id == "99") rig.server.send_frame({"102"});
+        else if (id == "7") held.push_back(f.value(2));
+    };
+    std::optional<market::ReconcileResult> a, b;
+    rig.router->reconcile([&](market::ReconcileResult r) { a = r; });
+    REQUIRE(wait_for([&] { return rig.sent("16").size() == 1 && held.size() == 1; }));
+    rig.router->reconcile([&](market::ReconcileResult r) { b = r; });
+    swa_test::spin(50);
+    CHECK(rig.sent("16").size() == 1);  // nothing new while the first runs
+    rig.server.send_frame({"55", "1", held[0]});
+    REQUIRE(wait_for([&] { return a.has_value(); }));
+    CHECK_FALSE(b.has_value());  // not the first one's answer
+    REQUIRE(wait_for([&] { return rig.sent("16").size() == 2 && held.size() == 2; }));
+    rig.server.send_frame({"55", "1", held[1]});
+    REQUIRE(wait_for([&] { return b.has_value(); }));
+    CHECK(b->ok);
 }

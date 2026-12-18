@@ -251,6 +251,10 @@ void DemoBroker::reconcile(std::function<void(market::ReconcileResult)> done) {
     for (const auto& [id, o] : orders_) publish_order(o, market::order_state_terminal(o.state) ? "completed_order" : "open_order");
     for (const auto& [id, x] : execs_) publish_exec(x);
     publish_positions();
+    if (faults_.reconcile_incomplete) {
+        done({false, {"open orders"}, "the broker didn't finish answering (test)"});
+        return;
+    }
     done({true, {"open orders", "completed orders", "executions"}, {}});
 }
 
@@ -366,6 +370,10 @@ void DemoBroker::dispatch_bracket_now(QVector<market::OrderOp> ops, std::functio
     for (int k = 1; k < 3; ++k) {
         if (faults_.bracket_refuse_leg == k) {
             rs.push_back({false, {}, "refused by the demo broker (test)"});
+            continue;
+        }
+        if (faults_.bracket_lose_leg == k) {
+            rs.push_back({true, QStringLiteral("lost-%1").arg(++dispatched_), {}});
             continue;
         }
         Order x = place_order(ops[k]);

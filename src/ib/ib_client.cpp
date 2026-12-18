@@ -115,7 +115,13 @@ void IbClient::start() {
             reconnect_ = std::make_unique<market::ReconnectPolicy>(cfg_.reconnect);
             conn_ = new ibproto::Connection(ctx);
             // Every outgoing message goes through one limit, under IB's 50 a second; orders first.
-            bucket_ = new market::MessageBucket(cfg_.messages_per_second, [this](const QByteArray& f) { return conn_ && conn_->write_frame(f); }, ctx);
+            bucket_ = new market::MessageBucket(cfg_.messages_per_second, [this](const QByteArray& f) {
+                {
+                    std::lock_guard l(fault_m_);
+                    if (write_fault_ && !write_fault_(f)) return false;  // tests: the connection failing at this write
+                }
+                return conn_ && conn_->write_frame(f);
+            }, ctx);
             conn_->set_outgoing([this](QByteArray f) { bucket_->push(std::move(f)); });
             // One connection handler per message id; several adapters may read the same message (e.g. historicalData
             // answers both history requests and keepUpToDate streams), each from its own copy of the frame.
@@ -224,6 +230,18 @@ void IbClient::send_order(const ibproto::FieldWriter& message, std::function<voi
         return;
     }
     bucket_->push(message.frame(), market::MessageBucket::Orders, std::move(written), std::move(still_valid));
+}
+
+void IbClient::send_order_block(const std::vector<ibproto::FieldWriter>& messages, std::function<void(int)> written,
+                                std::function<bool()> still_valid) {
+    if (!bucket_ || !conn_ || conn_->state() != ibproto::Connection::State::Ready) {
+        if (written) written(0);
+        return;
+    }
+    std::vector<QByteArray> frames;
+    frames.reserve(messages.size());
+    for (const auto& m : messages) frames.push_back(m.frame());
+    bucket_->push_block(std::move(frames), std::move(written), std::move(still_valid));
 }
 
 int IbClient::messages_queued() const {
