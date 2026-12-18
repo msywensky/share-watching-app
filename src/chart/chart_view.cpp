@@ -352,6 +352,22 @@ void ChartView::set_previous_close(const QDate& session, double close) {
     update();  // the legend is drawn by the overlay pass
 }
 
+void ChartView::set_extended_price(const ExtendedPrice& e) {
+    if (e == ext_) return;
+    ext_ = e;
+    invalidate();  // the tag, the line and the main pane's range are drawn into the cached image
+}
+
+double ChartView::extended_value() const {
+    if (!ext_.shown()) return kNaN;
+    return convert_ ? convert_(ext_.time, ext_.price) : ext_.price;
+}
+
+QColor ChartView::extended_colour() const {
+    // Deep orange, redder and darker than the open-trade amber of the same theme (trade_colour), with black text.
+    return theme_.dark ? QColor(255, 109, 0) : QColor(230, 81, 0);
+}
+
 QDate ChartView::trading_date(Millis t) const {
     if (trading_date_) return trading_date_(t);
     static const QTimeZone ny("America/New_York");
@@ -616,6 +632,12 @@ void ChartView::compute_ranges() {
                         lo = std::min(lo, x.l);
                         hi = std::max(hi, x.h);
                     }
+                }
+                // The Pre/Post price while the newest bar is in view, so its tag stays on the axis.
+                const double ev = extended_value();
+                if (std::isfinite(ev) && b >= int(bars_.size()) - 1) {
+                    lo = std::min(lo, ev);
+                    hi = std::max(hi, ev);
                 }
             } else if (l.kind == LayerKind::Indicator && lookup_) {
                 const StudyView sv = lookup_(l.id);
@@ -1009,8 +1031,11 @@ void ChartView::render_chart_layer(QPainter& p, const Pane& pane, const LayerSta
             }
         }
     }
-    // Last-price and previous-close lines.
-    if (cfg_.last_price_line && last_real(bars_)) {
+    // Last-price, previous-close and Pre/Post lines. On an extended-hours chart the Pre/Post line takes the last-price
+    // line's place: both are at the newest price.
+    const double ev = extended_value();
+    const bool ext_line = std::isfinite(ev) && cfg_.extended_price_line;
+    if (cfg_.last_price_line && last_real(bars_) && !(ext_line && ext_.on_chart)) {
         const auto& last = *last_real(bars_);
         const QColor c = last.c >= last.o ? cfg_.up : cfg_.down;
         p.setPen(QPen(c, 1, Qt::DotLine));
@@ -1021,6 +1046,12 @@ void ChartView::render_chart_layer(QPainter& p, const Pane& pane, const LayerSta
         p.setPen(QPen(theme_.crosshair, 1, Qt::DashLine));
         const double y = y_of(pane, last_real(bars_, 1)->c);
         p.drawLine(QPointF(pane.plot.left(), y), QPointF(pane.plot.right(), y));
+    }
+    if (ext_line) {
+        p.setPen(QPen(extended_colour(), 1, Qt::DotLine));
+        const double y = y_of(pane, ev);
+        p.drawLine(QPointF(pane.plot.left(), y), QPointF(pane.plot.right(), y));
+        push_log("extended line " + format_price(ev, decimals_));
     }
 }
 
@@ -2306,13 +2337,40 @@ void ChartView::render_y_axis(QPainter& p, const Pane& pane) {
             p.drawText(r.adjusted(4, 0, -2, 0), Qt::AlignLeft | Qt::AlignVCenter, format_price(price, decimals_));
             push_log("trade axis tag " + format_price(price, decimals_));
         }
-    if (pane.id == 0 && last_real(bars_) && cfg_.last_price_line && chart_visible()) {  // part of the chart layer
+    const double ev = extended_value();
+    const bool ext_tag = pane.id == 0 && last_real(bars_) && std::isfinite(ev) && chart_visible();
+    // On an extended-hours chart the Pre/Post tag takes the last-price tag's place: both are at the newest price.
+    if (pane.id == 0 && last_real(bars_) && cfg_.last_price_line && chart_visible() && !(ext_tag && ext_.on_chart)) {  // part of the chart layer
         const auto& last = *last_real(bars_);
         const double y = y_of(pane, last.c);
         const QColor c = last.c >= last.o ? cfg_.up : cfg_.down;
         p.fillRect(QRectF(pane.axis.left(), y - line_h_ / 2.0 - 1, axis_w_, line_h_ + 2), c);
         p.setPen(Qt::white);
         p.drawText(QRectF(pane.axis.left() + 4, y - line_h_ / 2.0 - 1, axis_w_ - 6, line_h_ + 2), Qt::AlignLeft | Qt::AlignVCenter, format_price(last.c, decimals_));
+        push_log("last price tag " + format_price(last.c, decimals_));
+    }
+    // The Pre/Post price: an orange tag with its Pre or Post tab just inside the plot, drawn last as the newest price.
+    if (ext_tag) {
+        const double y = y_of(pane, ev);
+        if (y >= pane.plot.top() && y <= pane.plot.bottom()) {
+            const QColor c = extended_colour();
+            const QRectF r(pane.axis.left(), y - line_h_ / 2.0 - 1, axis_w_, line_h_ + 2);
+            const QString word = ext_.phase == ExtendedPhase::Pre ? QStringLiteral("Pre") : QStringLiteral("Post");
+            QFont f = font();
+            f.setBold(true);
+            f.setPointSizeF(f.pointSizeF() * 0.85);
+            const double tw = QFontMetricsF(f).horizontalAdvance(word) + 10;
+            QPainterPath tab;
+            tab.addRoundedRect(QRectF(r.left() - tw, r.top(), tw + 4, r.height()), 3, 3);  // square right end: under the box
+            p.fillPath(tab, c);
+            p.fillRect(r, c);
+            p.setPen(Qt::black);
+            p.drawText(r.adjusted(4, 0, -2, 0), Qt::AlignLeft | Qt::AlignVCenter, format_price(ev, decimals_));
+            p.setFont(f);
+            p.drawText(QRectF(r.left() - tw, r.top(), tw, r.height()), Qt::AlignCenter, word);
+            p.setFont(font());
+            push_log(QString("extended tag %1 %2%3").arg(word, format_price(ev, decimals_), ext_.on_chart ? " on chart" : ""));
+        }
     }
     if (pane.id == 0 && !currency_label_.isEmpty()) {
         p.setPen(theme_.text);

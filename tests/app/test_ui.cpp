@@ -1845,3 +1845,154 @@ TEST_CASE("chart window: the legend's day's change takes the quote's previous cl
     w.view()->set_series(two_sessions());
     CHECK(w.view()->day_change(5) == Approx((99.99 - 101) / 101.0 * 100));
 }
+
+namespace {
+// A chart view with only its chart layer, logging what it draws: five regular-hours 5-minute bars on 1 July 2026, the
+// last one up from 100.50 to 101.
+struct TagView {
+    chart::ChartView v;
+    TagView() {
+        v.resize(800, 400);
+        v.set_render_log(true);
+        v.set_header("AAA", "", Interval::M5, 2);
+        chart::LayerState c;
+        c.id = "chart";
+        c.kind = chart::LayerKind::Chart;
+        v.layers() = {c};
+        v.layers_changed();
+        auto s = std::make_shared<BarSeries>();
+        s->interval = Interval::M5;
+        for (int i = 0; i < 5; ++i) {
+            const double o = 100 + i * 0.125;
+            s->bars.push_back(bar(utc(2026, 7, 1, 13, 30 + 5 * i), o, o + 0.5, o - 0.5, i == 4 ? 101.0 : o + 0.1, 100, 300000));
+        }
+        v.set_series(s);
+    }
+    QStringList paint(const QString& prefix) {
+        (void)v.grab();
+        QStringList out;
+        for (const auto& l : v.render_log())
+            if (l.startsWith(prefix)) out << l;
+        return out;
+    }
+};
+chart::ExtendedPrice extended(chart::ExtendedPhase phase, double price, bool on_chart = false) {
+    chart::ExtendedPrice e;
+    e.phase = phase;
+    e.price = price;
+    e.time = utc(2026, 7, 1, 21, 0);
+    e.on_chart = on_chart;
+    return e;
+}
+}  // namespace
+
+TEST_CASE("chart: the Pre/Post tag sits on the price axis, beside the last-price tag or in its place", "[ui][chart]") {
+    TagView t;
+    CHECK(t.paint("last price tag") == QStringList{"last price tag 101.00"});
+    CHECK(t.paint("extended").isEmpty());
+
+    // A regular-hours chart after the close: the close keeps its tag, the after-hours price gets its own, with a line.
+    // 102.50 is above every bar: the auto-scale takes it in, so the tag is on the axis.
+    t.v.set_extended_price(extended(chart::ExtendedPhase::Post, 102.5));
+    CHECK(t.paint("last price tag") == QStringList{"last price tag 101.00"});
+    CHECK(t.paint("extended tag") == QStringList{"extended tag Post 102.50"});
+    CHECK(t.paint("extended line") == QStringList{"extended line 102.50"});
+
+    // An extended-hours chart: its newest bar is at that price, so the Pre tag takes the last-price tag's place.
+    t.v.set_extended_price(extended(chart::ExtendedPhase::Pre, 101.0, true));
+    CHECK(t.paint("last price tag").isEmpty());
+    CHECK(t.paint("extended tag") == QStringList{"extended tag Pre 101.00 on chart"});
+
+    // The line has its own setting; the tag stays.
+    auto cfg = t.v.config();
+    cfg.extended_price_line = false;
+    t.v.set_config(cfg);
+    CHECK(t.paint("extended line").isEmpty());
+    CHECK(t.paint("extended tag") == QStringList{"extended tag Pre 101.00 on chart"});
+    CHECK(chart::ChartConfig::from_json(cfg.to_json()).extended_price_line == false);
+    CHECK(chart::ChartConfig::from_json(QJsonObject{}).extended_price_line == true);  // on unless switched off
+
+    // A hidden chart layer hides its price tags; clearing the price brings the last-price tag back.
+    t.v.layers()[0].visible = false;
+    t.v.layers_changed();
+    CHECK(t.paint("extended tag").isEmpty());
+    t.v.layers()[0].visible = true;
+    t.v.layers_changed();
+    t.v.set_extended_price({});
+    CHECK(t.paint("extended tag").isEmpty());
+    CHECK(t.paint("last price tag") == QStringList{"last price tag 101.00"});
+
+    // Its orange is never the open-trade amber.
+    CHECK(t.v.extended_colour() != t.v.trade_colour(chart::TradeColourRole::Open));
+    t.v.set_theme(chart::Theme::light_theme());
+    CHECK(t.v.extended_colour() != t.v.trade_colour(chart::TradeColourRole::Open));
+}
+
+TEST_CASE("chart window: a pre-market or after-hours trade shows as a Pre or Post tag until a regular-hours one",
+          "[ui][integration]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market);
+    history::HistoryService hist(*s.market, cal, master, hub);
+    history::QuoteService quotes(hub, cal);
+    indicators::IndicatorHost host(hist, master, cal, SWA_TEST_TZDATA);
+    ui::AppContext ctx;
+    ctx.hub = &hub;
+    ctx.market = s.market.get();
+    ctx.user = s.user.get();
+    ctx.calendar = &cal;
+    ctx.master = &master;
+    ctx.history = &hist;
+    ctx.indicators = &host;
+    ctx.quotes = &quotes;
+    Instrument in;
+    in.code = "AAA";
+    in.exchange = "US";
+    in.currency = "USD";
+    in.synthetic = true;
+    in.id = master.ensure(in);
+    ui::ChartWindow w(ctx, "chart-extended-price");
+    w.set_instrument(in);
+    w.set_interval(Interval::M5);
+    auto trade = [&](double price, Millis t) {
+        hub::TradeEvent e;
+        e.instrument = in.id;
+        e.price = price;
+        e.size = 100;
+        e.time = t;
+        hub.publish(hub::TradeTopic{in.id}, e);
+        spin(500);  // the quote service's 100 ms throttle, then the window's 250 ms
+    };
+    auto ext = [&]() -> const chart::ExtendedPrice& { return w.view()->extended_price(); };
+
+    trade(101.0, utc(2026, 7, 1, 19, 59));  // 15:59 New York: regular hours, no tag
+    CHECK(ext().phase == chart::ExtendedPhase::None);
+    trade(102.5, utc(2026, 7, 1, 21, 0));  // 17:00: after-hours
+    CHECK(ext().phase == chart::ExtendedPhase::Post);
+    CHECK(ext().price == 102.5);
+    CHECK_FALSE(ext().on_chart);  // a regular-hours chart doesn't have the after-hours bars
+    trade(102.75, utc(2026, 7, 2, 12, 0));  // 08:00 the next day: pre-market
+    CHECK(ext().phase == chart::ExtendedPhase::Pre);
+    CHECK(ext().price == 102.75);
+
+    // Extended hours on the chart: the tag takes the last-price tag's place. The quote the window already held shows at
+    // once, with no new trade.
+    QToolButton* session = nullptr;
+    for (auto* b : w.findChildren<QToolButton*>())
+        if (b->toolTip().startsWith("Session:")) session = b;
+    REQUIRE(session);
+    session->setChecked(true);
+    CHECK(ext().phase == chart::ExtendedPhase::Pre);
+    CHECK(ext().price == 102.75);
+    CHECK(ext().on_chart);
+    // Daily bars never hold the extended hours.
+    w.set_interval(Interval::D1);
+    CHECK(ext().phase == chart::ExtendedPhase::Pre);
+    CHECK_FALSE(ext().on_chart);
+
+    trade(103.0, utc(2026, 7, 2, 13, 31));  // 09:31: regular hours again, the tag goes
+    CHECK(ext().phase == chart::ExtendedPhase::None);
+    trade(103.5, utc(2026, 7, 3, 1, 0));  // 21:00: after every session, so no trade there counts as Pre or Post
+    CHECK(ext().phase == chart::ExtendedPhase::None);
+}

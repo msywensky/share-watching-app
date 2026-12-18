@@ -38,6 +38,20 @@ struct StudyView {
     bool running{false};
 };
 
+// The latest price outside regular hours, from the quote (owner request 2026-12-18): an orange tag on the price axis with
+// a Pre or Post tab, and a dotted line when ChartConfig::extended_price_line is on.
+enum class ExtendedPhase { None, Pre, Post };
+struct ExtendedPrice {
+    ExtendedPhase phase{ExtendedPhase::None};
+    double price{kNaN};
+    Millis time{0};         // of the trade
+    bool on_chart{false};   // the chart's own bars include it (extended-hours intraday): the tag replaces the last-price tag
+    bool shown() const { return phase != ExtendedPhase::None && std::isfinite(price); }
+    bool operator==(const ExtendedPrice& o) const {
+        return phase == o.phase && time == o.time && on_chart == o.on_chart && (price == o.price || (!shown() && !o.shown()));
+    }
+};
+
 struct TriggerHit {
     QString layer;
     int index{0};
@@ -103,6 +117,11 @@ public:
     // The change from the previous session's close to display bar `i`'s close, in percent. NaN when unknown: a
     // placeholder, no earlier session in the bars, weekly or monthly bars, and Renko and Kagi (bricks, not bars).
     double day_change(int i) const;
+    // The Pre/Post price tag (ExtendedPrice; phase None clears it). While shown and the newest bar is in view, the main
+    // pane's auto-scale keeps its price in range.
+    void set_extended_price(const ExtendedPrice& e);
+    const ExtendedPrice& extended_price() const { return ext_; }
+    QColor extended_colour() const;  // the tag's orange, per theme: kept apart from the open-trade amber
     void set_tool(DrawTool t);
     DrawTool tool() const { return tool_; }
     void set_magnet(bool on) { magnet_ = on; }
@@ -290,6 +309,8 @@ private:
     QDate trading_date(Millis t) const;
     QDate prev_close_session_;                  // set_previous_close
     double prev_close_{kNaN};
+    ExtendedPrice ext_;                         // set_extended_price
+    double extended_value() const;              // ext_'s price in the displayed domain; NaN when not shown
     QVector<Pane> panes_;
     QHash<QString, int> layer_pane_;  // "layer:study_pane" -> window pane id
     double spacing_{kDefaultSpacing};

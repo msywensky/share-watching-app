@@ -250,6 +250,15 @@ std::optional<bool> MarketCalendar::is_open(const QString& exchange, Millis t, S
     return cal.instance_at(t).has_value();
 }
 
+std::optional<SessionPhase> MarketCalendar::session_phase(const QString& exchange, Millis t) const {
+    const auto regular = open_calendar(exchange, SessionMode::Regular);
+    if (!regular.valid()) return std::nullopt;
+    if (regular.instance_at(t)) return SessionPhase::Regular;
+    const auto extended = open_calendar(exchange, SessionMode::Extended);
+    if (!extended.valid() || !extended.instance_at(t)) return SessionPhase::Closed;
+    return t < daily_bar_time(exchange, trading_date(exchange, t)) ? SessionPhase::PreMarket : SessionPhase::AfterHours;
+}
+
 double MarketCalendar::years_to_expiry(const QDate& expiry, Millis now) const {
     const auto z = zone(sessions("USOPT").timezone);
     if (!z || !expiry.isValid()) return kNaN;

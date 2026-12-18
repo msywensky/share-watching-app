@@ -143,6 +143,7 @@ private:
     QComboBox* session_;
     QCheckBox* last_line_;
     QCheckBox* prev_close_;
+    QCheckBox* extended_line_;
     QHash<QString, QPushButton*> colours_;
     chart::ChartConfig base_;
 };

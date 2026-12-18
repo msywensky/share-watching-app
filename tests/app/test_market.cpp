@@ -94,6 +94,36 @@ TEST_CASE("the US calendar knows NYSE holidays, observed days and early closes",
           Millis(3.5 * 3600000));  // Friday's short session only
 }
 
+TEST_CASE("the session phase tells pre-market, regular hours, after-hours and closed apart", "[market][calendar]") {
+    using market::SessionPhase;
+    TempStores s;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    // Monday 30 November 2026, New York on EST (UTC-5).
+    CHECK(cal.session_phase("US", utc_ms(2026, 11, 30, 8, 59)) == SessionPhase::Closed);       // 03:59
+    CHECK(cal.session_phase("US", utc_ms(2026, 11, 30, 9, 0)) == SessionPhase::PreMarket);     // 04:00
+    CHECK(cal.session_phase("US", utc_ms(2026, 11, 30, 14, 29)) == SessionPhase::PreMarket);   // 09:29
+    CHECK(cal.session_phase("US", utc_ms(2026, 11, 30, 14, 30)) == SessionPhase::Regular);     // 09:30
+    CHECK(cal.session_phase("US", utc_ms(2026, 11, 30, 20, 59)) == SessionPhase::Regular);     // 15:59
+    CHECK(cal.session_phase("US", utc_ms(2026, 11, 30, 21, 0)) == SessionPhase::AfterHours);   // 16:00
+    CHECK(cal.session_phase("US", utc_ms(2026, 12, 1, 0, 59)) == SessionPhase::AfterHours);    // 19:59
+    CHECK(cal.session_phase("US", utc_ms(2026, 12, 1, 1, 0)) == SessionPhase::Closed);         // 20:00
+    // Summer time (EDT, UTC-4) moves the hours with it.
+    CHECK(cal.session_phase("US", utc_ms(2026, 7, 1, 12, 0)) == SessionPhase::PreMarket);      // 08:00
+    CHECK(cal.session_phase("US", utc_ms(2026, 7, 1, 20, 30)) == SessionPhase::AfterHours);    // 16:30
+    // The early close: after-hours from 13:00 to 17:00.
+    CHECK(cal.session_phase("US", utc_ms(2026, 11, 27, 18, 30)) == SessionPhase::AfterHours);  // 13:30
+    CHECK(cal.session_phase("US", utc_ms(2026, 11, 27, 22, 30)) == SessionPhase::Closed);      // 17:30
+    // Holidays and weekends are closed all day.
+    CHECK(cal.session_phase("US", utc_ms(2026, 11, 26, 15)) == SessionPhase::Closed);          // Thanksgiving, 10:00
+    CHECK(cal.session_phase("US", utc_ms(2026, 11, 26, 10)) == SessionPhase::Closed);          // Thanksgiving, 05:00
+    CHECK(cal.session_phase("US", utc_ms(2026, 11, 28, 15)) == SessionPhase::Closed);          // Saturday
+    // Options have no extended hours.
+    CHECK(cal.session_phase("USOPT", utc_ms(2026, 11, 30, 10)) == SessionPhase::Closed);
+    CHECK(cal.session_phase("USOPT", utc_ms(2026, 11, 30, 15)) == SessionPhase::Regular);
+    CHECK(cal.session_phase("USOPT", utc_ms(2026, 11, 30, 21, 30)) == SessionPhase::Closed);
+    CHECK_FALSE(cal.session_phase("XYZ", utc_ms(2026, 11, 30, 15)).has_value());
+}
+
 
 TEST_CASE("NYSE holidays and early closes 2016-2027 match the published calendars", "[market][calendar]") {
     using market::UsCalendar;

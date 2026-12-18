@@ -65,7 +65,8 @@ QJsonObject ChartConfig::to_json() const {
                        {"line", col(line)}, {"line_source", line_source}, {"renko_box", renko_box}, {"renko_atr", renko_atr},
                        {"renko_high_low", renko_high_low}, {"kagi_pct", kagi_pct}, {"kagi_amount", kagi_amount},
                        {"indicators_on_chart_data", indicators_on_chart_data}, {"last_price_line", last_price_line},
-                       {"prev_close_line", prev_close_line}, {"show_gaps", show_gaps}, {"precision", precision}};
+                       {"prev_close_line", prev_close_line}, {"extended_price_line", extended_price_line}, {"show_gaps", show_gaps},
+                       {"precision", precision}};
 }
 
 ChartConfig ChartConfig::from_json(const QJsonObject& o) {
@@ -87,6 +88,7 @@ ChartConfig ChartConfig::from_json(const QJsonObject& o) {
     c.indicators_on_chart_data = o["indicators_on_chart_data"].toBool(false);
     c.last_price_line = o["last_price_line"].toBool(true);
     c.prev_close_line = o["prev_close_line"].toBool(false);
+    c.extended_price_line = o["extended_price_line"].toBool(true);
     c.show_gaps = o["show_gaps"].toBool(false);
     c.precision = o["precision"].toInt(-1);
     return c;
