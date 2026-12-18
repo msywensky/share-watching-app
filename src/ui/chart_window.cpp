@@ -44,6 +44,7 @@
 #include "scripting/scripting.hpp"
 #include "store/stores.hpp"
 #include "trades/chart_trades.hpp"
+#include "ui/chart_orders.hpp"
 #include "ui/chart_trades.hpp"
 #include "ui/dialogs.hpp"
 #include "ui/flow_layout.hpp"
@@ -557,6 +558,32 @@ ChartWindow::ChartWindow(AppContext& ctx, const QString& id, QWidget* parent) : 
         if (shown_in_workspace()) rebuild_trades(true);
     });
     if (ctx_.trade_history) connect(ctx_.trade_history, &trades::TradeHistoryService::changed, this, [this] { rebuild_trades(); });
+    // Order lines (B5): rebuilt when the orders or the accounts change, once per burst.
+    ask = [this](const QString& title, const QString& text) {
+        return QMessageBox::question(this, title, text, QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
+    };
+    orders_refresh_.setSingleShot(true);
+    orders_refresh_.setInterval(0);
+    connect(&orders_refresh_, &QTimer::timeout, this, &ChartWindow::rebuild_orders);
+    if (ctx_.orders) {
+        auto later = [this] {
+            if (!orders_refresh_.isActive()) orders_refresh_.start();
+        };
+        connect(ctx_.orders, &orders::OrderService::orders_changed, this, later);
+        connect(ctx_.orders, &orders::OrderService::order_changed, this, later);
+        connect(ctx_.orders, &orders::OrderService::accounts_changed, this, later);
+        connect(ctx_.orders, &orders::OrderService::positions_changed, this, later);  // the bracket's flag
+        // A cancel this chart asked for that the router refused later: said here, not only in the Orders panel.
+        connect(ctx_.orders, &orders::OrderService::dispatch_failed, this, [this](const QString& ref, const QString& message) {
+            if (ref == cancel_sent_ref_) status_->setText(QString("Not cancelled: ") + message);
+        });
+    }
+    // The chip's default follows the Trades layer's account (D1): its list loads later, or the owner picks another.
+    if (ctx_.trade_history)
+        connect(ctx_.trade_history, &trades::TradeHistoryService::changed, this, [this] {
+            if (!orders_refresh_.isActive()) orders_refresh_.start();
+        });
+    connect(view_, &chart::ChartView::order_cancel_requested, this, &ChartWindow::cancel_from_chart);
     if (ctx_.portfolio) {
         auto open_cards = [this] {
             const auto& o = view_->trade_overlay();
@@ -717,6 +744,18 @@ void ChartWindow::build_toolbar(QWidget* bar) {
     trades_btn_->setMenu(trm);
     trades_btn_->setPopupMode(QToolButton::InstantPopup);
     h->addWidget(trades_btn_);
+    // The trading account chip (B5): whose orders the lines show. Hidden without an order service.
+    orders_btn_ = tbtn("Orders", "The trading account whose orders this chart draws", bar);
+    orders_btn_->setObjectName("orders_account_chip");
+    auto* om = new QMenu(orders_btn_);
+    connect(om, &QMenu::aboutToShow, this, [this, om] {
+        om->clear();
+        fill_orders_menu(om);
+    });
+    orders_btn_->setMenu(om);
+    orders_btn_->setPopupMode(QToolButton::InstantPopup);
+    orders_btn_->setVisible(ctx_.orders != nullptr);
+    h->addWidget(orders_btn_);
     layers_btn_ = tbtn("☰ Layers", "Layer manager", bar, true);
     h->addWidget(layers_btn_);
     status_ = new QLabel(bar);
@@ -1046,6 +1085,7 @@ bool ChartWindow::set_instrument(const Instrument& sent, bool load_setup) {
     open_series();
     attach_studies();
     rebuild_trades();
+    rebuild_orders();
     Q_EMIT state_changed();
     return true;
 }
@@ -1081,8 +1121,10 @@ void ChartWindow::on_series(const SeriesKey& k, bool revised) {
         update_badges();  // puts the status line back
     }
     if (snap && !snap->bars.isEmpty())
-        view_->set_header(header_title(), in_.currency, iv_,
-                          auto_decimals(last_real(snap->bars) ? last_real(snap->bars)->c : 1.0));
+    {
+        view_->set_header(header_title(), in_.currency, iv_, auto_decimals(last_real(snap->bars) ? last_real(snap->bars)->c : 1.0));
+        if (view_->price_decimals() != orders_decimals_) rebuild_orders();  // the lines' prices are written in them
+    }
     if (revised) status_->setText("revised data received — indicators replayed");
     if (view_->config().type == chart::ChartType::Renko) attach_studies();  // keep the study bricks equal to the chart's
     check_triggers();
@@ -2056,12 +2098,110 @@ void ChartWindow::set_trades_account(const QString& key) {
     if (key == trades_account_) return;
     trades_account_ = key;
     rebuild_trades();
+    rebuild_orders();  // the chip's default is the Trades layer's account
 }
 
 void ChartWindow::choose_trades_account(const QString& key) {
     if (ctx_.user) ctx_.user->set_setting("chart_trades_account", key);
     set_trades_account(key);
     Q_EMIT trades_account_chosen(key);  // MainWindow passes it to every other chart (O3)
+}
+
+// ---------------------------------------------------------------- order lines (bracket plan B5)
+QString ChartWindow::orders_account() const {
+    if (!ctx_.orders) return {};
+    const auto list = ctx_.orders->accounts();
+    auto listed = [&](const QString& key) {
+        return std::any_of(list.cbegin(), list.cend(), [&](const orders::OrderService::AccountChoice& a) { return a.key() == key; });
+    };
+    if (!orders_account_.isEmpty() && listed(orders_account_)) return orders_account_;
+    // The default (D1): the Trades layer's account when trading is on for it; else the first account trading is on for on
+    // a current login; else the first on a login.
+    const QString t = trades_account();
+    for (const auto& a : list)
+        if (a.key() == t && a.enabled && a.on_login) return t;
+    for (const auto& a : list)
+        if (a.on_login && a.enabled) return a.key();
+    for (const auto& a : list)
+        if (a.on_login) return a.key();
+    return {};
+}
+
+void ChartWindow::set_orders_account(const QString& key) {
+    orders_account_ = key;
+    rebuild_orders();
+}
+
+void ChartWindow::fill_orders_menu(QMenu* m) {
+    if (!ctx_.orders) return;
+    const QString shown = orders_account();
+    for (const auto& a : ctx_.orders->accounts()) {
+        const QString paper = a.paper == market::PaperFlag::Live ? "LIVE" : a.paper == market::PaperFlag::Paper ? "PAPER" : "?";
+        QString text = paper + QString::fromUtf8(" · ") + a.broker + " " + base::mask_account(a.account);
+        if (!a.enabled) text += "  (trading off)";
+        auto* act = m->addAction(text, [this, key = a.key()] { set_orders_account(key); });
+        act->setCheckable(true);
+        act->setChecked(a.key() == shown);
+    }
+    if (m->isEmpty()) m->addAction("No trading account")->setEnabled(false);
+}
+
+void ChartWindow::update_orders_chip() {
+    if (!orders_btn_) return;
+    const QString key = orders_account();
+    if (key.isEmpty() || !ctx_.orders) {
+        orders_btn_->setText("No account");
+        return;
+    }
+    const QString broker = key.section('/', 0, 0), account = key.section('/', 1);
+    const auto paper = ctx_.orders->paper_of(broker, account);
+    const QString badge = paper == market::PaperFlag::Live ? "LIVE" : paper == market::PaperFlag::Paper ? "PAPER" : "?";
+    orders_btn_->setText(badge + QString::fromUtf8(" · ") + broker.toUpper() + " " + base::mask_account(account));
+}
+
+void ChartWindow::rebuild_orders() {
+    update_orders_chip();
+    const QString key = orders_account();
+    if (!ctx_.orders || key.isEmpty() || !in_.valid()) {
+        view_->set_order_overlay({});
+        return;
+    }
+    auto* svc = ctx_.orders;
+    ChartOrdersEnv env;
+    env.held = [svc](const orders::TrackedOrder& o) { return svc->held(o); };
+    env.bracket_flag = [svc](const QString& id) { return svc->bracket_flag(id); };
+    env.leg = [svc](const QString& id, market::BracketRole r) { return svc->bracket_leg(id, r); };
+    env.decimals = orders_decimals_ = view_->price_decimals();
+    env.currency = in_.currency;
+    view_->set_order_overlay(chart_orders(svc->orders(), in_.symbol(), key.section('/', 0, 0), key.section('/', 1), env));
+}
+
+void ChartWindow::cancel_from_chart(const QString& order_ref) {
+    if (!ctx_.orders) return;
+    // As the Orders panel: a broker that cancels the whole bracket with this order says so, and the owner is asked.
+    // Only an order this chart shows, as cancellable: a stale click never reaches another order.
+    const auto& lines = view_->order_overlay().lines;
+    if (!std::any_of(lines.cbegin(), lines.cend(), [&](const chart::OrderLine& l) { return l.order_ref == order_ref && l.cancellable; })) return;
+    orders::Draft d;
+    d.kind = market::OrderOp::Cancel;
+    d.target_ref = order_ref;
+    auto notice = [&]() -> QString {
+        for (const auto& i : ctx_.orders->validate(d))
+            if (i.code == "bracket.cancel_all") return i.text;
+        return {};
+    };
+    const QString asked = notice();
+    if (!asked.isEmpty()) {
+        if (!ask || !ask("Cancel the whole bracket", asked)) return;  // no way to ask: not sent
+        // What it takes may have changed while the question was open (the entry filled): asked again with the new text.
+        if (const QString now = notice(); now != asked && (now.isEmpty() || !ask("Cancel the whole bracket", now))) {
+            if (now.isEmpty()) status_->setText("Not cancelled: the order changed while you were asked. Try again.");
+            return;
+        }
+    }
+    const auto res = ctx_.orders->cancel(order_ref);
+    if (res.sent) cancel_sent_ref_ = order_ref;
+    status_->setText(res.sent ? QString("Cancel sent.") : res.message.isEmpty() ? QString("Not cancelled.") : res.message);
 }
 
 void ChartWindow::update_trades_button() {

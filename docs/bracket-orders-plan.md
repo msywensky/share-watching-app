@@ -558,6 +558,60 @@ After the code review and the trading-safety review:
 Tests: render log and hit geometry, as for the Trades layer; both themes; a demo screenshot. A single order's line is drawn
 with a grip; an outside order's tag has no grip and no ×.
 
+**As built (2026-12-18).**
+- **`chart::OrderOverlay`** (`chart_types.hpp`) is plain data: per line its ref, role, price, side, colour role, and the
+  outside, draft, grip and cancellable flags, its text, P&L, state and flag.
+- **`ChartView` draws it** in the cached pass, on the main pane, above every layer:
+  - a line across the plot to a tag at the right: grip, text, P&L and R, state, ×;
+  - the bracket's flag under the tag, in amber;
+  - an axis tag in the line's colour.
+  - An outside order's tag is outlined and dimmed, with no grip and no ×. A line off the visible range isn't drawn.
+  - The lines never change the price scale.
+  - `order_at` finds a line's ×, grip, tag or line. × emits `order_cancel_requested`. A click on any other part of a
+    tag is taken, so it doesn't pan.
+- **`ui::chart_orders`** builds the overlay:
+  - **Which orders:** every open order (Submitting to PendingReplace, or Unknown and not resolved) on the chart's
+    stock symbol in the chip's account that has a price. A market order has no line.
+  - **Prices:** a stop's line is at its stop. A stop-limit's text gives both prices.
+  - **State:** HELD comes from the service's `held`; WORKING · OCO is an exit whose entry has fills.
+  - **P&L and R:** an exit's P&L is from its entry (the average fill once filled, else the entry's price) for what is
+    left to fill. R is that distance over the stop's risk.
+  - **Flag:** `bracket_flag` on the exits.
+  - **Order:** outside orders first, so they're drawn under the app's.
+  - Once the entry fills, its line goes; the Trades layer's open-position line takes its place.
+- **The chip** is on the chart toolbar ("PAPER · DEMO DE•••001"). Its menu lists the order service's accounts.
+  - Its default is the Trades layer's account when trading is on for it. Otherwise it is the first account with trading
+    on, on a current login, and then the first on a login.
+  - It's per window and not saved. The chip and the Trades layer's account never change each other.
+- **× goes through the normal cancel** (`OrderService::cancel`). Where the broker cancels the whole bracket (Alpaca,
+  `bracket.cancel_all`), the window asks first with the notice's text, as the Orders panel does.
+- **`OrderService::bracket_leg`** is now public (read-only). The service emits `positions_changed`, so the flag follows
+  the positions.
+- **Review fixes** (code review and trading-safety review):
+  - **No stale hits.** A hit names its order by ref, never by its index in the list. A new overlay clears the hit
+    geometry until it is painted. Before the fix, a click between an overlay change and the repaint could cancel the
+    order now at that index, such as the stop loss instead of the target.
+  - **Release, not press.** × acts on a release over the same ×. A press within 600 ms of a cancel is ignored (a
+    triple click).
+  - **Under the card.** Nothing is hit under the trade card or past the plot's edge. A double click on a tag does
+    nothing more.
+  - **Window checks.** The window cancels only an order its overlay shows as cancellable.
+    - With no way to ask, it refuses a cancel that takes the whole bracket.
+    - It asks again when the notice's text changed while the first question was open (the entry filled).
+    - A later refusal from the router is shown on the chart, in place of "Cancel sent.".
+  - **The chip follows.** Its default follows the Trades layer's account when that loads or changes, and needs a
+    current login.
+  - **Builder.**
+    - Symbols match without case. P&L is in the instrument's currency.
+    - The entry's fills are summed over its whole chain.
+    - The flag is under the stop loss's tag only.
+    - A grip only on a Working or PartiallyFilled app order.
+    - New bars rebuild the lines only when the decimals change.
+    - The axis tag prints the converted price.
+- **Tests:** `tests/app/test_chart_orders.cpp` (`[chart][orders]`). The hidden `[.screenshot]` test writes a held bracket
+  and an outside order in both themes (`SWA_ORDERS_SHOT=<png>`). The theme test found the outside tag filled with the
+  layers' last brush; it is now outlined only.
+
 ### B6. Placing a bracket on the chart
 
 - The right-click items, the Bracket tool, the ghost line, the draft lines and their drag, the draft ticket.
