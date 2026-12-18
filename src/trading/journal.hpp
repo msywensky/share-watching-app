@@ -16,6 +16,7 @@
 
 namespace swa::store {
 class UserStore;
+class Db;
 }
 
 namespace swa::orders {
@@ -121,6 +122,8 @@ public:
 
     // Intent before transmit: commits the op and waits for the commit. False: nothing may be sent.
     bool record_op(const market::OrderOp& op, Millis now, const QJsonObject& acks = {});
+    // Several ops in one transaction, all or none (a bracket's three legs, B2). False: none was recorded.
+    bool record_ops(const QVector<market::OrderOp>& ops, Millis now, const QJsonObject& acks = {});
     // After the transmit (the socket write): the op is no longer "maybe sent".
     void mark_dispatched(const QString& op_id, Millis at, const QString& broker_order_id);
     // Broker statuses (and local events: timeouts, refusals, manual resolutions). `op_id`: the last op the app recorded for
@@ -155,6 +158,7 @@ public:
     void fail_next_commit() { fail_next_ = true; }
 
 private:
+    static bool insert_op(store::Db& db, const market::OrderOp& op, Millis now, const QJsonObject& acks);
     store::UserStore& user_;
     bool fail_next_{false};
 };

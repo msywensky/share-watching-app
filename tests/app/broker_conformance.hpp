@@ -8,6 +8,8 @@
 // TEST_CASE.
 #pragma once
 
+#include <array>
+
 #include <QObject>
 #include <QUuid>
 
@@ -117,6 +119,47 @@ inline swa::market::DispatchResult dispatch(BrokerTarget& t, const swa::market::
     spin(20);
     CHECK(calls == 1);  // `done` runs once
     return *r;
+}
+
+// A bracket (B2) of one share: a buy limit entry at `entry`, a sell limit take profit at `target`, a sell stop at `stop`.
+inline std::array<swa::market::OrderOp, 3> bracket_ops(BrokerTarget& t, const swa::market::BrokerContract& bc, double entry,
+                                                        double target, double stop) {
+    using namespace swa::market;
+    std::array<OrderOp, 3> ops{place_op(t, bc, 1, entry), place_op(t, bc, 1, target), place_op(t, bc, 1, stop)};
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    ops[0].request.bracket_role = BracketRole::Entry;
+    ops[1].request.bracket_role = BracketRole::TakeProfit;
+    ops[2].request.bracket_role = BracketRole::StopLoss;
+    for (int k = 1; k < 3; ++k) {
+        ops[k].request.side = Side::Sell;
+        ops[k].request.parent_ref = ops[0].request.order_ref;
+        ops[k].request.effect = PositionEffect::Close;
+    }
+    ops[2].request.type = OrderType::Stop;
+    ops[2].request.limit_price = kNaN;
+    ops[2].request.stop_price = stop;
+    for (auto& op : ops) op.request.bracket_id = id;
+    return ops;
+}
+
+inline QVector<swa::market::DispatchResult> dispatch_bracket(BrokerTarget& t, const std::array<swa::market::OrderOp, 3>& ops) {
+    std::optional<QVector<swa::market::DispatchResult>> r;
+    int calls = 0;
+    t.router->dispatch_bracket(ops[0], ops[1], ops[2], [&](QVector<swa::market::DispatchResult> d) {
+        r = d;
+        ++calls;
+    });
+    REQUIRE(wait([&] { return r.has_value(); }));
+    spin(20);
+    CHECK(calls == 1);  // `done` runs once, with the three results
+    REQUIRE(r->size() == 3);
+    return *r;
+}
+
+inline bool exec_for_ref(const Recorder& rec, const QString& ref) {
+    for (const auto& x : rec.execs)
+        if (x.order_ref == ref) return true;
+    return false;
 }
 
 inline bool working(std::optional<swa::market::OrderState> s) {
@@ -250,6 +293,63 @@ inline void broker_conformance(BrokerTarget& t) {
                 REQUIRE(cf::dispatch(t, cancel).sent);
                 REQUIRE(cf::wait([&] { return rec.state(live_ref) == OrderState::Cancelled; }));
                 CHECK(rec.execs.empty());  // nothing triggered
+            }
+        }
+    }
+
+    if (caps.brackets) {
+        // Brackets (B2): far from the market, so nothing fills unless the test fills it.
+        SECTION("brackets: sent as a unit, exits held, OCO, the entry's cancel takes the exits") {
+            REQUIRE(caps.order_types.contains(OrderType::Stop));
+            REQUIRE(t.stop_working_price > t.working_price);
+            const auto bbc = cf::resolve(t);
+            const double entry = t.working_price, target = t.stop_working_price, stop = bbc.ladder.step(t.working_price, -5);
+            auto ops = cf::bracket_ops(t, bbc, entry, target, stop);
+            std::array<QString, 3> refs{ops[0].request.order_ref, ops[1].request.order_ref, ops[2].request.order_ref};
+            auto ids_of = [&](const QVector<DispatchResult>& rs) {
+                std::array<QString, 3> ids;
+                for (int k = 0; k < 3; ++k) {
+                    ids[k] = rs[k].broker_order_id;
+                    if (ids[k].isEmpty()) {
+                        REQUIRE(cf::wait([&] { return !rec.broker_id_of(refs[k]).isEmpty(); }));
+                        ids[k] = rec.broker_id_of(refs[k]);
+                    }
+                }
+                return ids;
+            };
+
+            SECTION("an op that can't be written refuses all three, and nothing is written") {
+                ops[2].connection_generation = t.router->connection_generation() - 1;
+                const auto rs = cf::dispatch_bracket(t, ops);
+                for (const auto& r : rs) CHECK_FALSE(r.sent);
+                spin(100);
+                for (const auto& ref : refs) CHECK_FALSE(rec.state(ref).has_value());
+            }
+            SECTION("the entry's cancel cancels the held exits") {
+                const auto rs = cf::dispatch_bracket(t, ops);
+                for (const auto& r : rs) REQUIRE(r.sent);
+                const auto ids = ids_of(rs);
+                for (const auto& ref : refs) REQUIRE(cf::wait([&] { return rec.state(ref) == OrderState::Working; }));
+                OrderOp cancel = ops[0];
+                cancel.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                cancel.kind = OrderOp::Cancel;
+                cancel.broker_order_id = ids[0];
+                REQUIRE(cf::dispatch(t, cancel).sent);
+                for (const auto& ref : refs) REQUIRE(cf::wait([&] { return rec.state(ref) == OrderState::Cancelled; }));
+                CHECK(rec.execs.empty());
+            }
+            SECTION("the entry's fill releases the exits, and one exit's fill cancels the other") {
+                REQUIRE(t.fill);
+                const auto rs = cf::dispatch_bracket(t, ops);
+                for (const auto& r : rs) REQUIRE(r.sent);
+                const auto ids = ids_of(rs);
+                for (const auto& ref : refs) REQUIRE(cf::wait([&] { return rec.state(ref) == OrderState::Working; }));
+                t.fill(ids[0], refs[0], 1, entry);
+                REQUIRE(cf::wait([&] { return rec.state(refs[0]) == OrderState::Filled; }));
+                t.fill(ids[1], refs[1], 1, target);
+                REQUIRE(cf::wait([&] { return rec.state(refs[1]) == OrderState::Filled; }));
+                REQUIRE(cf::wait([&] { return rec.state(refs[2]) == OrderState::Cancelled; }));
+                CHECK_FALSE(cf::exec_for_ref(rec, refs[2]));
             }
         }
     }

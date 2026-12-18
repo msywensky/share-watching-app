@@ -44,6 +44,9 @@ public:
         bool hold_dispatch{false};   // the router never answers a dispatch (a router waiting on the broker; nothing is sent)
         int delay_dispatch_ms{0};    // the router waits this long before it writes (a contract lookup); past the op's deadline it refuses
         bool status_separate{false}; // trading gated by the router's own checks, not its status (as Alpaca's router is)
+        bool keep_orphan_exits{false};  // a bracket entry that ends unfilled leaves its exits working (the app must cancel them)
+        int bracket_refuse_leg{-1};     // a broker breaking all-or-none: this leg (0 entry, 1 target, 2 stop) refused, the others written
+        bool bracket_short_results{false};  // dispatch_bracket answers for the first two legs only (the third was written)
     };
     // bid, ask for an instrument now; nullopt = no market (orders don't fill).
     using QuoteFn = std::function<std::optional<std::pair<double, double>>(const Instrument&)>;
@@ -70,6 +73,8 @@ public:
     bool status_gates_trading() const override { return !faults_.status_separate; }
     QString client_id() const override { return opts_.client_id; }
     void dispatch(const market::OrderOp& op, std::function<void(market::DispatchResult)> done) override;
+    void dispatch_bracket(const market::OrderOp& entry, const market::OrderOp& take_profit, const market::OrderOp& stop_loss,
+                          std::function<void(QVector<market::DispatchResult>)> done) override;
     void reconcile(std::function<void(market::ReconcileResult)> done) override;
     void watch_orders(const QVector<WatchedOrder>& orders) override { watched_ = orders; ++watch_calls_; }
     const QVector<WatchedOrder>& watched() const { return watched_; }  // tests: the last list the order service gave
@@ -84,6 +89,8 @@ public:
     void correct_execution(const QString& exec_id, double qty);  // a broker correction of an earlier execution
     // The order changed outside the app, as in TWS: a new type and prices, reported with its details.
     void change_outside(const QString& broker_order_id, market::OrderType type, double limit, double stop);
+    // The order cancelled outside the app (in TWS, say): a bracket entry's held exits go with it, unless keep_orphan_exits.
+    void cancel_outside(const QString& broker_order_id);
     int open_orders() const;
     int dispatched() const { return dispatched_; }
     QString last_broker_order_id() const { return last_id_; }
@@ -99,6 +106,9 @@ private:
         double filled{0}, value{0};
         QString replaced_by;
         bool triggered{false};  // a stop or stop-limit whose stop the market has touched (B1)
+        // A bracket's exit (B2): its entry's broker id and the OCA group the two exits share. Held while the entry has
+        // filled nothing; it fills at most what the entry filled, less what both exits filled; one filled cancels the other.
+        QString parent_id, oca;
     };
     struct Holding {
         double qty{0}, avg_cost{0}, multiplier{1};
@@ -111,6 +121,11 @@ private:
     void publish_exec(const market::Execution& x);
     void later(std::function<void()> fn);
     void execute(Order& o, double qty, double price);
+    void dispatch_bracket_now(QVector<market::OrderOp> ops, std::function<void(QVector<market::DispatchResult>)> done);
+    bool held(const Order& o) const;
+    double exit_capacity(const Order& o) const;  // what a bracket exit may still fill
+    void parent_ended(const Order& parent);      // a bracket entry ended: cancel or shrink its exits
+    Order place_order(const market::OrderOp& op);
     std::optional<std::pair<double, double>> quote(const Instrument& in) const;
     market::BrokerContract contract_for(const Instrument& in) const;
 

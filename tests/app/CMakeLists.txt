@@ -18,7 +18,7 @@ add_executable(swa_tests
   test_ib_options.cpp
   test_ib_account.cpp
   test_ib_measure.cpp
-  test_trading.cpp test_trading_fixes.cpp test_stop_orders.cpp test_trading_ui.cpp test_broker_conformance.cpp test_ib_orders.cpp test_trading_bench.cpp
+  test_trading.cpp test_trading_fixes.cpp test_stop_orders.cpp test_brackets.cpp test_trading_ui.cpp test_broker_conformance.cpp test_ib_orders.cpp test_trading_bench.cpp
   test_ib_support.hpp
   test_trades.cpp test_trades_engine.cpp test_trades_service.cpp test_trades_ui.cpp test_chart_trades.cpp trades_rig.hpp
   test_perf.cpp)
