@@ -729,6 +729,22 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
         add(Issue::Pass, "account.on", tr("Trading is on for this %1 account").arg(paper == market::PaperFlag::Live ? tr("LIVE") : tr("paper")));
     else
         add(Issue::Notice, "cancel.off", tr("Trading is off for this account; cancelling is still allowed, because it only reduces risk."));
+    if (cancel && target && !target->request.bracket_id.isEmpty() && b && b->router && b->router->capabilities().cancel_cancels_bracket) {
+        // On Alpaca a cancel of one order of a bracket cancels its whole group (B4). A notice, not a warning: a cancel takes
+        // no acknowledgement and is never blocked (it only reduces risk); the Orders panel asks with this text first.
+        const auto* e = bracket_leg(target->request.bracket_id, market::BracketRole::Entry);
+        const bool bought = e && e->filled() > kEps;
+        QString text;
+        if (market::is_exit(target->request.bracket_role))
+            text = bought ? tr("This broker cancels the whole bracket with this order: the other exit is cancelled too, and the position is "
+                               "left with no exit. Cancel both?")
+                          : tr("This broker cancels the whole bracket with this order: the entry and the other exit are cancelled too.");
+        else
+            text = bought ? tr("This broker cancels the whole bracket with its entry: the exits of the shares already filled are cancelled "
+                               "too, and those shares are left with no exit. Cancel all three?")
+                          : tr("This broker cancels the whole bracket with its entry: both exits are cancelled too.");
+        add(Issue::Notice, "bracket.cancel_all", text);
+    }
     if (cancel) return out;
 
     const auto& r = d.request;
@@ -1833,14 +1849,32 @@ TrackedOrder* OrderService::find(const QString& ref) {
     return it == by_ref_.constEnd() ? nullptr : it.value();
 }
 
+TrackedOrder* OrderService::match_exit(const QString& broker_id, const market::OrderDetails& d) {
+    // A bracket's exit the broker names only by its parent and role (B4: Alpaca generates the legs' client ids, and the app
+    // may have stopped before the reply gave it their ids). Taken only by a leg of that role the broker hasn't named yet.
+    if (!market::is_exit(d.bracket_role) || d.parent_broker_id.isEmpty()) return nullptr;
+    for (auto& e : orders_) {
+        if (e.broker != broker_id || !e.app_owned || e.request.bracket_role != market::BracketRole::Entry) continue;
+        if (e.broker_order_id != d.parent_broker_id && e.perm_ref != d.parent_broker_id) continue;
+        for (const auto& ref : brackets_.value(e.request.bracket_id)) {
+            auto* x = find(ref);
+            if (x && x->request.bracket_role == d.bracket_role && x->broker_order_id.isEmpty() && x->perm_ref.isEmpty() &&
+                x->replaces.isEmpty())
+                return x;
+        }
+    }
+    return nullptr;
+}
+
 TrackedOrder* OrderService::match(const QString& broker_id, const QString& order_ref, const QString& broker_order_id,
                                   const QString& perm_ref, const QString& account, const QString& client_id) {
     if (!order_ref.isEmpty())
         if (auto* o = find(order_ref); o && o->broker == broker_id) return o;
-    for (auto& o : orders_) {
-        if (o.broker != broker_id) continue;
-        if (!perm_ref.isEmpty() && o.perm_ref == perm_ref) return &o;
-    }
+    // The app's own order first: an outside row holding the same reference (a bracket leg published before the app
+    // could name it, B4) never takes the app's updates.
+    for (int pass = 0; pass < 2 && !perm_ref.isEmpty(); ++pass)
+        for (auto& o : orders_)
+            if (o.broker == broker_id && o.app_owned == (pass == 0) && o.perm_ref == perm_ref) return &o;
     for (auto& o : orders_) {
         if (o.broker != broker_id) continue;
         // Both sides naming a permanent reference must agree, whoever placed the order: a broker order id alone is
@@ -2062,7 +2096,10 @@ void OrderService::on_warning(TrackedOrder& o, const market::OrderUpdate& u) {
 
 void OrderService::on_update(const QString& broker_id, const market::OrderUpdate& u) {
     TrackedOrder* o = match(broker_id, u.handle.order_ref, u.handle.broker_order_id, u.perm_ref, u.account, u.client_id);
-    if (!o && u.app_owned) o = restore(broker_id, u.handle.order_ref);
+    // The app's exit, by its entry and role, over an outside row the same leg made before it was known as the app's.
+    if ((!o || !o->app_owned) && u.app_owned && u.details)
+        if (auto* e = match_exit(broker_id, *u.details)) o = e;
+    if (!o && u.app_owned && !u.handle.order_ref.isEmpty()) o = restore(broker_id, u.handle.order_ref);
     if (!o) {
         // An order this app doesn't know: from outside the app (TWS, another client), shown read-only.
         TrackedOrder n;
@@ -2343,7 +2380,9 @@ void OrderService::watch_open_orders(Broker& b) const {
     QVector<market::IOrderRouter::WatchedOrder> list;
     for (const auto& o : orders_)
         if (o.broker == b.id && o.app_owned && still_open(o) && o.state != OrderState::Submitting)
-            list.push_back({o.order_ref, o.account, o.state == OrderState::Unknown});
+            list.push_back({o.order_ref, o.account, o.state == OrderState::Unknown,
+                            market::is_exit(o.request.bracket_role) ? o.broker_order_id : QString(), o.request.bracket_role,
+                            market::is_exit(o.request.bracket_role) ? o.request.parent_ref : QString()});
     b.router->watch_orders(list);
 }
 

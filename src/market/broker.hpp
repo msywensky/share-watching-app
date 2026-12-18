@@ -81,7 +81,9 @@ struct BrokerCapabilities {
     // Brackets (decision 0018, B2): the router takes an entry and two exits in one dispatch_bracket, holds the exits until
     // the entry fills, cancels the other exit when one fills, and cancels the exits with an entry cancelled unfilled.
     bool brackets{false};
-    bool bracket_leg_modify{false};  // a working leg can be amended (IB re-sends it; Alpaca may not: D8)
+    bool bracket_leg_modify{false};
+    // Cancelling one order of a bracket cancels the rest of its group (Alpaca): the entry and the other exit with it.
+    bool cancel_cancels_bracket{false};  // a working leg can be amended (IB re-sends it; Alpaca may not: D8)
     // The broker takes an open-or-close intent with each option order (Alpaca's position_intent). The order service then
     // never guesses one: an option order is refused while the positions aren't loaded, or are older than a fill on that
     // contract (Alpaca plan, decision 7).
@@ -163,8 +165,10 @@ struct OrderDetails {
     double limit_price{kNaN};
     Tif tif{Tif::Day};
     double stop_price{kNaN};  // Stop and StopLimit (last, so brace initialisers written before B1 keep their meaning)
-    // A bracket's child as the broker reports it (B3): the broker's id of its parent, and its one-cancels-other group.
+    // A bracket's child as the broker reports it (B3): the broker's id of its parent, and its one-cancels-other group
+    // (IB's OCA group, Alpaca's group_id). B4: the leg's role, where the broker says it (Alpaca's group_role).
     QString parent_broker_id, oca_group;
+    BracketRole bracket_role{BracketRole::None};
 };
 
 struct OrderUpdate {
@@ -393,6 +397,11 @@ public:
     struct WatchedOrder {
         QString order_ref, account;
         bool unknown{false};  // the service holds it as Unknown: a lookup that finds nothing changes nothing
+        // B4: a bracket's exit, and the broker's id for it when known. On Alpaca an exit has no client order id of the
+        // app's: it is known by its id, and looked up by it.
+        QString broker_order_id;
+        BracketRole bracket_role{BracketRole::None};
+        QString parent_ref;  // an exit's entry: the router names the bracket's legs by it after a restart
     };
     virtual void watch_orders(const QVector<WatchedOrder>& orders) { (void)orders; }
 };

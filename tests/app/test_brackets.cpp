@@ -591,3 +591,108 @@ TEST_CASE("a bracket is for stocks until the option phases", "[trading][bracket]
     d.entry.instrument = TradeRig::option();
     CHECK(has(rig.svc->validate_bracket(d), "bracket.options", Issue::Refusal));
 }
+
+// ---------------------------------------------------------------- B4: an exit named only by its entry and role
+
+TEST_CASE("an exit the broker names only by its entry and role is matched to the bracket's leg", "[trading][bracket][match]") {
+    // Alpaca names a bracket's legs itself; an app that stopped before the reply learns them only from their entry and
+    // role (group_role). The update carries no ref of the app's.
+    TradeRig rig;
+    demo::DemoBroker::Faults f;
+    f.bracket_short_results = true;  // the stop loss's id never came back
+    f.drop_acks = true;
+    rig.broker->set_faults(f);
+    const auto r = send_bracket(rig, bracket(rig, Side::Buy, 10, 9.90, 10.40, 9.60));
+    REQUIRE(leg(rig, r, 0).broker_order_id.size() > 0);
+    REQUIRE(leg(rig, r, 2).broker_order_id.isEmpty());
+    const int before = int(rig.svc->orders().size());
+    market::OrderUpdate u;
+    u.handle = {"demo", {}, "x-9"};
+    u.perm_ref = "x-9";
+    u.state = OrderState::Working;
+    u.broker_status = "held";
+    u.account = "DEMO001";
+    u.app_owned = true;
+    u.source = "order_status";
+    market::OrderDetails d;
+    d.symbol = "DEMO1";
+    d.side = Side::Sell;
+    d.quantity = 10;
+    d.type = OrderType::Stop;
+    d.stop_price = 9.60;
+    d.bracket_role = market::BracketRole::StopLoss;
+    d.parent_broker_id = leg(rig, r, 0).broker_order_id;
+    u.details = d;
+    SECTION("its entry and role match: the leg takes it") {
+        publish(rig, u);
+        REQUIRE(rig.spin_until([&] { return leg(rig, r, 2).broker_order_id == "x-9"; }));
+        CHECK(leg(rig, r, 2).state == OrderState::Working);
+        CHECK(int(rig.svc->orders().size()) == before);  // not an outside order
+    }
+    SECTION("another entry: not this bracket's, so not taken") {
+        u.details->parent_broker_id = "someone-else";
+        publish(rig, u);
+        spin(50);
+        CHECK(leg(rig, r, 2).broker_order_id.isEmpty());
+    }
+}
+
+TEST_CASE("a broker that cancels a whole bracket with one order says so before the cancel, and never blocks it", "[trading][bracket][cancel]") {
+    demo::DemoBroker::Options o;
+    o.replace_mode = true;  // Alpaca-like: cancel_cancels_bracket
+    TradeRig rig(o);
+    const auto r = send_bracket(rig, bracket(rig, Side::Buy, 10, 9.90, 10.40, 9.60));
+    REQUIRE(r.sent);
+    REQUIRE(rig.spin_until([&] { return all_working(rig, r); }));
+    auto notice = [&](const QString& ref) -> QString {
+        for (const auto& i : rig.svc->validate({market::OrderOp::Cancel, {}, ref}))
+            if (i.code == "bracket.cancel_all") {
+                CHECK(i.level == Issue::Notice);  // a cancel takes no acknowledgement: never blocked
+                return i.text;
+            }
+        return {};
+    };
+    CHECK(notice(r.order_refs[1]).contains("the entry and the other exit"));
+    rig.broker->fill(leg(rig, r, 0).broker_order_id, 10, 9.90);
+    REQUIRE(rig.spin_until([&] { return leg(rig, r, 0).filled() > 0; }));
+    CHECK(notice(r.order_refs[1]).contains("left with no exit"));
+    CHECK(swa::orders::blocks(rig.svc->validate({market::OrderOp::Cancel, {}, r.order_refs[1]}), {}) == false);
+    // A broker that cancels only the one order says nothing.
+    TradeRig plain;
+    const auto p = send_bracket(plain, bracket(plain, Side::Buy, 10, 9.90, 10.40, 9.60));
+    REQUIRE(plain.spin_until([&] { return all_working(plain, p); }));
+    for (const auto& i : plain.svc->validate({market::OrderOp::Cancel, {}, p.order_refs[1]})) CHECK(i.code != "bracket.cancel_all");
+}
+
+TEST_CASE("an outside row a bracket leg made before it was named never takes the app's exit's updates", "[trading][bracket][match]") {
+    TradeRig rig;
+    demo::DemoBroker::Faults f;
+    f.bracket_short_results = true;
+    f.drop_acks = true;
+    rig.broker->set_faults(f);
+    const auto r = send_bracket(rig, bracket(rig, Side::Buy, 10, 9.90, 10.40, 9.60));
+    REQUIRE(leg(rig, r, 2).broker_order_id.isEmpty());
+    // The leg first went out as an outside order.
+    market::OrderUpdate u;
+    u.handle = {"demo", {}, "x-9"};
+    u.perm_ref = "x-9";
+    u.state = OrderState::Working;
+    u.broker_status = "held";
+    u.account = "DEMO001";
+    u.source = "order_status";
+    market::OrderDetails d{"DEMO1", Side::Sell, 10, OrderType::Stop, kNaN, market::Tif::Day};
+    d.stop_price = 9.60;
+    d.bracket_role = market::BracketRole::StopLoss;
+    u.details = d;
+    publish(rig, u);
+    REQUIRE(rig.svc->order("ext:demo:x-9"));
+    // Then as the app's, by its entry and role: the app's exit takes it, and every later update.
+    u.app_owned = true;
+    u.details->parent_broker_id = leg(rig, r, 0).broker_order_id;
+    publish(rig, u);
+    REQUIRE(rig.spin_until([&] { return leg(rig, r, 2).broker_order_id == "x-9"; }));
+    u.details.reset();
+    u.state = OrderState::Cancelled;
+    publish(rig, u);
+    REQUIRE(rig.spin_until([&] { return leg(rig, r, 2).state == OrderState::Cancelled; }));
+}

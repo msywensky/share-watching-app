@@ -323,6 +323,7 @@ private:
     market::PositionList positions_of(const QString& broker_id) const;
     Millis now() const;
     TrackedOrder* find(const QString& ref);
+    TrackedOrder* match_exit(const QString& broker_id, const market::OrderDetails& d);
     TrackedOrder* match(const QString& broker, const QString& order_ref, const QString& broker_order_id, const QString& perm_ref,
                         const QString& account, const QString& client_id);
     void load_journal(bool startup);
