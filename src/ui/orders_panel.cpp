@@ -464,6 +464,12 @@ void OrdersPanel::cancel_selected() {
     if (!svc_) return;
     const QString ref = selected_ref();
     if (ref.isEmpty()) return;
+    // A broker that cancels a whole bracket with one of its orders (Alpaca, B4): said, and asked, before it is sent.
+    swa::orders::Draft d;
+    d.kind = market::OrderOp::Cancel;
+    d.target_ref = ref;
+    for (const auto& i : svc_->validate(d))
+        if (i.code == "bracket.cancel_all" && !ask("Cancel the whole bracket", i.text)) return;
     const auto res = svc_->cancel(ref);
     // A refusal the router gave at once is in res.message (and was already shown through dispatch_failed): keep it.
     message_->setText(res.sent ? QString("Cancel sent.") : res.message.isEmpty() ? QString("Not cancelled.") : res.message);

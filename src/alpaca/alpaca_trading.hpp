@@ -220,7 +220,13 @@ struct TradeOrder {
     QString id, client_order_id, symbol, side, type, status, replaced_by, replaces, asset_class, time_in_force;
     double qty{0}, filled_qty{0}, filled_avg_price{kNaN}, limit_price{kNaN}, stop_price{kNaN};
     Millis time{0};  // updated_at (or submitted_at, created_at), local ms
+    // A bracket (B4): Alpaca's group of the entry and its legs, and this order's role in it ("entry", "take_profit",
+    // "stop_loss"). The legs, when the record nests them (a POST reply, a nested read); a leg's own client id is Alpaca's.
+    QString order_class, group_id, group_role;
+    std::vector<TradeOrder> legs;
 };
+// A group_role as the neutral role; None when it is none of the three.
+market::BracketRole bracket_role_from_alpaca(const QString& group_role);
 TradeOrder parse_trade_order(const QJsonObject& o);
 // Alpaca's name for an order type ("market", "limit", "stop", "stop_limit"), and back. Another Alpaca type (trailing_stop)
 // reads as nothing; the details then call it a limit order, as before B1.
@@ -236,9 +242,13 @@ QString wire_client_id(const QString& ref);             // the client_order_id A
 QString ref_from_client_id(const QString& client_order_id);  // the ref for an app order; an outside order keeps its client id
 // The bodies for POST /v2/orders and for PATCH /v2/orders/{id} (qty and limit price, with the new client_order_id).
 QJsonObject place_body(const market::OrderRequest& r);
+// POST /v2/orders for a bracket (B4): the entry's body with order_class "bracket", take_profit.limit_price and
+// stop_loss.stop_price (and limit_price for a stop-limit).
+QJsonObject bracket_body(const market::OrderRequest& entry, const market::OrderRequest& take_profit, const market::OrderRequest& stop_loss);
 QJsonObject amend_body(const market::OrderRequest& r);
 // One trade_updates frame, mapped to what the router publishes. `update` is empty for a frame that carries no order.
 struct TradeEvent {
+    TradeOrder order;  // the order the frame carries (the router maps a bracket's leg by it, B4)
     std::optional<market::OrderUpdate> update;
     std::optional<market::Execution> exec;  // fill and partial_fill only
 };
@@ -266,6 +276,10 @@ public:
     // The status topic is the market-data stream's: trading is gated by the account read and the trade-updates stream here.
     bool status_gates_trading() const override { return false; }
     void dispatch(const market::OrderOp& op, std::function<void(market::DispatchResult)> done) override;
+    // A bracket (B4): one POST with order_class "bracket". Alpaca makes the two legs and names them; the router maps them
+    // to the app's exit refs by their group_role.
+    void dispatch_bracket(const market::OrderOp& entry, const market::OrderOp& take_profit, const market::OrderOp& stop_loss,
+                          std::function<void(QVector<market::DispatchResult>)> done) override;
     void reconcile(std::function<void(market::ReconcileResult)> done) override;
     // The order service's app orders not yet ended: replaces the set the next reconcile looks up when its reads miss one.
     void watch_orders(const QVector<WatchedOrder>& orders) override;
@@ -284,6 +298,20 @@ private:
     // A GET through the REST scheduler (reads are retried there; order writes are not).
     void read(const QString& path_and_query, market::RequestPriority priority, std::function<void(const market::HttpResponse&)> done);
     void publish_record(const TradeOrder& o, market::OrderState state, const QString& source, const QString& message = {});
+    // An order record and the legs it nests, each published through annotate.
+    void publish_tree(const TradeOrder& o, const QString& source);
+    // A bracket's order (B4): its group and role on the details; a leg of the app's bracket gets its exit ref and is the
+    // app's. False: a leg whose group's entry the router hasn't seen yet (the caller holds it back until it has).
+    bool annotate(const TradeOrder& o, market::OrderUpdate& u);
+    // A leg held until its entry is seen, with its fill if the frame carried one (published after the leg's update).
+    void hold_leg(const TradeOrder& o, market::OrderUpdate u, std::optional<market::Execution> exec = std::nullopt);
+    void flush_legs(const QString& group_id);  // one group's legs, now that its entry is known
+    // Legs held since before `before` whose entry never came: published as they are (outside orders). Never while a
+    // bracket's answer or a reconcile is outstanding (busy_): its entry may still come.
+    void release_stale(Millis before);
+    void emit_fill(market::Execution x);         // once per fill (new_fill), with the position's reload
+    void emit_leg_fill(market::Execution x);     // a bracket leg's fill: after its update has reached every subscriber
+    void read_nested(const QString& entry_id);   // an entry with its legs nested: names the legs a reply or lookup left out
     void publish_update(market::OrderUpdate u);
     void publish_execution(market::Execution x);
     void on_frame(const QJsonObject& frame);
@@ -319,8 +347,28 @@ private:
         QString account;
         bool unknown{false};
         Millis touched{0};
+        QString broker_id;  // B4: an exit is looked up by its Alpaca id, never by a client id (it has none of the app's)
+        bool exit{false};
     };
     QHash<QString, Watched> open_refs_;
+    // Brackets (B4), GUI thread. A group: its entry's Alpaca id and ref, and the app's refs for its legs.
+    struct Group {
+        QString entry_id, entry_ref;
+        bool app{false};
+        QString take_profit_ref, stop_loss_ref;
+    };
+    QHash<QString, Group> groups_;                                 // by group_id
+    QHash<QString, std::pair<QString, QString>> bracket_refs_;     // the app's entry ref -> its take profit and stop loss refs (sent this run)
+    QHash<QString, QString> exit_refs_;                            // a leg's Alpaca id -> the app's exit ref
+    struct HeldLeg {
+        TradeOrder order;
+        market::OrderUpdate update;
+        std::optional<market::Execution> exec;
+        Millis since{0};
+    };
+    QHash<QString, std::vector<HeldLeg>> held_legs_;               // by group_id: legs seen before their entry
+    QTimer held_flush_;                                            // checks for legs held back too long (release_stale)
+    int busy_{0};  // bracket answers, entry lookups and reconcile passes outstanding: held legs wait for them
     // Liveness token: reply callbacks hold a weak_ptr and return once the router is gone (a reply can outlive it in the lane or scheduler).
     std::shared_ptr<int> alive_{std::make_shared<int>(0)};
 };

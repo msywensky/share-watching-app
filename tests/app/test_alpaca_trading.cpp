@@ -3,6 +3,8 @@
 // the account reads, and the router that refuses every order. Every response here is synthetic, written from Alpaca's
 // public documentation.
 #include "test_support.hpp"
+#include <array>
+
 #include "broker_conformance.hpp"
 
 #include "alpaca/alpaca_providers.hpp"
@@ -860,6 +862,11 @@ struct FakeOrderBook {
         if (path == "/v2/positions") return http(200, positions_body);
         if (path == "/v2/assets/AAPL") return http(200, kAssetJson);
         if (path == QString("/v2/options/contracts/") + kOCC) return http(200, kOptionJson);
+        if (path.startsWith("/v2/orders/") && path != "/v2/orders:by_client_order_id") {
+            ++id_reads;
+            const auto it = orders.find(path.mid(11));
+            return it == orders.end() ? http(404, R"({"code":40410000,"message":"order not found"})") : http(200, json(it->second));
+        }
         if (path == "/v2/orders:by_client_order_id") {
             if (lookup_status) return http(lookup_status, "{}");
             for (const auto& [id, o] : orders)
@@ -873,7 +880,7 @@ struct FakeOrderBook {
             QJsonArray out;
             for (const auto& [id, o] : orders) {
                 const QString s = o.value("status").toString();
-                const bool is_open = s == "new" || s == "partially_filled" || s == "accepted" || s == "pending_cancel";
+                const bool is_open = s == "new" || s == "partially_filled" || s == "accepted" || s == "pending_cancel" || s == "held";
                 if (is_open != open) continue;
                 const QDateTime submitted = QDateTime::fromString(o.value("submitted_at").toString(), Qt::ISODate);
                 if (!open && after.isValid() && submitted.isValid() && submitted < after) continue;
@@ -937,6 +944,22 @@ struct FakeOrderBook {
                                       {"cum_qty", QString::number(filled)}, {"price", QString::number(price)},
                                       {"transaction_time", kOrderTs}});
         event(filled >= total ? "fill" : "partial_fill", o, exec, qty, price);
+        // A bracket, as Alpaca documents it: the legs become active once the entry is completely filled; once one exit
+        // fills, the other is canceled.
+        const QString group = o.value("group_id").toString();
+        if (group.isEmpty() || filled < total) return;
+        const bool entry = o.value("group_role").toString() == "entry";
+        for (auto& [lid, leg] : orders) {
+            if (lid == broker_order_id || leg.value("group_id").toString() != group) continue;
+            const QString st = leg.value("status").toString();
+            if (entry && st == "held") {
+                leg["status"] = "new";
+                event("new", leg);
+            } else if (!entry && (st == "new" || st == "held" || st == "partially_filled")) {
+                leg["status"] = "canceled";
+                event("canceled", leg);
+            }
+        }
     }
 
     // Adds an order the app didn't place (entered in Alpaca's own app), as the book holds it.
@@ -960,6 +983,7 @@ struct FakeOrderBook {
                       {"updated_at", kOrderTs}};
         o.insert("filled_avg_price", avg > 0 ? QJsonValue(QString::number(avg)) : QJsonValue(QJsonValue::Null));
         o.insert("limit_price", limit > 0 ? QJsonValue(QString::number(limit)) : QJsonValue(QJsonValue::Null));
+        o.insert("stop_price", QJsonValue(QJsonValue::Null));
         return o;
     }
 
@@ -968,7 +992,10 @@ struct FakeOrderBook {
     QJsonObject last;
     QJsonArray activities;
     std::map<QString, QJsonObject> orders;  // by broker id, in id order
-    int seq{0}, execs{0}, posts{0}, patches{0}, deletes{0}, fill_reads{0};
+    int seq{0}, execs{0}, posts{0}, patches{0}, deletes{0}, fill_reads{0}, id_reads{0}, groups{0};
+    bool bracket_legs_in_reply{true};  // false: the reply has no legs (they are only in the stream and the reads)
+    bool bracket_leg_events_first{false};  // the stream sends the legs before the entry
+    bool bracket_entry_event{true};        // false: the stream never sends the entry's "new"
     int lookup_status{0};  // nonzero: every lookup by client order id answers with it
     QByteArray positions_body{"[]"};  // what /v2/positions answers
     QWebSocketServer server;
@@ -989,6 +1016,7 @@ private:
                                b.value("limit_price").toString().toDouble(), b.value("side").toString(), b.value("type").toString(),
                                b.value("symbol").toString("AAPL"));
         if (b.contains("position_intent")) o["position_intent"] = b.value("position_intent");
+        if (b.value("order_class").toString() == "bracket") return post_bracket(id, o, b);
         orders[id] = o;
         event("new", o);
         if (lost_reply_) {
@@ -997,6 +1025,50 @@ private:
         }
         return http(200, json(o));
     }
+    market::HttpResponse post_bracket(const QString& id, QJsonObject o, const QJsonObject& b) {
+        const QString group = QStringLiteral("grp-%1").arg(++groups);
+        o["order_class"] = "bracket";
+        o["group_id"] = group;
+        o["group_role"] = "entry";
+        const QString exit_side = o.value("side").toString() == "buy" ? "sell" : "buy";
+        const double qty = o.value("qty").toString().toDouble();
+        auto leg = [&](const QString& role, const QString& type, double limit, double stop) {
+            const QString lid = QStringLiteral("ord-%1").arg(++seq);
+            // Alpaca names a leg itself: its client id is not the app's.
+            QJsonObject l = record(lid, QUuid::createUuid().toString(QUuid::WithoutBraces), "held", qty, 0, 0, limit, exit_side, type,
+                                   o.value("symbol").toString());
+            if (stop > 0) l["stop_price"] = QString::number(stop);
+            l["order_class"] = "bracket";
+            l["group_id"] = group;
+            l["group_role"] = role;
+            l["legs"] = QJsonValue(QJsonValue::Null);
+            orders[lid] = l;
+            return l;
+        };
+        const QJsonObject tp = b.value("take_profit").toObject(), sl = b.value("stop_loss").toObject();
+        const QJsonObject tpl = leg("take_profit", "limit", tp.value("limit_price").toString().toDouble(), 0);
+        const QJsonObject sll = leg("stop_loss", sl.contains("limit_price") ? "stop_limit" : "stop", sl.value("limit_price").toString().toDouble(),
+                                    sl.value("stop_price").toString().toDouble());
+        orders[id] = o;
+        last_bracket = {id, tpl.value("id").toString(), sll.value("id").toString()};
+        if (bracket_leg_events_first) {
+            event("new", tpl);
+            event("new", sll);
+        }
+        if (bracket_entry_event) event("new", o);
+        QJsonObject reply = o;
+        if (bracket_legs_in_reply) reply["legs"] = QJsonArray{tpl, sll};
+        if (lost_reply_) {
+            lost_reply_ = false;
+            return http(500, "{}");
+        }
+        return http(200, json(reply));
+    }
+
+public:
+    QStringList last_bracket;  // entry, take profit, stop loss ids
+
+private:
     market::HttpResponse patch(const QString& old_id, const QJsonObject& b) {
         if (orders.count(old_id) == 0) return http(404, R"({"code":40410000,"message":"order not found"})");
         const Trick t = take_trick();
@@ -1028,6 +1100,16 @@ private:
         ++deletes;
         it->second.insert("status", "canceled");
         event("canceled", it->second);
+        // "If any one of the orders is canceled, any remaining open order in the group is canceled."
+        if (const QString group = it->second.value("group_id").toString(); !group.isEmpty())
+            for (auto& [lid, leg] : orders) {
+                const QString st = leg.value("status").toString();
+                if (lid == id || leg.value("group_id").toString() != group) continue;
+                if (st == "new" || st == "held" || st == "accepted" || st == "partially_filled") {
+                    leg["status"] = "canceled";
+                    event("canceled", leg);
+                }
+            }
         return http(204, {});
     }
 
@@ -1622,7 +1704,7 @@ TEST_CASE("the fills read takes every page, not only the first hundred", "[alpac
 
 TEST_CASE("a status outside the table is Unknown, visible, never guessed; done_for_day is Unknown and labelled", "[alpaca][trading][orders]") {
     using market::OrderState;
-    CHECK(alp_trading::state_for_status("held") == OrderState::Unknown);
+    CHECK(alp_trading::state_for_status("held") == OrderState::Working);  // a bracket's leg until its entry fills (B4)
     CHECK(alp_trading::state_for_status("stopped") == OrderState::Unknown);
     CHECK(alp_trading::state_for_status("pending_review") == OrderState::Unknown);
     CHECK(alp_trading::state_for_status("suspended") == OrderState::Unknown);
@@ -1940,3 +2022,301 @@ TEST_CASE("a fill reloads the positions, as the account does on reconnect", "[al
     REQUIRE(swa_test::conformance::wait([&] { return rig.rest_shared->count_path("/v2/positions") > before; }));
 }
 
+
+// ================================================================ brackets (B4)
+
+namespace {
+
+std::array<market::OrderOp, 3> alpaca_bracket(OrderRig& rig, double entry = 150.00, double target = 155.00, double stop = 145.00) {
+    std::array<market::OrderOp, 3> ops{place_op(rig, 2, entry), place_op(rig, 2, target), place_op(rig, 2, 0)};
+    const QString bid = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    ops[0].request.bracket_role = market::BracketRole::Entry;
+    ops[1].request.bracket_role = market::BracketRole::TakeProfit;
+    ops[2].request.bracket_role = market::BracketRole::StopLoss;
+    for (int k = 0; k < 3; ++k) {
+        ops[k].request.bracket_id = bid;
+        if (k > 0) {
+            ops[k].request.side = market::Side::Sell;
+            ops[k].request.parent_ref = ops[0].request.order_ref;
+        }
+    }
+    ops[2].request.type = market::OrderType::Stop;
+    ops[2].request.limit_price = kNaN;
+    ops[2].request.stop_price = stop;
+    return ops;
+}
+
+QVector<market::DispatchResult> send_alpaca_bracket(OrderRig& rig, const std::array<market::OrderOp, 3>& ops) {
+    std::optional<QVector<market::DispatchResult>> r;
+    rig.router->dispatch_bracket(ops[0], ops[1], ops[2], [&](QVector<market::DispatchResult> d) { r = d; });
+    REQUIRE(wait_until([&] { return r.has_value(); }, 4000));
+    REQUIRE(r->size() == 3);
+    return *r;
+}
+
+const market::OrderUpdate* last_for(const swa_test::conformance::Recorder& rec, const QString& ref) {
+    for (auto it = rec.updates.rbegin(); it != rec.updates.rend(); ++it)
+        if (it->handle.order_ref == ref) return &*it;
+    return nullptr;
+}
+
+}  // namespace
+
+TEST_CASE("an Alpaca bracket is one POST with order_class bracket, and its legs are mapped to the app's exits", "[alpaca][trading][orders][bracket]") {
+    OrderRig rig;
+    rig.open();
+    CHECK(rig.router->capabilities().brackets);
+    CHECK_FALSE(rig.router->capabilities().bracket_leg_modify);  // D8: until the paper check
+    swa_test::conformance::Recorder rec(rig.hub, alpaca::kId);
+    auto ops = alpaca_bracket(rig);
+    SECTION("a stop loss") {}
+    SECTION("a stop-limit stop loss") {
+        ops[2].request.type = market::OrderType::StopLimit;
+        ops[2].request.limit_price = 144.50;
+    }
+    for (const auto& r : send_alpaca_bracket(rig, ops)) REQUIRE(r.sent);
+    REQUIRE(rig.lane_shared->count() == 1);
+    const auto body = QJsonDocument::fromJson(rig.lane_shared->all().last().body).object();
+    CHECK(body.value("order_class").toString() == "bracket");
+    CHECK(body.value("client_order_id").toString() == "swa-" + ops[0].request.order_ref);
+    CHECK(body.value("time_in_force").toString() == "day");
+    CHECK(body.value("take_profit").toObject().value("limit_price").toString() == "155.0000");
+    CHECK(body.value("stop_loss").toObject().value("stop_price").toString() == "145.0000");
+    CHECK(body.value("stop_loss").toObject().contains("limit_price") == (ops[2].request.type == market::OrderType::StopLimit));
+    for (const auto& op : ops)
+        REQUIRE(swa_test::conformance::wait([&] { return rec.state(op.request.order_ref) == market::OrderState::Working; }));
+    CHECK(rec.broker_id_of(ops[1].request.order_ref) == rig.book.last_bracket[1]);
+    CHECK(rec.broker_id_of(ops[2].request.order_ref) == rig.book.last_bracket[2]);
+    const auto* sl = last_for(rec, ops[2].request.order_ref);
+    REQUIRE(sl);
+    CHECK(sl->app_owned);
+    CHECK(sl->broker_status == "held");
+    REQUIRE(sl->details);
+    CHECK(sl->details->bracket_role == market::BracketRole::StopLoss);
+    CHECK(sl->details->parent_broker_id == rig.book.last_bracket[0]);
+
+    // The entry fills: the legs go live; the take profit fills: its fill is the exit's, and the stop loss is canceled.
+    rig.book.fill(rig.book.last_bracket[0], 2, 150.00);
+    rig.book.fill(rig.book.last_bracket[1], 2, 155.00);
+    REQUIRE(swa_test::conformance::wait([&] { return rec.state(ops[2].request.order_ref) == market::OrderState::Cancelled; }));
+    REQUIRE(swa_test::conformance::wait([&] { return rec.exec_for(ops[1].request.order_ref, {}) != nullptr; }));
+    // No order of the bracket is an outside order.
+    for (const auto& u : rec.updates) CHECK(u.app_owned);
+}
+
+TEST_CASE("an Alpaca bracket is refused whole when one leg can't be written, and nothing is posted", "[alpaca][trading][orders][bracket]") {
+    SECTION("a live stop loss on the IEX feed") {
+        OrderRig rig("basic");
+        rig.open();
+        auto ops = alpaca_bracket(rig);
+        for (auto& op : ops) op.paper = market::PaperFlag::Live;
+        const auto rs = send_alpaca_bracket(rig, ops);
+        for (const auto& r : rs) CHECK_FALSE(r.sent);
+        CHECK(rs[0].message.contains("live stop order needs the SIP feed"));
+        CHECK(rig.lane_shared->count() == 0);
+    }
+    SECTION("one leg's draft was discarded") {
+        OrderRig rig;
+        rig.open();
+        auto ops = alpaca_bracket(rig);
+        ops[1].still_valid = [] { return QString("changed while it waited (test)"); };
+        for (const auto& r : send_alpaca_bracket(rig, ops)) CHECK_FALSE(r.sent);
+        CHECK(rig.lane_shared->count() == 0);
+    }
+    SECTION("an option, or a stop entry") {
+        OrderRig rig;
+        rig.open();
+        auto ops = alpaca_bracket(rig);
+        ops[0].request.type = market::OrderType::Stop;
+        ops[0].request.stop_price = 151;
+        for (const auto& r : send_alpaca_bracket(rig, ops)) CHECK_FALSE(r.sent);
+        auto opt = alpaca_bracket(rig);
+        for (auto& op : opt) op.request.instrument.kind = InstrumentKind::Option;
+        for (const auto& r : send_alpaca_bracket(rig, opt)) CHECK_FALSE(r.sent);
+        CHECK(rig.lane_shared->count() == 0);
+    }
+}
+
+TEST_CASE("Alpaca refusing a bracket rejects its three orders; an unclear answer leaves them Unknown until they are found", "[alpaca][trading][orders][bracket]") {
+    OrderRig rig;
+    rig.open();
+    swa_test::conformance::Recorder rec(rig.hub, alpaca::kId);
+    const auto ops = alpaca_bracket(rig);
+    SECTION("refused") {
+        rig.book.next_write = FakeOrderBook::Trick::Refuse;
+        for (const auto& r : send_alpaca_bracket(rig, ops)) CHECK(r.sent);  // written: Alpaca answered
+        for (const auto& op : ops)
+            REQUIRE(swa_test::conformance::wait([&] { return rec.state(op.request.order_ref) == market::OrderState::Rejected; }));
+    }
+    SECTION("the reply is lost: the entry is looked up, the legs found by the next reconcile") {
+        rig.book.lost_reply_ = true;
+        for (const auto& r : send_alpaca_bracket(rig, ops)) CHECK(r.sent);
+        REQUIRE(swa_test::conformance::wait([&] { return rec.state(ops[0].request.order_ref) == market::OrderState::Working; }));
+        std::optional<market::ReconcileResult> res;
+        rig.router->reconcile([&](market::ReconcileResult r) { res = r; });
+        REQUIRE(swa_test::conformance::wait([&] { return res.has_value(); }));
+        for (int k = 1; k < 3; ++k) {
+            REQUIRE(swa_test::conformance::wait([&] { return rec.state(ops[k].request.order_ref) == market::OrderState::Working; }));
+            CHECK(rec.broker_id_of(ops[k].request.order_ref) == rig.book.last_bracket[k]);
+        }
+        for (const auto& u : rec.updates) CHECK(u.app_owned);  // the legs were never taken for outside orders
+    }
+}
+
+TEST_CASE("Alpaca bracket legs that arrive before their entry wait for it", "[alpaca][trading][orders][bracket]") {
+    // The stream frames, sent here in the order under test: the legs first. Each leg's client id is Alpaca's.
+    OrderRig rig;
+    rig.open();
+    swa_test::conformance::Recorder rec(rig.hub, alpaca::kId);
+    const QString entry_ref = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    auto in_group = [](QJsonObject o, const QString& role) {
+        o["order_class"] = "bracket";
+        o["group_id"] = "grp-early";
+        o["group_role"] = role;
+        return o;
+    };
+    const QJsonObject entry = in_group(FakeOrderBook::record("e-1", "swa-" + entry_ref, "new", 2, 0, 0, 150.0, "buy", "limit"), "entry");
+    const QJsonObject tp = in_group(FakeOrderBook::record("l-1", QUuid::createUuid().toString(QUuid::WithoutBraces), "held", 2, 0, 0, 155.0,
+                                                          "sell", "limit"), "take_profit");
+    const QJsonObject sl = in_group(FakeOrderBook::record("l-2", QUuid::createUuid().toString(QUuid::WithoutBraces), "held", 2, 0, 0, 0,
+                                                          "sell", "stop"), "stop_loss");
+    rig.book.event("new", tp);
+    rig.book.event("new", sl);
+    swa_test::spin(300);
+    SECTION("the entry comes: the legs are the app's, by their entry and role") {
+        CHECK(rec.updates.empty());  // held back
+        rig.book.event("new", entry);
+        REQUIRE(swa_test::conformance::wait([&] { return rec.updates.size() >= 3; }));
+        for (const auto& u : rec.updates) {
+            CHECK(u.app_owned);
+            if (u.details && market::is_exit(u.details->bracket_role)) CHECK(u.details->parent_broker_id == "e-1");
+        }
+    }
+    SECTION("no entry comes: after a while they go out as they are, outside orders") {
+        REQUIRE(swa_test::conformance::wait([&] { return rec.updates.size() >= 2; }, 5000));
+        for (const auto& u : rec.updates) CHECK_FALSE(u.app_owned);
+    }
+}
+
+TEST_CASE("after a restart, Alpaca bracket legs are known by the ids the order service gives, or by their entry and role", "[alpaca][trading][orders][bracket]") {
+    OrderRig rig;
+    rig.open();
+    const auto ops = alpaca_bracket(rig);
+    for (const auto& r : send_alpaca_bracket(rig, ops)) CHECK(r.sent);
+    swa_test::spin(100);
+    // A new router: the app restarted. It knows nothing of the bracket.
+    auto lt = std::make_unique<FakeHttp>();
+    lt->shared->handler = [&](const market::HttpRequest& r) { return rig.book.answer(r); };
+    auto lane = lt->shared;
+    rig.router = std::make_unique<alp_trading::AlpacaOrderRouter>(*rig.account, *rig.rest, rig.hub, nullptr, std::move(lt));
+    swa_test::conformance::Recorder rec(rig.hub, alpaca::kId);
+    SECTION("the service gives the exits' ids") {
+        rig.router->watch_orders({{ops[0].request.order_ref, "PA1234567", false, {}, market::BracketRole::Entry},
+                                  {ops[1].request.order_ref, "PA1234567", false, rig.book.last_bracket[1], market::BracketRole::TakeProfit},
+                                  {ops[2].request.order_ref, "PA1234567", false, rig.book.last_bracket[2], market::BracketRole::StopLoss}});
+        rig.open();
+        std::optional<market::ReconcileResult> res;
+        rig.router->reconcile([&](market::ReconcileResult r) { res = r; });
+        REQUIRE(swa_test::conformance::wait([&] { return res.has_value(); }));
+        for (int k = 1; k < 3; ++k) CHECK(rec.state(ops[k].request.order_ref) == market::OrderState::Working);
+        // An exit the reads don't return is looked up by its Alpaca id, never by a client id.
+        rig.book.orders[rig.book.last_bracket[2]]["status"] = "canceled";
+        rig.book.orders[rig.book.last_bracket[2]]["submitted_at"] = "2020-01-01T00:00:00Z";
+        const int by_id = rig.book.id_reads;
+        res.reset();
+        rig.router->reconcile([&](market::ReconcileResult r) { res = r; });
+        REQUIRE(swa_test::conformance::wait([&] { return res.has_value(); }));
+        CHECK(rig.book.id_reads > by_id);
+        CHECK(rec.state(ops[2].request.order_ref) == market::OrderState::Cancelled);
+    }
+    SECTION("the app stopped before the reply: the exits are the entry's, by role") {
+        rig.router->watch_orders({{ops[0].request.order_ref, "PA1234567", true, {}, market::BracketRole::Entry}});
+        rig.open();
+        std::optional<market::ReconcileResult> res;
+        rig.router->reconcile([&](market::ReconcileResult r) { res = r; });
+        REQUIRE(swa_test::conformance::wait([&] { return res.has_value(); }));
+        int legs = 0;
+        for (const auto& u : rec.updates)
+            if (u.details && market::is_exit(u.details->bracket_role)) {
+                ++legs;
+                CHECK(u.app_owned);
+                CHECK(u.handle.order_ref.isEmpty());  // the service matches it by its entry and role
+                CHECK(u.details->parent_broker_id == rig.book.last_bracket[0]);
+            }
+        CHECK(legs >= 2);
+    }
+}
+
+TEST_CASE("Alpaca bracket legs held for their entry are not published as outside orders while the bracket's answer is out", "[alpaca][trading][orders][bracket]") {
+    // The stream gives the legs and never the entry; the reply takes longer than the hold. The legs wait for it, and are
+    // the app's exits; none becomes an outside order (which would stay, netted as a closing order).
+    OrderRig rig;
+    rig.open();
+    swa_test::conformance::Recorder rec(rig.hub, alpaca::kId);
+    rig.book.bracket_leg_events_first = true;
+    rig.book.bracket_entry_event = false;
+    rig.lane_shared->delay = [](const market::HttpRequest& r) { return r.method == "POST" ? 4500 : 0; };
+    const auto ops = alpaca_bracket(rig);
+    for (const auto& r : send_alpaca_bracket(rig, ops)) CHECK(r.sent);
+    for (int k = 1; k < 3; ++k)
+        REQUIRE(swa_test::conformance::wait([&] { return rec.broker_id_of(ops[k].request.order_ref) == rig.book.last_bracket[k]; }, 9000));
+    for (const auto& u : rec.updates) CHECK(u.app_owned);
+}
+
+TEST_CASE("an Alpaca bracket leg's update is published before its fill", "[alpaca][trading][orders][bracket]") {
+    // After a restart before Alpaca named the legs: the stop loss fills. The order service must name the exit (by its
+    // entry and role) before the fill comes, or the fill makes an outside order.
+    OrderRig rig;
+    rig.open();
+    QObject ctx;
+    std::vector<QString> log;
+    auto s1 = rig.hub.subscribe(market::OrdersTopic{alpaca::kId}, &ctx, [&](const market::OrderUpdate& u) {
+        if (u.details && u.details->bracket_role == market::BracketRole::StopLoss) log.push_back("update");
+    }, hub::Throttle::ordered());
+    auto s2 = rig.hub.subscribe(market::ExecutionsTopic{alpaca::kId}, &ctx, [&](const market::Execution& x) {
+        if (x.broker_order_id == "l-f") log.push_back("fill");
+    },
+                                hub::Throttle::ordered());
+    auto in_group = [](QJsonObject o, const QString& role) {
+        o["order_class"] = "bracket";
+        o["group_id"] = "grp-f";
+        o["group_role"] = role;
+        return o;
+    };
+    const QString entry_ref = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    rig.router->watch_orders({{entry_ref, "PA1234567", false, {}, market::BracketRole::Entry}});
+    rig.book.event("fill", in_group(FakeOrderBook::record("e-f", "swa-" + entry_ref, "filled", 2, 2, 150.0, 150.0, "buy", "limit"), "entry"),
+                   "x-e", 2, 150.0);
+    SECTION("its entry is known") {}
+    SECTION("its entry isn't, yet: the fill waits with the leg") {
+        rig.book.orders.clear();
+    }
+    const QJsonObject sl = in_group(FakeOrderBook::record("l-f", QUuid::createUuid().toString(QUuid::WithoutBraces), "filled", 2, 2, 145.0, 0,
+                                                          "sell", "stop"), "stop_loss");
+    rig.book.event("fill", sl, "x-l", 2, 145.0);
+    REQUIRE(swa_test::conformance::wait([&] { return log.size() >= 2; }));
+    CHECK(log[0] == "update");
+    CHECK(log[1] == "fill");
+}
+
+TEST_CASE("after a restart, the legs of the app's Alpaca bracket take their refs from their entry's", "[alpaca][trading][orders][bracket]") {
+    // The app stopped before Alpaca named the legs: the exits have no ids, only their entry's ref. Their refs come back
+    // by role, not by the order service's guess.
+    OrderRig rig;
+    rig.open();
+    const auto ops = alpaca_bracket(rig);
+    for (const auto& r : send_alpaca_bracket(rig, ops)) CHECK(r.sent);
+    swa_test::spin(100);
+    auto lt = std::make_unique<FakeHttp>();
+    lt->shared->handler = [&](const market::HttpRequest& r) { return rig.book.answer(r); };
+    rig.router = std::make_unique<alp_trading::AlpacaOrderRouter>(*rig.account, *rig.rest, rig.hub, nullptr, std::move(lt));
+    swa_test::conformance::Recorder rec(rig.hub, alpaca::kId);
+    rig.router->watch_orders({{ops[0].request.order_ref, "PA1234567", true, {}, market::BracketRole::Entry},
+                              {ops[1].request.order_ref, "PA1234567", true, {}, market::BracketRole::TakeProfit, ops[0].request.order_ref},
+                              {ops[2].request.order_ref, "PA1234567", true, {}, market::BracketRole::StopLoss, ops[0].request.order_ref}});
+    rig.open();
+    std::optional<market::ReconcileResult> res;
+    rig.router->reconcile([&](market::ReconcileResult r) { res = r; });
+    REQUIRE(swa_test::conformance::wait([&] { return res.has_value(); }));
+    for (int k = 1; k < 3; ++k) CHECK(rec.broker_id_of(ops[k].request.order_ref) == rig.book.last_bracket[k]);
+}

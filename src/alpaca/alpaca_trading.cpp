@@ -18,6 +18,7 @@
 #include <QWebSocket>
 
 #include <algorithm>
+#include <array>
 #include <vector>
 #include <cmath>
 #include <limits>
@@ -660,12 +661,37 @@ TradeOrder parse_trade_order(const QJsonObject& o) {
     t.time = time_of(o.value("updated_at"));
     if (!t.time) t.time = time_of(o.value("submitted_at"));
     if (!t.time) t.time = time_of(o.value("created_at"));
+    t.order_class = str_of(o.value("order_class"));
+    t.group_id = str_of(o.value("group_id"));
+    t.group_role = str_of(o.value("group_role"));
+    const QJsonArray legs = o.value("legs").toArray();
+    if (!legs.isEmpty() && t.group_id.isEmpty()) {
+        // Alpaca documents group_id and group_role on every order of a bracket; should a record lack them, its nesting
+        // still says which legs are its (the paper check confirms the fields).
+        t.group_id = "nest:" + t.id;
+        if (t.group_role.isEmpty()) t.group_role = "entry";
+    }
+    for (const auto& v : legs) {
+        TradeOrder leg = parse_trade_order(v.toObject());
+        if (leg.id.isEmpty()) continue;
+        if (leg.group_id.isEmpty()) leg.group_id = t.group_id;  // nested under its entry: the same group
+        if (leg.group_role.isEmpty()) leg.group_role = leg.type == "limit" ? "take_profit" : "stop_loss";  // by its type
+        t.legs.push_back(std::move(leg));
+    }
     return t;
+}
+
+market::BracketRole bracket_role_from_alpaca(const QString& group_role) {
+    if (group_role == "entry") return market::BracketRole::Entry;
+    if (group_role == "take_profit") return market::BracketRole::TakeProfit;
+    if (group_role == "stop_loss") return market::BracketRole::StopLoss;
+    return market::BracketRole::None;
 }
 
 market::OrderState state_for_status(const QString& s) {
     using market::OrderState;
     if (s == "new" || s == "accepted") return OrderState::Working;  // accepted: held by Alpaca, e.g. a DAY order off hours
+    if (s == "held") return OrderState::Working;  // a bracket's leg until its entry fills (B4); the app shows it Held
     if (s == "pending_new") return OrderState::Submitting;
     if (s == "partially_filled" || s == "partial_fill") return OrderState::PartiallyFilled;
     if (s == "filled" || s == "fill") return OrderState::Filled;
@@ -674,7 +700,7 @@ market::OrderState state_for_status(const QString& s) {
     if (s == "replaced") return OrderState::Replaced;
     if (s == "pending_replace") return OrderState::PendingReplace;
     if (s == "pending_cancel") return OrderState::PendingCancel;
-    return OrderState::Unknown;  // done_for_day, held, stopped, suspended, pending_review, calculated, anything new
+    return OrderState::Unknown;  // done_for_day, stopped, suspended, pending_review, calculated, anything new
 }
 
 namespace {
@@ -705,6 +731,16 @@ QJsonObject place_body(const market::OrderRequest& r) {
     return b;
 }
 
+QJsonObject bracket_body(const market::OrderRequest& entry, const market::OrderRequest& take_profit, const market::OrderRequest& stop_loss) {
+    QJsonObject b = place_body(entry);
+    b.insert("order_class", "bracket");
+    b.insert("take_profit", QJsonObject{{"limit_price", QString::number(take_profit.limit_price, 'f', 4)}});
+    QJsonObject sl{{"stop_price", QString::number(stop_loss.stop_price, 'f', 4)}};
+    if (stop_loss.type == market::OrderType::StopLimit) sl.insert("limit_price", QString::number(stop_loss.limit_price, 'f', 4));
+    b.insert("stop_loss", sl);
+    return b;
+}
+
 QJsonObject amend_body(const market::OrderRequest& r) {
     QJsonObject b{{"qty", QString::number(r.quantity, 'f', 0)}, {"time_in_force", "day"}, {"client_order_id", wire_client_id(r.order_ref)}};
     if (market::has_limit(r.type)) b.insert("limit_price", QString::number(r.limit_price, 'f', 4));
@@ -719,6 +755,7 @@ TradeEvent map_trade_event(const QJsonObject& frame, const QString& account, Mil
     const QString event = str_of(d.value("event"));
     const TradeOrder o = parse_trade_order(d.value("order").toObject());
     if (event.isEmpty() || (o.id.isEmpty() && o.client_order_id.isEmpty())) return out;
+    out.order = o;
 
     if (event == "order_replace_rejected" || event == "order_cancel_rejected") {
         // The order stands as it was: a change is refused, not the order (plan A3, item 3 and 4).
@@ -768,7 +805,12 @@ AlpacaOrderRouter::AlpacaOrderRouter(AlpacaAccount& account, AlpacaRest& rest, h
       rest_(rest),
       hub_(hub),
       cache_(user ? std::make_unique<market::BrokerContractCache>(*user) : nullptr),
-      lane_(std::move(order_transport)) {}
+      lane_(std::move(order_transport)) {
+    // A leg seen before its entry waits this long for it (the stream may deliver the legs first); then it goes out as it
+    // is. A reconcile's reads flush them once both order reads are in.
+    held_flush_.setInterval(500);
+    connect(&held_flush_, &QTimer::timeout, this, [this] { release_stale(now_ms() - 3000); });
+}
 
 AlpacaOrderRouter::~AlpacaOrderRouter() {
     if (stream_) stream_->stop();
@@ -786,6 +828,11 @@ market::BrokerCapabilities AlpacaOrderRouter::capabilities() const {
     c.multi_leg = false;
     c.reports_commission = false;
     c.modify_keeps_id = false;  // a replace is a new order with a new id (decision 1)
+    c.brackets = true;          // B4: order_class bracket, one request
+    // D8: Alpaca documents replacing a bracket's limit_price and stop_price, but not whether a held leg can be replaced.
+    // Off until the owner's paper check says; the app never cancels and places again on its own.
+    c.bracket_leg_modify = false;
+    c.cancel_cancels_bracket = true;  // "if any one of the orders is canceled, any remaining open order in the group is canceled"
     return c;
 }
 
@@ -943,13 +990,41 @@ bool AlpacaOrderRouter::new_fill(const market::Execution& x) {
 }
 
 void AlpacaOrderRouter::on_frame(const QJsonObject& frame) {
-    const TradeEvent e = map_trade_event(frame, account_.account_number(), now_ms());
-    if (e.exec && new_fill(*e.exec)) {
-        account_.expect_fill(e.exec->symbol, e.exec->side == market::Side::Sell ? -e.exec->qty : e.exec->qty);
-        publish_execution(*e.exec);
-        account_.reload();  // the position moved with the fill (A1 items 3 and 8)
+    TradeEvent e = map_trade_event(frame, account_.account_number(), now_ms());
+    if (!e.update) {
+        if (e.exec) emit_fill(*e.exec);
+        return;
     }
-    if (e.update) publish_update(*e.update);
+    const bool known = annotate(e.order, *e.update);
+    const bool leg = e.update->details && market::is_exit(e.update->details->bracket_role);
+    if (!leg) {
+        if (e.exec) emit_fill(*e.exec);
+        publish_update(*e.update);
+        return;
+    }
+    // A bracket's leg: its update first, so the order service names the exit (by its ref, or by its entry and role)
+    // before its fill arrives; a fill first would find no order and become an outside one.
+    if (e.exec && e.update->app_owned && !e.update->handle.order_ref.isEmpty()) e.exec->order_ref = e.update->handle.order_ref;
+    if (!known) return hold_leg(e.order, *e.update, e.exec);
+    publish_update(*e.update);
+    if (e.exec) emit_leg_fill(*e.exec);
+}
+
+void AlpacaOrderRouter::emit_leg_fill(market::Execution x) {
+    // The hub keeps order within a topic, not across: a fill queued behind a delivery of executions already waiting would
+    // reach the order service before the leg's update. Published on a later turn, it comes after.
+    QMetaObject::invokeMethod(
+        this, [this, alive = std::weak_ptr<int>(alive_), x = std::move(x)] {
+            if (!alive.expired()) emit_fill(x);
+        },
+        Qt::QueuedConnection);
+}
+
+void AlpacaOrderRouter::emit_fill(market::Execution x) {
+    if (!new_fill(x)) return;
+    account_.expect_fill(x.symbol, x.side == market::Side::Sell ? -x.qty : x.qty);
+    publish_execution(x);
+    account_.reload();  // the position moved with the fill (A1 items 3 and 8)
 }
 
 // ---------------------------------------------------------------- reads and publishing
@@ -973,31 +1048,134 @@ void AlpacaOrderRouter::publish_update(market::OrderUpdate u) {
     // The app's orders not yet ended, as last published: a reconcile looks up any that its reads don't return.
     if (u.app_owned && !u.warning_only && !u.handle.order_ref.isEmpty()) {
         if (market::order_state_terminal(u.state)) open_refs_.remove(u.handle.order_ref);
-        else open_refs_.insert(u.handle.order_ref, Watched{u.account, u.state == market::OrderState::Unknown, now_ms()});
+        else {
+            // An update the router makes itself names no role or id: the exit's are kept.
+            const Watched was = open_refs_.value(u.handle.order_ref);
+            const bool exit = (u.details && market::is_exit(u.details->bracket_role)) || was.exit;
+            const QString id = u.handle.broker_order_id.isEmpty() ? was.broker_id : u.handle.broker_order_id;
+            open_refs_.insert(u.handle.order_ref, Watched{u.account, u.state == market::OrderState::Unknown, now_ms(), id, exit});
+        }
     }
+    // An entry published: the legs held for it follow, now and in order (before any later record of them).
+    const QString release = u.details && u.details->bracket_role == market::BracketRole::Entry ? u.details->oca_group : QString();
     hub_.publish(market::OrdersTopic{kId}, std::move(u));
+    if (!release.isEmpty() && held_legs_.contains(release)) flush_legs(release);
 }
 
 void AlpacaOrderRouter::watch_orders(const QVector<WatchedOrder>& orders) {
     open_refs_.clear();
-    for (const auto& o : orders) open_refs_.insert(o.order_ref, Watched{o.account, o.unknown, 0});
+    for (const auto& o : orders) {
+        const bool exit = market::is_exit(o.bracket_role);
+        open_refs_.insert(o.order_ref, Watched{o.account, o.unknown, 0, o.broker_order_id, exit});
+        if (exit && !o.broker_order_id.isEmpty()) exit_refs_.insert(o.broker_order_id, o.order_ref);  // after a restart
+        if (exit && !o.parent_ref.isEmpty()) {
+            // The bracket's refs by its entry's: its legs are the app's by role, even those whose ids the app never learnt.
+            auto& refs = bracket_refs_[o.parent_ref];
+            (o.bracket_role == market::BracketRole::TakeProfit ? refs.first : refs.second) = o.order_ref;
+        }
+    }
 }
 
 void AlpacaOrderRouter::publish_execution(market::Execution x) { hub_.publish(market::ExecutionsTopic{kId}, std::move(x)); }
 
 void AlpacaOrderRouter::publish_record(const TradeOrder& o, market::OrderState state, const QString& source, const QString& message) {
-    publish_update(update_from(o, state, account_.account_number(), source, message));
+    market::OrderUpdate u = update_from(o, state, account_.account_number(), source, message);
+    if (annotate(o, u)) publish_update(u);
+    else hold_leg(o, u);
+}
+
+void AlpacaOrderRouter::publish_tree(const TradeOrder& o, const QString& source) {
+    publish_record(o, state_for_status(o.status), source);  // the entry first: its legs then find their group
+    for (const auto& leg : o.legs) publish_record(leg, state_for_status(leg.status), source);
+}
+
+bool AlpacaOrderRouter::annotate(const TradeOrder& o, market::OrderUpdate& u) {
+    if (o.group_id.isEmpty() || !u.details) return true;  // not a bracket's order
+    const market::BracketRole role = bracket_role_from_alpaca(o.group_role);
+    u.details->oca_group = o.group_id;
+    u.details->bracket_role = role;
+    Group& g = groups_[o.group_id];
+    if (role == market::BracketRole::Entry) {
+        g.entry_id = o.id;
+        if (is_app_order_ref(o.client_order_id)) {
+            g.app = true;
+            g.entry_ref = ref_from_client_id(o.client_order_id);
+            if (const auto it = bracket_refs_.constFind(g.entry_ref); it != bracket_refs_.cend()) {
+                g.take_profit_ref = it->first;
+                g.stop_loss_ref = it->second;
+            }
+        }
+        return true;  // its held legs follow it (publish_update)
+    }
+    if (!market::is_exit(role)) return true;
+    if (!g.entry_id.isEmpty()) u.details->parent_broker_id = g.entry_id;
+    // Its ref: a replacement leg carries the app's client id; otherwise the id the app learned, or the group's.
+    QString ref = is_app_order_ref(o.client_order_id) ? ref_from_client_id(o.client_order_id) : exit_refs_.value(o.id);
+    if (ref.isEmpty() && g.app) ref = role == market::BracketRole::TakeProfit ? g.take_profit_ref : g.stop_loss_ref;
+    if (!ref.isEmpty()) exit_refs_.insert(o.id, ref);
+    if (!ref.isEmpty() || g.app) {
+        // The app's: by its ref, or (the app stopped before Alpaca's reply named the legs) by its parent and role.
+        u.app_owned = true;
+        u.handle.order_ref = ref;
+        if (o.status == "held" && u.message.isEmpty()) u.message = tr("Held by Alpaca until the entry fills.");
+        return true;
+    }
+    return !g.entry_id.isEmpty();  // a known group that isn't the app's: an outside order; an unknown one waits for its entry
+}
+
+void AlpacaOrderRouter::hold_leg(const TradeOrder& o, market::OrderUpdate u, std::optional<market::Execution> exec) {
+    held_legs_[o.group_id].push_back({o, std::move(u), std::move(exec), now_ms()});
+    if (!held_flush_.isActive()) held_flush_.start();
+}
+
+void AlpacaOrderRouter::flush_legs(const QString& group_id) {
+    auto it = held_legs_.find(group_id);
+    if (it == held_legs_.end()) return;
+    std::vector<HeldLeg> legs = std::move(it.value());
+    held_legs_.erase(it);
+    for (auto& h : legs) {
+        annotate(h.order, h.update);  // with what is known now; an unknown group's leg goes out as it is (an outside order)
+        if (h.exec && h.update.app_owned && !h.update.handle.order_ref.isEmpty()) h.exec->order_ref = h.update.handle.order_ref;
+        publish_update(h.update);
+        if (h.exec) emit_leg_fill(*h.exec);
+    }
+    if (held_legs_.isEmpty()) held_flush_.stop();
+}
+
+void AlpacaOrderRouter::release_stale(Millis before) {
+    if (busy_ > 0) return;  // an answer that may name their entry is still to come
+    QStringList stale;
+    for (auto it = held_legs_.cbegin(); it != held_legs_.cend(); ++it)
+        if (!it->empty() && it->front().since <= before) stale << it.key();
+    for (const auto& g : stale) flush_legs(g);
+}
+
+void AlpacaOrderRouter::read_nested(const QString& entry_id) {
+    if (entry_id.isEmpty()) return;
+    ++busy_;
+    read("/v2/orders/" + QUrl::toPercentEncoding(entry_id) + "?nested=true", market::Interactive,
+         [this, alive = std::weak_ptr<int>(alive_)](const market::HttpResponse& resp) {
+             if (alive.expired()) return;
+             --busy_;
+             if (resp.status != 200) return;  // the legs are found by the stream or the next reconcile
+             const TradeOrder o = parse_trade_order(QJsonDocument::fromJson(resp.body).object());
+             if (!o.id.isEmpty()) publish_tree(o, "order_status");
+         });
 }
 
 void AlpacaOrderRouter::lookup(const QString& ref, std::function<void(bool found, int status)> done) {
-    const QString wire = wire_client_id(ref);
-    read("/v2/orders:by_client_order_id?client_order_id=" + QUrl::toPercentEncoding(wire), market::Interactive,
-         [this, alive = std::weak_ptr<int>(alive_), ref, done = std::move(done)](const market::HttpResponse& resp) {
+    // A bracket's exit has no client order id of the app's: it is looked up by its Alpaca id (B4).
+    const Watched w = open_refs_.value(ref);
+    const bool by_id = w.exit && !w.broker_id.isEmpty();
+    const QString path = by_id ? "/v2/orders/" + QUrl::toPercentEncoding(w.broker_id)
+                               : "/v2/orders:by_client_order_id?client_order_id=" + QUrl::toPercentEncoding(wire_client_id(ref));
+    read(path, market::Interactive,
+         [this, alive = std::weak_ptr<int>(alive_), ref, by_id, done = std::move(done)](const market::HttpResponse& resp) {
              if (alive.expired()) return;  // the router closed while the reply was in flight
              if (resp.status == 200) {
                  const TradeOrder o = parse_trade_order(QJsonDocument::fromJson(resp.body).object());
                  if (!o.id.isEmpty()) {
-                     publish_record(o, state_for_status(o.status), "order_status");
+                     publish_tree(o, "order_status");
                      return done(true, resp.status);
                  }
              }
@@ -1010,9 +1188,9 @@ void AlpacaOrderRouter::lookup(const QString& ref, std::function<void(bool found
              u.app_owned = true;
              u.source = "local";
              u.time = now_ms();
-             u.message = resp.status == 404
-                             ? tr("Alpaca has no order with this client order id. Checked by client order id; not resent.")
-                             : tr("Checking the order with Alpaca failed (HTTP %1). Still unknown; not resent.").arg(resp.status);
+             u.message = resp.status != 404 ? tr("Checking the order with Alpaca failed (HTTP %1). Still unknown; not resent.").arg(resp.status)
+                         : by_id            ? tr("Alpaca has no order with this id. Not resent.")
+                                            : tr("Alpaca has no order with this client order id. Checked by client order id; not resent.");
              publish_update(u);
              done(false, resp.status);
          });
@@ -1059,7 +1237,7 @@ void AlpacaOrderRouter::place(const market::OrderOp& op, std::function<void(mark
                 TradeOrder o = parse_trade_order(QJsonDocument::fromJson(resp.body).object());
                 if (!o.id.isEmpty()) {
                     if (o.client_order_id.isEmpty()) o.client_order_id = wire_client_id(ref);  // the reply should carry it; the ref is what we sent
-                    publish_record(o, state_for_status(o.status), "order_status");
+                    publish_tree(o, "order_status");
                     return;
                 }
             }
@@ -1079,6 +1257,99 @@ void AlpacaOrderRouter::place(const market::OrderOp& op, std::function<void(mark
                                        tr("Alpaca's answer to the order is unclear (HTTP %1). Checking it by client order id; not resent.")
                                            .arg(resp.status)));
             lookup(ref, [](bool, int) {});
+        });
+}
+
+void AlpacaOrderRouter::dispatch_bracket(const market::OrderOp& entry, const market::OrderOp& take_profit, const market::OrderOp& stop_loss,
+                                         std::function<void(QVector<market::DispatchResult>)> done) {
+    const std::array<market::OrderOp, 3> ops{entry, take_profit, stop_loss};
+    auto all = [](bool sent, const QString& message) {
+        const market::DispatchResult r{sent, {}, message};
+        return QVector<market::DispatchResult>{r, r, r};
+    };
+    // What Alpaca takes as a bracket: a stock entry (market or limit), a limit take profit, a stop or stop-limit stop loss,
+    // one symbol, one quantity, the exits on the other side.
+    bool shape = entry.request.bracket_role == market::BracketRole::Entry && take_profit.request.bracket_role == market::BracketRole::TakeProfit &&
+                 stop_loss.request.bracket_role == market::BracketRole::StopLoss && !entry.request.bracket_id.isEmpty() &&
+                 !entry.request.instrument.is_option() &&
+                 (entry.request.type == market::OrderType::Limit || entry.request.type == market::OrderType::Market) &&
+                 take_profit.request.type == market::OrderType::Limit && market::has_stop(stop_loss.request.type);
+    for (const auto& op : ops) {
+        shape = shape && op.kind == market::OrderOp::Place && op.request.instrument.code == entry.request.instrument.code &&
+                op.request.bracket_id == entry.request.bracket_id && op.request.account == entry.request.account &&
+                std::abs(op.request.quantity - entry.request.quantity) < 1e-9;
+        if (&op != &ops[0]) shape = shape && op.request.side != entry.request.side;
+    }
+    if (!shape) {
+        done(all(false, tr("Not a bracket Alpaca takes: a stock entry (market or limit) and its two exits, for one symbol and quantity.")));
+        return;
+    }
+    Millis deadline = 0;
+    for (const auto& op : ops)
+        if (op.deadline > 0) deadline = deadline == 0 ? op.deadline : std::min(deadline, op.deadline);
+    market::HttpRequest h;
+    h.method = "POST";
+    h.url = QUrl(rest_.config().trading_host() + "/v2/orders");
+    h.headers = rest_.config().auth_headers();
+    h.body = QJsonDocument(bracket_body(entry.request, take_profit.request, stop_loss.request)).toJson(QJsonDocument::Compact);
+    h.timeout_ms = 10000;
+    const std::array<QString, 3> refs{entry.request.order_ref, take_profit.request.order_ref, stop_loss.request.order_ref};
+    // The legs are named in the reply, or in the stream before it: either finds the app's refs by the entry's. Until
+    // Alpaca answers, held legs aren't published as outside orders (busy_).
+    lane_.send(
+        h, deadline,
+        [this, ops]() -> QString {
+            // Every leg's checks at the write: one that fails refuses the bracket (it is one request).
+            for (const auto& op : ops) {
+                if (const QString f = live_feed_problem(op); !f.isEmpty()) return f;
+                if (const QString w = write_problem(op, generation_, write_gate()); !w.isEmpty()) return w;
+            }
+            return {};
+        },
+        [this, alive = std::weak_ptr<int>(alive_), refs, done, all](bool sent, QString message) {
+            if (sent && !alive.expired()) {
+                bracket_refs_.insert(refs[0], {refs[1], refs[2]});
+                ++busy_;  // until the answer
+            }
+            done(all(sent, message));
+        },
+        [this, alive = std::weak_ptr<int>(alive_), refs](const market::HttpResponse& resp) {
+            if (alive.expired()) return;
+            --busy_;
+            if (resp.status == 200) {
+                TradeOrder o = parse_trade_order(QJsonDocument::fromJson(resp.body).object());
+                if (!o.id.isEmpty()) {
+                    if (o.client_order_id.isEmpty()) o.client_order_id = wire_client_id(refs[0]);
+                    publish_tree(o, "order_status");
+                    if (o.legs.empty()) read_nested(o.id);  // a reply without its legs: ask for them
+                    return;
+                }
+            }
+            const ApiError e = parse_error(resp.status, resp.body);
+            const QString account = account_.account_number();
+            for (const auto& ref : refs) {
+                // One request: Alpaca took all three or none. A refusal ends the three; an unclear answer leaves them Unknown.
+                TradeOrder none;
+                none.client_order_id = wire_client_id(ref);
+                market::OrderUpdate u = e.definite()
+                    ? update_from(none, market::OrderState::Rejected, account, "error", e.message.isEmpty() ? tr("Alpaca rejected the bracket.") : e.message)
+                    : update_from(none, market::OrderState::Unknown, account, "local",
+                                  tr("Alpaca's answer to the bracket is unclear (HTTP %1). Checking it; not resent.").arg(resp.status));
+                u.handle.order_ref = ref;  // an exit has no client id at Alpaca: its update names the app's ref
+                u.app_owned = true;
+                publish_update(u);
+                if (ref != refs[0] && open_refs_.contains(ref)) open_refs_[ref].exit = true;  // never looked up by a client id
+            }
+            if (e.definite()) return;
+            // The entry by its client id; then, by its id, with its legs nested (a lookup by client id doesn't nest them).
+            ++busy_;
+            lookup(refs[0], [this, alive = std::weak_ptr<int>(alive_), entry_ref = refs[0]](bool found, int) {
+                if (alive.expired()) return;
+                --busy_;
+                if (!found) return;
+                for (auto it = groups_.cbegin(); it != groups_.cend(); ++it)
+                    if (it->entry_ref == entry_ref) return read_nested(it->entry_id);
+            });
         });
 }
 
@@ -1194,7 +1465,7 @@ void AlpacaOrderRouter::cancel(const market::OrderOp& op, std::function<void(mar
             if (resp.status == 404) {
                 // Alpaca has no such order: it isn't Working, so a warning (which restores Working) would be wrong (review M2).
                 publish_update(update_from(TradeOrder{id, wire_client_id(ref)}, market::OrderState::Unknown, account_.account_number(),
-                                           "error", tr("Alpaca has no order with this id. Not cancelled; checking by client order id.")));
+                                           "error", tr("Alpaca has no order with this id. Not cancelled; checking it again.")));
                 lookup(ref, [](bool, int) {});
                 return;
             }
@@ -1240,8 +1511,26 @@ void AlpacaOrderRouter::reconcile_reads(std::function<void(market::ReconcileResu
     };
     auto pass = std::make_shared<Pass>();
     QPointer<AlpacaOrderRouter> self(this);
-    auto note_ref = [pass](const TradeOrder& o) {
+    ++busy_;  // held legs wait for this pass: its reads may name their entry
+    auto note_ref = [this, pass](const TradeOrder& o) {
         if (is_app_order_ref(o.client_order_id)) pass->app_refs.insert(o.id, ref_from_client_id(o.client_order_id));
+        else if (const auto it = exit_refs_.constFind(o.id); it != exit_refs_.cend()) pass->app_refs.insert(o.id, it.value());  // a leg (B4)
+        for (const auto& leg : o.legs)
+            if (const auto it = exit_refs_.constFind(leg.id); it != exit_refs_.cend()) pass->app_refs.insert(leg.id, it.value());
+    };
+    // A bracket's legs are listed on their own (nested=false): its entries go first, so the legs find their group; the
+    // legs of an entry the other read returns wait for it (held back), and both reads flush what is left.
+    auto take_list = [this, note_ref](const QByteArray& body, const QString& source) {
+        std::vector<TradeOrder> list;
+        for (const auto& v : QJsonDocument::fromJson(body).array()) {
+            TradeOrder o = parse_trade_order(v.toObject());
+            if (!o.id.isEmpty()) list.push_back(std::move(o));
+        }
+        std::stable_partition(list.begin(), list.end(), [](const TradeOrder& o) { return o.group_role == "entry"; });
+        for (const auto& o : list) {
+            publish_tree(o, source);
+            note_ref(o);
+        }
     };
     auto flush_fills = [this, pass] {
         if (!pass->fills_read || pass->order_reads_left > 0 || pass->lookups_left > 0) return;
@@ -1266,17 +1555,24 @@ void AlpacaOrderRouter::reconcile_reads(std::function<void(market::ReconcileResu
         if (self) {
             self->reconciling_ = !pass->ok;  // writes wait for a read that succeeds (review M5)
             if (pass->ok) self->last_reconcile_ = started;
+            // The pass is over: a leg held since before it started, whose entry neither read nor lookup named, is not
+            // the app's (or its entry is past the reads): published as it is.
+            --self->busy_;
+            self->release_stale(started);
         }
         done({pass->ok, pass->sources, pass->message});
     };
     lookup_missing = [this, pass, finish, note_ref, started, flush_fills] {
-        if (pass->order_reads_left > 0 || !pass->ok) return;
+        if (pass->order_reads_left > 0) return;
+        if (!pass->ok) return;
         QStringList missing;
         const QString account = account_.account_number();
         const auto seen = pass->app_refs.values();
         for (auto it = open_refs_.cbegin(); it != open_refs_.cend(); ++it)
-            // This login's account only: after a switch of keys, the other account's orders aren't here to find.
-            if (!seen.contains(it.key()) && (it->account.isEmpty() || it->account == account)) missing << it.key();
+            // This login's account only: after a switch of keys, the other account's orders aren't here to find. A
+            // bracket's exit is looked up by its Alpaca id (it has no client id of the app's); one without an id is left.
+            if (!seen.contains(it.key()) && (it->account.isEmpty() || it->account == account) && (!it->exit || !it->broker_id.isEmpty()))
+                missing << it.key();
         if (missing.isEmpty()) return;
         ++pass->left;  // one more source: the lookups, finished when the last answers
         pass->lookups_left = int(missing.size());
@@ -1290,15 +1586,17 @@ void AlpacaOrderRouter::reconcile_reads(std::function<void(market::ReconcileResu
                    true, {});
         };
         for (const auto& ref : missing) {
-            const QString wire = wire_client_id(ref);
-            read("/v2/orders:by_client_order_id?client_order_id=" + QUrl::toPercentEncoding(wire), market::Background,
+            const Watched w = open_refs_.value(ref);
+            const QString path = w.exit ? "/v2/orders/" + QUrl::toPercentEncoding(w.broker_id)
+                                        : "/v2/orders:by_client_order_id?client_order_id=" + QUrl::toPercentEncoding(wire_client_id(ref));
+            read(path, market::Background,
                  [this, alive = std::weak_ptr<int>(alive_), ref, pass, note_ref, started, one_done](const market::HttpResponse& resp) {
                      if (alive.expired()) return;
                      if (resp.status == 200) {
                          const TradeOrder o = parse_trade_order(QJsonDocument::fromJson(resp.body).object());
                          if (!o.id.isEmpty()) {
+                             publish_tree(o, "order_status");
                              note_ref(o);  // its fills in this pass take its ref
-                             publish_record(o, state_for_status(o.status), "order_status");
                              return one_done();
                          }
                      }
@@ -1315,7 +1613,8 @@ void AlpacaOrderRouter::reconcile_reads(std::function<void(market::ReconcileResu
                              u.app_owned = true;
                              u.source = "local";
                              u.time = now_ms();
-                             u.message = tr("Alpaca has no order with this client order id. Checked by client order id; not resent.");
+                             u.message = open_refs_.value(ref).exit ? tr("Alpaca has no order with this id. Not resent.")
+                                                                    : tr("Alpaca has no order with this client order id. Checked by client order id; not resent.");
                              publish_update(u);
                          }
                      } else {
@@ -1327,37 +1626,27 @@ void AlpacaOrderRouter::reconcile_reads(std::function<void(market::ReconcileResu
         }
     };
     read("/v2/orders?status=open&limit=500&nested=false", market::Background,
-         [this, alive = std::weak_ptr<int>(alive_), finish, pass, note_ref, flush_fills, lookup_missing](const market::HttpResponse& resp) {
+         [this, alive = std::weak_ptr<int>(alive_), finish, pass, take_list, flush_fills, lookup_missing](const market::HttpResponse& resp) {
              if (alive.expired()) return;  // the router closed while the reply was in flight
              --pass->order_reads_left;
              if (resp.status != 200) {
                  flush_fills();
                  return finish("open orders", false, tr("Open orders read failed (HTTP %1).").arg(resp.status));
              }
-             for (const auto& v : QJsonDocument::fromJson(resp.body).array()) {
-                 const TradeOrder o = parse_trade_order(v.toObject());
-                 if (o.id.isEmpty()) continue;
-                 note_ref(o);
-                 publish_record(o, state_for_status(o.status), "open_order");
-             }
+             take_list(resp.body, "open_order");
              lookup_missing();  // first: the fills wait for its records
              flush_fills();
              finish("open orders", true, {});
          });
     read("/v2/orders?status=closed&limit=500&nested=false&after=" + QUrl::toPercentEncoding(after), market::Background,
-         [this, alive = std::weak_ptr<int>(alive_), finish, pass, note_ref, flush_fills, lookup_missing](const market::HttpResponse& resp) {
+         [this, alive = std::weak_ptr<int>(alive_), finish, pass, take_list, flush_fills, lookup_missing](const market::HttpResponse& resp) {
              if (alive.expired()) return;  // the router closed while the reply was in flight
              --pass->order_reads_left;
              if (resp.status != 200) {
                  flush_fills();
                  return finish("completed orders", false, tr("Closed orders read failed (HTTP %1).").arg(resp.status));
              }
-             for (const auto& v : QJsonDocument::fromJson(resp.body).array()) {
-                 const TradeOrder o = parse_trade_order(v.toObject());
-                 if (o.id.isEmpty()) continue;
-                 note_ref(o);
-                 publish_record(o, state_for_status(o.status), "completed_order");
-             }
+             take_list(resp.body, "completed_order");
              lookup_missing();
              flush_fills();
              finish("completed orders", true, {});

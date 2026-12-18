@@ -488,6 +488,65 @@ After the code review and the trading-safety review:
   rejected or is cancelled from the dashboard, and a partial fill then a cancel. Alpaca sends the bracket as one request,
   so a partial send can't happen.
 
+**As built (2026-12-18).**
+- **What Alpaca documents** (public docs, December 2026):
+  - Every order of a bracket carries `group_id` and `group_role` (`entry`, `take_profit`, `stop_loss`). A leg has no
+    parent id; the group is the only link to its entry.
+  - A leg's `client_order_id` is Alpaca's: the request has none for the legs.
+  - The POST reply nests the legs. `GET /v2/orders` lists them on their own unless `nested=true`. The legs are `held`
+    until the entry is completely filled.
+  - Cancelling any order of the group cancels the rest. One exit's fill cancels the other. A partial take-profit fill
+    shrinks the stop loss.
+  - The time in force is `day` or `gtc`, and the stop must be at least $0.01 from the base price.
+- **The write.** `dispatch_bracket` sends one POST (`bracket_body`: the entry's body, `order_class` bracket,
+  `take_profit.limit_price`, `stop_loss.stop_price`, and `limit_price` for a stop-limit). It runs every leg's checks at
+  the write: the live feed rule (a live stop loss needs SIP), the generation, the gates, and `still_valid`. The router
+  sends only a stock bracket with a market or limit entry. Alpaca answers the three as one: a refusal rejects all
+  three, and an unclear answer leaves all three Unknown and looks up the entry.
+- **Mapping the legs.** `annotate` puts the group and role on every bracket order's details. A leg of the app's bracket
+  takes the exit ref the app sent for that role (`bracket_refs_`, by the entry's ref) and is the app's. The legs can
+  come from the reply, the stream, the reads or a lookup.
+  - A leg seen before its entry waits for it, for up to 3 s or until a reconcile's two order reads are in. The entries
+    of each read go first. A leg still unmatched then goes out as it is, an outside order.
+  - After a restart, the order service gives the router the exits' Alpaca ids (`WatchedOrder::broker_order_id`).
+  - If the app stopped before Alpaca named the legs, a leg is published as the app's with no ref, its entry's id and
+    its role. `OrderService::match_exit` gives it to the bracket's unnamed leg of that role.
+  - An exit the reads miss is looked up by its Alpaca id, never by a client id.
+- **`held`** maps to Working, with the message "Held by Alpaca until the entry fills"; Held is derived as in B2.
+- **D8.** Alpaca documents replacing a bracket's `limit_price` and `stop_price`, but not whether a `held` leg can be
+  replaced. `bracket_leg_modify` stays false until the owner's paper check.
+- **Cancelling one cancels all.** On Alpaca, cancelling any order of a bracket cancels the rest of its group
+  (capability `cancel_cancels_bracket`).
+  - The cancel check adds a notice, `bracket.cancel_all`. Its text says what else goes, and whether filled shares are
+    left with no exit.
+  - It is a notice, not a warning: a cancel takes no acknowledgement and is never blocked.
+  - The Orders panel asks with that text before it sends the cancel. The chart's × (B6, B7) must do the same.
+- **Review fixes** (code review and trading-safety review):
+  - **No outside rows from held legs.** A held leg is never published as an outside order while a bracket's answer,
+    an entry lookup or a reconcile pass is out (`busy_`). Each group waits its own 3 s. A reconcile releases only the
+    legs held since before it started.
+  - **The app's exit wins.** The order service's `match` prefers the app's own order to an outside row with the same
+    reference. An app-owned update with an exit role goes to the app's exit (`match_exit`) even when an outside row
+    holds the leg's id.
+  - **Update before fill.** A leg's update goes out before its fill. The fill is published on a later event-loop turn,
+    because the hub orders deliveries within a topic, not across topics. A held leg keeps its fill with it.
+  - **Restart.** `WatchedOrder::parent_ref` gives each exit's entry, so after a restart the router rebuilds
+    `bracket_refs_` and names the legs by role, even those whose ids the app never learnt.
+  - **Legs missing from a reply.** A reply without legs, or a lookup of the entry after an unclear answer, reads the
+    entry by id with `nested=true`.
+  - **Missing group fields.** A record that nests legs but lacks `group_id`/`group_role` still names its legs: the
+    nesting gives the group, and the leg's type gives the role.
+  - **Exits stay exits.** A router-made update keeps an exit's `exit` flag and id. A lookup of an exit, a cancel's 404
+    included, goes by its Alpaca id.
+  - **Not done:**
+    - The router's bracket maps grow for the run (small).
+    - Outside brackets are still netted at both exits, as before B4. This is a follow-up: the details now carry the
+      group and role.
+- **Tests.**
+  - The fake order book does brackets: a group with held legs, the release on the entry's fill, OCO, a cancel that
+    takes the group, `GET /v2/orders/{id}`, legs before the entry, and a reply without legs.
+  - The conformance bracket section runs on Alpaca.
+
 ### B5. Order lines on the chart (display only)
 
 - `chart::OrderOverlay`, drawn in the cached pass; tags and axis tags; hit tests for the tags (no drag yet).

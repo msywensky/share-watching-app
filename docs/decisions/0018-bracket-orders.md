@@ -78,3 +78,21 @@ in the plan's B3 by hand. Record here:
 - **The app's cancel of orphan exits racing TWS's own** (error 161 or 10147). It should show only as a notice.
 - **The stop loss's trigger method** as TWS shows it on the attached stop (B3 keeps IB's default; see the plan's B3 note).
 
+## B4 paper check (owner, to fill in)
+
+On an Alpaca paper account, in regular hours, through the app once B6 or B7 can place a bracket, or with a test like
+B3's: one share, far from the market. Record:
+
+- **D8.** Can a `held` leg's `stop_price` or `limit_price` be replaced (`PATCH`), and can a live one after the entry
+  fills? This decides `bracket_leg_modify`.
+- **The fields.** Do the REST order objects (the POST reply, `GET /v2/orders`, `GET /v2/orders/{id}`) carry
+  `group_id` and `group_role` on the entry and on each leg?
+- **The stream.** Does trade_updates send events for the legs themselves, with `group_id` and `group_role`, and in
+  what order relative to the entry's?
+- **Cancel one, cancel all.** Cancel the take profit after the entry fills. Is the stop loss cancelled too, as
+  documented? The app asks first (`bracket.cancel_all`).
+- **The legs after the entry:** (a) expires unfilled at the close, (b) is rejected at placement, (c) is cancelled from
+  the dashboard.
+- **A partial entry fill, then the entry's cancel:** do the legs shrink, stay or get cancelled? (D3, D4.)
+- **OCO on a fill**, and what a partial take-profit fill does to the stop loss.
+
