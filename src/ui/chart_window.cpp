@@ -743,7 +743,7 @@ void ChartWindow::build_toolbar(QWidget* bar) {
         session_ = ext ? SessionMode::Extended : SessionMode::Regular;
         session_btn_->setText(ext ? "ETH" : "RTH");
         view_->auto_scale_all();  // extended-hours prices can fall outside a range set on regular hours
-        close_series();
+        close_series(true);
         open_series();
         attach_studies();
         Q_EMIT state_changed();
@@ -829,12 +829,30 @@ SeriesKey ChartWindow::key() const {
     return SeriesKey{in_.id, iv_, interval_intraday(iv_) ? session_ : SessionMode::Regular};
 }
 
-void ChartWindow::close_series() {
+void ChartWindow::close_series(bool keep_quote) {
     if (series_open_) ctx_.history->close(open_key_);
     series_open_ = false;
     quote_sub_.reset();
-    quote_hold_.release();
+    if (!keep_quote) quote_hold_.release();  // else open_series takes a new hold before this one goes
     view_->set_previous_close({}, kNaN);
+    view_->set_extended_price({});
+}
+
+void ChartWindow::apply_quote(const hub::QuoteSnapshot& q) {
+    const QDate session = q.time > 0 && ctx_.calendar ? ctx_.calendar->trading_date(in_.exchange, q.time) : QDate();
+    view_->set_previous_close(session, q.previous_close);
+    chart::ExtendedPrice e;
+    if (ctx_.calendar && std::isfinite(q.last) && q.time > 0) {
+        // By the time of the last trade, not the clock: Friday's after-hours price stays until Monday's first trade.
+        const auto phase = ctx_.calendar->session_phase(in_.exchange, q.time);
+        if (phase == market::SessionPhase::PreMarket || phase == market::SessionPhase::AfterHours) {
+            e.phase = phase == market::SessionPhase::PreMarket ? chart::ExtendedPhase::Pre : chart::ExtendedPhase::Post;
+            e.price = q.last;
+            e.time = q.time;
+            e.on_chart = interval_intraday(iv_) && session_ == SessionMode::Extended;
+        }
+    }
+    view_->set_extended_price(e);
 }
 
 void ChartWindow::update_empty_hint() {
@@ -875,12 +893,13 @@ void ChartWindow::open_series() {
     else
         view_->set_trading_date(nullptr);
     view_->set_previous_close({}, kNaN);
+    view_->set_extended_price({});
     if (ctx_.hub && ctx_.quotes) {
         quote_hold_ = ctx_.quotes->hold(in_);
-        quote_sub_ = ctx_.hub->subscribe(hub::SnapshotTopic{in_.id}, this, [this](const hub::QuoteSnapshot& q) {
-            const QDate session = q.time > 0 && ctx_.calendar ? ctx_.calendar->trading_date(in_.exchange, q.time) : QDate();
-            view_->set_previous_close(session, q.previous_close);
-        }, hub::Throttle::latest(250));
+        quote_sub_ = ctx_.hub->subscribe(hub::SnapshotTopic{in_.id}, this, [this](const hub::QuoteSnapshot& q) { apply_quote(q); },
+                                         hub::Throttle::latest(250));
+        // A quote already held (another window's, or this one's before RTH/ETH or the interval changed) shows at once.
+        if (const auto q = ctx_.quotes->snapshot(in_.id)) apply_quote(*q);
     }
     setProperty("swaLiveUser", "Chart: " + title());  // named in the Live symbols panel
     update_live_demand();
@@ -1040,7 +1059,7 @@ void ChartWindow::set_interval(Interval iv) {
     interval_->setCurrentIndex(interval_->findData(int(iv)));
     interval_->blockSignals(false);
     session_btn_->setEnabled(interval_intraday(iv));
-    close_series();
+    close_series(true);
     open_series();
     attach_studies();
     view_->drawings_changed();
@@ -1946,7 +1965,7 @@ void ChartWindow::chart_settings() {
     session_btn_->setText(session_ == SessionMode::Extended ? "ETH" : "RTH");
     session_btn_->blockSignals(false);
     if (data_changed) {
-        close_series();
+        close_series(true);
         open_series();
     }
     if (data_changed || old.type != d.config().type || old.indicators_on_chart_data != d.config().indicators_on_chart_data ||

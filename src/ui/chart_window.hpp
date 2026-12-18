@@ -187,7 +187,12 @@ protected:
 private:
     void build_toolbar(QWidget* bar);
     void open_series();
-    void close_series();
+    // keep_quote: the same instrument opens again at once (RTH/ETH, interval, chart settings), so the quote hold stays
+    // and its snapshot (previous close, latest price) isn't lost while the series reopens.
+    void close_series(bool keep_quote = false);
+    // The quote's parts the view shows: the previous close (the legend's day's change) and the Pre/Post price tag (the
+    // latest price when the market calendar puts that trade in the pre-market or after-hours, else none).
+    void apply_quote(const hub::QuoteSnapshot& q);
     void attach_studies();
     void attach_study(const chart::LayerItem& it);
     void detach_studies();
@@ -245,8 +250,9 @@ private:
     QPair<InstrumentId, int> demand_key_{0, 0};  // what live_demand_ asks for: kept while unchanged
     QPointer<QWidget> workspace_;
     hub::Subscription feed_sub_;
-    // The legend's day's change: the quote's previous close (QuoteService's hold, no demand of its own; the chart's
-    // live demand asks for the session bar), held while the series is open.
+    // The legend's day's change and the Pre/Post price tag: the quote's previous close and latest price (QuoteService's
+    // hold, no demand of its own; the chart's live demand asks for trades and the session bar), held while the series is
+    // open.
     history::QuoteWatch quote_hold_;
     hub::Subscription quote_sub_;
     hub::Subscription muted_sub_;

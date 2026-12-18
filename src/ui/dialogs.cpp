@@ -614,8 +614,13 @@ ChartConfigDialog::ChartConfigDialog(const chart::ChartConfig& c, SessionMode se
     last_line_->setChecked(c.last_price_line);
     prev_close_ = new QCheckBox("Previous-close line", this);
     prev_close_->setChecked(c.prev_close_line);
+    extended_line_ = new QCheckBox("Pre/post-market price line", this);
+    extended_line_->setToolTip("A dotted line at the latest pre-market or after-hours price. Its Pre or Post tag on the price "
+                               "axis shows either way.");
+    extended_line_->setChecked(c.extended_price_line);
     f->addRow(last_line_);
     f->addRow(prev_close_);
+    f->addRow(extended_line_);
     auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
     f->addRow(bb);
     connect(bb, &QDialogButtonBox::accepted, this, &QDialog::accept);
@@ -641,6 +646,7 @@ chart::ChartConfig ChartConfigDialog::config() const {
     c.line = button_colour(colours_["line"]);
     c.last_price_line = last_line_->isChecked();
     c.prev_close_line = prev_close_->isChecked();
+    c.extended_price_line = extended_line_->isChecked();
     return c;
 }
 SessionMode ChartConfigDialog::session() const { return session_->currentIndex() == 1 ? SessionMode::Extended : SessionMode::Regular; }

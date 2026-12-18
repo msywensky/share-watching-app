@@ -39,6 +39,7 @@ struct ChartConfig {
     bool indicators_on_chart_data{false};  // HA: compute indicators on HA values
     bool last_price_line{true};
     bool prev_close_line{false};
+    bool extended_price_line{true};  // the dotted line at the Pre/Post price (its axis tag always shows)
     bool show_gaps{false};
     int precision{-1};
     QJsonObject to_json() const;

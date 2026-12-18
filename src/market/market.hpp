@@ -95,6 +95,10 @@ struct ExchangeSessions {
     bool hours_known{true};
 };
 
+// Where a time falls in the trading day: in the regular session, in the extended hours before or after it, or outside
+// every session (nights, weekends, holidays).
+enum class SessionPhase { Closed, PreMarket, Regular, AfterHours };
+
 // Calendar keys: "US" (stocks and ETFs: 09:30-16:00 regular, 04:00-20:00 extended) and "USOPT"
 // (options: 09:30-16:00, no extended hours), both America/New_York.
 class MarketCalendar {
@@ -108,6 +112,9 @@ public:
     trading::time::SessionCalendar open_calendar(const QString& exchange, SessionMode mode = SessionMode::Regular) const;
     // Whether the market is open at t; nullopt where the trading hours are not known.
     std::optional<bool> is_open(const QString& exchange, Millis t, SessionMode mode = SessionMode::Regular) const;
+    // The session phase at t: extended hours before the trading day's regular open are pre-market, the rest
+    // after-hours. Nullopt where the trading hours are not known.
+    std::optional<SessionPhase> session_phase(const QString& exchange, Millis t) const;
     // Daily bar time: the trading date's regular-session open in exchange time, as UTC (design §6.2).
     Millis daily_bar_time(const QString& exchange, const QDate& date) const;
     QDate trading_date(const QString& exchange, Millis t) const;
