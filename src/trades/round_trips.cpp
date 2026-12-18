@@ -137,7 +137,10 @@ Normalised normalise(const QVector<orders::FillRow>& in_rows, const Env& env) {
             ++out.corrected;
             continue;
         }
-        auto skip = [&](Skipped::Reason why) { out.skipped.push_back({r.id, r.broker, r.account, r.symbol, why}); };
+        auto skip = [&](Skipped::Reason why) {
+            const auto paper = r.paper != market::PaperFlag::Unknown || r.broker.isEmpty() ? r.paper : paper_of(r.broker, r.account);
+            out.skipped.push_back({r.id, r.broker, r.account, r.symbol, why, r.time, paper});
+        };
         if (r.broker.isEmpty()) {
             skip(Skipped::Reason::NoBroker);
             continue;
@@ -239,6 +242,24 @@ Normalised normalise(const QVector<orders::FillRow>& in_rows, const Env& env) {
         out.fills.push_back(std::move(f));
     }
     return out;
+}
+
+void apply_history_start(Normalised& n, const Env& env) {
+    if (!env.history_start) return;
+    // Asked once per account: the service resolves the starts from the settings before a rebuild.
+    QHash<QString, std::optional<Millis>> starts;
+    auto before = [&](const QString& broker, const QString& account, market::PaperFlag paper, Millis t) {
+        if (paper != market::PaperFlag::Paper || broker.isEmpty()) return false;  // a live or unknown fill always stays
+        const QString key = broker + "/" + account;
+        auto it = starts.constFind(key);
+        if (it == starts.constEnd()) it = starts.insert(key, env.history_start(broker, account));
+        return it->has_value() && t < **it;
+    };
+    const auto kept = std::remove_if(n.fills.begin(), n.fills.end(),
+                                     [&](const Fill& f) { return before(f.broker, f.account, f.paper, f.time); });
+    n.before_start += int(std::distance(kept, n.fills.end()));
+    n.fills.erase(kept, n.fills.end());
+    n.skipped.removeIf([&](const Skipped& s) { return before(s.broker, s.account, s.paper, s.time); });
 }
 
 // ---------------------------------------------------------------- trades
@@ -860,6 +881,17 @@ std::optional<double> parse_fee_rate(const QString& text) {
     bool ok = false;
     const double v = t.toDouble(&ok);
     if (t.isEmpty() || !ok || !std::isfinite(v) || v < 0) return std::nullopt;
+    return v;
+}
+
+QString history_start_key(const QString& broker, const QString& account) {
+    return QStringLiteral("trade_history_start.") + broker + "." + account;
+}
+
+std::optional<Millis> parse_history_start(const QString& text) {
+    bool ok = false;
+    const qint64 v = text.trimmed().toLongLong(&ok);
+    if (!ok || v <= 0) return std::nullopt;
     return v;
 }
 

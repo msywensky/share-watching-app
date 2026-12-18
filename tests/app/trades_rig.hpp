@@ -61,6 +61,10 @@ struct TradesRig {
         };
         e.now = [this] { return now; };
         e.is_demo = [](const QString& b) { return b == "demo"; };
+        // As main.cpp reads it (D18): the user store's setting, which the page's Clear history writes.
+        e.history_start = [this](const QString& b, const QString& a) {
+            return trades::parse_history_start(stores.user->setting(trades::history_start_key(b, a)).toString());
+        };
         return e;
     }
 

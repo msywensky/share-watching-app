@@ -12,12 +12,14 @@
 #include <QWidget>
 
 #include <functional>
+#include <optional>
 
 #include "trades/round_trips.hpp"
 #include "trades/trade_history.hpp"
 #include "ui/app_context.hpp"
 #include "ui/pnl_style.hpp"
 
+class QAction;
 class QButtonGroup;
 class QComboBox;
 class QFrame;
@@ -85,6 +87,14 @@ public:
     QComboBox* ticker_box() const { return ticker_; }
     QButtonGroup* kind_group() const { return kinds_; }
     QToolButton* refresh_button() const { return refresh_; }
+    // Clear history (D18), beside the account box: enabled for a paper account only. Its click starts the account's
+    // history from now, after `ask`; its menu's Restore cleared history removes the start.
+    QToolButton* clear_button() const { return clear_; }
+    QAction* restore_action() const { return restore_; }
+    void clear_history();
+    void restore_history();
+    // Asks before Clear history; tests replace it.
+    std::function<bool(const QString& title, const QString& text)> ask;
     QWidget* filter_bar() const { return filters_; }
     QLabel* message() const { return message_; }  // "Reading fills…", the empty states
     QSplitter* splitter() const { return splitter_; }
@@ -140,6 +150,12 @@ private:
     void refresh_sections();
     void refresh_cards(const trades::Summary& sum, trades::KindFilter kind);
     void refresh_completeness();
+    void refresh_clear();  // Clear history's visibility, its tooltip and Restore
+    // The selected account as the service lists it; nullopt when none is selected.
+    std::optional<trades::Account> selected_account() const;
+    // The selected account's history start (D18), when it is a paper account that has one.
+    std::optional<Millis> selected_start() const;
+    QString time_label(Millis t) const;  // "18 Dec 2026 14:30", New York
     void refresh_day();
     void refresh_calendar(const trades::Selection& s);
     void refresh_charts(const trades::Selection& s, const trades::TradeHistoryService::Results& res);
@@ -163,6 +179,8 @@ private:
     QButtonGroup* kinds_{nullptr};
     QLabel* completeness_{nullptr};
     QToolButton* refresh_{nullptr};
+    QToolButton* clear_{nullptr};
+    QAction* restore_{nullptr};
     QLabel* message_{nullptr};
     QScrollArea* scroll_{nullptr};
     QWidget* kpi_row_{nullptr};

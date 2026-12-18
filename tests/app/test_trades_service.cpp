@@ -513,3 +513,49 @@ TEST_CASE("the trade history's read and rebuild over 50,000 fill rows (measureme
     CHECK(built.closed.size() == r.svc->trades().closed.size());
     CHECK(acc.size() == 1);
 }
+
+TEST_CASE("a paper account's history start rebuilds without reading again, and never applies to a live account",
+          "[trades][service]") {
+    ServiceRig r;
+    r.login.insert("ib/DU1", market::PaperFlag::Paper);
+    r.fill("AAPL", market::Side::Buy, 100, 200, r.ny(2026, 10, 14, 10));
+    r.fill("AAPL", market::Side::Sell, 100, 202, r.ny(2026, 10, 14, 11));
+    r.fill("AAPL", market::Side::Buy, 50, 210, r.ny(2026, 10, 16, 10));
+    r.fill("AAPL", market::Side::Sell, 50, 209, r.ny(2026, 10, 16, 11));
+    const auto lease = r.svc->lease();
+    REQUIRE(r.settle());
+    REQUIRE(r.svc->trades().closed.size() == 2);
+    CHECK_FALSE(r.svc->history_start("ib", "DU1"));
+    const int reads = r.svc->reads();
+    const QString key = trades::history_start_key("ib", "DU1");
+
+    // What the page's Clear history writes, then reload_settings: the rows already read are rebuilt, not read again.
+    const Millis start = r.ny(2026, 10, 15, 9);
+    r.stores.user->set_setting(key, QString::number(start));
+    CHECK(r.svc->history_start("ib", "DU1") == start);
+    r.svc->reload_settings();
+    spin(10);
+    REQUIRE(r.svc->trades().closed.size() == 1);
+    CHECK(r.svc->trades().closed[0].qty == 50);
+    CHECK(r.svc->before_start() == 2);
+    CHECK(r.svc->fills().size() == 2);
+    REQUIRE(r.svc->accounts().size() == 1);  // still listed
+    CHECK(r.svc->accounts()[0].account == "DU1");
+    CHECK(r.svc->reads() == reads);
+    CHECK(r.svc->row_count() == 8);  // the journal's rows are all still read: nothing was deleted
+
+    // The same account under a live login: the start never applies to a fill that isn't paper.
+    r.login.insert("ib/DU1", market::PaperFlag::Live);
+    r.svc->reload_settings();
+    spin(10);
+    CHECK(r.svc->trades().closed.size() == 2);
+    CHECK(r.svc->before_start() == 0);
+
+    // Restore writes an empty value: no start.
+    r.login.insert("ib/DU1", market::PaperFlag::Paper);
+    r.stores.user->set_setting(key, QString());
+    CHECK_FALSE(r.svc->history_start("ib", "DU1"));
+    r.svc->reload_settings();
+    spin(10);
+    CHECK(r.svc->trades().closed.size() == 2);
+}
