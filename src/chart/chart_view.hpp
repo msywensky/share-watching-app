@@ -151,6 +151,7 @@ public:
     void select_drawing(const QString& uid);
     bool y_auto(int pane) const;
     int price_axis_width() const { return axis_w_; }
+    int price_decimals() const { return decimals_; }
     int time_axis_height() const { return xaxis_h_; }
     // Every pane back to automatic scaling (another symbol's prices make a manual range meaningless).
     void auto_scale_all();
@@ -179,6 +180,23 @@ public:
     // A colour role as this theme and the chart's colours draw it.
     QColor trade_colour(TradeColourRole r) const;
 
+    // Order lines (bracket plan B5, decision 0018): the working orders of the chart's symbol in its trading account, on the
+    // main pane, above every layer. Drawn in the cached pass; they never change the price scale.
+    void set_order_overlay(OrderOverlay o);
+    const OrderOverlay& order_overlay() const { return orders_; }
+    // What is under a point, from the last paint: a line's × (cancel), its grip, its tag, or the line itself (within 4 px).
+    enum class OrderPart { None, Line, Tag, Grip, Close };
+    struct OrderHit {
+        int line{-1};       // in order_overlay().lines, as last painted
+        QString order_ref;  // the order hit: what a click acts on (never the index, which a new overlay can reuse)
+        OrderPart part{OrderPart::None};
+    };
+    OrderHit order_at(const QPoint& p) const;
+    // Where a line's tag and its parts were drawn (tests); empty when not drawn.
+    QRectF order_tag_rect(int line) const;
+    QRectF order_grip_rect(int line) const;
+    QRectF order_close_rect(int line) const;
+
 Q_SIGNALS:
     // Indicator legend and plots: double-click the legend or a plotted line, or click the gear,
     // to edit settings; the eye shows/hides the indicator; the cross removes it.
@@ -192,6 +210,8 @@ Q_SIGNALS:
     void drawing_edit_requested(QString uid);
     void tool_finished();
     void context_menu(QPoint global_pos, QString layer_id);
+    // × on an order line's tag (B5): the window cancels it through the normal cancel.
+    void order_cancel_requested(QString order_ref);
     void crosshair_moved(int index, Millis time);
     void view_changed();
 
@@ -380,6 +400,22 @@ private:
     int hover_{-1};
     QRect card_rect_;
     QStringList overlay_log_;
+    // Order lines: the overlay (a render copy) and what the last paint placed, cleared at each paint.
+    OrderOverlay orders_;
+    struct OrderGeo {
+        int line{0};
+        QString order_ref;
+        double y{0};
+        QLineF seg;
+        QRectF tag, grip, close;
+    };
+    QVector<OrderGeo> order_geo_;
+    QVector<QPair<double, int>> order_axis_tags_;  // y, line
+    QVector<double> order_axis_prices_;            // each axis tag's price, as the line is drawn (converted)
+    QString close_pressed_;     // × pressed on this order: cancelled on release over the same ×
+    qint64 close_sent_at_{0};   // when × last asked for a cancel: presses just after are ignored (a triple click)
+    void render_order_lines(QPainter& p, const Pane& pane);
+    const OrderGeo* order_geo(int line) const;
 };
 
 }  // namespace swa::chart

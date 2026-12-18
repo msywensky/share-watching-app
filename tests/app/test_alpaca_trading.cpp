@@ -2074,7 +2074,10 @@ TEST_CASE("an Alpaca bracket is one POST with order_class bracket, and its legs 
         ops[2].request.type = market::OrderType::StopLimit;
         ops[2].request.limit_price = 144.50;
     }
-    for (const auto& r : send_alpaca_bracket(rig, ops)) REQUIRE(r.sent);
+    for (const auto& r : send_alpaca_bracket(rig, ops)) {
+        INFO(r.message.toStdString());
+        REQUIRE(r.sent);
+    }
     REQUIRE(rig.lane_shared->count() == 1);
     const auto body = QJsonDocument::fromJson(rig.lane_shared->all().last().body).object();
     CHECK(body.value("order_class").toString() == "bracket");

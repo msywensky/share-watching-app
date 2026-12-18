@@ -168,6 +168,16 @@ public:
     int trades_builds() const { return trades_builds_; }        // overlays built so far (tests)
     QTimer* trades_clock() { return &trades_clock_; }           // the open trades' minute tick (tests)
 
+    // Order lines (bracket plan B5, decision 0018 D1, D2): the open orders of the symbol in one trading account, drawn on
+    // the chart. The account is this chart's chip on the toolbar; it starts on the Trades layer's account when trading is
+    // on for it, and the two never change each other. × on a line's tag cancels that order through the normal cancel.
+    QString orders_account() const;              // "broker/account" shown; "" when there is none
+    void set_orders_account(const QString& key);  // the chip's choice ("" = the default)
+    void fill_orders_menu(QMenu* m);
+    void cancel_from_chart(const QString& order_ref);
+    // Asks before a cancel that takes more than the one order (a whole bracket, on Alpaca); tests replace it.
+    std::function<bool(const QString& title, const QString& text)> ask;
+
 Q_SIGNALS:
     void trades_account_chosen(QString key);  // the account picked in this chart's Trades menu
     void symbol_chosen(int link_group, swa::Instrument in);
@@ -287,6 +297,14 @@ private:
     int trades_builds_{0};
     QTimer trades_refresh_;  // the Portfolio panel's rows changed: the open trades' cards, at most once a second
     QTimer trades_clock_;    // an open trade's card is built again each minute (its time held)
+    // Order lines.
+    void rebuild_orders();
+    void update_orders_chip();
+    QToolButton* orders_btn_{nullptr};
+    QString orders_account_;  // the chip's choice; "" follows the default
+    QTimer orders_refresh_;   // the order service changed: rebuilt once per event-loop turn's burst
+    int orders_decimals_{-1};  // the decimals the lines were built with: new bars rebuild only when they change
+    QString cancel_sent_ref_;  // the last cancel × sent from this chart: a later refusal of it is shown here
 };
 
 }  // namespace swa::ui

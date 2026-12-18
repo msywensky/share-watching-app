@@ -13,6 +13,8 @@
 #include <QToolTip>
 #include <QWheelEvent>
 
+#include <utility>
+
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -724,6 +726,9 @@ void ChartView::paintEvent(QPaintEvent*) {
 void ChartView::render(QPainter& p) {
     p.fillRect(rect(), theme_.bg);
     trade_geo_ = TradesGeo{};  // filled again below only while the Trades layer is shown and drawn
+    order_geo_.clear();
+    order_axis_tags_.clear();
+    order_axis_prices_.clear();
     layout_panes();
     compute_ranges();
     p.setRenderHint(QPainter::Antialiasing, true);
@@ -777,6 +782,7 @@ void ChartView::render(QPainter& p) {
             p.setOpacity(1.0);
         }
         draw_fills();  // a pane whose fills reference only levels still gets them
+        if (pane.id == panes_.front().id) render_order_lines(p, pane);  // above every layer (B5)
         // Pending (being created) drawing.
         if (pane.id == 0 && tool_ != DrawTool::None && !pending_.isEmpty() && mouse_in_) {
             Drawing d;
@@ -1733,6 +1739,141 @@ QColor ChartView::trade_colour(TradeColourRole r) const {
     return theme_.text;
 }
 
+// ---------------------------------------------------------------- order lines (bracket plan B5)
+void ChartView::set_order_overlay(OrderOverlay o) {
+    if (o == orders_) return;
+    orders_ = std::move(o);
+    // The last paint's geometry is of the old lines: nothing is hit until the new ones are painted.
+    order_geo_.clear();
+    close_pressed_.clear();
+    invalidate();
+}
+
+const ChartView::OrderGeo* ChartView::order_geo(int line) const {
+    for (const auto& g : order_geo_)
+        if (g.line == line) return &g;
+    return nullptr;
+}
+
+QRectF ChartView::order_tag_rect(int line) const {
+    const auto* g = order_geo(line);
+    return g ? g->tag : QRectF();
+}
+QRectF ChartView::order_grip_rect(int line) const {
+    const auto* g = order_geo(line);
+    return g ? g->grip : QRectF();
+}
+QRectF ChartView::order_close_rect(int line) const {
+    const auto* g = order_geo(line);
+    return g ? g->close : QRectF();
+}
+
+ChartView::OrderHit ChartView::order_at(const QPoint& pt) const {
+    // Nothing under the trade card, which is drawn over the tags.
+    if (hover_ >= 0 && !card_rect_.isEmpty() && card_rect_.contains(pt)) return {};
+    // The topmost first: lines drawn later are on top.
+    for (auto it = order_geo_.crbegin(); it != order_geo_.crend(); ++it) {
+        if (!it->close.isEmpty() && it->close.contains(pt)) return {it->line, it->order_ref, OrderPart::Close};
+        if (!it->grip.isEmpty() && it->grip.contains(pt)) return {it->line, it->order_ref, OrderPart::Grip};
+        if (it->tag.contains(pt)) return {it->line, it->order_ref, OrderPart::Tag};
+    }
+    for (auto it = order_geo_.crbegin(); it != order_geo_.crend(); ++it)
+        if (std::abs(pt.y() - it->y) <= 4 && pt.x() >= it->seg.x1() && pt.x() <= it->seg.x2())
+            return {it->line, it->order_ref, OrderPart::Line};
+    return {};
+}
+
+void ChartView::render_order_lines(QPainter& p, const Pane& pane) {
+    // Each line across the plot to its tag at the right: [grip] text  P&L  state [×], and its flag under it. Draft lines are
+    // dashed (B6), an outside order's dimmed, with no grip and no ×. A line off the visible range isn't drawn.
+    const QRect plot = pane.plot;
+    const QFontMetricsF fm(font());
+    QFont small = font();
+    small.setPointSizeF(small.pointSizeF() * 0.85);
+    const QFontMetricsF sfm(small);
+    const double h = line_h_ + 4;
+    const Millis at = bars_.isEmpty() ? 0 : bars_.back().t;
+    for (int i = 0; i < orders_.lines.size(); ++i) {
+        const OrderLine& l = orders_.lines[i];
+        double v = l.price;
+        if (convert_ && std::isfinite(v)) v = convert_(at, v);
+        if (!std::isfinite(v)) continue;
+        const double y = y_of(pane, v);
+        if (y < plot.top() || y > plot.bottom()) {
+            push_log(QString("order line %1 off").arg(l.order_ref.left(8)));
+            continue;
+        }
+        QColor c = trade_colour(l.colour);
+        if (l.outside) c.setAlpha(110);
+        // The tag's parts, right to left.
+        QStringList parts;
+        for (const QString& t : {l.text, l.pnl, l.state})
+            if (!t.isEmpty()) parts << t;
+        const QString body = parts.join("  ");
+        const double gw = l.grip ? 12 : 0, cw = l.cancellable ? 16 : 0;
+        const double w = gw + fm.horizontalAdvance(body) + cw + 12;
+        OrderGeo g;
+        g.line = i;
+        g.order_ref = l.order_ref;
+        g.y = y;
+        g.tag = QRectF(plot.right() - 6 - w, y - h / 2, w, h);
+        if (l.grip) g.grip = QRectF(g.tag.left(), g.tag.top(), gw + 4, h);
+        if (l.cancellable) g.close = QRectF(g.tag.right() - cw - 2, g.tag.top(), cw + 2, h);
+        // What is hit is what shows: a tag near the plot's edge is clipped there.
+        g.tag &= QRectF(plot);
+        g.grip &= QRectF(plot);
+        g.close &= QRectF(plot);
+        g.seg = QLineF(QPointF(plot.left(), y), QPointF(g.tag.left(), y));
+        QPen pen(c, 1.5, l.draft ? Qt::DashLine : Qt::SolidLine);
+        p.setPen(pen);
+        p.drawLine(g.seg);
+        // The tag: filled in the line's colour (an outside order's outlined), text in the theme's background.
+        QPainterPath path;
+        path.addRoundedRect(g.tag, 3, 3);
+        if (l.outside) {
+            p.fillPath(path, theme_.bg);
+            p.setPen(QPen(c, 1));
+            p.setBrush(Qt::NoBrush);  // the outline only: the brush is whatever the layers left
+            p.drawPath(path);
+        } else {
+            p.fillPath(path, c);
+        }
+        const QColor ink = l.outside ? c : (theme_.dark ? QColor(16, 18, 22) : QColor(Qt::white));
+        p.setPen(ink);
+        if (l.grip) {
+            // Two columns of dots: the grip (dragging comes in B7).
+            for (int r = -1; r <= 1; ++r)
+                for (int k = 0; k < 2; ++k) p.drawPoint(QPointF(g.tag.left() + 5 + k * 3, y + r * 3));
+        }
+        p.drawText(QRectF(g.tag.left() + gw + 6, g.tag.top(), fm.horizontalAdvance(body) + 2, h), Qt::AlignLeft | Qt::AlignVCenter, body);
+        if (l.cancellable) {
+            const QPointF m = g.close.center();
+            p.setPen(QPen(ink, 1.5));
+            p.drawLine(m + QPointF(-3.5, -3.5), m + QPointF(3.5, 3.5));
+            p.drawLine(m + QPointF(-3.5, 3.5), m + QPointF(3.5, -3.5));
+        }
+        if (!l.flag.isEmpty()) {
+            // The flag under the tag, in the open-position amber: the exits are more than the position.
+            p.setFont(small);
+            p.setPen(trade_colour(TradeColourRole::Open));
+            const double fw = sfm.horizontalAdvance(l.flag) + 4;
+            p.drawText(QRectF(g.tag.right() - fw, g.tag.bottom() + 1, fw, sfm.height()), Qt::AlignRight | Qt::AlignVCenter, l.flag);
+            p.setFont(font());
+        }
+        order_axis_tags_.push_back({y, i});
+        order_axis_prices_.push_back(v);
+        push_log(QString("order line %1 role %2 %3 %4%5%6%7")
+                     .arg(l.order_ref.left(8))
+                     .arg(int(l.role))
+                     .arg(format_price(l.price, decimals_))
+                     .arg(l.outside ? "outside" : "app")
+                     .arg(l.draft ? " draft" : "")
+                     .arg(l.grip ? " grip" : "")
+                     .arg(l.cancellable ? " close" : ""));
+        order_geo_.push_back(g);
+    }
+}
+
 void ChartView::set_trade_overlay(TradeOverlay o) {
     const QString hovered = hover_ >= 0 && hover_ < trades_.trades.size() ? trades_.trades[hover_].id : QString();
     const bool same = same_drawing(trades_, o);
@@ -2337,6 +2478,19 @@ void ChartView::render_y_axis(QPainter& p, const Pane& pane) {
             p.drawText(r.adjusted(4, 0, -2, 0), Qt::AlignLeft | Qt::AlignVCenter, format_price(price, decimals_));
             push_log("trade axis tag " + format_price(price, decimals_));
         }
+    // Order lines' axis tags (B5), in each line's colour.
+    if (pane.id == 0)
+        for (int k = 0; k < order_axis_tags_.size(); ++k) {
+            const auto [ty, li] = order_axis_tags_[k];
+            const OrderLine& l = orders_.lines[li];
+            const QRectF r(pane.axis.left(), ty - line_h_ / 2.0 - 1, axis_w_, line_h_ + 2);
+            QColor c = trade_colour(l.colour);
+            if (l.outside) c.setAlpha(110);
+            p.fillRect(r, c);
+            p.setPen(theme_.dark ? QColor(16, 18, 22) : QColor(Qt::white));
+            p.drawText(r.adjusted(4, 0, -2, 0), Qt::AlignLeft | Qt::AlignVCenter, format_price(order_axis_prices_[k], decimals_));
+            push_log("order axis tag " + format_price(order_axis_prices_[k], decimals_));
+        }
     const double ev = extended_value();
     const bool ext_tag = pane.id == 0 && last_real(bars_) && std::isfinite(ev) && chart_visible();
     // On an extended-hours chart the Pre/Post tag takes the last-price tag's place: both are at the newest price.
@@ -2833,6 +2987,16 @@ void ChartView::mousePressEvent(QMouseEvent* e) {
         else if (part == LegendPart::Remove) Q_EMIT item_remove_requested(item);
         if (part != LegendPart::None) return;
     }
+    // × on an order line's tag (B5): cancel through the window. Any other part of a tag takes the click (no pan from it).
+    // × acts on release over the same × (mouseReleaseEvent); a press just after a cancel was asked for is ignored.
+    if (tool_ == DrawTool::None) {
+        const OrderHit hit = order_at(e->pos());
+        if (hit.part == OrderPart::Close) {
+            if (QDateTime::currentMSecsSinceEpoch() - close_sent_at_ > 600) close_pressed_ = hit.order_ref;
+            return;
+        }
+        if (hit.part == OrderPart::Tag || hit.part == OrderPart::Grip) return;
+    }
     // Separator drag (between panes).
     for (int i = 1; i < panes_.size(); ++i)
         if (std::abs(e->pos().y() - panes_[i].plot.top()) <= 3 && e->pos().x() < width() - axis_w_) {
@@ -3020,7 +3184,16 @@ void ChartView::mouseMoveEvent(QMouseEvent* e) {
     }
 }
 
-void ChartView::mouseReleaseEvent(QMouseEvent*) {
+void ChartView::mouseReleaseEvent(QMouseEvent* e) {
+    if (!close_pressed_.isEmpty()) {
+        const QString ref = std::exchange(close_pressed_, QString());
+        const OrderHit hit = order_at(e->pos());
+        if (e->button() == Qt::LeftButton && hit.part == OrderPart::Close && hit.order_ref == ref) {
+            close_sent_at_ = QDateTime::currentMSecsSinceEpoch();
+            Q_EMIT order_cancel_requested(ref);
+        }
+        return;
+    }
     if ((drag_ == Drag::MoveDrawing || drag_ == Drag::Handle) && !selected_.isEmpty()) {
         for (const auto& d : drawings_)
             if (d.uid == selected_ && d.to_json() != drag_orig_.to_json()) Q_EMIT drawing_modified(d, drag_orig_);
@@ -3030,6 +3203,8 @@ void ChartView::mouseReleaseEvent(QMouseEvent*) {
 }
 
 void ChartView::mouseDoubleClickEvent(QMouseEvent* e) {
+    // A double click on an order's tag does nothing more: not the settings of whatever is under it.
+    if (const auto part = order_at(e->pos()).part; part != OrderPart::None && part != OrderPart::Line) return;
     if (e->pos().x() >= width() - axis_w_) {
         if (Pane* pn = pane_at(e->pos())) {
             pn->auto_scale = true;

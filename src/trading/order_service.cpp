@@ -287,6 +287,7 @@ void OrderService::add_router(market::IOrderRouter* router) {
             if (key != br->holdings_key) bump_epoch();
             br->holdings_key = key;
         }
+        Q_EMIT positions_changed(id);
     });
     b->orders_sub = hub_.subscribe(market::OrdersTopic{id}, this, [this, id](const market::OrderUpdate& u) { on_update(id, u); },
                                    hub::Throttle::ordered());

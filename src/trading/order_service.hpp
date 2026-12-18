@@ -260,6 +260,8 @@ public:
     // "Position 40, exits for 100" when the positions are complete and the bracket's working exits (counted once) are more
     // than the position plus what its working entry may still add; empty otherwise. The app never resizes the exits.
     QString bracket_flag(const QString& bracket_id) const;
+    // A bracket's order in a role; null when it has none (read-only, for the chart's order lines too).
+    const TrackedOrder* bracket_leg(const QString& bracket_id, market::BracketRole role) const;
 
     // ---- orders
     const std::deque<TrackedOrder>& orders() const { return orders_; }
@@ -302,6 +304,7 @@ Q_SIGNALS:
     // A router refused an op before transmitting it. `order_ref` is the op's own order: the new order for a place or a
     // replace, else the order being amended or cancelled (what SubmitResult::order_ref named).
     void dispatch_failed(const QString& order_ref, const QString& message);
+    void positions_changed(const QString& broker_id);  // a broker's positions arrived (what a bracket's flag reads)
 
 private:
     struct Broker {
@@ -426,7 +429,6 @@ private:
     std::vector<Recent> recent_;
     // Brackets (B2): bracket id -> its legs' refs, kept by add_order (orders are never removed).
     QHash<QString, QStringList> brackets_;
-    const TrackedOrder* bracket_leg(const QString& bracket_id, market::BracketRole role) const;
     // The entry's price range for the bracket's price rule: a limit's or a stop's price, a stop-limit's stop and limit, a
     // market order's executable side now. nullopt: none to check against.
     std::optional<std::pair<double, double>> entry_range(const market::OrderRequest& entry) const;

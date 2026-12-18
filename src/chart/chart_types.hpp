@@ -276,4 +276,32 @@ struct TradeOverlay {
     QVector<OpenLine> open_lines;
 };
 
+// ---------------------------------------------------------------- order lines (bracket plan B5, decision 0018)
+// What a chart draws for the orders of its symbol in its trading account: plain data, no order logic (ui::chart_orders
+// builds it from the order service). Lines never change the price scale.
+enum class OrderLineRole : std::uint8_t { Single, Entry, TakeProfit, StopLoss };
+
+struct OrderLine {
+    QString order_ref;  // the app's ref; an outside order's "ext:…" ref
+    OrderLineRole role{OrderLineRole::Single};
+    double price{kNaN};  // where the line is: a limit's price, a stop's (or stop-limit's) stop
+    bool buy{true};
+    // Its colour (O6): an entry or a single order in its side's colour, the target in the win colour, the stop in the loss
+    // colour.
+    TradeColourRole colour{TradeColourRole::Buy};
+    bool outside{false};      // placed outside the app: dimmed, no grip, no ×
+    bool draft{false};        // not sent yet (B6): dashed
+    bool grip{false};         // drawn with a drag grip (dragging comes in B7)
+    bool cancellable{false};  // × on its tag cancels it, through the normal cancel
+    QString text;             // "TP SELL LMT 100 585.50"
+    QString pnl;              // "+$202.00 · 2.0R" at this level; empty: none
+    QString state;            // "HELD", "WORKING · OCO", "PENDING CANCEL", ...
+    QString flag;             // "Position 40, exits for 100": a bracket whose exits are more than the position
+};
+
+struct OrderOverlay {
+    QVector<OrderLine> lines;
+    bool operator==(const OrderOverlay& o) const;
+};
+
 }  // namespace swa::chart

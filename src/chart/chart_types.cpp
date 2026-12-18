@@ -444,4 +444,17 @@ TradesConfig TradesConfig::from_json(const QJsonObject& o) {
     return c;
 }
 
+bool OrderOverlay::operator==(const OrderOverlay& o) const {
+    if (lines.size() != o.lines.size()) return false;
+    for (int i = 0; i < lines.size(); ++i) {
+        const auto &a = lines[i], &b = o.lines[i];
+        const bool price = (std::isnan(a.price) && std::isnan(b.price)) || a.price == b.price;
+        if (!price || a.order_ref != b.order_ref || a.role != b.role || a.buy != b.buy || a.colour != b.colour || a.outside != b.outside ||
+            a.draft != b.draft || a.grip != b.grip || a.cancellable != b.cancellable || a.text != b.text || a.pnl != b.pnl ||
+            a.state != b.state || a.flag != b.flag)
+            return false;
+    }
+    return true;
+}
+
 }  // namespace swa::chart
