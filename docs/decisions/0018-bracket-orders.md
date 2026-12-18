@@ -61,3 +61,20 @@ What the brokers document (checked 2026-12-16):
 - The Alpaca router refuses a live stop without the SIP or OPRA feed, as it does a live market order. A stop-limit
   isn't held to that.
 - The order ticket doesn't place or modify stop types. Brackets on the chart are their way in (B6, B7).
+
+## B3 paper check (owner, to fill in)
+
+Run in regular hours, on a paper account: `SWA_IB_LIVE_PORT=<port> swa_tests "*takes a bracket*"`, then the checklist
+in the plan's B3 by hand. Record here:
+
+- **An untransmitted order.** What status TWS reports for one, and whether `reqAllOpenOrders` lists it. This decides
+  whether the reconcile rule for an absent stop loss can act after a restart.
+- **The OCA group.** Whether TWS keeps the app's group (type 2) on attached children, and what a partial target fill
+  does to the stop.
+- **The held exits after the entry:** (a) expires unfilled at the close, (b) is rejected at placement, (c) is
+  cancelled from TWS.
+- **A partial entry fill, then the entry's cancel:** do the exits shrink, stay at full size, or get cancelled? (D3, D4;
+  decides whether B8 may relax the netting.)
+- **The app's cancel of orphan exits racing TWS's own** (error 161 or 10147). It should show only as a notice.
+- **The stop loss's trigger method** as TWS shows it on the attached stop (B3 keeps IB's default; see the plan's B3 note).
+

@@ -82,7 +82,32 @@ struct IbTarget {
     std::unique_ptr<ib::IbOrderRouter> router;
     QHash<int, QByteArray> refs;
     QHash<int, double> qty, filled;
+    // Brackets (B3), as TWS does them: an order written with transmit false waits until an order of its group transmits;
+    // a child (parentId) is PreSubmitted until its parent fills; the parent's cancel takes its children; a child's full
+    // fill cancels its siblings (the OCA group).
+    QHash<int, int> parent;
+    QList<int> untransmitted;
+    QSet<int> done;
     int execs{0};
+    void status(int oid, const QByteArray& st) {
+        server.send_frame({"3", num(oid), st, QByteArray::number(filled.value(oid)), QByteArray::number(qty.value(oid) - filled.value(oid)),
+                           "0", "5551234", num(parent.value(oid)), "0", num(client_id), "", "0.0"});
+    }
+    void cancelled(int oid) {
+        if (done.contains(oid)) return;
+        done.insert(oid);
+        server.send_frame({"4", "2", num(oid), "202", "Order Canceled - reason:", ""});
+    }
+    void filled_fully(int oid) {
+        done.insert(oid);
+        if (const int p = parent.value(oid); p > 0) {
+            for (auto it = parent.cbegin(); it != parent.cend(); ++it)
+                if (it.value() == p && it.key() != oid) cancelled(it.key());
+        } else {
+            for (auto it = parent.cbegin(); it != parent.cend(); ++it)
+                if (it.value() == oid && !done.contains(it.key())) status(it.key(), "Submitted");  // released
+        }
+    }
     int client_id{17};
 
     IbTarget() {
@@ -98,11 +123,27 @@ struct IbTarget {
                 server.send_frame({"93", f.value(1), "2", "0", "0.0001", "1", "0.01"});
             } else if (id == "3" && f.value(84) == "0") {
                 const int oid = f.value(1).toInt();
+                const bool modify = refs.contains(oid);
                 refs.insert(oid, f.value(26));
                 qty.insert(oid, f.value(17).toDouble());
-                server.send_frame({"3", num(oid), "Submitted", "0", f.value(17), "0", "5551234", "0", "0", num(client_id), "", "0.0"});
+                if (const int p = f.value(28).toInt(); p > 0) parent.insert(oid, p);
+                if (f.value(27) == "0") {  // transmit false: held in TWS
+                    untransmitted.push_back(oid);
+                    return;
+                }
+                QList<int> group = untransmitted;
+                untransmitted.clear();
+                if (!modify) group.push_back(oid);
+                else group = {oid};
+                for (int g : group) {
+                    const int p = parent.value(g);
+                    status(g, p > 0 && !done.contains(p) && filled.value(p) < qty.value(p) ? "PreSubmitted" : "Submitted");
+                }
             } else if (id == "4") {
-                server.send_frame({"4", "2", f.value(2), "202", "Order Canceled - reason:", ""});
+                const int oid = f.value(2).toInt();
+                cancelled(oid);
+                for (auto it = parent.cbegin(); it != parent.cend(); ++it)
+                    if (it.value() == oid && filled.value(oid) <= 0) cancelled(it.key());
             } else if (id == "16") {
                 server.send_frame({"53", "1"});
             } else if (id == "99") {
@@ -165,7 +206,9 @@ TEST_CASE("the IB router conforms over a scripted TWS", "[trading][conformance][
         ib.server.send_frame(exec_frame(oid, ib.client_id, ref.toLatin1(), exec_id, qty, price));
         ib.server.send_frame({"59", "1", exec_id, "1.0", "USD", "1.7976931348623157E308", "1.7976931348623157E308", "0"});
         ib.server.send_frame({"3", num(oid), left > 0 ? "Submitted" : "Filled", QByteArray::number(done), QByteArray::number(left),
-                              QByteArray::number(price), "5551234", "0", QByteArray::number(price), num(ib.client_id), "", "0.0"});
+                              QByteArray::number(price), "5551234", num(ib.parent.value(oid)), QByteArray::number(price),
+                              num(ib.client_id), "", "0.0"});
+        if (left <= 0) ib.filled_fully(oid);
     };
     t.correct = [&ib](const QString& exec_id, double qty) {
         // IB's correction: the same id up to the last period, a higher suffix.

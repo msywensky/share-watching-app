@@ -14,6 +14,7 @@
 #include <QSet>
 #include <QTimer>
 
+#include <array>
 #include <atomic>
 #include <map>
 #include <memory>
@@ -46,6 +47,10 @@ public:
     QString client_id() const override { return QString::number(client_id_); }
     void dispatch(const market::OrderOp& op, std::function<void(market::DispatchResult)> done) override;
     void reconcile(std::function<void(market::ReconcileResult)> done) override;
+    // A bracket (B3): the entry (transmit false), the take profit and the stop loss (parentId, the OCA group; only the
+    // stop's write transmits), written as one block of the outgoing limit in one feed-thread step.
+    void dispatch_bracket(const market::OrderOp& entry, const market::OrderOp& take_profit, const market::OrderOp& stop_loss,
+                          std::function<void(QVector<market::DispatchResult>)> done) override;
 
     // IB's status names to the neutral state.
     static market::OrderState map_status(const QString& status, double filled);
@@ -82,6 +87,20 @@ private:
     QString id_text(int order_id, int client_id) const;
     bool own(int client_id) const;
     ibproto::OrderParams params_for(const market::OrderRequest& r) const;
+    void cancel_inert(const QStringList& accounts);  // feed thread, on a new connection: only orders of these accounts
+
+    struct Leg {  // a bracket child of ours: what TWS knows it by, re-sent with every modify
+        int parent_id{0};
+        QString oca_group;
+    };
+    struct Inert {  // an order of ours TWS may hold untransmitted
+        QString ref, account;
+    };
+    struct Group {  // a bracket written whole on this connection, its stop (the transmitting write) not yet reported by TWS
+        std::array<int, 3> ids{};
+        std::array<QString, 3> refs;
+        QString account;
+    };
 
     IbClient& client_;
     IbContracts& contracts_;
@@ -96,12 +115,22 @@ private:
     QSet<int> acked_;                                                 // order ids IB has reported on: an error about one is not a rejection
     std::map<int, std::function<void(market::OrderPreview)>> previews_;  // whatIf order id -> callback
     std::map<int, market::OrderPreview> preview_partial_;             // whatIf order id -> its first frame, when that had no margins
+    // Kept across connections (order ids are this client's, and TWS keeps the orders):
+    QHash<int, Leg> legs_;                // bracket child order id -> its parent and OCA group (written, or as TWS reports it)
+    // Order id -> ref and account: TWS may hold it untransmitted (the bracket's stop never reached TWS, or never was
+    // confirmed before the connection was lost). Cancelled on the next connection to the same accounts; never amended.
+    QHash<int, Inert> inert_;
+    QHash<int, Group> unconfirmed_;       // the stop's id -> its bracket; this connection only (moved to inert_ when it is lost)
+    QSet<int> cleaning_;                  // ids the router cancelled itself: an error about one is only a notice; never amended
 
     // GUI thread.
     QHash<QString, ibproto::Contract> contracts_by_ref_;              // conId -> the contract orders are sent for
     QHash<int, market::TickLadder> rules_;                            // market rule id -> ladder
     QHash<int, std::vector<std::function<void(market::TickLadder)>>> rule_waiting_;
     std::unique_ptr<Rec> rec_;
+    // Reconciles asked for while one runs: they get a new one after it, never the answer to a request sent before they
+    // asked (the order service counts on a reconcile seeing everything sent before it was requested, B3).
+    std::vector<std::function<void(market::ReconcileResult)>> rec_next_;
 };
 
 }  // namespace swa::ib

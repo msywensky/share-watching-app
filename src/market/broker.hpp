@@ -163,6 +163,8 @@ struct OrderDetails {
     double limit_price{kNaN};
     Tif tif{Tif::Day};
     double stop_price{kNaN};  // Stop and StopLimit (last, so brace initialisers written before B1 keep their meaning)
+    // A bracket's child as the broker reports it (B3): the broker's id of its parent, and its one-cancels-other group.
+    QString parent_broker_id, oca_group;
 };
 
 struct OrderUpdate {

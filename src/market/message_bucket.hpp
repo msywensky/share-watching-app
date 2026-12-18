@@ -12,6 +12,7 @@
 
 #include <deque>
 #include <functional>
+#include <vector>
 
 #include "base/types.hpp"
 
@@ -33,6 +34,11 @@ public:
     // in the queue: its deadline, a trading block.
     void push(QByteArray frame, Lane lane = Normal, std::function<void(bool written)> written = nullptr,
               std::function<bool()> still_valid = nullptr);
+    // A block of orders that go out together (a bracket's three, B3): it waits until the rate allows all of them at once
+    // (or a full second's worth, for a block larger than that), and is never split by the rate. `still_valid` runs once,
+    // before the first write. `written` runs once with how many frames were written: all of them, 0 (dropped, refused by
+    // still_valid, or the first write failed) or, when the connection fails part way, the first n.
+    void push_block(std::vector<QByteArray> frames, std::function<void(int written)> written, std::function<bool()> still_valid = nullptr);
     void clear();  // a connection ended: nothing queued is sent on the next one
     int queued(Lane lane) const;
     int sent() const { return sent_; }
@@ -40,11 +46,17 @@ public:
 
 private:
     struct Item {
-        QByteArray frame;
-        std::function<void(bool)> written;
+        std::vector<QByteArray> frames;      // one, or a block
+        std::function<void(bool)> written;   // one frame
+        std::function<void(int)> block;      // a block: how many were written
         std::function<bool()> still_valid;
+        void answer(int n) const {
+            if (block) block(n);
+            else if (written) written(n > 0);
+        }
     };
     void drain();
+    double needed(const Item& it) const;  // tokens an item waits for
     Millis now() const;
     void refill();
 

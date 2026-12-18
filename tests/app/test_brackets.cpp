@@ -522,3 +522,72 @@ TEST_CASE("a leg amend waits for a sibling's unconfirmed amend; a partly filled 
         CHECK_FALSE(has(rig.issues(*rig.svc->amend_draft(r.order_refs[2], 10, kNaN, 9.95)), "bracket.stop", Issue::Refusal));
     }
 }
+
+// ---------------------------------------------------------------- B3: a bracket whose writes stopped part way
+
+TEST_CASE("an entry whose stop loss never reached the broker is cancelled after a complete reconcile", "[trading][bracket][crash][absent]") {
+    // IB writes the three in turn, and only the last transmits. The app stopping between the writes leaves the legs TWS
+    // got (untransmitted) and a stop loss the broker never saw: after a restart, a reconcile finds the entry and not the
+    // stop loss, and the app cancels the entry and the take profit rather than leave them for a later transmit.
+    TradeRig rig;
+    demo::DemoBroker::Faults f;
+    f.bracket_refuse_leg = 2;  // the broker gets the entry and the target, never the stop
+    f.drop_acks = true;
+    f.keep_orphan_exits = true;
+    rig.broker->set_faults(f);
+    rig.svc->set_crash_hook([](swa::orders::OrderService::CrashPoint p) { return p == swa::orders::OrderService::CrashPoint::AfterTransmit; });
+    const auto r = send_bracket(rig, bracket(rig, Side::Buy, 10, 9.90, 10.40, 9.60));
+    rig.svc->set_crash_hook({});
+    rig.broker->set_faults({});
+    SECTION("the stop loss is absent: the rest is cancelled") {
+        rig.restart();
+        REQUIRE(rig.spin_until([&] {
+            return rig.order(r.order_refs[0]).state == OrderState::Cancelled && rig.order(r.order_refs[1]).state == OrderState::Cancelled;
+        }));
+        CHECK(rig.order(r.order_refs[0]).message.contains("never reached the broker"));
+        CHECK(rig.order(r.order_refs[2]).state == OrderState::Unknown);  // the owner's to resolve: the broker never named it
+    }
+    SECTION("a reconcile that didn't finish proves nothing") {
+        demo::DemoBroker::Faults g;
+        g.reconcile_incomplete = true;
+        rig.broker->set_faults(g);
+        rig.restart();
+        REQUIRE(rig.spin_until([&] { return rig.svc->last_reconcile("demo") > 0; }));
+        spin(100);
+        CHECK(rig.order(r.order_refs[0]).state != OrderState::Cancelled);
+        CHECK(rig.order(r.order_refs[1]).state != OrderState::Cancelled);
+    }
+}
+
+TEST_CASE("a stop loss answered sent that the broker never got is absent too, once a complete reconcile after it misses it", "[trading][bracket][absent]") {
+    // The realistic IB case: the socket took the entry and the target and lost the stop. All three were answered sent
+    // with ids; the stop is never reported and goes Unknown at the acknowledgement timeout.
+    TradeRig rig;
+    rig.svc->set_ack_timeout_ms(50);
+    demo::DemoBroker::Faults f;
+    f.bracket_lose_leg = 2;
+    f.keep_orphan_exits = true;
+    rig.broker->set_faults(f);
+    const auto r = send_bracket(rig, bracket(rig, Side::Buy, 10, 9.90, 10.40, 9.60));
+    REQUIRE(r.sent);
+    REQUIRE(rig.spin_until([&] { return leg(rig, r, 2).state == OrderState::Unknown; }));
+    CHECK(leg(rig, r, 0).state == OrderState::Working);
+    SECTION("an amend of any leg is refused meanwhile: on IB it would transmit the entry") {
+        CHECK(has(rig.issues(*rig.svc->amend_draft(r.order_refs[0], 10, 9.85)), "bracket.incomplete", Issue::Refusal));
+        CHECK(has(rig.issues(*rig.svc->amend_draft(r.order_refs[1], 10, 10.30)), "bracket.incomplete", Issue::Refusal));
+    }
+    SECTION("the next complete reconcile doesn't find it: the rest is cancelled") {
+        rig.svc->reconcile();
+        REQUIRE(rig.spin_until([&] {
+            return leg(rig, r, 0).state == OrderState::Cancelled && leg(rig, r, 1).state == OrderState::Cancelled;
+        }));
+        CHECK(leg(rig, r, 0).message.contains("never reached the broker"));
+    }
+}
+
+TEST_CASE("a bracket is for stocks until the option phases", "[trading][bracket][validate]") {
+    TradeRig rig;
+    auto d = bracket(rig, Side::Buy, 1, 0.90, 1.40, 0.60);
+    d.entry.instrument = TradeRig::option();
+    CHECK(has(rig.svc->validate_bracket(d), "bracket.options", Issue::Refusal));
+}

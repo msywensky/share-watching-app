@@ -47,6 +47,8 @@ public:
         bool keep_orphan_exits{false};  // a bracket entry that ends unfilled leaves its exits working (the app must cancel them)
         int bracket_refuse_leg{-1};     // a broker breaking all-or-none: this leg (0 entry, 1 target, 2 stop) refused, the others written
         bool bracket_short_results{false};  // dispatch_bracket answers for the first two legs only (the third was written)
+        int bracket_lose_leg{-1};           // this leg answered sent, with an id, but the broker never got it (a socket that lost it)
+        bool reconcile_incomplete{false};   // a reconcile reports what it has but says it didn't finish (TWS timing out)
     };
     // bid, ask for an instrument now; nullopt = no market (orders don't fill).
     using QuoteFn = std::function<std::optional<std::pair<double, double>>(const Instrument&)>;

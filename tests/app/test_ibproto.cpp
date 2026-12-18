@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SWA tests: the IB protocol core (docs/ib-alpaca-trading-plan.md, Phase 4; decision 0010). Synthetic only:
 // hand-written frames against FakeIbServer, a made-up account id, no recorded IB traffic.
+#include <QDateTime>
 #include <QTcpServer>
+
+#include <array>
+#include <cstdio>
 
 #include "ibproto/ib_connection.hpp"
 #include "ibproto/ib_errors.hpp"
@@ -458,6 +462,144 @@ TEST_CASE("a real paper TWS takes a limit order, rests it two seconds, and cance
     CHECK((final_status == "Cancelled" || final_status == "ApiCancelled"));
     CHECK(rejection.code != 161);  // "not in a cancellable state": TWS had already ended it
     cancelled = final_status == "Cancelled" || final_status == "ApiCancelled";
+}
+
+// Hidden: a bracket on a paper account (bracket plan B3). Run with SWA_IB_LIVE_PORT=<port> and the name below, in regular
+// hours. DU accounts only; no account id is printed. One AAPL share: the entry a limit buy at $1.00 (far below the market,
+// so it rests and its exits stay held), a take profit sell at $2.00, a stop loss sell at $0.50. It first writes the entry
+// untransmitted and reports what TWS says about such an order, and whether the open orders list it (the B3 question:
+// can reconcile find an untransmitted order?). Then the two children (only the stop transmitting), checks their parent
+// and OCA group, modifies the stop, and cancels the entry, which must cancel all three. Everything is cancelled on exit.
+TEST_CASE("a real paper TWS takes a bracket, holds its exits, modifies the stop, and cancels it whole", "[.ib-live]") {
+    const int port = qEnvironmentVariableIntValue("SWA_IB_LIVE_PORT");
+    if (port <= 0) SKIP("SWA_IB_LIVE_PORT is not set");
+    Connection conn;
+    bool is_ready = false;
+    QString why;
+    QObject::connect(&conn, &Connection::ready, &conn, [&] { is_ready = true; });
+    QObject::connect(&conn, &Connection::closed, &conn, [&](const QString& r, bool) { why = r; });
+    std::array<int, 3> ids{-1, -1, -1};
+    QHash<int, QString> status, by_status, by_open;  // the latest from either; from orderStatus; from openOrder
+    QHash<int, OrderInfo> open;
+    QHash<int, ErrorMsg> errors;
+    bool open_end = false;
+    QObject::connect(&conn, &Connection::error_received, &conn, [&](const ErrorMsg& e) {
+        if (e.id > 0) errors[e.id] = e;
+    });
+    conn.on(msg_in::OrderStatus, [&](FieldReader& r) {
+        OrderStatus st;
+        if (decode_order_status(r, st)) status[st.order_id] = by_status[st.order_id] = st.status;
+    });
+    conn.on(msg_in::OpenOrder, [&](FieldReader& r) {
+        OpenOrder oo;
+        if (decode_open_order(r, oo)) {
+            status[oo.order.order_id] = by_open[oo.order.order_id] = oo.state.status;
+            open[oo.order.order_id] = oo.order;
+        }
+    });
+    conn.on(msg_in::OpenOrderEnd, [&](FieldReader& r) { open_end = decode_open_order_end(r); });
+    Connection::Options o;
+    o.client_id = 96;
+    conn.open("127.0.0.1", quint16(port), o);
+    for (int i = 0; i < 100 && !is_ready && why.isEmpty(); ++i) swa_test::spin(100);
+    INFO("closed: " << why.toStdString());
+    REQUIRE(is_ready);
+    const QString account = conn.accounts().value(0);
+    REQUIRE(account.startsWith("DU"));  // paper only
+
+    struct CancelOnExit {
+        Connection& conn;
+        std::array<int, 3>& ids;
+        ~CancelOnExit() {
+            if (conn.state() != Connection::State::Ready) return;
+            for (int id : ids)
+                if (id > 0) conn.send(encode_cancel_order(id));
+            swa_test::spin(3000);
+        }
+    } on_exit{conn, ids};
+
+    Contract c;
+    c.symbol = c.local_symbol = "AAPL";
+    c.sec_type = "STK";
+    c.exchange = "SMART";
+    c.primary_exchange = "NASDAQ";
+    c.currency = "USD";
+    auto params = [&](const char* action, const char* type, double lmt, double aux) {
+        OrderParams p;
+        p.action = action;
+        p.quantity = 1;
+        p.order_type = type;
+        if (lmt > 0) p.lmt_price = lmt;
+        if (aux > 0) p.aux_price = aux;
+        p.tif = "DAY";
+        p.account = account;
+        return p;
+    };
+    const QString oca = "swa-live-bracket-" + QString::number(QDateTime::currentMSecsSinceEpoch());
+    for (auto& id : ids) id = conn.next_request_id();
+    REQUIRE(ids[0] > 0);
+    REQUIRE(ids[2] > ids[0]);
+    auto entry = params("BUY", "LMT", 1.00, 0);
+    entry.order_ref = "swa-live-entry";
+    entry.transmit = false;
+    auto target = params("SELL", "LMT", 2.00, 0);
+    target.order_ref = "swa-live-target";
+    auto stop = params("SELL", "STP", 0, 0.50);
+    stop.order_ref = "swa-live-stop";
+    for (auto* p : {&target, &stop}) {
+        p->parent_id = ids[0];
+        p->oca_group = oca;
+        p->oca_type = 2;
+    }
+    target.transmit = false;
+    stop.transmit = true;
+
+    // 1. The entry alone, untransmitted: what TWS says about it.
+    REQUIRE(conn.send(*encode_place_order(ids[0], c, entry, false)));
+    swa_test::spin(2000);
+    const QString untransmitted_status = QString("orderStatus '%1', openOrder '%2'").arg(by_status.value(ids[0]), by_open.value(ids[0]));
+    REQUIRE(conn.send(encode_req_all_open_orders()));
+    for (int i = 0; i < 50 && !open_end; ++i) swa_test::spin(100);
+    const bool listed = open.contains(ids[0]);
+    std::printf("[bracket] untransmitted entry: %s, %s by reqAllOpenOrders, error %d %s\n",
+                qPrintable(untransmitted_status), listed ? "listed" : "NOT listed", errors.value(ids[0]).code,
+                qPrintable(errors.value(ids[0]).text));
+
+    // 2. The children; the stop's write transmits the group.
+    REQUIRE(conn.send(*encode_place_order(ids[1], c, target, false)));
+    REQUIRE(conn.send(*encode_place_order(ids[2], c, stop, false)));
+    auto settled = [&](int id) {
+        const QString st = status.value(id);
+        return (!st.isEmpty() && st != "PendingSubmit" && st != "ApiPending") || errors.contains(id);
+    };
+    for (int i = 0; i < 150 && !(settled(ids[0]) && settled(ids[1]) && settled(ids[2])); ++i) swa_test::spin(100);
+    swa_test::spin(1000);
+    for (int k = 0; k < 3; ++k)
+        std::printf("[bracket] leg %d: status '%s', parent %d, oca %s, error %d %s\n", k, qPrintable(status.value(ids[k])),
+                    open.value(ids[k]).parent_id, open.value(ids[k]).oca_group == oca ? "ours" : qPrintable(open.value(ids[k]).oca_group),
+                    errors.value(ids[k]).code, qPrintable(errors.value(ids[k]).text));
+    CHECK((status.value(ids[0]) == "Submitted" || status.value(ids[0]) == "PreSubmitted"));
+    CHECK(status.value(ids[1]) == "PreSubmitted");  // held until the entry fills
+    CHECK(status.value(ids[2]) == "PreSubmitted");
+    CHECK(open.value(ids[1]).parent_id == ids[0]);
+    CHECK(open.value(ids[2]).parent_id == ids[0]);
+
+    // 3. Modify the stop: re-sent with its id, parent and OCA group.
+    stop.aux_price = 0.55;
+    REQUIRE(conn.send(*encode_place_order(ids[2], c, stop, false)));
+    for (int i = 0; i < 50 && !(open.value(ids[2]).aux_price && std::abs(*open.value(ids[2]).aux_price - 0.55) < 1e-6); ++i)
+        swa_test::spin(100);
+    CHECK(open.value(ids[2]).aux_price.value_or(0) == Catch::Approx(0.55));
+    CHECK(open.value(ids[2]).parent_id == ids[0]);
+
+    // 4. Cancel the entry: TWS cancels the children with it.
+    REQUIRE(conn.send(encode_cancel_order(ids[0])));
+    auto ended = [&](int id) { return status.value(id) == "Cancelled" || status.value(id) == "ApiCancelled" || errors.value(id).code == 202; };
+    for (int i = 0; i < 100 && !(ended(ids[0]) && ended(ids[1]) && ended(ids[2])); ++i) swa_test::spin(100);
+    for (int k = 0; k < 3; ++k) std::printf("[bracket] after the entry's cancel, leg %d: '%s'\n", k, qPrintable(status.value(ids[k])));
+    CHECK(ended(ids[0]));
+    CHECK(ended(ids[1]));
+    CHECK(ended(ids[2]));
 }
 
 // ---------------------------------------------------------------- reference data and history

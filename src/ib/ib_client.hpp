@@ -58,7 +58,18 @@ public:
     // false drops the order unwritten (`written(false)`).
     void send_order(const ibproto::FieldWriter& message, std::function<void(bool written)> written,
                     std::function<bool()> still_valid = nullptr);
+    // Feed thread only: orders that go out together (a bracket, B3), as one block of the outgoing limit: all written in
+    // one step, never split by the rate. `written` runs once with how many were written (0 when dropped; fewer than all
+    // only when the connection failed part way).
+    void send_order_block(const std::vector<ibproto::FieldWriter>& messages, std::function<void(int written)> written,
+                          std::function<bool()> still_valid = nullptr);
     int messages_queued() const;  // feed thread: messages waiting for the outgoing limit
+    // Tests: runs before every write on the feed thread; false fails that write as a closing connection would. Set it
+    // before the writes it is about.
+    void set_write_fault(std::function<bool(const QByteArray& frame)> fn) {
+        std::lock_guard l(fault_m_);
+        write_fault_ = std::move(fn);
+    }
 
 private:
     void open_connection();
@@ -82,6 +93,8 @@ private:
     QTimer* heartbeat_timer_{nullptr};
     QTimer* heartbeat_timeout_{nullptr};
     market::MessageBucket* bucket_{nullptr};  // the outgoing limit, feed thread
+    std::mutex fault_m_;                                  // tests: set on the test thread, read on the feed thread
+    std::function<bool(const QByteArray&)> write_fault_;  // tests
     std::unique_ptr<market::ReconnectPolicy> reconnect_;
 
     std::atomic<State> state_{State::Off};
