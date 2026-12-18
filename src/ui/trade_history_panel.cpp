@@ -13,6 +13,8 @@
 #include <QJsonArray>
 #include <QLabel>
 #include <QLocale>
+#include <QMenu>
+#include <QMessageBox>
 #include <QResizeEvent>
 #include <QScrollArea>
 #include <QSet>
@@ -202,6 +204,9 @@ QFrame* TradeHistoryPanel::section(const QString& title, const QString& object_n
 
 TradeHistoryPanel::TradeHistoryPanel(AppContext& ctx, QWidget* parent) : QWidget(parent), ctx_(ctx), svc_(ctx.trade_history) {
     setObjectName("trade_history");
+    ask = [this](const QString& title, const QString& text) {
+        return QMessageBox::question(this, title, text, QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
+    };
     auto* outer = new QVBoxLayout(this);
     outer->setContentsMargins(10, 8, 10, 8);
     outer->setSpacing(8);
@@ -229,12 +234,31 @@ TradeHistoryPanel::TradeHistoryPanel(AppContext& ctx, QWidget* parent) : QWidget
     month_->setAccessibleName("Month");
     month_->setSizeAdjustPolicy(QComboBox::AdjustToContents);
     flow->addWidget(month_);
-    account_ = new QComboBox(this);
+    // The account box and its Clear history (D18) are one item of the flow, so the button always sits beside the account
+    // it clears and wraps with it.
+    auto* account_group = new QWidget(this);
+    account_group->setObjectName("account_group");
+    auto* ag = new QHBoxLayout(account_group);
+    ag->setContentsMargins(0, 0, 0, 0);
+    ag->setSpacing(4);
+    account_ = new QComboBox(account_group);
     account_->setObjectName("account");
     account_->setAccessibleName("Account");
     account_->setSizeAdjustPolicy(QComboBox::AdjustToContents);
     account_->setMinimumContentsLength(14);
-    flow->addWidget(account_);
+    ag->addWidget(account_);
+    // Enabled for a paper account only; the arrow's menu holds Restore.
+    clear_ = new QToolButton(account_group);
+    clear_->setObjectName("clear_history");
+    clear_->setText(QString::fromUtf8("Clear history…"));
+    clear_->setPopupMode(QToolButton::MenuButtonPopup);
+    auto* clear_menu = new QMenu(clear_);
+    restore_ = clear_menu->addAction("Restore cleared history");
+    restore_->setObjectName("restore_history");
+    clear_->setMenu(clear_menu);
+    clear_->setEnabled(false);
+    ag->addWidget(clear_);
+    flow->addWidget(account_group);
     ticker_ = new QComboBox(this);
     ticker_->setObjectName("ticker");
     ticker_->setAccessibleName("Ticker");
@@ -437,9 +461,12 @@ TradeHistoryPanel::TradeHistoryPanel(AppContext& ctx, QWidget* parent) : QWidget
     });
     if (svc_) {
         connect(refresh_, &QToolButton::clicked, svc_, &trades::TradeHistoryService::refresh);
+        connect(clear_, &QToolButton::clicked, this, &TradeHistoryPanel::clear_history);
+        connect(restore_, &QAction::triggered, this, &TradeHistoryPanel::restore_history);
         connect(svc_, &trades::TradeHistoryService::changed, this, &TradeHistoryPanel::on_service_changed);
         connect(svc_, &trades::TradeHistoryService::reading_changed, this, [this](bool reading) {
             refresh_->setEnabled(!reading);
+            refresh_clear();
             update_message();
         });
         connect(svc_, &trades::TradeHistoryService::completeness_changed, this, &TradeHistoryPanel::refresh_completeness);
@@ -648,12 +675,94 @@ void TradeHistoryPanel::update_message() {
             } else {
                 when = QString::number(s.from.year());
             }
-            text = QString("No closed trades in %1. %2").arg(when, kNotRecorded);
+            if (const auto start = selected_start())
+                text = QString("No closed trades in %1 since this paper account's history was cleared on %2 (New York). Restore "
+                               "cleared history, in the Clear history menu, shows the earlier ones again.")
+                           .arg(when, time_label(*start));
+            else
+                text = QString("No closed trades in %1. %2").arg(when, kNotRecorded);
         }
     }
     message_->setText(text);
     message_->setVisible(!text.isEmpty());
     scroll_->setVisible(text.isEmpty());
+}
+
+std::optional<trades::Account> TradeHistoryPanel::selected_account() const {
+    if (!svc_) return std::nullopt;
+    const QString key = account_->currentData().toString();
+    for (const auto& a : svc_->accounts())
+        if (a.key() == key) return a;
+    return std::nullopt;
+}
+
+std::optional<Millis> TradeHistoryPanel::selected_start() const {
+    const auto a = selected_account();
+    if (!a || a->paper != market::PaperFlag::Paper) return std::nullopt;
+    return svc_->history_start(a->broker, a->account);
+}
+
+QString TradeHistoryPanel::time_label(Millis t) const {
+    return en_us().toString(QDateTime::fromMSecsSinceEpoch(to_local(t), QTimeZone::UTC), "d MMM yyyy HH:mm");
+}
+
+void TradeHistoryPanel::refresh_clear() {
+    // D18: shown whenever the page reads the journal (never for the synthetic fills: nothing to clear), and enabled for a
+    // paper account only, never a live or unknown one.
+    const bool journal = svc_ && ctx_.user && !svc_->synthetic();
+    clear_->setVisible(journal);
+    if (!journal) return;
+    const auto a = selected_account();
+    const bool paper = a && a->paper == market::PaperFlag::Paper;
+    clear_->setEnabled(paper && !svc_->reading());
+    const auto start = selected_start();
+    restore_->setEnabled(start.has_value());
+    if (!a)
+        clear_->setToolTip("Clears a paper account's trade history once its fills are read.");
+    else if (!paper)
+        clear_->setToolTip(QString("Only a paper account's history can be cleared. This account is %1.")
+                               .arg(a->paper == market::PaperFlag::Live ? QString("live") : QString("not known to be paper")));
+    else if (start)
+        clear_->setToolTip(QString("This paper account's history starts on %1 (New York). Clear history starts it from now; "
+                                   "Restore cleared history, in the arrow's menu, shows the earlier fills again.")
+                               .arg(time_label(*start)));
+    else
+        clear_->setToolTip("Start this paper account's trade history from now, after a reset at the broker. The journal keeps "
+                           "every fill: Restore cleared history, in the arrow's menu, shows them again.");
+}
+
+void TradeHistoryPanel::clear_history() {
+    const auto a = selected_account();
+    // Paper accounts only (D18): the page never clears a live or unknown account's history, whatever asked.
+    if (!a || a->paper != market::PaperFlag::Paper || !ctx_.user || !svc_ || svc_->synthetic()) return;
+    QStringList open;
+    for (const auto& t : svc_->trades().open)
+        if (t.broker == a->broker && t.account == a->account) open << trades::contract_label(t);
+    open.removeDuplicates();
+    QString text = QString("Clear the trade history of paper account %1?\n\nThis page and the charts' Trades layers will show "
+                           "only the fills from now on. The journal keeps every fill: Restore cleared history, in this "
+                           "button's menu, shows them again.")
+                       .arg(base::mask_account(a->account));
+    if (!open.isEmpty())
+        text += QString("\n\nThe journal shows %1 open in this account: %2. Close %3 first: a closing fill after this point "
+                        "would show as a new trade.")
+                    .arg(open.size() == 1 ? QString("a position") : QString("%1 positions").arg(open.size()),
+                         open.mid(0, 8).join(", ") + (open.size() > 8 ? QString::fromUtf8(", …") : QString()),
+                         open.size() == 1 ? QString("it") : QString("them"));
+    if (!ask("Clear trade history", text)) return;
+    const Millis now = svc_->env().now ? svc_->env().now() : now_ms();
+    ctx_.user->set_setting(trades::history_start_key(a->broker, a->account), QString::number(now));
+    qInfo().noquote() << "Trade history: cleared paper account" << a->broker << base::mask_account(a->account) << "from" << now
+                      << "(D18; the journal keeps its fills)";
+    svc_->reload_settings();
+}
+
+void TradeHistoryPanel::restore_history() {
+    const auto a = selected_account();
+    if (!a || !ctx_.user || !svc_ || !selected_start()) return;
+    ctx_.user->set_setting(trades::history_start_key(a->broker, a->account), QString());
+    qInfo().noquote() << "Trade history: restored the cleared history of paper account" << a->broker << base::mask_account(a->account);
+    svc_->reload_settings();
 }
 
 void TradeHistoryPanel::set_day_collapsed(bool on) {
@@ -673,6 +782,7 @@ void TradeHistoryPanel::emit_changed() {
 }
 
 void TradeHistoryPanel::refresh_sections() {
+    refresh_clear();
     if (!svc_ || !svc_->loaded()) {
         completeness_->hide();
         return;

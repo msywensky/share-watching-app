@@ -116,8 +116,12 @@ public:
     void on_executions_changed();
     // The Refresh button: forget what was read and read every row again.
     void refresh();
-    // After the Settings dialog closes: the fee rates may have changed (D6).
+    // After the Settings dialog closes: the fee rates may have changed (D6). And after the page's Clear history or Restore
+    // writes an account's history start (D18).
     void reload_settings();
+    // Where an account's history starts now (D18, Env::history_start); nullopt: from its first fill. Applied to paper fills
+    // only.
+    std::optional<Millis> history_start(const QString& broker, const QString& account) const;
     // InstrumentMaster::master_updated: forget the master's answers (a symbol it didn't know may be known now) and rebuild.
     void on_instruments_changed();
     // The clock's timer: at the regular close (expiring options close, D3) and at New York midnight (YTD moves). Public so a
@@ -141,6 +145,7 @@ public:
     const Trades& trades() const { return trades_; }
     const QVector<Account>& accounts() const { return accounts_; }
     int skipped() const { return normalised_.skipped.size(); }
+    int before_start() const { return normalised_.before_start; }  // fills left out by a paper account's history start (D18)
     int row_count() const { return rows_.size(); }
     // The journal's open positions against the broker's complete list, for one account (D5). Its skipped count is that
     // account's, plus rows no broker can be named for.

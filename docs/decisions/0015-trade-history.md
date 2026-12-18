@@ -243,6 +243,37 @@ As built in H3 (2026-12-14):
   measured in H3). The plan's "with charts streaming" is met by the hub load and the measured GUI-thread gaps, not by
   real chart windows.
 
+## Amended: clearing a paper account's history (D18, 2026-12-18)
+
+The owner asked for a way to clear a paper account's trade history after resetting the account at the broker (IB resets
+a paper account only from its Client Portal, and no API resets it).
+
+- **D18, Clear history hides, it doesn't delete.** The journal is append-only and the order path reads it: a restart
+  rebuilds working orders from it, and deleting a working order's rows would bring that order back as an outside order.
+  So Clear history records where the account's history starts, as the `Setting` key
+  `trade_history_start.<broker>.<account>` (UTC milliseconds as text; `trades::history_start_key`,
+  `parse_history_start`). The trade history then leaves out that account's fills from before that time, and so do the
+  charts' Trades layers, which read the same service. The journal keeps every row, and nothing on the order path reads
+  the key.
+- **Paper only.** Clear history sits beside the account box and is enabled only for an account the page lists as PAPER.
+  For any other account it stays visible but disabled, and its tooltip says why. It isn't shown for the synthetic fills
+  of `--demo-trade-history`. The engine's `apply_history_start` checks this again: it leaves out a fill only when that
+  fill is paper. A live fill, or one whose paper flag is unknown, always counts, whatever key is stored.
+- **By execution time.** The start is a time, not a journal row id: an execution the broker reports again after the clear
+  (IB's `reqExecutions` on each connect returns the day's executions) keeps its own time, so it stays hidden. A row id
+  would let one the journal first stored after the clear show as a new trade.
+- **The account stays listed.** `accounts()` runs before the start applies, so a cleared account stays in the account box
+  with an empty page. The page's empty message gives the date it was cleared.
+- **Open positions.** The question names the account's open positions in the journal: a position still open at the start
+  loses its opening fills, so its closing fill later counts as a new trade. The owner closes positions first. The broker's
+  position list still shows them, so the completeness warning (D5) flags the difference.
+- **Restore** (the button's menu) writes an empty value, so the account's history goes back to its first fill. Clearing
+  again moves the start to the new time.
+- **Where it applies:** `TradeHistoryService::compute` calls `normalise`, then `accounts`, then `apply_history_start`,
+  then `build_trades`. `rebuild_env` reads each account's start once on the GUI thread, as it reads the fee rates.
+  Clear history and Restore write the key and call `reload_settings()`. That rebuilds from the rows already read, without
+  reading the journal again.
+
 ## To be measured (recorded here as each phase measures it)
 
 - **H1 (measured): the fill read's query plan.** With the bundled SQLite (3.54.1) and the user store's schema at

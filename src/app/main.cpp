@@ -383,6 +383,11 @@ int main(int argc, char** argv) {
         return trades::FeeRate{trades::parse_fee_rate(user->setting(trades::fee_setting_key(broker, false)).toString()),
                                trades::parse_fee_rate(user->setting(trades::fee_setting_key(broker, true)).toString())};
     };
+    // Where a paper account's history starts (D18): the page's Clear history writes it. The synthetic fills have none.
+    if (!cli.isSet(demo_history_opt))
+        history_env.history_start = [&user](const QString& broker, const QString& account) {
+            return trades::parse_history_start(user->setting(trades::history_start_key(broker, account)).toString());
+        };
     // Whether a broker reports commissions: its router when it has one this run, else its registry entry (the journal holds
     // earlier runs' fills of brokers that aren't connected now).
     history_env.reports_commission = [&orders, &registry](const QString& broker) {

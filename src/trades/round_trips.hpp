@@ -47,9 +47,14 @@ struct FeeRate {
 QString fee_setting_key(const QString& broker, bool per_share);
 std::optional<double> parse_fee_rate(const QString& text);
 
-// TradeHistoryService may rebuild on a worker thread. It calls paper_of, reports_commission and fee_rate on the GUI thread
-// only (it resolves them for every broker and account before the worker starts); every other function must be safe to
-// call from any thread (the calendar and the stores lock their own state).
+// Where a paper account's history starts (D18, decision 0015): Setting "trade_history_start.<broker>.<account>", UTC
+// milliseconds as text, written by the page's Clear history. Empty, not a whole number or not positive means no start.
+QString history_start_key(const QString& broker, const QString& account);
+std::optional<Millis> parse_history_start(const QString& text);
+
+// TradeHistoryService may rebuild on a worker thread. It calls paper_of, reports_commission, fee_rate and history_start on
+// the GUI thread only (it resolves them for every broker and account before the worker starts); every other function must
+// be safe to call from any thread (the calendar and the stores lock their own state).
 struct Env {
     // The New York calendar date of a time (MarketCalendar::trading_date("US", t)).
     std::function<QDate(Millis)> trading_date;
@@ -69,6 +74,9 @@ struct Env {
     std::function<Millis()> now;
     // A broker of synthetic data (the demo, BrokerEntry::synthetic): its accounts are listed only in --demo (D2).
     std::function<bool(const QString& broker)> is_demo;
+    // When an account's history starts (D18): apply_history_start leaves out its paper fills from before it. Unset or
+    // nullopt: from its first fill.
+    std::function<std::optional<Millis>(const QString& broker, const QString& account)> history_start;
 };
 
 // ---------------------------------------------------------------- fills
@@ -105,6 +113,8 @@ struct Skipped {
     qint64 id{0};
     QString broker, account, symbol;
     Reason reason{Reason::OtherInstrument};
+    Millis time{0};                                       // the execution's time (D18)
+    market::PaperFlag paper{market::PaperFlag::Unknown};  // as a fill of the account would have it
 };
 
 struct Normalised {
@@ -112,12 +122,19 @@ struct Normalised {
     QVector<Skipped> skipped;   // not a fill of a US stock, ETF or option (D15), no broker, or malformed
     QVector<qint64> duplicates; // dropped by the duplicate guard (the lowest id of each is kept)
     int corrected{0};           // executions another execution corrects
+    int before_start{0};        // fills apply_history_start left out (D18)
 };
 
 // Rows to fills: corrections applied, commissions attached by exec id (in any order), fees estimated, broker and paper set,
 // OCC parsed, dated (D16), other instruments skipped (D15), and one fill under two exec ids counted once (the same broker,
 // account, order key, cumulative quantity, quantity and price).
 Normalised normalise(const QVector<orders::FillRow>& rows, const Env& env);
+
+// D18: leaves out each paper fill, and each skipped row of a paper account, from before its account's history start
+// (Env::history_start), and counts the fills in before_start. A fill that isn't paper (live, or not known) always stays,
+// whatever start its account has. Run after normalise, before build_trades; accounts() before it keeps a cleared account
+// listed.
+void apply_history_start(Normalised& n, const Env& env);
 
 // The trading day a fill counts on (D16): its New York date, or the next trading day when that is a weekend or holiday.
 QDate fill_date(Millis t, const Env& env);
