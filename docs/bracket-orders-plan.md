@@ -624,6 +624,73 @@ with a grip; an outside order's tag has no grip and no ×.
 Tests: the menu offers the right entry type above and below the market; the ATR defaults; typing and dragging agree; the
 frozen order (the dialog sends what was confirmed, as in Quick Trade); a demo bracket end to end.
 
+**As built (2026-12-18).**
+- **Where a draft starts.**
+  - The right-click menu has "Buy/Sell bracket at P · limit|stop entry" and "Buy/Sell bracket at market".
+  - The Bracket tool (toolbar) draws a ghost entry line at the pointer. A click drops a Buy draft there and turns the
+    tool off. A drawing tool turns it off too. Esc leaves the tool.
+  - Offered only when the order service has a router, the symbol is a stock, the chart is time-aligned (not Renko or
+    Kagi), the chip's account has trading on and is on a login, and the router has `brackets`. A change of the account,
+    the symbol or trading ends the draft, and closes an open confirmation with nothing sent.
+- **The entry's type** follows from where its price is against the side it would trade: a buy against the ask, a sell
+  against the bid (`ui::bracket_market`, the order service's quote), then the last, then the chart's last real close.
+  - The menu's type is the one the draft opens with.
+  - A type picked by hand in the ticket stays when the price moves.
+  - A limit at or through the market gets a caution in the ticket and the dialog: it fills at once.
+  - A market entry's line and risk follow the quote.
+- **Starting exits**: the stop at 1 × ATR(14) and the target at 2 × ATR(14) from the entry, on the tick, at least one tick
+  away and never at or below zero. Without an ATR (fewer than 15 real bars), 1 % of the price stands in for it.
+  - The ATR is the framework's `ta::atr` (`ui::chart_atr`): a one-plot study, `swa.bracket.atr`, run in process over the
+    newest 400 of the chart's **real** bars (placeholders skipped; never Heikin Ashi's averages).
+  - Settings → Trading has the multiples and a stop-limit's ticks: keys `bracket_stop_atr`, `bracket_target_atr` and
+    `bracket_stop_limit_ticks` (defaults 1, 2 and 10; ticks 0 to 100, 0 puts the limit at the stop).
+  - The quantity starts on the order ticket's first share button.
+- **Draft lines** are dashed, with their P&L and R. They are dragged by the line, its tag or its grip (by ref, as B5's
+  hits). The ticket and the lines agree both ways:
+  - moving the entry moves the exits with it, so the risk stays;
+  - Buy/Sell puts the exits on the other side at the same distances;
+  - prices snap to the contract's ladder, or to 0.01 (0.0001 under 1) until it is found.
+- **The ticket** floats at the top left of the chart. It shows the account (PAPER or LIVE badge), Buy/Sell, quantity,
+  the entry's type and price, the target, the stop or stop-limit (and the stop-limit's limit), Day, and the risk, reward
+  and ratio. Warnings get an "I understand" box each, kept by code while the warning stays. Notices are listed under
+  the status.
+- **The confirmation** (`ui::BracketConfirmDialog`) has the header strip and one row per leg (# · Leg · Side · Qty · Type
+  and price · TIF · When), then the cost, the loss at the stop and the gain at the target, and the cautions:
+  - a stop's fast-market fill;
+  - a stop-limit's gap risk;
+  - a marketable entry;
+  - the service's through-the-market, no-quote-for-the-stop and wide-spread notices;
+  - Alpaca's cancel-all.
+
+  Back is the default, so Enter never places. It expires after 30 s on the wall clock; the service checks its own expiry
+  again.
+- **Sending is frozen**: the `BracketConfirmation` taken before the dialog is what `submit_bracket` sends. While the
+  dialog is open the ticket takes no edits, drags or contract re-snaps. A partial hand-over says so ("Bracket partly
+  sent") and points to the Orders panel.
+- **A broker's bracket entry types** (`BrokerCapabilities::bracket_entry_types`): Alpaca takes a limit or market entry
+  only. `validate_bracket` refuses another type (`bracket.entry.type`) before the confirmation; the gap dates from B4.
+  The menu greys a stop entry there, and so does the ticket's type box.
+- **Not in B6** (in the mockup, not the plan): Shift to snap a dragged line to a bar's high or low; the menu's
+  "Buy limit at P (no bracket)" items; a commission row in the dialog.
+- **Review fixes** (code review and trading-safety review):
+  - the quantity default;
+  - the entry type judged against the side's price;
+  - real bars on Heikin Ashi;
+  - Alpaca's stop entry refused before the confirmation;
+  - acknowledgement boxes kept across rechecks;
+  - Esc doing one thing;
+  - the two tools never on together;
+  - notices and cautions shown;
+  - contract re-snaps held while sending;
+  - the partial-send message;
+  - a type chosen by hand kept;
+  - stops kept above zero;
+  - the plan's key names and ticks default.
+
+  Four fixes were mutation-checked: each test fails without its fix.
+- **Tests:** `tests/app/test_chart_bracket.cpp` (`[chart][bracket]`). The hidden `[.screenshot]` test writes a draft
+  over the chart (`SWA_BRACKET_SHOT=<png>`).
+
 ### B7. Working brackets
 
 - Drag to modify with the Settings switch (default ask), the prompt, Undo.

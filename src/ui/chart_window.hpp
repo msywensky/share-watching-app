@@ -12,6 +12,7 @@
 #include "base/types.hpp"
 #include "chart/chart_view.hpp"
 #include "hub/hub.hpp"
+#include "market/broker.hpp"
 #include "trades/trade_history.hpp"
 #include "ui/app_context.hpp"
 #include "ui/dialogs.hpp"
@@ -29,6 +30,7 @@ class QJsonArray;
 namespace swa::ui {
 
 class LinkButton;
+class BracketTicket;
 struct ChartPrefs;
 
 class ChartWindow;
@@ -178,6 +180,20 @@ public:
     // Asks before a cancel that takes more than the one order (a whole bracket, on Alpaca); tests replace it.
     std::function<bool(const QString& title, const QString& text)> ask;
 
+    // Placing a bracket (bracket plan B6): the right-click items, the Bracket tool on the toolbar and the draft ticket over
+    // the chart, for the chip's account. Offered only when trading is on for it, its router takes brackets, the symbol is
+    // a stock and the chart is time-aligned (not Renko or Kagi).
+    bool bracket_allowed(QString* why = nullptr) const;
+    // The menu's bracket items for a price on the chart (none: only the at-market ones).
+    void fill_bracket_menu(QMenu* m, std::optional<double> price);
+    // A new draft: at `price` (its type from where the market is), or at the market. Replaces a draft not being sent.
+    void start_bracket(market::Side side, std::optional<double> price, std::optional<market::OrderType> type_shown = std::nullopt);
+    // The time-zone database the chart's ATR runs with (tests point it at theirs).
+    QString tzdata_dir;
+    void discard_bracket();
+    BracketTicket* bracket_ticket() const;
+    QToolButton* bracket_button() const { return bracket_btn_; }
+
 Q_SIGNALS:
     void trades_account_chosen(QString key);  // the account picked in this chart's Trades menu
     void symbol_chosen(int link_group, swa::Instrument in);
@@ -305,6 +321,10 @@ private:
     QTimer orders_refresh_;   // the order service changed: rebuilt once per event-loop turn's burst
     int orders_decimals_{-1};  // the decimals the lines were built with: new bars rebuild only when they change
     QString cancel_sent_ref_;  // the last cancel × sent from this chart: a later refusal of it is shown here
+    // Bracket drafts (B6).
+    void update_bracket_controls();
+    QToolButton* bracket_btn_{nullptr};
+    QPointer<BracketTicket> bracket_ticket_;
 };
 
 }  // namespace swa::ui

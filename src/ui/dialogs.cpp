@@ -43,6 +43,7 @@
 #include "scripting/scripting.hpp"
 #include "trades/round_trips.hpp"
 #include "trading/order_service.hpp"
+#include "ui/chart_bracket.hpp"
 #include "ui/order_ticket.hpp"
 #include "ui/ui_font.hpp"
 #include "ui/chart_prefs.hpp"
@@ -1558,6 +1559,35 @@ TradingPage::TradingPage(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
     qty_options_ = make_qty("trading_qty_buttons_options", kDefaultQtyButtonsOptions);
     lf->addRow("Quantity buttons, shares", qty_shares_);
     lf->addRow("Quantity buttons, options", qty_options_);
+    // Brackets on the chart (B6, decision 0018): where the draft's stop and target start, in ATR(14) of the chart's bars.
+    {
+        const auto d = BracketDefaults::load(ctx_.user);
+        bracket_stop_atr_ = new QDoubleSpinBox(lim);
+        bracket_stop_atr_->setObjectName("bracket_stop_atr");
+        bracket_stop_atr_->setRange(0.1, 20);
+        bracket_stop_atr_->setSingleStep(0.1);
+        bracket_stop_atr_->setDecimals(1);
+        bracket_stop_atr_->setSuffix(QString::fromUtf8(" × ATR"));
+        bracket_stop_atr_->setValue(d.stop_atr);
+        bracket_target_atr_ = new QDoubleSpinBox(lim);
+        bracket_target_atr_->setObjectName("bracket_target_atr");
+        bracket_target_atr_->setRange(0.1, 50);
+        bracket_target_atr_->setSingleStep(0.1);
+        bracket_target_atr_->setDecimals(1);
+        bracket_target_atr_->setSuffix(QString::fromUtf8(" × ATR"));
+        bracket_target_atr_->setValue(d.target_atr);
+        bracket_stop_limit_ticks_ = new QSpinBox(lim);
+        bracket_stop_limit_ticks_->setObjectName("bracket_stop_limit_ticks");
+        bracket_stop_limit_ticks_->setRange(0, 100);
+        bracket_stop_limit_ticks_->setSuffix(" ticks");
+        bracket_stop_limit_ticks_->setValue(d.stop_limit_ticks);
+        bracket_stop_atr_->setToolTip("A new bracket's stop loss starts this far from the entry, in ATR(14) of the chart's bars.");
+        bracket_target_atr_->setToolTip("A new bracket's take profit starts this far from the entry, in ATR(14) of the chart's bars.");
+        bracket_stop_limit_ticks_->setToolTip("A stop-limit stop loss's limit starts this many ticks past its stop.");
+        lf->addRow("Bracket stop loss starts at", bracket_stop_atr_);
+        lf->addRow("Bracket take profit starts at", bracket_target_atr_);
+        lf->addRow("Bracket stop-limit's limit", bracket_stop_limit_ticks_);
+    }
     lf->addRow(new QLabel("Closing an existing position, up to its size, is never blocked by these limits.", lim));
     v->addWidget(lim);
     // Fee estimates (the trade history's D6): for each broker that doesn't report commissions. Its router says so when it
@@ -1636,6 +1666,9 @@ void TradingPage::save() {
     // The quantity buttons: a value that isn't four positive whole numbers is refused and the field goes back to what is stored.
     auto* u = ctx_.user;
     if (!u) return;
+    u->set_setting(kBracketStopAtrKey, bracket_stop_atr_->value());
+    u->set_setting(kBracketTargetAtrKey, bracket_target_atr_->value());
+    u->set_setting(kBracketStopLimitTicksKey, bracket_stop_limit_ticks_->value());
     for (auto [edit, key, def] : {std::tuple{qty_shares_, "trading_qty_buttons_shares", kDefaultQtyButtonsShares},
                                   std::tuple{qty_options_, "trading_qty_buttons_options", kDefaultQtyButtonsOptions}}) {
         const auto parsed = parse_qty_buttons(edit->text());

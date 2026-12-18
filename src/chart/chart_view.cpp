@@ -437,6 +437,11 @@ void ChartView::set_tool(DrawTool t) {
     }
     tool_ = t;
     pending_.clear();
+    // A drawing tool and the Bracket tool are never on together: the drawing tool takes over (B6).
+    if (t != DrawTool::None && bracket_tool_) {
+        bracket_tool_ = false;
+        Q_EMIT bracket_tool_changed(false);
+    }
     setCursor(t == DrawTool::None ? Qt::ArrowCursor : Qt::CrossCursor);
     update();
 }
@@ -1746,7 +1751,31 @@ void ChartView::set_order_overlay(OrderOverlay o) {
     // The last paint's geometry is of the old lines: nothing is hit until the new ones are painted.
     order_geo_.clear();
     close_pressed_.clear();
+    // A drag whose draft line went away ends (the draft was discarded or sent).
+    if (drag_ == Drag::OrderLine &&
+        std::none_of(orders_.lines.cbegin(), orders_.lines.cend(), [&](const OrderLine& l) { return l.draft && l.order_ref == drag_ref_; })) {
+        drag_ = Drag::None;
+        drag_ref_.clear();
+        setCursor(Qt::ArrowCursor);
+    }
     invalidate();
+}
+
+void ChartView::set_bracket_tool(bool on) {
+    if (bracket_tool_ == on) return;
+    bracket_tool_ = on;
+    if (on && tool_ != DrawTool::None) set_tool(DrawTool::None);
+    Q_EMIT bracket_tool_changed(on);
+    setCursor(on ? Qt::CrossCursor : Qt::ArrowCursor);
+    update();
+}
+
+std::optional<double> ChartView::price_at(const QPoint& pt) const {
+    const Pane* main = pane(0);
+    if (!main || convert_ || bars_.isEmpty() || !main->plot.contains(pt)) return std::nullopt;
+    const double v = value_at(*main, pt.y());
+    if (!std::isfinite(v)) return std::nullopt;
+    return v;
 }
 
 const ChartView::OrderGeo* ChartView::order_geo(int line) const {
@@ -2788,6 +2817,25 @@ void ChartView::render_overlay(QPainter& p) {
         p.drawText(tr, Qt::AlignCenter, tl);
     }
     render_trade_hover(p);  // the hovered trade and its card, above the crosshair (0016 O10)
+    render_bracket_ghost(p);  // after the hover, which starts the overlay pass's log
+}
+
+void ChartView::render_bracket_ghost(QPainter& p) {
+    // The Bracket tool's ghost entry (B6): a dashed line in the buy colour at the pointer, with its price.
+    if (!bracket_tool_) return;
+    const auto v = price_at(mouse_);
+    const Pane* main = pane(0);
+    if (!v || !main) return;
+    const QColor c = trade_colour(TradeColourRole::Buy);
+    p.setPen(QPen(c, 1.5, Qt::DashLine));
+    p.drawLine(QPointF(main->plot.left(), mouse_.y()), QPointF(main->plot.right(), mouse_.y()));
+    const QString text = "Bracket " + format_price(*v, decimals_);
+    const double w = QFontMetricsF(font()).horizontalAdvance(text) + 12;
+    const QRectF r(main->plot.right() - w - 4, mouse_.y() - line_h_ - 4, w, line_h_ + 2);
+    p.fillRect(r, c);
+    p.setPen(Qt::white);
+    p.drawText(r, Qt::AlignCenter, text);
+    overlay_log_ << "bracket ghost " + format_price(*v, decimals_);
 }
 
 QString ChartView::input_summary(const tc::StudyDescriptor& desc, const QJsonObject& inputs) {
@@ -2989,8 +3037,21 @@ void ChartView::mousePressEvent(QMouseEvent* e) {
     }
     // × on an order line's tag (B5): cancel through the window. Any other part of a tag takes the click (no pan from it).
     // × acts on release over the same × (mouseReleaseEvent); a press just after a cancel was asked for is ignored.
+    // The Bracket tool (B6): a click on the main pane drops the entry there.
+    if (bracket_tool_ && tool_ == DrawTool::None) {
+        if (const auto v = price_at(e->pos())) Q_EMIT bracket_tool_clicked(*v);
+        return;
+    }
     if (tool_ == DrawTool::None) {
         const OrderHit hit = order_at(e->pos());
+        // A draft line (B6) is dragged by the line, its tag or its grip.
+        if (hit.part != OrderPart::None && hit.part != OrderPart::Close && hit.line >= 0 && hit.line < orders_.lines.size() &&
+            orders_.lines[hit.line].draft && orders_.lines[hit.line].order_ref == hit.order_ref) {
+            drag_ = Drag::OrderLine;
+            drag_ref_ = hit.order_ref;
+            setCursor(Qt::SizeVerCursor);
+            return;
+        }
         if (hit.part == OrderPart::Close) {
             if (QDateTime::currentMSecsSinceEpoch() - close_sent_at_ > 600) close_pressed_ = hit.order_ref;
             return;
@@ -3130,6 +3191,15 @@ void ChartView::mouseMoveEvent(QMouseEvent* e) {
             }
             break;
         }
+        case Drag::OrderLine: {
+            // The price under the pointer, kept inside the plot.
+            if (const Pane* main = pane(0)) {
+                const int y = std::clamp(e->pos().y(), main->plot.top(), main->plot.bottom());
+                const double v = value_at(*main, y);
+                if (std::isfinite(v) && !convert_) Q_EMIT order_drag_moved(drag_ref_, v);
+            }
+            break;
+        }
         case Drag::MoveDrawing:
         case Drag::Handle: {
             const Pane* main = pane(0);
@@ -3161,8 +3231,13 @@ void ChartView::mouseMoveEvent(QMouseEvent* e) {
                     if (std::abs(e->pos().y() - panes_[i].plot.top()) <= 3) on_sep = true;
                 const auto part = legend_at(e->pos()).second;
                 const bool on_button = part == LegendPart::Eye || part == LegendPart::Settings || part == LegendPart::Remove;
-                if (tool_ == DrawTool::None)
-                    setCursor(on_button ? Qt::PointingHandCursor
+                const auto ohit = tool_ == DrawTool::None && !bracket_tool_ ? order_at(e->pos()) : OrderHit{};
+                const bool on_draft = ohit.part != OrderPart::None && ohit.part != OrderPart::Close && ohit.line >= 0 &&
+                                      ohit.line < orders_.lines.size() && orders_.lines[ohit.line].draft;
+                if (bracket_tool_) setCursor(Qt::CrossCursor);
+                else if (tool_ == DrawTool::None)
+                    setCursor(on_draft  ? Qt::SizeVerCursor
+                              : on_button ? Qt::PointingHandCursor
                               : on_sep  ? Qt::SplitVCursor
                               : e->pos().x() >= width() - axis_w_ ? Qt::SizeVerCursor
                                                                   : Qt::ArrowCursor);
@@ -3185,6 +3260,13 @@ void ChartView::mouseMoveEvent(QMouseEvent* e) {
 }
 
 void ChartView::mouseReleaseEvent(QMouseEvent* e) {
+    if (drag_ == Drag::OrderLine) {
+        drag_ = Drag::None;
+        const QString ref = std::exchange(drag_ref_, QString());
+        setCursor(Qt::ArrowCursor);
+        Q_EMIT order_drag_finished(ref);
+        return;
+    }
     if (!close_pressed_.isEmpty()) {
         const QString ref = std::exchange(close_pressed_, QString());
         const OrderHit hit = order_at(e->pos());
@@ -3280,10 +3362,16 @@ void ChartView::keyPressEvent(QKeyEvent* e) {
             break;
         case Qt::Key_End: reset_axes(); break;
         case Qt::Key_Escape:
+        {
+            // Esc does one thing: it leaves a drawing tool, or clears the selection, or else goes to the window, which
+            // leaves the Bracket tool or discards the draft (B6).
+            const bool used = tool_ != DrawTool::None || !selected_.isEmpty();
             if (tool_ != DrawTool::None) set_tool(DrawTool::None);
             selected_.clear();
             invalidate();
+            if (!used) Q_EMIT escape_pressed();
             break;
+        }
         case Qt::Key_Delete:
             if (!selected_.isEmpty() && !drawings_ro_) {
                 const QString uid = selected_;

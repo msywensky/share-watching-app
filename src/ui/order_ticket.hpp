@@ -122,6 +122,40 @@ private:
     QTimer timer_;
 };
 
+// What a bracket's confirmation shows beyond its legs (the draft ticket fills it in).
+struct BracketConfirmDetails {
+    QString broker_name;
+    QString cost;       // at the entry: "$1,000.00", or empty
+    QString max_loss;   // at the stop: "−$30.00"
+    QString gain;       // at the target: "+$50.00"
+    QString quote_now;  // as a single order's
+    QStringList cautions;
+};
+
+// A bracket's confirmation (B6): the header strip, one row per leg (# · Leg · Side · Qty · Type and price · TIF · When),
+// what the legs do together, the cost, the loss at the stop and the gain at the target, the cautions, the countdown,
+// Back (the default) and Place 3 orders. One decision for the three; accepted only before it expires.
+class BracketConfirmDialog : public QDialog {
+    Q_OBJECT
+public:
+    BracketConfirmDialog(const orders::BracketConfirmation& c, const BracketConfirmDetails& details, std::function<Millis()> now,
+                         QWidget* parent = nullptr);
+    QPushButton* place_button() const { return place_; }
+    QLabel* countdown() const { return countdown_; }
+    bool expired() const;
+    // Each leg's row as shown, cells joined by " | " (tests).
+    QStringList rows() const { return rows_; }
+
+private:
+    void tick();
+    orders::BracketConfirmation c_;
+    std::function<Millis()> now_;
+    QPushButton* place_{nullptr};
+    QLabel* countdown_{nullptr};
+    QStringList rows_;
+    QTimer timer_;
+};
+
 class OrderTicket : public QWidget {
     Q_OBJECT
 public:

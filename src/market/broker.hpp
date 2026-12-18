@@ -81,6 +81,8 @@ struct BrokerCapabilities {
     // Brackets (decision 0018, B2): the router takes an entry and two exits in one dispatch_bracket, holds the exits until
     // the entry fills, cancels the other exit when one fills, and cancels the exits with an entry cancelled unfilled.
     bool brackets{false};
+    // The entry types a bracket can have here; empty: every type in order_types (Alpaca: limit and market only).
+    QSet<OrderType> bracket_entry_types;
     bool bracket_leg_modify{false};
     // Cancelling one order of a bracket cancels the rest of its group (Alpaca): the entry and the other exit with it.
     bool cancel_cancels_bracket{false};  // a working leg can be amended (IB re-sends it; Alpaca may not: D8)

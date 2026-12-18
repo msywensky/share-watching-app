@@ -829,6 +829,7 @@ market::BrokerCapabilities AlpacaOrderRouter::capabilities() const {
     c.reports_commission = false;
     c.modify_keeps_id = false;  // a replace is a new order with a new id (decision 1)
     c.brackets = true;          // B4: order_class bracket, one request
+    c.bracket_entry_types = {market::OrderType::Limit, market::OrderType::Market};  // no stop entry in an order_class bracket
     // D8: Alpaca documents replacing a bracket's limit_price and stop_price, but not whether a held leg can be replaced.
     // Off until the owner's paper check says; the app never cancels and places again on its own.
     c.bracket_leg_modify = false;

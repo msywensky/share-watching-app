@@ -2,6 +2,7 @@
 #include "ui/chart_window.hpp"
 #include "ui/link_button.hpp"
 #include "ui/chart_prefs.hpp"
+#include "ui/chart_bracket.hpp"
 
 #include <QActionGroup>
 #include <QApplication>
@@ -497,6 +498,7 @@ void LayerManager::refresh() {
 
 // ================================================================ chart window
 ChartWindow::ChartWindow(AppContext& ctx, const QString& id, QWidget* parent) : QWidget(parent), ctx_(ctx), id_(id) {
+    tzdata_dir = base::Paths::tzdata_dir();
     auto* v = new QVBoxLayout(this);
     v->setContentsMargins(0, 0, 0, 0);
     v->setSpacing(0);
@@ -584,6 +586,21 @@ ChartWindow::ChartWindow(AppContext& ctx, const QString& id, QWidget* parent) : 
             if (!orders_refresh_.isActive()) orders_refresh_.start();
         });
     connect(view_, &chart::ChartView::order_cancel_requested, this, &ChartWindow::cancel_from_chart);
+    // Bracket drafts (B6): the tool's click, a dragged draft line, and Esc.
+    connect(view_, &chart::ChartView::bracket_tool_clicked, this, [this](double price) {
+        bracket_btn_->setChecked(false);
+        start_bracket(market::Side::Buy, price);
+    });
+    connect(view_, &chart::ChartView::order_drag_moved, this, [this](const QString& ref, double price) {
+        if (bracket_ticket_ && ref.startsWith("draft:")) bracket_ticket_->set_line_price(ref, price);
+    });
+    connect(view_, &chart::ChartView::bracket_tool_changed, this, [this](bool on) {
+        if (!on && bracket_btn_->isChecked()) bracket_btn_->setChecked(false);  // a drawing tool took over
+    });
+    connect(view_, &chart::ChartView::escape_pressed, this, [this] {
+        if (bracket_btn_->isChecked()) bracket_btn_->setChecked(false);
+        else if (bracket_ticket_ && !bracket_ticket_->sending()) discard_bracket();
+    });
     if (ctx_.portfolio) {
         auto open_cards = [this] {
             const auto& o = view_->trade_overlay();
@@ -756,6 +773,12 @@ void ChartWindow::build_toolbar(QWidget* bar) {
     orders_btn_->setPopupMode(QToolButton::InstantPopup);
     orders_btn_->setVisible(ctx_.orders != nullptr);
     h->addWidget(orders_btn_);
+    // The Bracket tool (B6): a ghost entry follows the pointer; a click drops it and opens the draft ticket.
+    bracket_btn_ = tbtn("Bracket", "Place a bracket order: click the chart at the entry price (Esc leaves)", bar, true);
+    bracket_btn_->setObjectName("bracket_tool_button");
+    bracket_btn_->setVisible(false);
+    connect(bracket_btn_, &QToolButton::toggled, this, [this](bool on) { view_->set_bracket_tool(on && bracket_allowed()); });
+    h->addWidget(bracket_btn_);
     layers_btn_ = tbtn("☰ Layers", "Layer manager", bar, true);
     h->addWidget(layers_btn_);
     status_ = new QLabel(bar);
@@ -856,6 +879,7 @@ void ChartWindow::set_chart_type(chart::ChartType t) {
     update_badges();
     attach_studies();  // Renko/Kagi studies compute on the same bricks as the chart
     set_dirty(true);
+    rebuild_orders();  // no brackets on Renko or Kagi (B6)
 }
 
 void ChartWindow::set_link_group(int g) {
@@ -2061,6 +2085,7 @@ void ChartWindow::context_menu(QPoint pos, const QString& what) {
     live->setCheckable(true);
     live->setChecked(live_btn_->isChecked());
     if (in_.valid()) m.addAction("Save setup for " + in_.symbol(), [this] { save_symbol_setup(); });
+    if (bracket_allowed()) fill_bracket_menu(&m, view_->price_at(view_->mapFromGlobal(pos)));
     if (in_.valid() && trading_available(ctx_))
         m.addAction("Trade " + in_.symbol() + "…", [this] {
             TicketRequest t;
@@ -2161,6 +2186,7 @@ void ChartWindow::update_orders_chip() {
 
 void ChartWindow::rebuild_orders() {
     update_orders_chip();
+    update_bracket_controls();
     const QString key = orders_account();
     if (!ctx_.orders || key.isEmpty() || !in_.valid()) {
         view_->set_order_overlay({});
@@ -2173,7 +2199,142 @@ void ChartWindow::rebuild_orders() {
     env.leg = [svc](const QString& id, market::BracketRole r) { return svc->bracket_leg(id, r); };
     env.decimals = orders_decimals_ = view_->price_decimals();
     env.currency = in_.currency;
-    view_->set_order_overlay(chart_orders(svc->orders(), in_.symbol(), key.section('/', 0, 0), key.section('/', 1), env));
+    auto overlay = chart_orders(svc->orders(), in_.symbol(), key.section('/', 0, 0), key.section('/', 1), env);
+    // The draft's dashed lines on top (B6).
+    if (bracket_ticket_) overlay.lines += bracket_draft_lines(bracket_ticket_->plan(), env.decimals, in_.currency);
+    view_->set_order_overlay(std::move(overlay));
+}
+
+// ---------------------------------------------------------------- bracket drafts (B6)
+namespace {
+double chart_close(const QVector<BarRec>& bars) {
+    for (auto it = bars.crbegin(); it != bars.crend(); ++it)
+        if (!is_placeholder(*it) && std::isfinite(it->c)) return it->c;
+    return kNaN;
+}
+// The market an entry on `side` is judged against (ui::bracket_market): the ask for a buy, the bid for a sell, then the
+// last; else the chart's newest real close.
+double chart_market(const AppContext& ctx, const Instrument& in, market::Side side, const QVector<BarRec>& bars) {
+    return bracket_market(ctx.orders ? ctx.orders->quote(in) : std::nullopt, side, chart_close(bars));
+}
+// The chart's real bars: its series before any display transform (never Heikin Ashi's averages).
+const QVector<BarRec>& real_bars(const chart::ChartView* v) {
+    static const QVector<BarRec> none;
+    return v->series() ? v->series()->bars : none;
+}
+}  // namespace
+
+bool ChartWindow::bracket_allowed(QString* why) const {
+    auto no = [why](const QString& w) {
+        if (why) *why = w;
+        return false;
+    };
+    if (!ctx_.orders || !ctx_.orders->has_router()) return no("Trading isn't available.");
+    if (!in_.valid() || in_.is_option()) return no("Brackets are for stocks.");
+    if (!chart::time_aligned(view_->config().type)) return no("Not on Renko or Kagi charts.");
+    const QString key = orders_account();
+    if (key.isEmpty()) return no("No trading account.");
+    const QString broker = key.section('/', 0, 0);
+    bool on = false;
+    for (const auto& a : ctx_.orders->accounts())
+        if (a.key() == key) on = a.enabled && a.on_login;
+    if (!on) return no("Trading is off for this account.");
+    const auto* r = ctx_.orders->router(broker);
+    if (!r || !r->capabilities().brackets) return no("This broker doesn't take bracket orders here.");
+    return true;
+}
+
+void ChartWindow::fill_bracket_menu(QMenu* m, std::optional<double> price) {
+    if (!bracket_allowed()) return;
+    const int dec = view_->price_decimals();
+    const auto& caps = ctx_.orders->router(orders_account().section('/', 0, 0))->capabilities();
+    if (price) {
+        const double p = snap_price(*price, {});
+        m->addSection("Order at " + QString::number(p, 'f', dec));
+        for (const auto side : {market::Side::Buy, market::Side::Sell}) {
+            const double mkt = chart_market(ctx_, in_, side, real_bars(view_));
+            const auto type = bracket_entry_type(side, p, mkt);
+            const bool buy = side == market::Side::Buy;
+            const QString where = !std::isfinite(mkt) ? QString() : p < mkt ? QString(" below the market") : p > mkt ? QString(" above the market") : QString(" at the market");
+            auto* a = m->addAction(QString("%1 bracket at %2 · %3 entry").arg(buy ? "Buy" : "Sell", QString::number(p, 'f', dec),
+                                                                              type == market::OrderType::Stop ? "stop" : "limit"),
+                                   [this, side, p, type] { start_bracket(side, p, type); });
+            a->setObjectName(buy ? "bracket_buy_at" : "bracket_sell_at");
+            a->setData(int(type));
+            a->setToolTip(QString(type == market::OrderType::Stop ? "Stop" : "Limit") + " entry" + where);
+            // A broker that takes no stop entry in a bracket (Alpaca): offered, greyed, with the reason.
+            if (!caps.bracket_entry_types.isEmpty() && !caps.bracket_entry_types.contains(type)) {
+                a->setEnabled(false);
+                a->setToolTip("This broker doesn't take a bracket with a stop entry");
+            }
+        }
+    } else {
+        m->addSection("Bracket");
+    }
+    for (const auto side : {market::Side::Buy, market::Side::Sell}) {
+        const bool buy = side == market::Side::Buy;
+        auto* a = m->addAction(QString("%1 bracket at market").arg(buy ? "Buy" : "Sell"), [this, side] { start_bracket(side, std::nullopt); });
+        a->setObjectName(buy ? "bracket_buy_market" : "bracket_sell_market");
+        a->setData(int(market::OrderType::Market));
+    }
+    m->addSeparator();
+}
+
+void ChartWindow::start_bracket(market::Side side, std::optional<double> price, std::optional<market::OrderType> type_shown) {
+    if (!bracket_allowed()) return;
+    if (bracket_ticket_ && bracket_ticket_->sending()) return;
+    if (bracket_ticket_) bracket_ticket_->deleteLater();
+    const QString key = orders_account();
+    auto* t = new BracketTicket(ctx_, key.section('/', 0, 0), key.section('/', 1), in_, view_);
+    bracket_ticket_ = t;
+    t->chart_price = [this] { return chart_close(real_bars(view_)); };
+    const double mkt = t->market_for(side);
+    // The type the menu showed, when it came from the menu: the draft opens as offered.
+    const auto type = !price ? market::OrderType::Market : type_shown ? *type_shown : bracket_entry_type(side, *price, mkt);
+    const auto atr = chart_atr(real_bars(view_), kBracketAtrLength, tzdata_dir);
+    connect(t, &BracketTicket::changed, this, &ChartWindow::rebuild_orders);
+    connect(t, &BracketTicket::discarded, this, &ChartWindow::discard_bracket);
+    connect(t, &BracketTicket::message, this, [this](const QString& text) { status_->setText(text); });
+    connect(t, &BracketTicket::sent, this, [this] {
+        discard_bracket();
+        if (!orders_refresh_.isActive()) orders_refresh_.start();
+    });
+    t->start(side, type, price.value_or(kNaN), mkt, atr, BracketDefaults::load(ctx_.user));
+    t->adjustSize();
+    t->move(8, 30);
+    t->show();
+    t->raise();
+    rebuild_orders();
+}
+
+BracketTicket* ChartWindow::bracket_ticket() const { return bracket_ticket_.data(); }
+
+void ChartWindow::discard_bracket() {
+    if (!bracket_ticket_ || bracket_ticket_->sending()) return;
+    bracket_ticket_->hide();
+    bracket_ticket_->deleteLater();
+    bracket_ticket_ = nullptr;
+    rebuild_orders();
+}
+
+void ChartWindow::update_bracket_controls() {
+    const bool ok = bracket_allowed();
+    if (bracket_btn_) {
+        bracket_btn_->setVisible(ok);
+        if (!ok && bracket_btn_->isChecked()) bracket_btn_->setChecked(false);
+    }
+    if (!ok && view_->bracket_tool()) view_->set_bracket_tool(false);
+    if (!bracket_ticket_) return;
+    // The draft is for one account and one symbol: a change of either, or trading going off, ends it.
+    if (ok && bracket_ticket_->account_key() == orders_account() && bracket_ticket_->instrument().id == in_.id) return;
+    if (bracket_ticket_->sending()) {
+        bracket_ticket_->abandon("The chart's account, symbol or trading changed while the confirmation was open. Nothing was transmitted.");
+        if (!orders_refresh_.isActive()) orders_refresh_.start();  // closed once the dialog has gone
+        return;
+    }
+    bracket_ticket_->hide();
+    bracket_ticket_->deleteLater();
+    bracket_ticket_ = nullptr;  // the caller (rebuild_orders) draws the lines without it
 }
 
 void ChartWindow::cancel_from_chart(const QString& order_ref) {

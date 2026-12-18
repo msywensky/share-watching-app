@@ -278,6 +278,10 @@ public:
     QSpinBox* market_quote_age() const { return market_quote_age_; }
     QLineEdit* qty_buttons_shares() const { return qty_shares_; }
     QLineEdit* qty_buttons_options() const { return qty_options_; }
+    // Brackets on the chart (B6): the starting stop and target in ATR multiples, and a stop-limit's limit in ticks.
+    QDoubleSpinBox* bracket_stop_atr() const { return bracket_stop_atr_; }
+    QDoubleSpinBox* bracket_target_atr() const { return bracket_target_atr_; }
+    QSpinBox* bracket_stop_limit_ticks() const { return bracket_stop_limit_ticks_; }
     // Fee estimates for the trade history (D6): a rate per contract and per share for each broker that doesn't report
     // commissions. Stored as Setting trade_history_fee_per_contract.<broker> and trade_history_fee_per_share.<broker>;
     // empty means no rate. Orders never read them.
@@ -294,6 +298,9 @@ private:
     QSpinBox* market_quote_age_{nullptr};
     QLineEdit* qty_shares_{nullptr};   // the ticket's quantity buttons (four whole numbers each)
     QLineEdit* qty_options_{nullptr};
+    QDoubleSpinBox* bracket_stop_atr_{nullptr};
+    QDoubleSpinBox* bracket_target_atr_{nullptr};
+    QSpinBox* bracket_stop_limit_ticks_{nullptr};
 };
 
 class SettingsDialog : public QDialog {
