@@ -1906,11 +1906,17 @@ void ChartView::render_order_lines(QPainter& p, const Pane& pane) {
             p.drawLine(m + QPointF(-3.5, 3.5), m + QPointF(3.5, -3.5));
         }
         if (!l.flag.isEmpty()) {
-            // The flag under the tag, in the open-position amber: the exits are more than the position.
+            // The flag under the tag (the exits are more than the position; they expire at the close), on a plate in the
+            // open-position amber with the tags' ink: bare amber text was hard to read over the bars, above all in the
+            // light theme (B8).
             p.setFont(small);
-            p.setPen(trade_colour(TradeColourRole::Open));
-            const double fw = sfm.horizontalAdvance(l.flag) + 4;
-            p.drawText(QRectF(g.tag.right() - fw, g.tag.bottom() + 1, fw, sfm.height()), Qt::AlignRight | Qt::AlignVCenter, l.flag);
+            const double fw = sfm.horizontalAdvance(l.flag) + 10;
+            const QRectF fr(g.tag.right() - fw, g.tag.bottom() + 2, fw, sfm.height() + 2);
+            QPainterPath plate;
+            plate.addRoundedRect(fr, 2, 2);
+            p.fillPath(plate, trade_colour(TradeColourRole::Open));
+            p.setPen(theme_.dark ? QColor(16, 18, 22) : QColor(Qt::white));
+            p.drawText(fr, Qt::AlignCenter, l.flag);
             p.setFont(font());
         }
         order_axis_tags_.push_back({y, i});

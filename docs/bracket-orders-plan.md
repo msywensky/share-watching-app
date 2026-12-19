@@ -751,8 +751,8 @@ the close while an exit is working; the warning at 15:45 and on an early-close d
   positions include the bracket's last fill (`OrderService::positions_as_of`, as the positions lag executions). Then it
   opens the order ticket (`AppContext::open_ticket`) for the other side and what the bracket holds (entry fills less
   exit fills), never more than the position on its side nor than `available_to_close`. It never sends the close itself.
-  It stops after 30 s with nothing sold, naming what is still open (an Unknown order: check it again or mark it
-  resolved) or that the positions haven't caught up, or at once when a cancel is refused (except where one cancel takes
+  It stops after 30 s with nothing sold, naming what is still open (an Unknown order: check it again; B8 dropped "or
+  mark it resolved") or that the positions haven't caught up, or at once when a cancel is refused (except where one cancel takes
   the group: it waits for the broker's word). Its stop message says which exits it already cancelled ("the position has
   no stop"). One Flatten at a time.
 - **The close warning (D6)**: from 15 minutes before the regular session's close (the calendar's, early closes included,
@@ -775,6 +775,102 @@ Documents, `requirements-traceability.md`, the user journey, screenshots in both
 and Alpaca: place, modify, let one exit fill, cancel, flatten, sell part of the position from the ticket under working
 exits (the warning, then the flag). If B3 and B4 showed both brokers shrink the exits to a partial fill, the netting may
 be relaxed here, with tests. Stock brackets are done here.
+
+**As built (2026-12-19).**
+- **The netting stays as B2 made it.** The paper checks of a partial entry fill (B3, B4) aren't recorded yet, so a
+  bracket's exits still hold back the larger remaining quantity of the two from the moment they are sent. Revisit once
+  the owner's session shows what each broker does.
+- **An end-to-end safety review of the bracket path** (on `main` after #92) looked at the seams between phases. Fixed,
+  with tests:
+  - **× on one exit.** Where one cancel takes one order (IB, the demo), × on a take profit or stop loss while the entry
+    may still fill is refused on the chart ("Not cancelled: the entry is still working, and what it buys would have no
+    stop. Cancel the entry (its ×) to cancel the bracket, or drag the stop to move it."), as Cancel exits is. "May
+    still fill" is `ui::may_fill`: open, or Unknown even when marked resolved. An Unknown entry and an entry whose cancel
+    is out get their own wording. The entry's × cancels the bracket: its exits go by the orphan rule. Once the entry is
+    done, × on an exit asks with the service's new `bracket.exit_alone` notice ("The position (100 shares held) would
+    keep the take profit but have no stop. Cancel the stop loss?"; with a partly filled entry, "The position (50 shares
+    held) and what the entry may still buy would have no stop…"). The Orders dock asks with the same notice, while the
+    entry works too, and asks again if the text changed while it asked. It stays the deliberate way to cancel one
+    exit. Where one cancel takes the group (Alpaca), `bracket.cancel_all` is asked, as before.
+  - **An exit gone while the entry works.** `bracket_flag` also says "Stop loss cancelled: the entry would fill with no
+    stop" (or "refused", or the take profit's "no target", or "Both exits cancelled…"; with a partly filled entry, "the
+    50 held and the rest of the entry have no stop") when an exit ended with nothing filled while the entry may still
+    fill: cancelled in TWS or on the dashboard, or refused. Not once the entry's own cancel is out, nor after an exit
+    has filled. The size flag ("Position N, exits for M") follows it when both apply. The flag is drawn once per
+    bracket, under the stop loss's tag, else the take profit's, else the entry's. The app cancels nothing for it.
+  - **Flatten checks before it cancels** (`ChartWindow::flatten_blocker`, before the question and again after it). It
+    is refused, with nothing cancelled, when:
+    - an order of the bracket may still fill but can't be cancelled: Unknown, resolved or not, or not yet named by
+      the broker. Flatten would cancel the others and then never finish. The message says to check it at the broker
+      and, if it isn't working there, to close from the order ticket;
+    - the broker's positions aren't complete for this connection, or don't include the bracket's last fill yet (as of
+      before its newest execution, or a status reported a fill whose execution hasn't arrived);
+    - other closing orders (another bracket's exits, a working sale) hold part of what the close would need:
+      `OrderService::available_without_exits` (the netting with this bracket's exits left out) must cover what the
+      bracket holds, up to the position on its side.
+
+    Before, Flatten cancelled the exits first and then found it could open no close. Its message when the position
+    doesn't hold what the bracket bought now keeps the note of the exits it cancelled.
+  - **A resolved Unknown isn't done.** Flatten's wait counts any Unknown order of the bracket, marked resolved or not
+    (marking says the owner looked, not that the broker ended it). Its stop message no longer advises marking it
+    resolved: "Check it again in the Orders panel, then try again."
+  - **An entry amended into the market.** The amend path runs a new bracket's check
+    (`OrderService::entry_fill_stop_issues`): an entry that has filled nothing, changed so that it trades at once,
+    needs its stop loss on the right side of the market now (`stop_loss.stop.side`).
+  - **Live: whether the entry fills at once.** On a live account the check decides on a strict quote, fresh and
+    real-time, whether a limit entry crosses, as it already did for the stop's side. A stale ask could hide a cross.
+    Without a strict quote, or with no quote at all, a live bracket is refused (`stop_loss.stop.quote`). On paper the
+    estimate decides, and no quote means no check.
+  - **Placement messages.** "Bracket partly sent" only when a leg wasn't refused, else "Bracket not sent" (a bracket id
+    alone said only that the three were recorded). A refusal that comes after the ticket closed is said on the chart's
+    status line: "Bracket refused by the broker: … See the Orders panel." That is `dispatch_failed` for a leg of the
+    bracket last placed from this chart (`ChartWindow::placed_refs_`) that the router never took and that the refusal
+    ended. A later refused cancel or modify of such a leg is said as its own.
+  - **Cancel all** in the Orders dock names the positions whose bracket exits it would cancel ("Bracket exits are
+    among them: the SPY position they protect stays open with no exit."), and a bracket whose Unknown entry may still
+    fill once its exits are gone.
+  - **Cancel exits** (B7) also waits for an Unknown entry, resolved or not.
+  - Left for the paper session: a leg replaced on Alpaca's dashboard. A replace there makes a new order, which the app
+    doesn't link to the bracket (with D8).
+- **The flag on the chart** is drawn on an amber plate with the tags' ink. Bare amber text was unreadable over the bars
+  in the light theme; the close warning uses the same plate.
+- **A flag that flickers.** After a partial sale under working exits, the broker's positions may arrive before the sale's
+  execution. Until the fill is in, the flag reads "Position 10, exits for 14", because the sale is still working. This
+  is display only: the netting counts the sale as working meanwhile, which only holds back more.
+- **Test fixes** on the same branch: the order ticket opens at its final width (the notional row's texts were set after
+  the first show; 22c1cc6); the Alpaca option fixture expires in 2099; the Alpaca restart tests wait for the hub's queued
+  updates (`AlpacaTradingRouter::reconciling()`); the demo greeks test uses the last expiry; the chain's sideways-scroll
+  test sizes its wide window from the columns.
+- **Reviews.** The code review and the trading-safety review of B8 found:
+  - a placement refusal matched any later refusal of a placed leg;
+  - Flatten's check passing on a position list from before the bracket's fill;
+  - Flatten cancelling and then stalling on an Unknown leg;
+  - a resolved Unknown entry treated as done outside Flatten;
+  - texts that left out the shares already held;
+  - the dock not asking again;
+  - a live entry's crossing judged on an estimate;
+  - Cancel all missing an Unknown entry.
+
+  All are fixed, with tests, and the key fixes of both rounds were mutation-checked. Left as is: the flag plate's
+  white ink on amber in the light theme matches the tags (the owner's call in the gallery); a market entry with both
+  exits gone has no line to carry the flag (it is on the card).
+- **Tests.** `[chart][working]` covers the session on the demo broker:
+  - placed from the chart, the stop moved, the entry filled, the target filled;
+  - × on the entry;
+  - Flatten;
+  - a sale under working exits: older shares, the refusal, the warning, then a TWS sale for the flag;
+  - × on an exit;
+  - the Orders dock's question and its Cancel all;
+  - an exit cancelled outside the app;
+  - Flatten refused by other closing orders, by incomplete or lagging positions, and by an Unknown leg (resolved or
+    not), and checked again after its question;
+  - a later refused cancel of a just-placed leg;
+  - the placement messages.
+
+  `[trading][bracket]` covers the amend into the market, a live entry's strict quote and the `bracket.exit_alone`
+  texts. The hidden
+  `[.screenshot][chart][working][gallery]` test writes the gallery: the draft, held, filled, a move, the card, the close
+  warning and the flag, dark and light (`SWA_BRACKET_GALLERY=<dir>`).
 
 ### B9. IB order conditions (options, groundwork)
 

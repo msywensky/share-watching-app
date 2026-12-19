@@ -12,7 +12,8 @@ the app; and, read-only, reviewing what was traded on the Trade history page ([�
 added with the trade history's H8 at `84ace07`). Three routers implement `market::IOrderRouter`: `demo::DemoBroker`, `ib::IbOrderRouter` and
 `alpaca::trading::AlpacaOrderRouter`. Options use the same ticket and service; their ticket entry point (the Option Chain's
 right-click Buy…/Sell…) is not drawn. Quick Trade, the order form docked beside the Option Chain (decision 0017), is
-[§9](#9-journey-7-quick-trade-from-the-option-chain), added with its Q4.
+[§9](#9-journey-7-quick-trade-from-the-option-chain), added with its Q4. A bracket on the chart (decision 0018) is
+[§10](#10-journey-8-a-bracket-on-the-chart), added with its B8.
 
 **Method.** The code was read; nothing was run against a broker. Each node names a class, a method or a table in this repo.
 A step where the code and `RUNTIME_MODEL.md` disagreed at `64dd520` carries **RM-n**, listed with its resolution in
@@ -877,3 +878,64 @@ sequenceDiagram
 | Q4 | Place in the confirmation | `last_check` (account and contract unchanged, the sell rule for the confirmed quantity), `OrderService::submit` → `send` | GUI; the router's thread for the write | as Journey 1 S9 to S13 (`order_op[place]`, `order_event[local/submitting]`, …) |
 | Q5 | A new underlying (D2), the account leaving the login, another contract loaded while the dialog is open | `QuickTradePanel::clear` / `account_changed` / `load` → `OrderFormCore::abandon`: the dialog closes, nothing is sent, the status line says so | GUI | none |
 
+## 10. Journey 8: a bracket on the chart
+
+A bracket is placed from the chart's right-click menu or its Bracket tool, worked by dragging its lines, and closed by
+an exit's fill or by Flatten (decision 0018; plan `docs/bracket-orders-plan.md`, B5 to B8). The three orders go through
+`OrderService` as one unit: one confirmation, one journal transaction, one write to the router. After that each is an
+ordinary order, with the amend and cancel paths of Journey 3. Nothing here writes a store but the journal rows. Added
+with B8 at `feat/bracket-b8`.
+
+### 10.1 Sequence
+
+```mermaid
+sequenceDiagram
+    actor U as Owner
+    box rgb(232,240,254) GUI thread
+        participant CW as ChartWindow
+        participant BT as BracketTicket
+        participant DLG as BracketConfirmDialog
+        participant SVC as OrderService
+        participant J as OrderJournal
+    end
+    participant R as IOrderRouter
+
+    U->>CW: K1 right-click Buy bracket here (or the Bracket tool)
+    CW->>BT: start_bracket(side, price): entry type from the market, exits at 1 and 2 ATR
+    loop K2 every change and quote
+        BT->>SVC: validate_bracket(draft): the price rule, the netting, the fill-at-once stop check
+    end
+    U->>BT: K3 Review
+    BT->>SVC: confirm_bracket: one hash over the three legs, generation, account, paper
+    BT->>DLG: exec(): the three legs, the issues, the account's badge
+    U->>DLG: K4 Place
+    BT->>SVC: submit_bracket(confirmation): checked again
+    SVC->>J: record_ops(three ops): one savepoint, all or none
+    SVC->>R: dispatch_bracket(entry, take profit, stop loss)
+    R-->>SVC: three results (later: dispatch_failed)
+    SVC-->>CW: order_changed: ui::chart_orders draws HELD exits and the entry
+    U->>CW: K5 drag the stop by its tag (the prompt, Send modify)
+    CW->>SVC: amend_draft, confirm, submit (Journey 3)
+    R-->>SVC: the entry fills: the open-position line, WORKING · OCO
+    alt an exit fills
+        R-->>SVC: the other exit ends (OCO); the lines go
+    else K6 Flatten from the card
+        CW->>CW: flatten_blocker: no Unknown leg, positions complete and as of the last fill
+        CW->>SVC: available_without_exits covers what the bracket holds
+        CW->>SVC: cancel each open order; wait until final and positions_as_of reaches the last fill
+        CW->>U: AppContext::open_ticket for what the bracket holds (never sent by Flatten)
+    end
+```
+
+### 10.2 Steps, threads and rows
+
+| Step | UI action | Code path | Thread | `user2.db` rows |
+|---|---|---|---|---|
+| K1 | Right-click "Buy bracket here", or the Bracket tool and a click | `ChartWindow::fill_bracket_menu` / `ChartView::set_bracket_tool` → `start_bracket`: `bracket_allowed` (a stock, a time-based chart type, trading on for the chip's account on a login, a router that takes brackets), `ui::bracket_entry_type` (limit or stop from the market), `place_exits` (`ui::chart_atr` on the chart's real bars, the Settings multiples) | GUI | none |
+| K2 | Drag the draft's lines, or type in the ticket | `BracketTicket` → `ui::bracket_draft` → `OrderService::validate_bracket`: the entry, target and stop order, `bracket_price_issues`, `entry_fill_stop_issues` (an entry that trades at once), the exits' netting (`bracket_exit_hold`) | GUI | none |
+| K3 | Review | `OrderService::confirm_bracket` (`bracket_hash`, the connection generation, the account and its paper flag; 30 s) → `BracketConfirmDialog` | GUI | none |
+| K4 | Place | `submit_bracket` (checked again; the entry must still open) → `send_bracket`: `OrderJournal::record_ops` in one savepoint, then three `TrackedOrder`s Submitting, then `IOrderRouter::dispatch_bracket`. Not sent: "Bracket not sent"; a leg not refused: "Bracket partly sent"; a later refusal: the chart's status line (`placed_refs_`) | GUI; the router's thread for the write | 3 × `order_op[place]` (one transaction, the same `payload_hash`, `bracket_id`, `bracket_role`, `parent_ref` in `payload_json`); 3 × `order_event[local/submitting]` |
+| K5 | Drag a working line, Send modify | `ChartView` working-line drag → `ChartWindow::order_drag_done` → `OrderMovePrompt` → `amend_draft`, `confirm`, `submit` (Journey 3; for the entry, the fill-at-once stop check again) | GUI | as Journey 3's amend |
+| K6 | × on a line | `ChartWindow::cancel_from_chart`: the entry's × cancels it (its exits go by the orphan rule, `cancel_orphans`); an exit's is refused while the entry may fill (`exit_cancel_refusal`, `ui::may_fill`: open, or Unknown even resolved), asked after it (`bracket.exit_alone`); where one cancel takes the group, asked with `bracket.cancel_all`. The Orders dock asks `bracket.exit_alone` in both cases, again if it changed meanwhile | GUI | as Journey 3's cancel |
+| K7 | Flatten (the card or the menu) | `ChartWindow::flatten_bracket`: `flatten_blocker` before and after the question (no order it can't cancel, such as an Unknown one; positions complete and as of the bracket's last fill; `available_without_exits` covers what the bracket holds), then `flatten_step` cancels each open order and waits for every order to be final (an Unknown one, resolved or not, counts as open) and for `positions_as_of`; then `AppContext::open_ticket`. It stops after 30 s with nothing sold | GUI | as Journey 3's cancel, per order; the close is Journey 1's |
+| K8 | A sale from the ticket under working exits | `OrderService::validate`: `close.over` beyond what is free ("Held for SPY's bracket exits: N."), the `bracket.exits` warning within it; after a change outside the app, `bracket_flag` ("Position N, exits for M"; or an exit gone while the entry may fill) under the stop loss's tag, else the take profit's, else the entry's | GUI | as Journey 1 |

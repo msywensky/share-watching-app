@@ -96,3 +96,51 @@ B3's: one share, far from the market. Record:
 - **A partial entry fill, then the entry's cancel:** do the legs shrink, stay or get cancelled? (D3, D4.)
 - **OCO on a fill**, and what a partial take-profit fill does to the stop loss.
 
+## As built, B2 to B8 (2026-12-19)
+
+Each phase's "As built" in the plan has the detail. The choices made while building, beyond the plan:
+
+- **B2.** The exits net once per bracket, at the larger remaining quantity of the two, from the moment they are sent.
+  B8 didn't relax this, because the partial-fill checks below aren't recorded yet.
+- **B5 to B7.** The chart's lines, the card and Flatten are built from `OrderService`'s orders only. Flatten never sends
+  the close: it opens the order ticket.
+- **B8.** The seams between phases were reviewed end to end:
+  - × on one exit is refused on the chart while the entry may still fill, and asked once it is done;
+  - an exit gone while the entry works is flagged;
+  - Flatten checks that it can close before it cancels anything;
+  - a resolved Unknown order still counts as possibly filling, for every bracket safeguard;
+  - an entry amended into the market has its stop checked as a new bracket's is;
+  - on a live account, whether an entry fills at once is decided on a strict quote, and a live bracket without one is
+    refused;
+  - the placement messages say what was sent.
+
+  Stock brackets are done, apart from the owner's paper session.
+
+## B8 paper session (owner, to fill in)
+
+On a paper account on each broker, in regular hours, one share far from the market where possible. Record what
+happened against what the app showed:
+
+- **IB and Alpaca, from the chart:**
+  - place a bracket;
+  - move the stop and the target (IB; on Alpaca, after D8);
+  - let one exit fill and watch the other end (OCO);
+  - cancel with the entry's ×;
+  - Flatten a filled bracket;
+  - with older shares of the symbol held, sell part from the order ticket under working exits: the refusal beyond what
+    is free, then the warning within it;
+  - sell part in TWS or on the dashboard: the flag "Position N, exits for M".
+- **B7's items:**
+  - the drag with the switch on and off;
+  - Cancel exits on each broker; on Alpaca one cancel takes the group;
+  - the close warning on a trading day;
+  - the owner's answer: should a LIVE account always ask, whatever the switch says?
+- **An exit gone while the entry works.** Cancel the stop in TWS (on Alpaca, from the dashboard) while the entry
+  works: the take profit's line shows "Stop loss cancelled: the entry would fill with no stop", and the app cancels
+  nothing.
+- **D8 (Alpaca).** Can a leg be replaced? Also: a leg replaced on the dashboard makes a new order that the app doesn't
+  link to the bracket. Record what the chart and the Orders panel show then.
+- **The open-position line and the Trades layer** (0016 O8). With the Trades layer on the same account, both draw an
+  open line. Should one give way?
+- **The gallery.** `SWA_BRACKET_GALLERY=<dir> swa_tests "[.screenshot][gallery]"` writes the bracket's states in both
+  themes, for review.

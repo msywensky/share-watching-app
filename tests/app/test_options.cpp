@@ -909,6 +909,14 @@ TEST_CASE("the demo lists a synthetic chain and models option quotes with local 
     CHECK(svc.spec().roots.size() == 2);  // DEMO2 also lists an adjusted class
     CHECK(svc.root() == "DEMO2");         // the default is the ticker's standard root
     for (const auto& d : svc.expiries()) CHECK(d.dayOfWeek() <= Qt::Friday);
+    // The greeks are read on the last expiry: on an expiry day's afternoon the nearest one has a minute left (the model's
+    // floor), and an in-the-money call's delta is then exactly 1 (it failed so on Friday 2026-12-18).
+    const auto expiries = svc.expiries();
+    REQUIRE(expiries.size() >= 2);
+    const QDate later = expiries.back();
+    svc.set_expiry(later);
+    svc.flush_expiry();
+    REQUIRE(wait_until([&] { return svc.rows().size() == 6 && svc.rows()[3].call.expiry == later; }, 5000));
     const Instrument call = svc.rows()[3].call;
     REQUIRE(call.valid());
     CHECK(call.synthetic);

@@ -3,17 +3,20 @@
 // order with the Settings switch on and off (the prompt, Undo), a modify refused by the broker putting the line back, no
 // grip where the broker can't modify a leg, the open-position line, the bracket's card with Cancel exits and Flatten (D5,
 // never sending the close while an exit may still fill) and the warning before the close (D6, early closes too).
+// B8 adds the owner's paper session, run on the demo broker from the chart, and a picture of each state.
 // Offscreen; synthetic bars and the demo broker only.
 #include <catch_amalgamated.hpp>
 
 #include <QApplication>
 #include <QCheckBox>
 #include <QContextMenuEvent>
+#include <QDir>
 #include <QLabel>
 #include <QMenu>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPushButton>
+#include <QTimer>
 #include <QTimeZone>
 
 #include "test_support.hpp"
@@ -21,10 +24,12 @@
 
 #include "chart/chart_view.hpp"
 #include "ui/app_context.hpp"
+#include "ui/chart_bracket.hpp"
 #include "ui/chart_orders.hpp"
 #include "ui/chart_window.hpp"
 #include "ui/chart_working.hpp"
 #include "ui/dialogs.hpp"
+#include "ui/order_ticket.hpp"
 #include "ui/orders_panel.hpp"
 
 using namespace swa_test;
@@ -998,10 +1003,32 @@ TEST_CASE("Flatten sizes the close only from positions that include the bracket'
     const auto r = c.working_bracket();
     c.fill_entry(r);
     c.rig.wait_position("DEMO1", 10);
-    c.rig.broker->publish_positions_incomplete();
-    c.rig.wait_positions_incomplete();
-    SECTION("they come: the ticket then") {
+    // The positions go incomplete (a reconnect) after Flatten checked them and sent its cancels: the statuses come late.
+    auto start = [&] {
+        demo::DemoBroker::Faults late;
+        late.delay_ms = 200;
+        c.rig.broker->set_faults(late);
         c.w->flatten_bracket(c.bracket_id(r));
+        REQUIRE(c.w->flattening());
+        c.rig.broker->publish_positions_incomplete();
+        c.rig.wait_positions_incomplete();
+        c.rig.broker->set_faults({});
+    };
+    SECTION("incomplete when asked: refused, nothing cancelled (B8)") {
+        c.rig.broker->publish_positions_incomplete();
+        c.rig.wait_positions_incomplete();
+        const int before = c.rig.broker->dispatched();
+        c.w->flatten_bracket(c.bracket_id(r));
+        CHECK(c.asked == 0);
+        CHECK_FALSE(c.w->flattening());
+        CHECK(c.w->chart_status().startsWith("Not flattened: the broker's positions aren't loaded"));
+        spin(100);
+        CHECK(c.rig.broker->dispatched() == before);
+        CHECK(c.rig.order(r.order_refs[1]).state == OrderState::Working);
+        CHECK(c.rig.order(r.order_refs[2]).state == OrderState::Working);
+    }
+    SECTION("they come: the ticket then") {
+        start();
         REQUIRE(c.rig.spin_until([&] { return c.rig.order(r.order_refs[2]).state == OrderState::Cancelled; }));
         spin(100);
         CHECK(c.w->flattening());
@@ -1011,8 +1038,8 @@ TEST_CASE("Flatten sizes the close only from positions that include the bracket'
         CHECK(c.tickets.front().quantity == Approx(10));
     }
     SECTION("they never come: it stops, saying the exits are gone") {
-        c.w->flatten_timeout_ms = 500;
-        c.w->flatten_bracket(c.bracket_id(r));
+        c.w->flatten_timeout_ms = 800;
+        start();
         REQUIRE(wait_until([&] { return !c.w->flattening(); }, 3000));
         CHECK(c.tickets.isEmpty());
         CHECK(c.w->chart_status().contains("positions don't include the bracket's last fill"));
@@ -1087,5 +1114,528 @@ TEST_CASE("working brackets on the chart, as a picture", "[.screenshot][chart][w
         QString p = path;
         if (!dark) p.replace(".png", "-light.png");
         CHECK(c.w->grab().save(p));
+    }
+}
+
+// ================================================================ B8: the paper session, on the demo broker
+// The owner's paper session (plan B8) run here first, through the chart as the owner works it: place from the chart,
+// modify, let one exit fill, cancel, flatten, and sell part of the position from the ticket under working exits.
+namespace {
+
+// A bracket placed as the owner places one: the chart's Bracket tool, its ticket (quantity 10), Review, Place. The stop
+// and target start 0.2 and 0.4 ATR away (ATR(14) of the rig's bars is 1.0), inside the bars' range, where their tags can
+// be hit.
+// Places a buy bracket of 10 from the chart (stop 0.2 ATR, target 0.4 ATR): Review, then Place. Returns the new bracket's
+// id, empty when none was recorded.
+QString click_place(WorkRig& c, double entry) {
+    c.s.user->set_setting(ui::kBracketStopAtrKey, 0.2);
+    c.s.user->set_setting(ui::kBracketTargetAtrKey, 0.4);
+    QSet<QString> before;
+    for (const auto& o : c.rig.svc->orders()) before << o.request.bracket_id;
+    c.w->start_bracket(market::Side::Buy, entry);
+    REQUIRE(wait_until([&] { return c.w->bracket_ticket() && c.w->bracket_ticket()->review_button()->isEnabled(); }, 3000));
+    c.w->bracket_ticket()->quantity_box()->setValue(10);
+    REQUIRE(wait_until([&] { return c.w->bracket_ticket()->review_button()->isEnabled(); }, 3000));
+    c.w->bracket_ticket()->on_confirm_dialog = [](ui::BracketConfirmDialog* d) {
+        QTimer::singleShot(0, d, [d] { d->place_button()->click(); });
+    };
+    c.w->bracket_ticket()->review_button()->click();
+    QString id;
+    for (const auto& o : c.rig.svc->orders())
+        if (o.request.bracket_role == BracketRole::Entry && !before.contains(o.request.bracket_id)) id = o.request.bracket_id;
+    return id;
+}
+
+swa::orders::BracketSubmitResult place_from_chart(WorkRig& c, double entry) {
+    swa::orders::BracketSubmitResult r;
+    r.bracket_id = click_place(c, entry);
+    REQUIRE_FALSE(r.bracket_id.isEmpty());
+    int k = 0;
+    for (const auto role : {BracketRole::Entry, BracketRole::TakeProfit, BracketRole::StopLoss}) {
+        const auto* o = c.rig.svc->bracket_leg(r.bracket_id, role);
+        REQUIRE(o);
+        r.order_refs[k++] = o->order_ref;
+    }
+    r.sent = true;
+    REQUIRE(c.rig.spin_until([&] {
+        return std::all_of(r.order_refs.cbegin(), r.order_refs.cend(),
+                           [&](const QString& ref) { return c.rig.order(ref).state == OrderState::Working; });
+    }));
+    REQUIRE(wait_until([&] { return c.w->view()->order_overlay().lines.size() == 3; }, 3000));
+    return r;
+}
+
+bool has_position_line(WorkRig& c) {
+    const auto& lines = c.w->view()->order_overlay().lines;
+    return std::any_of(lines.cbegin(), lines.cend(), [](const OrderLine& l) { return l.role == OrderLineRole::Position; });
+}
+
+}  // namespace
+
+TEST_CASE("the paper session on the demo broker: placed from the chart, the stop moved, the entry filled, the target filled", "[chart][working][session]") {
+    WorkRig c;
+    c.paint();
+    const auto r = place_from_chart(c, 9.80);
+    const QString tp = r.order_refs[1], sl = r.order_refs[2];
+    CHECK(c.limit(r.order_refs[0]) == Approx(9.80));
+    for (const auto& ref : r.order_refs) CHECK(c.rig.order(ref).request.quantity == Approx(10));
+    CHECK(c.limit(tp) == Approx(10.20));
+    CHECK(c.stop(sl) == Approx(9.60));
+    CHECK(c.line(tp)->state == "HELD");
+    CHECK(c.line(sl)->state == "HELD");
+    // Modify: the stop dragged up, the prompt, Send modify.
+    const double to = c.drag_to(sl, 9.70);
+    CHECK(to == Approx(9.70).margin(0.011));
+    REQUIRE(c.w->move_prompt());
+    REQUIRE(c.w->move_prompt()->isVisible());
+    c.w->move_prompt()->send_button()->click();
+    REQUIRE(c.rig.spin_until([&] { return c.stop(sl) == Approx(to) && !c.rig.order(sl).pending_amend; }, 3000));
+    REQUIRE(wait_until([&] { return c.line(sl) && c.line(sl)->price == Approx(to) && !std::isfinite(c.line(sl)->was); }, 3000));
+    // The entry fills: the open-position line, and the exits are one working OCO pair.
+    c.fill_entry(r, 10, 9.80);
+    c.rig.wait_position("DEMO1", 10);
+    REQUIRE(wait_until([&] { return c.line(tp) && c.line(tp)->state == QString::fromUtf8("WORKING · OCO"); }, 3000));
+    CHECK(c.line(sl)->state == QString::fromUtf8("WORKING · OCO"));
+    CHECK_FALSE(c.line(r.order_refs[0]));
+    CHECK(has_position_line(c));
+    // The target fills: the broker cancels the stop (OCO), the position is flat and the chart has nothing left to draw.
+    c.rig.broker->fill(c.rig.order(tp).broker_order_id, 10, 10.20);
+    REQUIRE(c.rig.spin_until([&] { return c.rig.order(tp).state == OrderState::Filled && c.rig.order(sl).state == OrderState::Cancelled; }, 3000));
+    c.rig.wait_position("DEMO1", 0);
+    REQUIRE(wait_until([&] { return c.w->view()->order_overlay().lines.isEmpty(); }, 3000));
+    CHECK(c.rig.svc->bracket_flag(r.bracket_id).isEmpty());
+    CHECK(c.rig.svc->orders().size() == 3);  // nothing sent but the bracket and its modify
+}
+
+TEST_CASE("the paper session on the demo broker: × on the working entry cancels the whole bracket", "[chart][working][session]") {
+    WorkRig c;
+    c.paint();
+    const auto r = place_from_chart(c, 9.80);
+    c.paint();
+    const int i = c.line_index(r.order_refs[0]);
+    REQUIRE(i >= 0);
+    REQUIRE(c.line(r.order_refs[0])->cancellable);
+    const QPointF x = c.w->view()->order_close_rect(i).center();
+    c.mouse(QEvent::MouseButtonPress, x);
+    c.mouse(QEvent::MouseButtonRelease, x);
+    CHECK(c.w->chart_status() == "Cancel sent.");
+    // The entry's cancel; the exits go with it (the broker's, and the service's rule for exits whose entry ended unfilled).
+    REQUIRE(c.rig.spin_until([&] {
+        return std::all_of(r.order_refs.cbegin(), r.order_refs.cend(),
+                           [&](const QString& ref) { return c.rig.order(ref).state == OrderState::Cancelled; });
+    }, 3000));
+    REQUIRE(wait_until([&] { return c.w->view()->order_overlay().lines.isEmpty(); }, 3000));
+    c.rig.wait_position("DEMO1", 0);
+}
+
+TEST_CASE("the paper session on the demo broker: Flatten cancels the exits, then the owner closes from the ticket", "[chart][working][session]") {
+    WorkRig c;
+    c.paint();
+    const auto r = place_from_chart(c, 9.80);
+    c.fill_entry(r, 10, 9.80);
+    c.rig.wait_position("DEMO1", 10);
+    c.click(r.order_refs[1]);  // the take profit's tag opens the bracket's card
+    REQUIRE(c.w->bracket_card());
+    REQUIRE(c.w->bracket_card()->flatten_button()->isEnabled());
+    c.w->bracket_card()->flatten_button()->click();
+    CHECK(c.asked == 1);
+    REQUIRE(wait_until([&] { return !c.tickets.isEmpty(); }, 5000));
+    CHECK(c.rig.order(r.order_refs[1]).state == OrderState::Cancelled);
+    CHECK(c.rig.order(r.order_refs[2]).state == OrderState::Cancelled);
+    const auto t = c.tickets.back();
+    CHECK(t.side == ui::TicketRequest::Side::Sell);
+    CHECK(t.quantity == Approx(10));
+    CHECK(t.instrument.code == "DEMO1");
+    CHECK(c.rig.svc->orders().size() == 3);  // Flatten never sends the close itself
+    // The owner sends the close from that ticket; it fills at the bid and the position is flat.
+    const auto close = c.rig.send(c.rig.place(TradeRig::stock(), Side::Sell, t.quantity, 10.00));
+    REQUIRE(close.sent);
+    REQUIRE(c.rig.spin_until([&] { return c.rig.order(close.order_ref).state == OrderState::Working; }));
+    c.rig.broker->fill(c.rig.order(close.order_ref).broker_order_id, 10, 10.00);
+    c.rig.wait_position("DEMO1", 0);
+    REQUIRE(wait_until([&] { return c.w->view()->order_overlay().lines.isEmpty(); }, 3000));
+}
+
+TEST_CASE("the paper session on the demo broker: a sale from the ticket under working exits is warned, one in TWS is flagged", "[chart][working][session]") {
+    // The plan's "A position reduced under working exits": before (the ticket's warning) and after (the flag).
+    WorkRig c;
+    c.rig.broker->set_position("DEMO1", 4, 9.50);  // held before the bracket
+    c.rig.wait_position("DEMO1", 4);
+    c.paint();
+    const auto r = place_from_chart(c, 9.80);
+    c.fill_entry(r, 10, 9.80);
+    c.rig.wait_position("DEMO1", 14);
+    // The bracket's shares are held for its exits (counted once, from the moment they're sent): selling more than the 4
+    // held before it is refused, and says why.
+    const auto over = c.rig.issues(c.rig.place(TradeRig::stock(), Side::Sell, 5, 10.00));
+    const auto it = std::find_if(over.cbegin(), over.cend(), [](const Issue& i) { return i.code == "close.over"; });
+    REQUIRE(it != over.cend());
+    CHECK(it->level == Issue::Refusal);
+    CHECK(it->text.contains("Held for DEMO1's bracket exits: 10."));
+    // The 4 held before it can be sold from the ticket, once its warning is acknowledged.
+    const auto sale = c.rig.place(TradeRig::stock(), Side::Sell, 4, 10.00);
+    const auto issues = c.rig.issues(sale);
+    CHECK(std::any_of(issues.cbegin(), issues.cend(), [](const Issue& i) { return i.level == Issue::Warning && i.code == "bracket.exits"; }));
+    CHECK_FALSE(c.rig.send(sale).sent);  // not until the warning is acknowledged (the ticket's box)
+    QSet<QString> acks;
+    for (const auto& i : issues)
+        if (i.level == Issue::Warning) acks << i.code;
+    const auto sent = c.rig.send(sale, acks);
+    INFO(sent.message.toStdString());
+    REQUIRE(sent.sent);
+    REQUIRE(c.rig.spin_until([&] { return c.rig.order(sent.order_ref).state == OrderState::Working; }));
+    c.rig.broker->fill(c.rig.order(sent.order_ref).broker_order_id, 4, 10.00);
+    c.rig.wait_position("DEMO1", 10);
+    // The position list can come a moment before the sale's fill, and the flag shows for that moment (exits for 10 and
+    // the sale's 4): settled once the fill is in.
+    REQUIRE(c.rig.spin_until([&] { return c.rig.order(sent.order_ref).state == OrderState::Filled; }));
+    CHECK(wait_until([&] { return c.rig.svc->bracket_flag(r.bracket_id).isEmpty(); }, 1000));  // exits for 10, and 10 held
+    // A sale in TWS, which the app can't stop: the exits are now for more than is held. The flag shows on the bracket's
+    // tags; the app resizes and cancels nothing, the owner decides.
+    c.rig.broker->set_position("DEMO1", 6, 9.80);
+    c.rig.wait_position("DEMO1", 6);
+    REQUIRE(wait_until([&] { return c.rig.svc->bracket_flag(r.bracket_id) == "Position 6, exits for 10"; }, 3000));
+    REQUIRE(wait_until([&] {
+        const auto* l = c.line(r.order_refs[1]);
+        const auto* s = c.line(r.order_refs[2]);
+        return (l && l->flag.contains("Position 6, exits for 10")) || (s && s->flag.contains("Position 6, exits for 10"));
+    }, 3000));
+    CHECK(c.rig.order(r.order_refs[1]).request.quantity == Approx(10));
+    CHECK(c.rig.order(r.order_refs[2]).request.quantity == Approx(10));
+    CHECK(c.rig.svc->orders().size() == 4);
+}
+
+// ================================================================ B8: hardening at the seams
+TEST_CASE("× on a bracket's exit is refused while its entry works, and asks with what the position keeps once it filled", "[chart][working][b8]") {
+    WorkRig c;
+    const auto r = c.working_bracket();
+    const int before = c.rig.broker->dispatched();
+    c.w->cancel_from_chart(r.order_refs[2]);
+    CHECK(c.asked == 0);
+    CHECK(c.w->chart_status().startsWith("Not cancelled: the entry is still working, and what it buys would have no stop."));
+    c.w->cancel_from_chart(r.order_refs[1]);
+    CHECK(c.w->chart_status().contains("would have no target"));
+    spin(50);
+    CHECK(c.rig.broker->dispatched() == before);
+    CHECK(c.rig.order(r.order_refs[1]).state == OrderState::Working);
+    CHECK(c.rig.order(r.order_refs[2]).state == OrderState::Working);
+    SECTION("once the entry filled: asked, saying what the position keeps") {
+        c.fill_entry(r);
+        c.answer = false;
+        c.w->cancel_from_chart(r.order_refs[2]);
+        CHECK(c.asked == 1);
+        CHECK(c.asked_text == "The position (10 shares held) would keep the take profit but have no stop. Cancel the stop loss?");
+        spin(50);
+        CHECK(c.rig.order(r.order_refs[2]).state == OrderState::Working);
+        c.answer = true;
+        c.w->cancel_from_chart(r.order_refs[2]);
+        REQUIRE(c.rig.spin_until([&] { return c.rig.order(r.order_refs[2]).state == OrderState::Cancelled; }));
+        CHECK(c.rig.order(r.order_refs[1]).state == OrderState::Working);
+        REQUIRE(wait_until([&] { return c.line(r.order_refs[2]) == nullptr; }, 3000));
+        c.answer = false;
+        c.w->cancel_from_chart(r.order_refs[1]);
+        CHECK(c.asked_text == "The position (10 shares held) would stay open with no exit. Cancel the take profit?");
+    }
+}
+
+TEST_CASE("the Orders panel asks before it cancels one exit alone, and Cancel all names the positions it leaves bare", "[chart][working][b8]") {
+    WorkRig c;
+    const auto r = c.working_bracket();
+    ui::OrdersPanel p(c.ctx);
+    QString asked;
+    p.ask = [&](const QString&, const QString& t) { return asked = t, false; };
+    p.resize(900, 400);
+    REQUIRE(wait_until([&] { return p.model()->rowCount() == 3; }, 3000));
+    int row = -1;
+    for (int k = 0; k < p.model()->rowCount(); ++k)
+        if (p.model()->order(k)->order_ref == r.order_refs[2]) row = k;
+    REQUIRE(row >= 0);
+    p.select_row(row);
+    const int before = c.rig.broker->dispatched();
+    p.cancel_selected();
+    CHECK(asked == "The entry may still fill: what it buys would have no stop. Cancel the stop loss anyway?");
+    spin(50);
+    CHECK(c.rig.broker->dispatched() == before);
+    CHECK(c.rig.order(r.order_refs[2]).state == OrderState::Working);
+    // Cancel all says which positions it leaves with no exit: only a filled bracket's.
+    p.account_combo()->setCurrentIndex(p.account_combo()->findData("demo/DEMO001"));
+    p.cancel_all();
+    CHECK_FALSE(asked.contains("Bracket exits"));
+    c.fill_entry(r);
+    REQUIRE(wait_until([&] { return p.model()->rowCount() == 2; }, 3000));
+    p.cancel_all();
+    CHECK(asked.endsWith("Bracket exits are among them: the DEMO1 position they protect stays open with no exit."));
+    spin(50);
+    CHECK(c.rig.broker->dispatched() == before);
+    // Asked again when the answer's ground changed under the question: the take profit cancelled in TWS meanwhile.
+    REQUIRE(wait_until([&] { return p.model()->rowCount() == 2; }, 3000));
+    int sl_row = -1;
+    for (int k = 0; k < p.model()->rowCount(); ++k)
+        if (p.model()->order(k)->order_ref == r.order_refs[2]) sl_row = k;
+    REQUIRE(sl_row >= 0);
+    p.select_row(sl_row);
+    QStringList questions;
+    p.ask = [&](const QString&, const QString& t) {
+        questions << t;
+        if (questions.size() == 1) {
+            c.rig.broker->cancel_outside(c.rig.order(r.order_refs[1]).broker_order_id);
+            c.rig.spin_until([&] { return c.rig.order(r.order_refs[1]).state == OrderState::Cancelled; });
+        }
+        return questions.size() == 1;  // Yes to the first; No once it says the position has no exit at all
+    };
+    p.cancel_selected();
+    REQUIRE(questions.size() == 2);
+    CHECK(questions[0] == "The position (10 shares held) would keep the take profit but have no stop. Cancel the stop loss?");
+    CHECK(questions[1] == "The position (10 shares held) would stay open with no exit. Cancel the stop loss?");
+    spin(50);
+    CHECK(c.rig.order(r.order_refs[2]).state == OrderState::Working);
+}
+
+TEST_CASE("a stop cancelled outside the app while the entry works is flagged on the take profit's line", "[chart][working][b8]") {
+    WorkRig c;
+    const auto r = c.working_bracket();
+    c.rig.broker->cancel_outside(c.rig.order(r.order_refs[2]).broker_order_id);
+    REQUIRE(c.rig.spin_until([&] { return c.rig.order(r.order_refs[2]).state == OrderState::Cancelled; }));
+    REQUIRE(wait_until([&] { const auto* l = c.line(r.order_refs[1]); return l && !l->flag.isEmpty(); }, 3000));
+    CHECK(c.line(r.order_refs[1])->flag == "Stop loss cancelled: the entry would fill with no stop");
+    CHECK(c.line(r.order_refs[2]) == nullptr);
+    CHECK(c.line(r.order_refs[0])->flag.isEmpty());  // once per bracket
+    // A flag only: the app cancels nothing for it.
+    spin(100);
+    CHECK(c.rig.order(r.order_refs[0]).state == OrderState::Working);
+    CHECK(c.rig.order(r.order_refs[1]).state == OrderState::Working);
+    // The entry's × takes the rest; the flag goes as soon as its cancel is out.
+    c.w->cancel_from_chart(r.order_refs[0]);
+    CHECK(c.rig.svc->bracket_flag(c.bracket_id(r)).isEmpty());
+    REQUIRE(c.rig.spin_until([&] { return c.rig.order(r.order_refs[1]).state == OrderState::Cancelled; }));
+    REQUIRE(wait_until([&] { return c.w->view()->order_overlay().lines.isEmpty(); }, 3000));
+}
+
+TEST_CASE("Flatten refuses, cancelling nothing, while an order of the bracket is Unknown, resolved or not", "[chart][working][flatten][b8]") {
+    WorkRig c;
+    c.rig.svc->set_ack_timeout_ms(200);
+    demo::DemoBroker::Faults f;
+    f.bracket_lose_leg = 2;  // the stop answered sent, never written: Unknown after the wait, and no reconcile finds it
+    c.rig.broker->set_faults(f);
+    const auto r = send_bracket(c.rig, bracket_of(c.rig, 10, 9.90, 10.40, 9.60));
+    REQUIRE(r.sent);
+    REQUIRE(c.rig.spin_until([&] { return c.rig.order(r.order_refs[2]).state == OrderState::Unknown; }));
+    c.rig.broker->set_faults({});
+    c.fill_entry(r);
+    c.rig.wait_position("DEMO1", 10);
+    auto refused = [&] {
+        const int before = c.rig.broker->dispatched();
+        c.w->flatten_bracket(c.bracket_id(r));
+        CHECK(c.asked == 0);
+        CHECK_FALSE(c.w->flattening());
+        CHECK(c.w->chart_status().startsWith("Not flattened: the bracket's stop loss is Unknown"));
+        CHECK_FALSE(c.w->chart_status().contains("resolved"));
+        spin(100);
+        CHECK(c.rig.broker->dispatched() == before);
+        CHECK(c.rig.order(r.order_refs[1]).state == OrderState::Working);  // the take profit kept
+        CHECK(c.tickets.isEmpty());
+    };
+    refused();
+    // Resolved says the owner looked; it doesn't say the broker ended it (a real one may still be live).
+    c.rig.svc->mark_resolved(r.order_refs[2]);
+    refused();
+    // × on the take profit asks: the position would have no exit it can see.
+    c.answer = false;
+    c.w->cancel_from_chart(r.order_refs[1]);
+    CHECK(c.asked_text == "The position (10 shares held) would stay open with no exit. Cancel the take profit?");
+}
+
+TEST_CASE("Flatten refuses, cancelling nothing, when other closing orders hold what its close would need", "[chart][working][flatten][b8]") {
+    WorkRig c;
+    const auto a = c.working_bracket();
+    c.fill_entry(a);
+    c.rig.wait_position("DEMO1", 10);
+    // A second bracket on the symbol, its entry waiting: its exits hold 10 from the moment they are sent (B2).
+    const auto b = send_bracket(c.rig, bracket_of(c.rig, 10, 9.80, 10.40, 9.50));
+    REQUIRE(b.sent);
+    REQUIRE(c.rig.spin_until([&] {
+        return std::all_of(b.order_refs.cbegin(), b.order_refs.cend(), [&](const QString& ref) { return c.rig.order(ref).state == OrderState::Working; });
+    }));
+    CHECK(c.rig.svc->available_without_exits(c.bracket_id(a)) == Approx(0));
+    const int before = c.rig.broker->dispatched();
+    c.w->flatten_bracket(c.bracket_id(a));
+    CHECK(c.asked == 0);
+    CHECK_FALSE(c.w->flattening());
+    CHECK(c.w->chart_status().startsWith("Not flattened: other closing orders on DEMO1"));
+    CHECK(c.w->chart_status().contains("could take only 0 of the 10"));
+    spin(100);
+    CHECK(c.rig.broker->dispatched() == before);
+    CHECK(c.rig.order(a.order_refs[1]).state == OrderState::Working);
+    CHECK(c.rig.order(a.order_refs[2]).state == OrderState::Working);
+    CHECK(c.tickets.isEmpty());
+    SECTION("the other bracket cancelled: Flatten goes ahead") {
+        REQUIRE(c.rig.svc->cancel(b.order_refs[0]).sent);
+        REQUIRE(c.rig.spin_until([&] {
+            return std::all_of(b.order_refs.cbegin(), b.order_refs.cend(), [&](const QString& ref) { return c.rig.order(ref).state == OrderState::Cancelled; });
+        }));
+        c.w->flatten_bracket(c.bracket_id(a));
+        CHECK(c.asked == 1);
+        REQUIRE(wait_until([&] { return !c.tickets.isEmpty(); }, 3000));
+        CHECK(c.tickets.front().quantity == Approx(10));
+    }
+}
+
+TEST_CASE("Flatten refuses, cancelling nothing, while the positions predate the bracket's last fill", "[chart][working][flatten][b8]") {
+    WorkRig c;
+    const auto a = c.working_bracket();
+    // Another bracket's entry waiting: its exits hold 10 (B2), so cancelling A's exits would leave A's shares without one.
+    const auto b = send_bracket(c.rig, bracket_of(c.rig, 10, 9.80, 10.40, 9.50));
+    REQUIRE(b.sent);
+    c.fill_entry(a);
+    c.rig.wait_position("DEMO1", 10);
+    // A complete list from before A's fill (the broker's position message comes after its execution): flat.
+    market::PositionList stale;
+    stale.complete = true;
+    stale.generation = c.rig.broker->connection_generation();
+    stale.time = c.rig.order(a.order_refs[0]).executions.begin()->second.received - 1000;
+    c.rig.hub.publish(market::PositionsTopic{"demo"}, stale);
+    REQUIRE(c.rig.spin_until([&] { return c.rig.svc->position("demo", "DEMO001", "DEMO1") == std::optional<double>(0); }));
+    const int before = c.rig.broker->dispatched();
+    c.w->flatten_bracket(c.bracket_id(a));
+    CHECK(c.asked == 0);
+    CHECK_FALSE(c.w->flattening());
+    CHECK(c.w->chart_status().startsWith("Not flattened: the broker's positions don't include the bracket's last fill yet"));
+    spin(100);
+    CHECK(c.rig.broker->dispatched() == before);
+    CHECK(c.rig.order(a.order_refs[1]).state == OrderState::Working);
+    CHECK(c.rig.order(a.order_refs[2]).state == OrderState::Working);
+}
+
+TEST_CASE("Flatten checks again after its question, and cancels nothing when the positions went meanwhile", "[chart][working][flatten][b8]") {
+    WorkRig c;
+    const auto r = c.working_bracket();
+    c.fill_entry(r);
+    c.rig.wait_position("DEMO1", 10);
+    c.w->ask = [&](const QString&, const QString&) {
+        ++c.asked;
+        c.rig.broker->publish_positions_incomplete();  // a reconnect while the question is open
+        c.rig.wait_positions_incomplete();
+        return true;
+    };
+    const int before = c.rig.broker->dispatched();
+    c.w->flatten_bracket(c.bracket_id(r));
+    CHECK(c.asked == 1);
+    CHECK_FALSE(c.w->flattening());
+    CHECK(c.w->chart_status().startsWith("Not flattened: the broker's positions aren't loaded"));
+    spin(100);
+    CHECK(c.rig.broker->dispatched() == before);
+}
+
+TEST_CASE("a later refusal of a cancel on a bracket placed from the chart is said as the cancel's, not the bracket's", "[chart][working][b8]") {
+    WorkRig c;
+    c.rig.svc->set_ack_timeout_ms(1000);
+    const auto r = place_from_chart(c, 9.80);
+    demo::DemoBroker::Faults f;
+    f.delay_dispatch_ms = 1200;  // past the cancel's deadline: the router refuses it then
+    c.rig.broker->set_faults(f);
+    c.w->cancel_from_chart(r.order_refs[0]);
+    CHECK(c.w->chart_status() == "Cancel sent.");
+    REQUIRE(wait_until([&] { return c.w->chart_status().startsWith("Not cancelled: "); }, 4000));
+    spin(100);
+    CHECK_FALSE(c.w->chart_status().contains("Bracket refused"));
+    CHECK(c.rig.order(r.order_refs[0]).state == OrderState::Working);
+}
+
+TEST_CASE("a bracket refused at placement says not sent; one taken in part, partly sent; a later refusal is said on the chart", "[chart][working][b8]") {
+    SECTION("refused before anything was transmitted: not sent") {
+        WorkRig c;
+        demo::DemoBroker::Faults f;
+        f.refuse_dispatch = true;
+        c.rig.broker->set_faults(f);
+        const QString id = click_place(c, 9.80);
+        REQUIRE_FALSE(id.isEmpty());  // recorded, then refused
+        CHECK(c.w->chart_status().startsWith("Bracket not sent: "));
+    }
+    SECTION("the broker took two of the three: partly sent") {
+        WorkRig c;
+        demo::DemoBroker::Faults f;
+        f.bracket_refuse_leg = 1;
+        c.rig.broker->set_faults(f);
+        click_place(c, 9.80);
+        CHECK(c.w->chart_status().startsWith("Bracket partly sent: "));
+        CHECK(c.w->chart_status().endsWith("See the Orders panel."));
+    }
+    SECTION("refused after the ticket closed: said on the chart, once") {
+        WorkRig c;
+        c.rig.svc->set_ack_timeout_ms(1000);
+        demo::DemoBroker::Faults f;
+        f.delay_dispatch_ms = 1200;  // past the ops' deadline: the router refuses them then
+        c.rig.broker->set_faults(f);
+        const QString id = click_place(c, 9.80);
+        REQUIRE_FALSE(id.isEmpty());
+        CHECK(c.w->bracket_ticket() == nullptr);  // "sent": the ticket closed
+        REQUIRE(wait_until([&] { return c.w->chart_status().startsWith("Bracket refused by the broker: "); }, 4000));
+        CHECK(c.w->chart_status().endsWith("See the Orders panel."));
+    }
+}
+
+TEST_CASE("every bracket state on the chart, as pictures in both themes", "[.screenshot][chart][working][gallery]") {
+    // SWA_BRACKET_GALLERY=<folder>: 1-draft, 2-held, 3-filled, 4-move, 5-card, 6-close, 7-flag (a sale in TWS); "-light"
+    // for the light theme.
+    const QString dir = qEnvironmentVariable("SWA_BRACKET_GALLERY");
+    if (dir.isEmpty()) return;
+    REQUIRE(QDir().mkpath(dir));
+    for (const bool dark : {true, false}) {
+        const auto theme = [dark](WorkRig& c) { c.w->view()->set_theme(dark ? chart::Theme::dark_theme() : chart::Theme::light_theme()); };
+        const auto save = [&](WorkRig& c, const QString& name) {
+            c.paint();
+            spin(50);
+            CHECK(c.w->grab().save(QDir(dir).filePath(name + (dark ? ".png" : "-light.png"))));
+        };
+        {  // the draft (B6)
+            WorkRig c;
+            theme(c);
+            c.paint();
+            c.s.user->set_setting(ui::kBracketStopAtrKey, 0.2);
+            c.s.user->set_setting(ui::kBracketTargetAtrKey, 0.4);
+            c.w->start_bracket(market::Side::Buy, 9.80);
+            REQUIRE(wait_until([&] { return c.w->bracket_ticket() && c.w->bracket_ticket()->review_button()->isEnabled(); }, 3000));
+            c.w->bracket_ticket()->quantity_box()->setValue(10);
+            save(c, "1-draft");
+        }
+        {  // held, filled, a move, the card (B5, B7)
+            WorkRig c;
+            theme(c);
+            c.paint();
+            const auto r = place_from_chart(c, 9.80);
+            save(c, "2-held");
+            c.fill_entry(r, 10, 9.80);
+            c.rig.wait_position("DEMO1", 10);
+            save(c, "3-filled");
+            c.drag(r.order_refs[2], -25);
+            save(c, "4-move");
+            c.w->move_prompt()->undo_button()->click();
+            c.click(r.order_refs[1]);
+            save(c, "5-card");
+        }
+        {  // the close warning (D6) on the stop's tag and the card
+            WorkRig c;
+            theme(c);
+            c.paint();
+            const auto r = place_from_chart(c, 9.80);
+            c.fill_entry(r, 10, 9.80);
+            c.w->clock = [] { return et(2026, 12, 18, 15, 50); };
+            c.w->session_close = ui::calendar_close(&c.cal);
+            c.w->set_orders_account({});
+            c.click(r.order_refs[2]);
+            save(c, "6-close");
+        }
+        {  // a sale in TWS under the exits: the flag
+            WorkRig c;
+            theme(c);
+            c.paint();
+            const auto r = place_from_chart(c, 9.80);
+            c.fill_entry(r, 10, 9.80);
+            c.rig.wait_position("DEMO1", 10);
+            c.rig.broker->set_position("DEMO1", 6, 9.80);
+            c.rig.wait_position("DEMO1", 6);
+            REQUIRE(wait_until([&] { return !c.rig.svc->bracket_flag(r.bracket_id).isEmpty(); }, 3000));
+            save(c, "7-flag");
+        }
     }
 }

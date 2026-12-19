@@ -286,6 +286,8 @@ public:
     // The trade-updates connection. Reconcile starts it too; it's idempotent.
     void start_stream();
     bool listening() const { return listening_; }
+    // A read of Alpaca's orders and fills is under way after a connection (or one failed): writes wait for it.
+    bool reconciling() const { return reconciling_; }
 
 private:
     void place(const market::OrderOp& op, std::function<void(market::DispatchResult)> done);

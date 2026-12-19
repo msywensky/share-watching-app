@@ -258,8 +258,14 @@ public:
     // Working).
     bool held(const TrackedOrder& o) const;
     // "Position 40, exits for 100" when the positions are complete and the bracket's working exits (counted once) are more
-    // than the position plus what its working entry may still add; empty otherwise. The app never resizes the exits.
+    // than the position plus what its working entry may still add; before it, "Stop loss cancelled: the entry would fill
+    // with no stop" (or the shares held, or both exits) when an exit ended unfilled (cancelled outside the app, or refused)
+    // while the entry may still fill, an Unknown entry included (B8); empty otherwise. The app never resizes or cancels
+    // anything for a flag.
     QString bracket_flag(const QString& bracket_id) const;
+    // What available_to_close would be for the bracket's symbol once this bracket's own exits ended: every other closing
+    // order (another bracket's exits, a working sale) still netted. Flatten checks it before it cancels anything (B8).
+    double available_without_exits(const QString& bracket_id) const;
     // A bracket's order in a role; null when it has none (read-only, for the chart's order lines too).
     const TrackedOrder* bracket_leg(const QString& bracket_id, market::BracketRole role) const;
 
@@ -439,9 +445,17 @@ private:
     // The price rule over a bracket's legs (entry range, target, stop trigger); `entry_filled` drops the entry from it.
     void bracket_price_issues(QVector<Issue>& out, const market::OrderRequest& entry, const market::OrderRequest& tp,
                               const market::OrderRequest& sl, bool entry_filled) const;
+    // An entry that trades at once (a market order, a limit through the market) fills now: its stop loss must already be on
+    // the right side of the market. Strict on a live account. For a new bracket and for an amend of a held bracket's entry.
+    void entry_fill_stop_issues(QVector<Issue>& out, const market::OrderRequest& entry, const market::OrderRequest& sl) const;
+    // bracket_flag's "Position 40, exits for 100" part.
+    QString bracket_size_flag(const QString& bracket_id, const TrackedOrder& entry, const std::function<bool(const TrackedOrder&)>& live) const;
     // How much a symbol's working bracket exits hold back, counted once per bracket at the larger remaining of its exits.
+    // `exclude_ref`: an order left out (an amend's own); `exclude_bracket`: a bracket whose exits are left out (Flatten's check).
     double bracket_exit_hold(const QString& broker_id, const QString& account, const QString& symbol, market::Side side,
-                             const QString& exclude_bracket = {}) const;
+                             const QString& exclude_ref = {}, const QString& exclude_bracket = {}) const;
+    double closable(const QString& broker_id, const QString& account, const QString& symbol, const QString& exclude_ref,
+                    const QString& exclude_bracket) const;
     // Exits whose entry ended with nothing filled are cancelled by the app (queued: checked once the event loop turns).
     void schedule_orphan_check(const QString& bracket_id);
     void cancel_orphans(const QString& bracket_id);

@@ -498,8 +498,22 @@ void OrdersPanel::cancel_selected() {
     swa::orders::Draft d;
     d.kind = market::OrderOp::Cancel;
     d.target_ref = ref;
-    for (const auto& i : svc_->validate(d))
-        if (i.code == "bracket.cancel_all" && !ask("Cancel the whole bracket", i.text)) return;
+    // The questions this cancel raises; asked again while they changed during a question (an exit cancelled in TWS meanwhile).
+    auto questions = [&] {
+        QStringList q;
+        for (const auto& i : svc_->validate(d))
+            if (i.code == "bracket.cancel_all" || i.code == "bracket.exit_alone") q << i.code + '\n' + i.text;
+        return q;
+    };
+    for (QStringList asked = questions(), now;; asked = now) {
+        for (const auto& q : asked) {
+            const QString code = q.section('\n', 0, 0), text = q.section('\n', 1);
+            // A broker that cancels the whole bracket (B4); one exit alone (B8): what the position, or the entry, keeps.
+            if (!ask(code == "bracket.cancel_all" ? "Cancel the whole bracket" : "Cancel exit", text)) return;
+        }
+        now = questions();
+        if (now == asked) break;
+    }
     const auto res = svc_->cancel(ref);
     // A refusal the router gave at once is in res.message (and was already shown through dispatch_failed): keep it.
     message_->setText(res.sent ? QString("Cancel sent.") : res.message.isEmpty() ? QString("Not cancelled.") : res.message);
@@ -512,10 +526,24 @@ void OrdersPanel::cancel_all() {
     const QString broker = key.section('/', 0, 0), account = key.section('/', 1);
     const int n = cancellable_count(svc_, key);
     if (n == 0) return;
-    if (!ask("Cancel all working orders",
-             QString("Cancel this app's %1 working order%2 in %3? Orders placed outside the app are not touched.")
-                 .arg(n).arg(n == 1 ? "" : "s", base::mask_account(account))))
-        return;
+    // A filled bracket's exits among them: the position they protect stays open with no exit; an Unknown entry (not
+    // cancellable) may still fill with none (B8).
+    QStringList exposed, unknown_entry;
+    for (const auto& o : svc_->orders())
+        if (o.broker == broker && o.account == account && o.app_owned && o.cancellable() && market::is_exit(o.request.bracket_role)) {
+            const QString& sym = o.request.instrument.code;
+            const auto* e = svc_->bracket_leg(o.request.bracket_id, market::BracketRole::Entry);
+            if (bracket_position(*svc_, o.request.bracket_id).entry_filled > 1e-9 && !exposed.contains(sym)) exposed << sym;
+            if (e && e->state == market::OrderState::Unknown && !unknown_entry.contains(sym)) unknown_entry << sym;
+        }
+    QString text = QString("Cancel this app's %1 working order%2 in %3? Orders placed outside the app are not touched.")
+                       .arg(n).arg(n == 1 ? "" : "s", base::mask_account(account));
+    if (!exposed.isEmpty())
+        text += QString(" Bracket exits are among them: the %1 position%2 they protect stay%3 open with no exit.")
+                    .arg(exposed.join(", "), exposed.size() == 1 ? "" : "s", exposed.size() == 1 ? "s" : "");
+    if (!unknown_entry.isEmpty())
+        text += QString(" A bracket entry on %1 is Unknown and may still fill: it would then have no exit.").arg(unknown_entry.join(", "));
+    if (!ask("Cancel all working orders", text)) return;
     const auto sent = svc_->cancel_all_working(broker, account);
     message_->setText(QString("Cancel sent for %1 order%2.").arg(sent.size()).arg(sent.size() == 1 ? "" : "s"));
 }

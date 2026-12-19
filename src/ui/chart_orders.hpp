@@ -45,6 +45,9 @@ struct ChartOrdersEnv {
 
 // An order that may still be working at the broker: Submitting through PendingReplace, or Unknown and not resolved.
 bool order_open(const orders::TrackedOrder& o);
+// A bracket order that may still fill, for the bracket's safeguards (× on an exit, Cancel exits, Flatten; B8): open, or
+// Unknown even when marked resolved. Marking says the owner looked, not that the broker ended it.
+bool may_fill(const orders::TrackedOrder& o);
 
 // The lines for one chart: every open order on `symbol` (a stock, not its options) in `broker`'s `account` with a price,
 // the app's and those placed outside it (D1, D2). Outside orders come first, so the app's are drawn on top.
