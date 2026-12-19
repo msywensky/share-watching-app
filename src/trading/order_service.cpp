@@ -394,6 +394,10 @@ bool OrderService::positions_complete(const QString& broker_id) const {
            list.generation == b->router->connection_generation();
 }
 
+Millis OrderService::positions_as_of(const QString& broker_id) const {
+    return positions_complete(broker_id) ? positions_of(broker_id).time : 0;
+}
+
 std::optional<double> OrderService::position(const QString& broker_id, const QString& account, const QString& symbol) const {
     if (!positions_complete(broker_id)) return std::nullopt;
     double qty = 0;
@@ -1474,6 +1478,13 @@ QVector<Issue> OrderService::validate_bracket(const BracketDraft& d, const QSet<
     auto* b = broker(legs[0].broker);
     if (b && b->router && !b->router->capabilities().brackets)
         out.push_back(Issue{Issue::Refusal, "bracket.unsupported", tr("This broker doesn't take bracket orders here."), {}, false});
+    // The broker's own rule for the entry's type, before the confirmation (Alpaca: limit or market).
+    if (b && b->router && !b->router->capabilities().bracket_entry_types.isEmpty() &&
+        !b->router->capabilities().bracket_entry_types.contains(legs[0].type))
+        out.push_back(Issue{Issue::Refusal, "bracket.entry.type",
+                            tr("This broker doesn't take a bracket with a %1 entry. Use a limit or market entry.")
+                                .arg(legs[0].type == market::OrderType::Stop ? tr("stop") : legs[0].type == market::OrderType::StopLimit ? tr("stop-limit")
+                                     : legs[0].type == market::OrderType::Limit ? tr("limit") : tr("market")), {}, false});
     // Option brackets are their own phases (B9, B10: exits on the underlying's price); until then, stocks only.
     if (legs[0].instrument.kind != InstrumentKind::Stock)
         out.push_back(Issue{Issue::Refusal, "bracket.options", tr("Brackets are for stocks for now."), {}, false});

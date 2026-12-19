@@ -35,6 +35,7 @@ public:
         int fill_interval_ms{500};   // how often working limit orders are checked against the market (0 = only on tick())
         QString client_id;           // an API client id, as IB has (tests): each order is reported with the one it was placed as
         bool position_intent{false}; // tests: report that option orders carry an open-or-close intent (as Alpaca's do)
+        bool no_stop_bracket_entry{false};  // tests: a bracket's entry is a limit or market order only (as Alpaca's)
     };
     struct Faults {
         bool drop_acks{false};       // no status after a place, amend or cancel (the order stays unacknowledged)

@@ -66,6 +66,7 @@ market::BrokerCapabilities DemoBroker::capabilities() const {
     c.reports_commission = !opts_.replace_mode;
     c.modify_keeps_id = !opts_.replace_mode;
     c.brackets = true;
+    if (opts_.no_stop_bracket_entry) c.bracket_entry_types = {market::OrderType::Limit, market::OrderType::Market};
     c.bracket_leg_modify = !opts_.replace_mode;  // a replacing broker may not replace a bracket's legs (D8)
     c.cancel_cancels_bracket = opts_.replace_mode;  // the Alpaca-like demo says so (the demo itself cancels only the one order)
     return c;

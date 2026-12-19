@@ -279,7 +279,8 @@ struct TradeOverlay {
 // ---------------------------------------------------------------- order lines (bracket plan B5, decision 0018)
 // What a chart draws for the orders of its symbol in its trading account: plain data, no order logic (ui::chart_orders
 // builds it from the order service). Lines never change the price scale.
-enum class OrderLineRole : std::uint8_t { Single, Entry, TakeProfit, StopLoss };
+// Position (B7): a bracket's filled entry, drawn as the open-position line (amber, dashed) while its exits work.
+enum class OrderLineRole : std::uint8_t { Single, Entry, TakeProfit, StopLoss, Position };
 
 struct OrderLine {
     QString order_ref;  // the app's ref; an outside order's "ext:…" ref
@@ -291,12 +292,16 @@ struct OrderLine {
     TradeColourRole colour{TradeColourRole::Buy};
     bool outside{false};      // placed outside the app: dimmed, no grip, no ×
     bool draft{false};        // not sent yet (B6): dashed
-    bool grip{false};         // drawn with a drag grip (dragging comes in B7)
+    bool grip{false};         // drawn with a drag grip: a working line that can be dragged to modify its order (B7)
     bool cancellable{false};  // × on its tag cancels it, through the normal cancel
     QString text;             // "TP SELL LMT 100 585.50"
     QString pnl;              // "+$202.00 · 2.0R" at this level; empty: none
     QString state;            // "HELD", "WORKING · OCO", "PENDING CANCEL", ...
     QString flag;             // "Position 40, exits for 100": a bracket whose exits are more than the position
+    // A line moved and not yet sent, or sent and not yet confirmed (B7): where the order was, drawn as a faint ghost line
+    // with `was_text` ("old stop 582.50"). NaN: none.
+    double was{kNaN};
+    QString was_text;
 };
 
 struct OrderOverlay {
