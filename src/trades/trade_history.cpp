@@ -297,6 +297,10 @@ void TradeHistoryService::refresh() {
     if (active()) schedule_read();
 }
 
+std::optional<Millis> TradeHistoryService::history_start(const QString& broker, const QString& account) const {
+    return env_.history_start ? env_.history_start(broker, account) : std::nullopt;
+}
+
 void TradeHistoryService::reload_settings() {
     if (!loaded_) return;
     if (active()) rebuild();
@@ -349,8 +353,10 @@ TradeHistoryService::Built TradeHistoryService::compute(const QVector<orders::Fi
     Built b;
     b.generation = generation;
     b.normalised = normalise(rows, env);
-    b.trades = build_trades(b.normalised.fills, env);
+    // Listed before D18's start leaves fills out, so a cleared paper account stays in the account box, empty.
     b.accounts = trades::accounts(b.normalised.fills, include_demo ? std::function<bool(const QString&)>{} : env.is_demo);
+    apply_history_start(b.normalised, env);
+    b.trades = build_trades(b.normalised.fills, env);
     b.ms = clock.elapsed();
     return b;
 }
@@ -361,13 +367,17 @@ Env TradeHistoryService::rebuild_env() {
     QHash<QString, market::PaperFlag> paper;
     QHash<QString, bool> reports;
     QHash<QString, FeeRate> rates;
+    QHash<QString, std::optional<Millis>> starts;
     const orders::FillRow* last = nullptr;
     for (const auto& r : rows_) {
         if (r.broker.isEmpty() || r.source != "execution") continue;
         if (last && last->broker == r.broker && last->account == r.account) continue;  // rows repeat the same few accounts
         last = &r;
         const QString key = r.broker + "/" + r.account;
-        if (!paper.contains(key)) paper.insert(key, env_.paper_of ? env_.paper_of(r.broker, r.account) : market::PaperFlag::Unknown);
+        if (!paper.contains(key)) {
+            paper.insert(key, env_.paper_of ? env_.paper_of(r.broker, r.account) : market::PaperFlag::Unknown);
+            starts.insert(key, env_.history_start ? env_.history_start(r.broker, r.account) : std::nullopt);
+        }
         if (!reports.contains(r.broker)) {
             reports.insert(r.broker, env_.reports_commission ? env_.reports_commission(r.broker) : true);
             rates.insert(r.broker, env_.fee_rate ? env_.fee_rate(r.broker) : FeeRate{});
@@ -376,6 +386,7 @@ Env TradeHistoryService::rebuild_env() {
     e.paper_of = [paper](const QString& b, const QString& a) { return paper.value(b + "/" + a, market::PaperFlag::Unknown); };
     e.reports_commission = [reports](const QString& b) { return reports.value(b, true); };
     e.fee_rate = [rates](const QString& b) { return rates.value(b); };
+    e.history_start = [starts](const QString& b, const QString& a) { return starts.value(b + "/" + a); };
     if (env_.instrument)
         e.instrument = [cache = instruments_, lookup = env_.instrument](const QString& symbol) -> std::optional<InstrumentInfo> {
             {

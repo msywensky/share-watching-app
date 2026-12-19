@@ -1371,3 +1371,82 @@ TEST_CASE("the trade history page keeps the GUI thread free under the load while
     CHECK(max_gap < 500);  // as test_perf's p99 latency bound: shared CI runners are slower than a desktop
     CHECK(r.svc->trades().closed.size() == 10000);
 }
+
+TEST_CASE("Clear history is enabled for a paper account only, starts its history from now, and Restore undoes it",
+          "[trades][ui]") {
+    PageRig r;
+    r.buy("AAPL", 100, 200.00, r.ny(2026, 10, 14, 10));
+    r.sell("AAPL", 100, 202.00, r.ny(2026, 10, 14, 11));
+    r.buy("NVDA", 5, 100.00, r.ny(2026, 10, 14, 12));  // still open
+    r.exec("ib", "U2", "TSLA", market::Side::Buy, 10, 250, r.ny(2026, 10, 14, 10), 1.0, market::PaperFlag::Live);
+    r.exec("ib", "U2", "TSLA", market::Side::Sell, 10, 255, r.ny(2026, 10, 14, 11), 1.0, market::PaperFlag::Live);
+    r.show();
+    auto* clear = r.page->clear_button();
+    const QString du1 = trades::history_start_key("ib", "DU1"), u2 = trades::history_start_key("ib", "U2");
+    int asks = 0;
+    QString asked;
+    r.page->ask = [&](const QString&, const QString& text) {
+        ++asks;
+        asked = text;
+        return false;
+    };
+
+    // A live account: the button stays beside the account box, disabled and saying why, and nothing clears it, whatever
+    // asks.
+    r.choose_account("ib/U2");
+    CHECK(clear->isVisible());
+    CHECK_FALSE(clear->isEnabled());
+    CHECK(clear->toolTip().contains("Only a paper account"));
+    CHECK(clear->parentWidget() == r.page->account_box()->parentWidget());
+    r.page->clear_history();
+    CHECK(asks == 0);
+    CHECK(r.stores.user->setting(u2).toString().isEmpty());
+
+    r.choose_account("ib/DU1");
+    REQUIRE(clear->isEnabled());
+    CHECK_FALSE(r.page->restore_action()->isEnabled());
+    CHECK(r.text("net_value") == "+$200.00");
+
+    // Declined: nothing is written. The question names the open position.
+    clear->click();
+    CHECK(asks == 1);
+    CHECK(asked.contains("paper account"));
+    CHECK(asked.contains("NVDA"));
+    CHECK_FALSE(asked.contains("DU1"));  // masked
+    CHECK(r.stores.user->setting(du1).toString().isEmpty());
+
+    // Accepted: the start is now, the page empties and says why, and the account stays chosen.
+    r.page->ask = [](const QString&, const QString&) { return true; };
+    clear->click();
+    CHECK(r.stores.user->setting(du1).toString() == QString::number(r.now));
+    spin(10);
+    CHECK(r.page->account_box()->currentData().toString() == "ib/DU1");
+    CHECK(r.page->message()->isVisible());
+    CHECK(r.page->message()->text().contains("cleared on 19 Oct 2026 12:00"));
+    CHECK(r.page->restore_action()->isEnabled());
+    CHECK(r.svc->trades().open.isEmpty());
+    CHECK(clear->toolTip().contains("starts on 19 Oct 2026 12:00"));
+
+    // A fill after the start counts.
+    r.now = r.ny(2026, 10, 19, 14);
+    r.buy("AAPL", 10, 210.00, r.ny(2026, 10, 19, 12, 30));
+    r.sell("AAPL", 10, 211.00, r.ny(2026, 10, 19, 13));
+    r.svc->on_executions_changed();
+    REQUIRE(wait_until([&] { return r.svc->trades().closed.size() == 2; }, 2000));  // DU1's new one and U2's
+    spin(10);
+    CHECK_FALSE(r.page->message()->isVisible());
+    CHECK(r.text("net_value") == "+$10.00");
+
+    // The live account is untouched throughout.
+    r.choose_account("ib/U2");
+    CHECK(r.text("net_value") == "+$48.00");
+
+    // Restore: every fill again.
+    r.choose_account("ib/DU1");
+    r.page->restore_action()->trigger();
+    spin(10);
+    CHECK(r.stores.user->setting(du1).toString().isEmpty());
+    CHECK(r.text("net_value") == "+$210.00");
+    CHECK_FALSE(r.page->restore_action()->isEnabled());
+    CHECK(r.svc->trades().open.size() == 1);
+}

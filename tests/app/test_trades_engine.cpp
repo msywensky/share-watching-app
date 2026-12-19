@@ -845,3 +845,67 @@ TEST_CASE("a trade's fee state follows the Fees column's order, and a cash-settl
     CHECK(ts.closed[0].underlying == "SPX");
     CHECK(ts.closed[0].root == "SPXW");
 }
+
+TEST_CASE("a paper account's history start leaves out its earlier fills and skipped rows, never a live or unknown account's",
+          "[trades][engine]") {
+    TradesRig r;
+    // Paper DU1: a round trip before the start, one after, and a skipped instrument on each side of it.
+    r.buy("AAPL", 100, 200.00, r.ny(2026, 10, 14, 10, 0));
+    r.sell("AAPL", 100, 202.00, r.ny(2026, 10, 14, 11, 0));
+    r.buy("ESZ6", 1, 6000.00, r.ny(2026, 10, 14, 12, 0));
+    r.buy("AAPL", 50, 210.00, r.ny(2026, 10, 16, 10, 0));
+    r.sell("AAPL", 50, 209.00, r.ny(2026, 10, 16, 11, 0));
+    r.buy("ESZ6", 1, 6020.00, r.ny(2026, 10, 16, 12, 0));
+    // Live U2 and an account whose paper flag nothing gives (an outside order, no login): both before the start.
+    r.exec("ib", "U2", "TSLA", Side::Buy, 10, 250, r.ny(2026, 10, 14, 10), 1.0, market::PaperFlag::Live);
+    r.exec("ib", "U2", "TSLA", Side::Sell, 10, 255, r.ny(2026, 10, 14, 11), 1.0, market::PaperFlag::Live);
+    r.exec("ib", "X9", "MSFT", Side::Buy, 5, 400, r.ny(2026, 10, 14, 10), 1.0, market::PaperFlag::Unknown);
+    r.exec("ib", "X9", "MSFT", Side::Sell, 5, 401, r.ny(2026, 10, 14, 11), 1.0, market::PaperFlag::Unknown);
+    const Millis start = r.ny(2026, 10, 15, 9, 0);
+    trades::Env env = r.env();
+    env.history_start = [start](const QString&, const QString&) -> std::optional<Millis> { return start; };  // every account
+
+    auto n = trades::normalise(r.rows, env);
+    REQUIRE(n.fills.size() == 8);
+    REQUIRE(n.skipped.size() == 2);
+    // The accounts listed before the start applies keep DU1, though all of its earlier trades go.
+    const auto listed = trades::accounts(n.fills);
+    trades::apply_history_start(n, env);
+    CHECK(n.before_start == 2);
+    REQUIRE(n.fills.size() == 6);
+    for (const auto& f : n.fills)
+        if (f.account == "DU1") CHECK(f.time >= start);
+    REQUIRE(n.skipped.size() == 1);
+    CHECK(n.skipped[0].time >= start);
+    CHECK(n.skipped[0].paper == market::PaperFlag::Paper);
+    CHECK(listed.size() == 3);
+
+    const auto t = trades::build_trades(n.fills, env);
+    REQUIRE(t.closed.size() == 3);
+    int du1 = 0;
+    for (const auto& c : t.closed) {
+        if (c.account != "DU1") continue;
+        ++du1;
+        CHECK(c.qty == 50);
+        CHECK(c.open_date == QDate(2026, 10, 16));
+    }
+    CHECK(du1 == 1);
+    CHECK(t.open.isEmpty());
+
+    // No start: nothing is left out.
+    auto all = trades::normalise(r.rows, r.env());
+    trades::apply_history_start(all, r.env());
+    CHECK(all.before_start == 0);
+    CHECK(all.fills.size() == 8);
+}
+
+TEST_CASE("a history start reads back from its setting text, and anything else is no start", "[trades][engine]") {
+    CHECK(trades::history_start_key("ib", "DU1") == "trade_history_start.ib.DU1");
+    CHECK(trades::parse_history_start("1766068200000") == Millis(1766068200000));
+    CHECK(trades::parse_history_start(" 42 ") == Millis(42));
+    CHECK_FALSE(trades::parse_history_start(""));
+    CHECK_FALSE(trades::parse_history_start("0"));
+    CHECK_FALSE(trades::parse_history_start("-5"));
+    CHECK_FALSE(trades::parse_history_start("1.5"));
+    CHECK_FALSE(trades::parse_history_start("soon"));
+}
