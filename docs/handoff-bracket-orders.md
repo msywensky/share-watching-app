@@ -9,8 +9,8 @@ has one row per phase.
 | Phase | State | Branch / PR |
 |---|---|---|
 | B0 plan, B1 stop orders, B2 service and journal, B3 IB, B4 Alpaca, B5 order lines | Merged into `main` | #82, #83, #85, #87, #88, #90 |
-| B6 placing a bracket on the chart | Open, on `main` (conflicts with `main` since #90 and #91 merged: rebase or merge `main` first) | `feat/bracket-b6`, #92 |
-| B7 working brackets | Built, stacked on B6 | `feat/bracket-b7` (base `feat/bracket-b6` while #92 is open) |
+| B6 placing a bracket on the chart | Open, on `main`; `main` merged in after #90 and #91 (`orm.json` keeps both sides' notes) | `feat/bracket-b6`, #92 |
+| B7 working brackets | Merged into `feat/bracket-b6`, so it reaches `main` with #92 | `feat/bracket-b7`, #93 |
 | B8 hardening and the owner's paper check | Not started: next | |
 | B9, B10 | Not started | |
 
@@ -44,6 +44,10 @@ On B7 (Windows MSVC): `[chart]` passes, with 31 new cases in `[chart][working]` 
 - **Another flaky test, outside the bracket work.** "the demo lists a synthetic chain and models option quotes with local
   greeks" (`test_options.cpp:926`, `delta < 1` came out as exactly 1.0) failed once in a full run and passed three times
   alone.
+- **An expired test option, on every branch since 2026-12-19.** The Alpaca option fixture `AAPL261218C00250000`
+  (`test_alpaca_trading.cpp`, `expiration_date` 2026-12-18) is now refused as expired by the router's `expiry < today`
+  check (`alpaca_trading.cpp:546`). Five `[alpaca]` cases and "the Alpaca router passes the broker conformance suite…"
+  fail on `main` too until the fixture's date moves out (a separate fix).
 
 ## B8: what to do next
 
