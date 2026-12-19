@@ -43,11 +43,12 @@ swa::orders::BracketSubmitResult send_bracket(TradeRig& rig, const BracketDraft&
     return rig.svc->submit_bracket(*c);
 }
 
-bool all_working(TradeRig& rig, const swa::orders::BracketSubmitResult& r) {
+bool all_of_state(TradeRig& rig, const swa::orders::BracketSubmitResult& r, OrderState s) {
     for (const auto& ref : r.order_refs)
-        if (rig.order(ref).state != OrderState::Working) return false;
+        if (rig.order(ref).state != s) return false;
     return true;
 }
+bool all_working(TradeRig& rig, const swa::orders::BracketSubmitResult& r) { return all_of_state(rig, r, OrderState::Working); }
 
 ui::ChartOrdersEnv env_of(TradeRig& rig) {
     ui::ChartOrdersEnv e;
@@ -428,15 +429,23 @@ TEST_CASE("the chart's × reaches the window's cancel, which takes only an order
 
 TEST_CASE("× on a line cancels through the normal cancel; where the broker cancels the whole bracket, the owner is asked first",
           "[chart][orders][bracket]") {
-    SECTION("a broker that cancels only the one order: no question") {
+    SECTION("a broker that cancels only the one order: the entry's × cancels it, no question; an exit's is refused meanwhile") {
         ChartOrdersRig c;
         const auto r = send_bracket(c.rig, bracket(c.rig, Side::Buy, 10, 9.90, 10.40, 9.60));
         REQUIRE(c.rig.spin_until([&] { return all_working(c.rig, r); }));
         int asked = 0;
         c.w->ask = [&](const QString&, const QString&) { return ++asked, true; };
+        // An exit alone while the entry works would leave what it buys without a stop or target (B8).
+        const int before = c.rig.broker->dispatched();
         c.w->cancel_from_chart(r.order_refs[1]);
         CHECK(asked == 0);
-        REQUIRE(c.rig.spin_until([&] { return c.rig.order(r.order_refs[1]).state == OrderState::Cancelled; }));
+        spin(50);
+        CHECK(c.rig.broker->dispatched() == before);
+        CHECK(c.rig.order(r.order_refs[1]).state == OrderState::Working);
+        c.w->cancel_from_chart(r.order_refs[0]);
+        CHECK(asked == 0);
+        // The entry ends with nothing filled: the app cancels its exits (B2's orphan rule).
+        REQUIRE(c.rig.spin_until([&] { return all_of_state(c.rig, r, OrderState::Cancelled); }));
     }
     SECTION("an Alpaca-like broker: asked, and a No sends nothing") {
         demo::DemoBroker::Options o;

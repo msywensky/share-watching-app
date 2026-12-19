@@ -45,6 +45,11 @@ bool pending_or_working(OrderState s) {
     return s == OrderState::Submitting || s == OrderState::Working || s == OrderState::PartiallyFilled ||
            s == OrderState::PendingReplace || s == OrderState::PendingCancel;
 }
+// An order that may still trade: pending or working, or Unknown and not marked resolved.
+bool live_order(const TrackedOrder& o) { return pending_or_working(o.state) || (o.state == OrderState::Unknown && !o.resolved); }
+// A bracket's entry that may still fill, for the bracket's safeguards: live, or Unknown even when marked resolved. Marking
+// says the owner looked, not that the broker ended it (B8; the chart's ui::may_fill is the same rule).
+bool entry_may_fill(const TrackedOrder& o) { return live_order(o) || o.state == OrderState::Unknown; }
 
 bool same_price(double a, double b) { return (std::isnan(a) && std::isnan(b)) || std::abs(a - b) < kEps; }
 
@@ -408,6 +413,16 @@ std::optional<double> OrderService::position(const QString& broker_id, const QSt
 
 double OrderService::available_to_close(const QString& broker_id, const QString& account, const QString& symbol,
                                         const QString& exclude_ref) const {
+    return closable(broker_id, account, symbol, exclude_ref, {});
+}
+
+double OrderService::available_without_exits(const QString& bracket_id) const {
+    const auto* e = bracket_leg(bracket_id, market::BracketRole::Entry);
+    return e ? closable(e->broker, e->account, e->request.instrument.code, {}, bracket_id) : 0;
+}
+
+double OrderService::closable(const QString& broker_id, const QString& account, const QString& symbol, const QString& exclude_ref,
+                              const QString& exclude_bracket) const {
     const auto pos = position(broker_id, account, symbol);
     if (!pos || std::abs(*pos) < kEps) return 0;
     const Side closing = *pos > 0 ? Side::Sell : Side::Buy;
@@ -438,25 +453,34 @@ double OrderService::available_to_close(const QString& broker_id, const QString&
         if (o.pending_amend) qty = std::max(qty, o.pending_amend->quantity);
         held_back += std::max(0.0, qty - o.filled());
     }
-    held_back += bracket_exit_hold(broker_id, account, symbol, closing, exclude_ref);
+    held_back += bracket_exit_hold(broker_id, account, symbol, closing, exclude_ref, exclude_bracket);
     return std::max(0.0, std::abs(*pos) - held_back);
 }
 
+namespace {
+// What one exit holds back: its remaining quantity while it is working, pending or Unknown (an amend not yet confirmed at
+// the larger quantity); 0 once it ended.
+double exit_hold_of(const TrackedOrder& o) {
+    if (!(pending_or_working(o.state) || (o.state == OrderState::Unknown && !o.resolved))) return 0;
+    double qty = std::max(o.request.quantity, o.net_floor);
+    if (o.pending_amend) qty = std::max(qty, o.pending_amend->quantity);
+    return std::max(0.0, qty - o.filled());
+}
+}  // namespace
+
 double OrderService::bracket_exit_hold(const QString& broker_id, const QString& account, const QString& symbol, Side side,
-                                       const QString& exclude_ref) const {
+                                       const QString& exclude_ref, const QString& exclude_bracket) const {
     // Once per bracket, at the larger remaining quantity of its working, pending or Unknown exits, from the moment they are
     // sent and whatever the entry has filled (B2, "Netting and effects"). The two are one OCO pair: counting both would
     // double the hold; counting fewer than the entry's fill could under-count a broker that keeps an exit at full size.
     QHash<QString, double> per_bracket;
     for (const auto& o : orders_) {
         if (!market::is_exit(o.request.bracket_role) || o.order_ref == exclude_ref) continue;
+        if (!exclude_bracket.isEmpty() && o.request.bracket_id == exclude_bracket) continue;
         if (o.broker != broker_id || o.account != account || o.request.side != side) continue;
         if (o.request.instrument.code.compare(symbol, Qt::CaseInsensitive) != 0) continue;
-        if (!(pending_or_working(o.state) || (o.state == OrderState::Unknown && !o.resolved))) continue;
-        double qty = std::max(o.request.quantity, o.net_floor);
-        if (o.pending_amend) qty = std::max(qty, o.pending_amend->quantity);
         auto& h = per_bracket[o.request.bracket_id];
-        h = std::max(h, std::max(0.0, qty - o.filled()));
+        h = std::max(h, exit_hold_of(o));
     }
     double total = 0;
     for (double h : per_bracket) total += h;
@@ -749,6 +773,29 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
                                "too, and those shares are left with no exit. Cancel all three?")
                           : tr("This broker cancels the whole bracket with its entry: both exits are cancelled too.");
         add(Issue::Notice, "bracket.cancel_all", text);
+    } else if (cancel && target && market::is_exit(target->request.bracket_role) && live_order(*target)) {
+        // One exit cancelled alone (B8): what the position, or what the entry may still buy, keeps. A notice: a cancel is
+        // never blocked here; the Orders panel asks with this text, and the chart's × refuses while the entry may fill.
+        const QString& id = target->request.bracket_id;
+        const bool stop = target->request.bracket_role == market::BracketRole::StopLoss;
+        const auto* e = bracket_leg(id, market::BracketRole::Entry);
+        const auto* other = bracket_leg(id, stop ? market::BracketRole::TakeProfit : market::BracketRole::StopLoss);
+        const double held = role_filled(id, market::BracketRole::Entry) - role_filled(id, market::BracketRole::TakeProfit) -
+                            role_filled(id, market::BracketRole::StopLoss);
+        const QString what = stop ? tr("stop loss") : tr("take profit");
+        const QString none = stop ? tr("no stop") : tr("no target");
+        const QString n = qty_text(held) + (held == 1 ? tr(" share") : tr(" shares"));
+        QString text;
+        if (e && entry_may_fill(*e))
+            text = held > kEps ? tr("The position (%1 held) and what the entry may still buy would have %2. Cancel the %3 anyway?")
+                                     .arg(n, none, what)
+                               : tr("The entry may still fill: what it buys would have %1. Cancel the %2 anyway?").arg(none, what);
+        else if (held > kEps)
+            text = other && live_order(*other)
+                       ? tr("The position (%1 held) would keep the %2 but have %3. Cancel the %4?")
+                             .arg(n, stop ? tr("take profit") : tr("stop loss"), none, what)
+                       : tr("The position (%1 held) would stay open with no exit. Cancel the %2?").arg(n, what);
+        if (!text.isEmpty()) add(Issue::Notice, "bracket.exit_alone", text);
     }
     if (cancel) return out;
 
@@ -796,6 +843,9 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
             const bool entry_target = target->order_ref == e->order_ref;
             const bool filled = role_filled(target->request.bracket_id, market::BracketRole::Entry) > kEps;
             bracket_price_issues(out, pick(e), pick(tp), pick(sl), filled && !entry_target);
+            // An entry changed so that it trades at once, its exits still held: the same check as a new bracket's, so the
+            // stop isn't already through the market when the entry fills (B8).
+            if (entry_target && !filled) entry_fill_stop_issues(out, r, pick(sl));
         }
     }
     if (target) {
@@ -1511,36 +1561,46 @@ QVector<Issue> OrderService::validate_bracket(const BracketDraft& d, const QSet<
         }
     }
     bracket_price_issues(out, legs[0], legs[1], legs[2], false);
-    // An entry that trades at once (a market order, or a limit through the market) fills now: its stop loss must already
-    // be on the right side of the market, or it triggers as soon as the entry fills. Strict on a live account.
-    const auto& e = legs[0];
-    const auto& sl = legs[2];
-    if (const auto q = quote(e.instrument); q && market::valid_price(sl.stop_price)) {
-        const bool live = paper_of(e.broker, e.account) == market::PaperFlag::Live;
-        const Millis t = now();
-        const auto entry_side = market::price_for(*q, e.side, market::Strictness::Estimate, t, freshness_ms_).price;
-        const bool marketable = e.type == market::OrderType::Market ||
-                                (e.type == market::OrderType::Limit && entry_side &&
-                                 (e.side == Side::Buy ? e.limit_price >= *entry_side - kEps : e.limit_price <= *entry_side + kEps));
-        if (marketable) {
-            const auto check = live ? market::price_for(*q, sl.side, market::Strictness::Strict, t, limits_.market_quote_max_age_s * 1000)
-                                    : market::price_for(*q, sl.side, market::Strictness::Estimate, t, freshness_ms_);
-            if (!check.price) {
-                if (live)
-                    out.push_back(Issue{Issue::Refusal, "stop_loss.stop.quote",
-                                        tr("Stop loss: the entry fills at once, and a live stop needs a fresh real-time quote to "
-                                           "check that it won't trigger with it: %1.").arg(check.reason), {}, false});
-            } else if (sl.side == Side::Sell ? sl.stop_price >= *check.price - kEps : sl.stop_price <= *check.price + kEps) {
-                out.push_back(Issue{Issue::Refusal, "stop_loss.stop.side",
-                                    tr("Stop loss: at %1 it is at or through the market (%2), so it would trigger as soon as the "
-                                       "entry fills.").arg(sl.stop_price).arg(*check.price), {}, false});
-            }
-        }
-    }
+    entry_fill_stop_issues(out, legs[0], legs[2]);
     if (d.stop_type == market::OrderType::StopLimit)
         out.push_back(Issue{Issue::Warning, "bracket.stoplimit",
                             tr("A stop-limit may not fill if the price gaps through it. The position then has no stop."), {}, false});
     return out;
+}
+
+void OrderService::entry_fill_stop_issues(QVector<Issue>& out, const market::OrderRequest& e, const market::OrderRequest& sl) const {
+    // An entry that trades at once (a market order, or a limit through the market) fills now: its stop loss must already
+    // be on the right side of the market, or it triggers as soon as the entry fills. A stop entry has its own side-of-market
+    // check (B1). On a live account both questions are answered on a strict quote (a stale ask could hide that the limit
+    // crosses), and without one the bracket is refused (B8); on paper the estimate decides, and no quote is no check.
+    if (!market::valid_price(sl.stop_price)) return;
+    if (e.type != market::OrderType::Market && e.type != market::OrderType::Limit) return;
+    const bool live = paper_of(e.broker, e.account) == market::PaperFlag::Live;
+    const auto q = quote(e.instrument);
+    const Millis t = now();
+    const Millis strict_age = limits_.market_quote_max_age_s * 1000;
+    auto no_quote = [&](const QString& why) {
+        if (live)
+            out.push_back(Issue{Issue::Refusal, "stop_loss.stop.quote",
+                                tr("Stop loss: a live bracket needs a fresh real-time quote to check that its stop won't trigger as "
+                                   "soon as the entry fills: %1.").arg(why), {}, false});
+    };
+    if (!q) return no_quote(tr("no quote"));
+    bool marketable = e.type == market::OrderType::Market;
+    if (!marketable) {
+        const auto side = live ? market::price_for(*q, e.side, market::Strictness::Strict, t, strict_age)
+                               : market::price_for(*q, e.side, market::Strictness::Estimate, t, freshness_ms_);
+        if (!side.price) return no_quote(side.reason);
+        marketable = e.side == Side::Buy ? e.limit_price >= *side.price - kEps : e.limit_price <= *side.price + kEps;
+    }
+    if (!marketable) return;
+    const auto check = live ? market::price_for(*q, sl.side, market::Strictness::Strict, t, strict_age)
+                            : market::price_for(*q, sl.side, market::Strictness::Estimate, t, freshness_ms_);
+    if (!check.price) return no_quote(check.reason);
+    if (sl.side == Side::Sell ? sl.stop_price >= *check.price - kEps : sl.stop_price <= *check.price + kEps)
+        out.push_back(Issue{Issue::Refusal, "stop_loss.stop.side",
+                            tr("Stop loss: at %1 it is at or through the market (%2), so it would trigger as soon as the entry "
+                               "fills.").arg(sl.stop_price).arg(*check.price), {}, false});
 }
 
 std::optional<BracketConfirmation> OrderService::confirm_bracket(const BracketDraft& d, const QSet<QString>& acks, QVector<Issue>* issues) {
@@ -1736,8 +1796,39 @@ BracketSubmitResult OrderService::send_bracket(std::array<market::OrderRequest, 
 
 QString OrderService::bracket_flag(const QString& bracket_id) const {
     const auto* e = bracket_leg(bracket_id, market::BracketRole::Entry);
-    if (!e || !positions_complete(e->broker)) return {};
+    if (!e) return {};
     const auto live = [](const TrackedOrder& o) { return pending_or_working(o.state) || (o.state == OrderState::Unknown && !o.resolved); };
+    // An exit that ended with nothing filled (cancelled in TWS or on the dashboard, or refused) while the entry may still
+    // fill: what it buys would come with no stop, or no target, and so do the shares it already bought (B8). Not while the
+    // entry's own cancel is out (the bracket is going), nor once an exit has filled (the other then ends by OCO). The app
+    // cancels nothing for it.
+    QString gone;
+    if (entry_may_fill(*e) && !e->pending_cancel && role_filled(bracket_id, market::BracketRole::TakeProfit) <= kEps &&
+        role_filled(bracket_id, market::BracketRole::StopLoss) <= kEps) {
+        auto ended = [&](market::BracketRole role) -> QString {
+            const auto* x = bracket_leg(bracket_id, role);
+            if (!x || (x->state != OrderState::Cancelled && x->state != OrderState::Rejected)) return {};
+            return x->state == OrderState::Cancelled ? tr("cancelled") : tr("refused");
+        };
+        const QString sl = ended(market::BracketRole::StopLoss), tp = ended(market::BracketRole::TakeProfit);
+        const double held = role_filled(bracket_id, market::BracketRole::Entry);
+        const QString who = held > kEps ? tr("the %1 held and the rest of the entry").arg(qty_text(held)) : tr("the entry would fill");
+        if (!sl.isEmpty() && !tp.isEmpty())
+            gone = tr("Both exits %1: %2 with no exit").arg(sl == tp ? sl : tr("ended"), who);
+        else if (!sl.isEmpty())
+            gone = held > kEps ? tr("Stop loss %1: %2 have no stop").arg(sl, who) : tr("Stop loss %1: %2 with no stop").arg(sl, who);
+        else if (!tp.isEmpty())
+            gone = held > kEps ? tr("Take profit %1: %2 have no target").arg(tp, who) : tr("Take profit %1: %2 with no target").arg(tp, who);
+    }
+    const QString size = bracket_size_flag(bracket_id, *e, live);
+    if (gone.isEmpty()) return size;
+    return size.isEmpty() ? gone : gone + QString::fromUtf8(" · ") + size;
+}
+
+QString OrderService::bracket_size_flag(const QString& bracket_id, const TrackedOrder& entry,
+                                        const std::function<bool(const TrackedOrder&)>& live) const {
+    const auto* e = &entry;
+    if (!positions_complete(e->broker)) return {};
     const QString& sym = e->request.instrument.code;
     const Side entry_side = e->request.side;
     const Side exit_side = entry_side == Side::Buy ? Side::Sell : Side::Buy;

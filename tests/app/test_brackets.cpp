@@ -391,6 +391,74 @@ TEST_CASE("an entry that fills at once needs its stop loss on the right side of 
               "bracket.order", Issue::Pass));
 }
 
+TEST_CASE("an entry amended so that it fills at once needs its stop loss on the right side of the market now", "[trading][bracket][amend]") {
+    TradeRig rig;  // bid 10.00, ask 10.05
+    // A limit that waits, its stop just above the bid: allowed, the exits are held until it fills.
+    const auto r = send_bracket(rig, bracket(rig, Side::Buy, 10, 10.04, 10.40, 10.01));
+    REQUIRE(r.sent);
+    REQUIRE(rig.spin_until([&] { return all_working(rig, r); }));
+    // Moved through the ask: it fills now, and the stop would trigger with it (B8; before, only a new bracket was checked).
+    CHECK(has(rig.issues(*rig.svc->amend_draft(r.order_refs[0], 10, 10.06)), "stop_loss.stop.side", Issue::Refusal));
+    // Moved but still waiting: not checked against the market.
+    CHECK_FALSE(has(rig.issues(*rig.svc->amend_draft(r.order_refs[0], 10, 10.03)), "stop_loss.stop.side", Issue::Refusal));
+    // The stop moved under the bid first: the entry may then cross.
+    REQUIRE(rig.send(*rig.svc->amend_draft(r.order_refs[2], 10, kNaN, 9.95)).sent);
+    REQUIRE(rig.spin_until([&] { return leg(rig, r, 2).request.stop_price == Catch::Approx(9.95) && !leg(rig, r, 2).pending_amend; }));
+    CHECK_FALSE(has(rig.issues(*rig.svc->amend_draft(r.order_refs[0], 10, 10.06)), "stop_loss.stop.side", Issue::Refusal));
+}
+
+TEST_CASE("on a live account whether an entry fills at once is judged on a fresh real-time quote", "[trading][bracket][validate]") {
+    TradeRig rig;  // bid 10.00, ask 10.05
+    // A limit at 10.04, its stop at 10.01: below the ask, it waits; through it, the stop would trigger with the fill.
+    auto issues = [&](double entry) { return rig.svc->validate_bracket(bracket(rig, Side::Buy, 10, entry, 10.40, 10.01)); };
+    SECTION("paper: the estimate decides, and a stale quote is no check") {
+        CHECK_FALSE(has(issues(10.04), "stop_loss.stop.side", Issue::Refusal));
+        CHECK(has(issues(10.06), "stop_loss.stop.side", Issue::Refusal));
+        rig.quote_age = 600'000;
+        CHECK_FALSE(has(issues(10.04), "stop_loss.stop.quote", Issue::Refusal));
+    }
+    SECTION("live: a stale ask could hide a cross, so it is refused (B8)") {
+        rig.set_paper_flag(market::PaperFlag::Live);
+        rig.svc->set_live_signed_off(true);
+        CHECK_FALSE(has(issues(10.04), "stop_loss.stop.quote", Issue::Refusal));
+        CHECK(has(issues(10.06), "stop_loss.stop.side", Issue::Refusal));
+        rig.quote_age = 600'000;
+        CHECK(has(issues(10.04), "stop_loss.stop.quote", Issue::Refusal));
+        rig.have_quote = false;
+        CHECK(has(issues(10.04), "stop_loss.stop.quote", Issue::Refusal));
+    }
+}
+
+TEST_CASE("an exit cancelled alone says what the position, or what the entry may still buy, keeps", "[trading][bracket][cancel]") {
+    TradeRig rig;  // a broker that cancels only the one order
+    const auto r = send_bracket(rig, bracket(rig, Side::Buy, 10, 9.90, 10.40, 9.60));
+    REQUIRE(r.sent);
+    REQUIRE(rig.spin_until([&] { return all_working(rig, r); }));
+    auto notice = [&](const QString& ref) -> QString {
+        const auto list = rig.svc->validate({market::OrderOp::Cancel, {}, ref});
+        CHECK_FALSE(swa::orders::blocks(list, {}));  // a cancel is never blocked
+        for (const auto& i : list)
+            if (i.code == "bracket.exit_alone") {
+                CHECK(i.level == Issue::Notice);
+                return i.text;
+            }
+        return {};
+    };
+    CHECK(notice(r.order_refs[2]) == "The entry may still fill: what it buys would have no stop. Cancel the stop loss anyway?");
+    CHECK(notice(r.order_refs[1]) == "The entry may still fill: what it buys would have no target. Cancel the take profit anyway?");
+    CHECK(notice(r.order_refs[0]).isEmpty());  // the entry: the bracket goes with it
+    // Partly filled: the shares already held lose their stop now.
+    rig.broker->fill(leg(rig, r, 0).broker_order_id, 4, 9.90);
+    REQUIRE(rig.spin_until([&] { return leg(rig, r, 0).filled() == Catch::Approx(4); }));
+    CHECK(notice(r.order_refs[2]) == "The position (4 shares held) and what the entry may still buy would have no stop. Cancel the stop loss anyway?");
+    rig.broker->fill(leg(rig, r, 0).broker_order_id, 6, 9.90);
+    REQUIRE(rig.spin_until([&] { return leg(rig, r, 0).state == OrderState::Filled; }));
+    CHECK(notice(r.order_refs[2]) == "The position (10 shares held) would keep the take profit but have no stop. Cancel the stop loss?");
+    REQUIRE(rig.svc->cancel(r.order_refs[2]).sent);
+    REQUIRE(rig.spin_until([&] { return leg(rig, r, 2).state == OrderState::Cancelled; }));
+    CHECK(notice(r.order_refs[1]) == "The position (10 shares held) would stay open with no exit. Cancel the take profit?");
+}
+
 TEST_CASE("a bracket's leg can't be placed alone", "[trading][bracket][validate]") {
     TradeRig rig;
     auto d = rig.place(TradeRig::stock(), Side::Sell, 10, 10.40);

@@ -791,8 +791,12 @@ void BracketTicket::review() {
     if (!sub.sent) {
         const QString why = sub.message.isEmpty() ? QString("Nothing was transmitted.") : sub.message;
         status_->setText(why);
-        // A bracket id means some legs went out: they are in the Orders panel.
-        Q_EMIT message(sub.bracket_id.isEmpty() ? "Bracket not sent: " + why : "Bracket partly sent: " + why + " See the Orders panel.");
+        // "Partly" only when a leg was handed over or may have been (not refused): those are in the Orders panel. A bracket
+        // id alone says only that the three were recorded (B8).
+        int out = 0;
+        for (const auto& ref : sub.order_refs)
+            if (const auto* o = ref.isEmpty() ? nullptr : svc_->order(ref); o && o->state != market::OrderState::Rejected) ++out;
+        Q_EMIT message(out == 0 ? "Bracket not sent: " + why : "Bracket partly sent: " + why + " See the Orders panel.");
         return;
     }
     Q_EMIT message("Bracket sent: 3 orders. Follow them on the chart and in the Orders panel.");

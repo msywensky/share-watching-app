@@ -46,10 +46,13 @@ bool order_open(const TrackedOrder& o) {
     }
 }
 
+bool may_fill(const TrackedOrder& o) { return order_open(o) || o.state == OrderState::Unknown; }
+
 chart::OrderOverlay chart_orders(const std::deque<TrackedOrder>& all, const QString& symbol, const QString& broker,
                                  const QString& account, const ChartOrdersEnv& env) {
     chart::OrderOverlay out;
     QVector<chart::OrderLine> outside, app, positions;
+    QVector<QString> app_bracket;  // each app line's bracket (empty for a single order), for the bracket's flag
     if (symbol.isEmpty() || account.isEmpty()) return out;
     auto on_chart = [&](const TrackedOrder& o) {
         return o.broker == broker && o.account == account && o.request.instrument.code.compare(symbol, Qt::CaseInsensitive) == 0 &&
@@ -166,15 +169,32 @@ chart::OrderOverlay chart_orders(const std::deque<TrackedOrder>& all, const QStr
                 if (std::isfinite(risk) && risk > 1e-9) l.pnl += QString::fromUtf8(" · ") + QString::number(per / risk, 'f', 1).replace('-', QString::fromUtf8("−")) + "R";
             }
         }
-        // The flag once per bracket, under the stop loss's tag: the exits against the position, then the close warning.
-        if (r.bracket_role == BracketRole::StopLoss) {
-            QStringList flags;
-            if (env.bracket_flag)
-                if (const QString fl = env.bracket_flag(r.bracket_id); !fl.isEmpty()) flags << fl;
-            if (const QString n = env.notices.value(r.bracket_id); !n.isEmpty()) flags << n;
-            l.flag = flags.join(QString::fromUtf8(" · "));
+        if (l.outside) {
+            outside.push_back(l);
+        } else {
+            app.push_back(l);
+            app_bracket.push_back(r.bracket_id);
         }
-        (l.outside ? outside : app).push_back(l);
+    }
+    // The flag once per bracket (the service's: the exits against the position, or an exit gone while the entry works; then
+    // the close warning): under the stop loss's tag, else the take profit's, else the entry's. A stop cancelled in TWS
+    // leaves no stop line to carry the flag that says so (B8).
+    auto rank = [](chart::OrderLineRole role) {
+        return role == chart::OrderLineRole::StopLoss ? 0 : role == chart::OrderLineRole::TakeProfit ? 1 : 2;
+    };
+    QHash<QString, int> carrier;
+    for (int i = 0; i < app.size(); ++i) {
+        const QString& id = app_bracket[i];
+        if (id.isEmpty()) continue;
+        const auto it = carrier.constFind(id);
+        if (it == carrier.cend() || rank(app[i].role) < rank(app[it.value()].role)) carrier.insert(id, i);
+    }
+    for (auto it = carrier.cbegin(); it != carrier.cend(); ++it) {
+        QStringList flags;
+        if (env.bracket_flag)
+            if (const QString fl = env.bracket_flag(it.key()); !fl.isEmpty()) flags << fl;
+        if (const QString n = env.notices.value(it.key()); !n.isEmpty()) flags << n;
+        app[it.value()].flag = flags.join(QString::fromUtf8(" · "));
     }
     // The open-position line (B7): a bracket on this chart whose entry has filled, while an exit is open, at the entry's
     // average fill. It is a label, not an order: no grip, no ×; a click on its tag opens the bracket's card.

@@ -423,10 +423,14 @@ bool BracketCard::refresh(const orders::OrderService& svc, int decimals, const Q
     // Cancel exits: once the entry is done (filled, or ended after filling some), while an exit can be cancelled. Not while
     // the entry still works: what it buys later would have no exit (Flatten cancels it too).
     const bool exit_cancellable = (tp && order_open(*tp) && tp->cancellable()) || (sl && order_open(*sl) && sl->cancellable());
-    cancel_exits_->setEnabled(bought && !entry_open && exit_cancellable && !flattening);
+    // An Unknown entry, resolved or not, may still fill too (B8).
+    const bool entry_may = may_fill(*e);
+    cancel_exits_->setEnabled(bought && !entry_may && exit_cancellable && !flattening);
     cancel_exits_->setToolTip(!bought      ? "After the entry fills"
                               : entry_open ? "The entry is still working: what it buys later would have no exit. Flatten cancels the "
                                              "entry too."
+                              : entry_may  ? "The entry is Unknown and may still fill: what it buys would have no exit. Check it in "
+                                             "the Orders panel first."
                                            : "Cancel both exits. The position stays open with no exit.");
     // Flatten what the bracket holds (D5): its exits (and an entry still working) are cancelled first.
     flatten_->setText("Flatten " + qty_text(pos.held()));

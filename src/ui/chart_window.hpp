@@ -360,6 +360,10 @@ private:
     QTimer orders_refresh_;   // the order service changed: rebuilt once per event-loop turn's burst
     int orders_decimals_{-1};  // the decimals the lines were built with: new bars rebuild only when they change
     QString cancel_sent_ref_;  // the last cancel × sent from this chart: a later refusal of it is shown here
+    QSet<QString> placed_refs_;  // the bracket last placed from this chart: a later refusal of it is shown here (B8)
+    // × on a bracket's exit while its entry may still fill: why it is refused (B8; after the entry the service's
+    // bracket.exit_alone notice is asked instead). Empty when it doesn't apply.
+    QString exit_cancel_refusal(const QString& order_ref) const;
     // Bracket drafts (B6).
     void update_bracket_controls();
     QToolButton* bracket_btn_{nullptr};
@@ -382,6 +386,10 @@ private:
     void flatten_step();
     void stop_flatten(const QString& why);
     QString flatten_exits_note() const;  // the exits Flatten already cancelled, for its stop message
+    QString flatten_exits_note(const QString& bracket_id) const;
+    // Why Flatten would leave part of the position with no exit, or can't size the close: said before anything is cancelled
+    // (B8). Empty when it can go ahead.
+    QString flatten_blocker(const QString& bracket_id) const;
     QString move_ref_;
     double move_from_{kNaN}, move_to_{kNaN};
     double move_from_limit_{kNaN};  // the order's limit when the move began (a stop-limit's limit moves with its stop)

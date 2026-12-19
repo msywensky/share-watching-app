@@ -580,6 +580,15 @@ ChartWindow::ChartWindow(AppContext& ctx, const QString& id, QWidget* parent) : 
         // A cancel or a modify this chart asked for that the router refused later: said here, not only in the Orders panel.
         connect(ctx_.orders, &orders::OrderService::dispatch_failed, this, [this](const QString& ref, const QString& message) {
             if (ref == cancel_sent_ref_) status_->setText(QString("Not cancelled: ") + message);
+            // The bracket placed from this chart, refused after "sent": once. Only a leg whose placement the router never took
+            // (not dispatched) and that the refusal ended (Rejected, or Unknown when the wait ran out first): a refused cancel
+            // or modify leaves its leg working, and is said as its own.
+            const auto* placed = placed_refs_.contains(ref) ? ctx_.orders->order(ref) : nullptr;
+            if (placed && !placed->dispatched &&
+                (placed->state == market::OrderState::Rejected || placed->state == market::OrderState::Unknown)) {
+                placed_refs_.clear();
+                status_->setText(QString("Bracket refused by the broker: ") + message + " See the Orders panel.");
+            }
             if (!modify_ref_.isEmpty() && (ref == modify_ref_ || ref == modify_new_ref_)) {
                 modify_ref_.clear();
                 modify_new_ref_.clear();
@@ -628,7 +637,7 @@ ChartWindow::ChartWindow(AppContext& ctx, const QString& id, QWidget* parent) : 
         if (flatten_id_.isEmpty()) return;
         QStringList open, unknown;
         for (const auto& ref : ctx_.orders->bracket_orders(flatten_id_))
-            if (const auto* o = ctx_.orders->order(ref); o && order_open(*o))
+            if (const auto* o = ctx_.orders->order(ref); o && may_fill(*o))
                 (o->state == market::OrderState::Unknown ? unknown : open)
                     << (o->request.bracket_role == market::BracketRole::Entry        ? "entry"
                         : o->request.bracket_role == market::BracketRole::TakeProfit ? "take profit"
@@ -642,7 +651,8 @@ ChartWindow::ChartWindow(AppContext& ctx, const QString& id, QWidget* parent) : 
             why += "the broker's positions don't include the bracket's last fill yet, so the close can't be sized. ";
         why += "Nothing was sold." + flatten_exits_note();
         if (!open.isEmpty()) why += QString(" Cancel %1 from the Orders panel, then try again.").arg(them(open));
-        if (!unknown.isEmpty()) why += QString(" Check %1 again, or mark %1 resolved, in the Orders panel.").arg(them(unknown));
+        // Never "mark it resolved": a resolved Unknown exit leaves every safeguard but may still be live at the broker (B8).
+        if (!unknown.isEmpty()) why += QString(" Check %1 again in the Orders panel, then try again.").arg(them(unknown));
         if (open.isEmpty() && unknown.isEmpty()) why += " Try again once the Portfolio shows the position.";
         if (!flatten_refused_.isEmpty()) why += " (" + flatten_refused_ + ")";
         stop_flatten(why);
@@ -2623,11 +2633,15 @@ void ChartWindow::cancel_exits(QString bracket_id) {
     // Not while the entry works: what it buys after the exits go would have no exit (plan B7: after the entry fills).
     auto entry_open = [&] {
         const auto* e = svc->bracket_leg(bracket_id, market::BracketRole::Entry);
-        return e && order_open(*e);
+        return e && may_fill(*e);  // an Unknown entry too, resolved or not (B8)
     };
     if (entry_open()) {
-        status_->setText("Not cancelled: the entry is still working, and what it buys later would have no exit. Flatten cancels the "
-                         "entry too.");
+        const auto* e = svc->bracket_leg(bracket_id, market::BracketRole::Entry);
+        status_->setText(e && e->state == market::OrderState::Unknown
+                             ? QString("Not cancelled: the entry is Unknown and may still fill, and what it buys would have no exit. "
+                                       "Check it in the Orders panel first.")
+                             : QString("Not cancelled: the entry is still working, and what it buys later would have no exit. Flatten "
+                                       "cancels the entry too."));
         return;
     }
     auto open_exits = [&] {
@@ -2681,12 +2695,20 @@ void ChartWindow::flatten_bracket(QString bracket_id) {
         status_->setText("Nothing to flatten.");
         return;
     }
+    if (const QString why = flatten_blocker(bracket_id); !why.isEmpty()) {
+        status_->setText(why);
+        return;
+    }
     const QString held = QString::number(pos.held()) + (pos.held() == 1 ? " share" : " shares");
     const QString text = QString("Flatten the %1 bracket: cancel its open orders, wait until the broker reports each one done, then "
                                  "review an order that closes the %2 it holds. Nothing is sold until you place that order.")
                              .arg(pos.symbol, held);
     if (!ask || !ask("Flatten", text)) return;
     if (flattening()) return;  // another started while asking
+    if (const QString why = flatten_blocker(bracket_id); !why.isEmpty()) {  // the orders or positions changed meanwhile
+        status_->setText(why);
+        return;
+    }
     flatten_id_ = bracket_id;
     flatten_sent_.clear();
     flatten_refused_.clear();
@@ -2702,8 +2724,8 @@ void ChartWindow::flatten_step() {
     bool open = false;
     for (const auto& ref : svc->bracket_orders(flatten_id_)) {
         const auto* o = svc->order(ref);
-        if (!o || !order_open(*o)) continue;
-        open = true;  // working, pending or Unknown: it may still fill
+        if (!o || !may_fill(*o)) continue;
+        open = true;  // working, pending or Unknown (even marked resolved): it may still fill
         if (o->cancellable() && !o->pending_cancel && !flatten_sent_.contains(ref)) {
             flatten_sent_.insert(ref);  // asked once; a refusal is said (dispatch_failed) and the deadline names what is open
             const auto res = svc->cancel(ref);
@@ -2743,7 +2765,8 @@ void ChartWindow::flatten_step() {
         status_->setText(pos.held() > 1e-9
                              ? QString("Flatten: the bracket's orders are done, but the account's %1 position doesn't hold what the "
                                        "bracket bought, or other orders already close it. Nothing was opened: check the Portfolio.")
-                                   .arg(pos.symbol)
+                                       .arg(pos.symbol) +
+                                   flatten_exits_note(id)
                              : QString("Flatten: the bracket's orders are done and nothing is left to close."));
         rebuild_orders();
         return;
@@ -2759,12 +2782,14 @@ void ChartWindow::flatten_step() {
     rebuild_orders();
 }
 
-QString ChartWindow::flatten_exits_note() const {
-    if (flatten_id_.isEmpty() || !ctx_.orders) return {};
-    const auto* tp = ctx_.orders->bracket_leg(flatten_id_, market::BracketRole::TakeProfit);
-    const auto* sl = ctx_.orders->bracket_leg(flatten_id_, market::BracketRole::StopLoss);
+QString ChartWindow::flatten_exits_note() const { return flatten_exits_note(flatten_id_); }
+
+QString ChartWindow::flatten_exits_note(const QString& id) const {
+    if (id.isEmpty() || !ctx_.orders) return {};
+    const auto* tp = ctx_.orders->bracket_leg(id, market::BracketRole::TakeProfit);
+    const auto* sl = ctx_.orders->bracket_leg(id, market::BracketRole::StopLoss);
     auto gone = [&](const orders::TrackedOrder* o) { return o && o->state == market::OrderState::Cancelled; };
-    if (!(bracket_position(*ctx_.orders, flatten_id_).held() > 1e-9)) return {};
+    if (!(bracket_position(*ctx_.orders, id).held() > 1e-9)) return {};
     if (gone(tp) && gone(sl)) return " The take profit and stop loss were cancelled: the position has no exit.";
     if (gone(sl)) return " The stop loss was cancelled: the position has no stop.";
     if (gone(tp)) return " The take profit was cancelled.";
@@ -2776,6 +2801,64 @@ void ChartWindow::stop_flatten(const QString& why) {
     flatten_deadline_.stop();
     status_->setText(why);
     rebuild_orders();
+}
+
+QString ChartWindow::flatten_blocker(const QString& bracket_id) const {
+    // Checked before anything is cancelled (B8): what the close could take once this bracket's exits are gone. Other
+    // closing orders (another bracket's exits, a working sell) may hold the rest of the position, and cancelling these
+    // exits would then leave shares with no exit that the close can't take. Without the broker's positions for this
+    // connection there is no knowing: refused, rather than cancelling and waiting through a reconnect.
+    auto* svc = ctx_.orders;
+    const auto* e = svc ? svc->bracket_leg(bracket_id, market::BracketRole::Entry) : nullptr;
+    if (!e) return "Nothing to flatten.";
+    const auto pos = bracket_position(*svc, bracket_id);
+    const QString& sym = e->request.instrument.code;
+    // An order of the bracket that may still fill but can't be cancelled: Flatten could cancel the others and then never
+    // finish (an Unknown order, resolved or not, changes only when the broker names it).
+    auto role_name = [](const orders::TrackedOrder& o) {
+        return o.request.bracket_role == market::BracketRole::Entry        ? QString("entry")
+               : o.request.bracket_role == market::BracketRole::TakeProfit ? QString("take profit")
+                                                                            : QString("stop loss");
+    };
+    for (const auto& ref : svc->bracket_orders(bracket_id)) {
+        const auto* o = svc->order(ref);
+        if (!o || !may_fill(*o) || o->cancellable() || o->pending_cancel) continue;
+        if (o->state == market::OrderState::Unknown)
+            return QString("Not flattened: the bracket's %1 is Unknown, so Flatten can't cancel it or know when it ends. Nothing was "
+                           "cancelled. Check it at the broker (TWS or its website) and in the Orders panel; if it isn't working "
+                           "there, close the position from the order ticket.").arg(role_name(*o));
+        return QString("Not flattened: the broker hasn't confirmed the bracket's %1 yet. Nothing was cancelled. Try again in a "
+                       "moment.").arg(role_name(*o));
+    }
+    if (!svc->positions_complete(e->broker))
+        return "Not flattened: the broker's positions aren't loaded for this connection, so the close can't be sized. Nothing was "
+               "cancelled. Try again in a moment.";
+    // The close is sized from the positions: they must include the bracket's last fill (they lag executions), and every fill
+    // a status reported must have its execution here.
+    Millis last = 0;
+    bool status_ahead = false;
+    for (const auto& ref : svc->bracket_orders(bracket_id))
+        if (const auto* o = svc->order(ref)) {
+            double seen = 0;
+            for (const auto& [xid, x] : o->executions) {
+                last = std::max(last, x.received);
+                seen += x.qty;
+            }
+            status_ahead = status_ahead || o->status_filled > seen + 1e-9;
+        }
+    if (status_ahead || svc->positions_as_of(e->broker) < last)
+        return "Not flattened: the broker's positions don't include the bracket's last fill yet, so the close can't be sized. "
+               "Nothing was cancelled. Try again in a moment.";
+    const auto p = svc->position(e->broker, e->account, sym);
+    const double same_side = p ? (pos.side == market::Side::Buy ? *p : -*p) : 0;
+    const double need = std::min(pos.held(), std::max(0.0, same_side));
+    const double free = svc->available_without_exits(bracket_id);
+    if (need > free + 1e-9)
+        return QString("Not flattened: other closing orders on %1 (another bracket's exits, or a working order) already hold part "
+                       "of the position, so the close could take only %2 of the %3 this bracket holds. Cancelling its exits would "
+                       "leave the rest with no exit. Nothing was cancelled: cancel those orders first (the Orders panel lists them).")
+            .arg(sym, QString::number(std::max(0.0, free)), QString::number(need));
+    return {};
 }
 
 void ChartWindow::fill_working_menu(QMenu* m, const QString& ref) {
@@ -2889,7 +2972,11 @@ void ChartWindow::start_bracket(market::Side side, std::optional<double> price, 
     connect(t, &BracketTicket::changed, this, &ChartWindow::rebuild_orders);
     connect(t, &BracketTicket::discarded, this, &ChartWindow::discard_bracket);
     connect(t, &BracketTicket::message, this, [this](const QString& text) { status_->setText(text); });
-    connect(t, &BracketTicket::sent, this, [this] {
+    connect(t, &BracketTicket::sent, this, [this](const QString& id) {
+        // Its orders, so a refusal the router gives later (IB's last check at the write) is said here too (B8).
+        placed_refs_.clear();
+        if (ctx_.orders)
+            for (const auto& ref : ctx_.orders->bracket_orders(id)) placed_refs_.insert(ref);
         discard_bracket();
         if (!orders_refresh_.isActive()) orders_refresh_.start();
     });
@@ -2940,9 +3027,9 @@ void ChartWindow::cancel_from_chart(const QString& order_ref) {
     orders::Draft d;
     d.kind = market::OrderOp::Cancel;
     d.target_ref = order_ref;
-    auto notice = [&]() -> QString {
+    auto notice = [&](const char* code = "bracket.cancel_all") -> QString {
         for (const auto& i : ctx_.orders->validate(d))
-            if (i.code == "bracket.cancel_all") return i.text;
+            if (i.code == code) return i.text;
         return {};
     };
     const QString asked = notice();
@@ -2953,10 +3040,43 @@ void ChartWindow::cancel_from_chart(const QString& order_ref) {
             if (now.isEmpty()) status_->setText("Not cancelled: the order changed while you were asked. Try again.");
             return;
         }
+    } else if (const QString why = exit_cancel_refusal(order_ref); !why.isEmpty()) {
+        status_->setText(why);
+        return;
+    } else if (const QString q = notice("bracket.exit_alone"); !q.isEmpty()) {
+        // An exit cancelled alone after its entry is done: one click no longer takes a position's stop away (B8).
+        if (!ask || !ask("Cancel exit", q)) return;
+        if (const QString now = exit_cancel_refusal(order_ref); !now.isEmpty()) {
+            status_->setText(now);
+            return;
+        }
+        if (notice("bracket.exit_alone") != q) {
+            status_->setText("Not cancelled: the bracket changed while you were asked. Try again.");
+            return;
+        }
     }
     const auto res = ctx_.orders->cancel(order_ref);
     if (res.sent) cancel_sent_ref_ = order_ref;
     status_->setText(res.sent ? QString("Cancel sent.") : res.message.isEmpty() ? QString("Not cancelled.") : res.message);
+}
+
+QString ChartWindow::exit_cancel_refusal(const QString& order_ref) const {
+    // A bracket's exit cancelled alone while its entry may still fill: what the entry buys would have no stop (or no
+    // target). Refused, as Cancel exits is (B7); the entry's × cancels the bracket whole (B8).
+    const auto* o = ctx_.orders ? ctx_.orders->order(order_ref) : nullptr;
+    if (!o || !market::is_exit(o->request.bracket_role)) return {};
+    const auto* e = ctx_.orders->bracket_leg(o->request.bracket_id, market::BracketRole::Entry);
+    if (!e || !may_fill(*e)) return {};
+    const bool stop = o->request.bracket_role == market::BracketRole::StopLoss;
+    const QString none = stop ? "no stop" : "no target";
+    if (e->state == market::OrderState::Unknown)
+        return QString("Not cancelled: the entry is Unknown and may still fill, and what it buys would have %1. Check it in the "
+                       "Orders panel first.").arg(none);
+    if (e->pending_cancel)
+        return QString("Not cancelled: the entry's cancel is already out. Once it ends, its exits are cancelled if it bought nothing, "
+                       "and stay for what it bought.");
+    return QString("Not cancelled: the entry is still working, and what it buys would have %1. Cancel the entry (its ×) to cancel "
+                   "the bracket, or drag the %2 to move it.").arg(none, stop ? "stop" : "target");
 }
 
 void ChartWindow::update_trades_button() {
