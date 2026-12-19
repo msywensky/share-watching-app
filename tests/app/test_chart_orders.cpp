@@ -55,6 +55,7 @@ ui::ChartOrdersEnv env_of(TradeRig& rig) {
     e.held = [svc](const swa::orders::TrackedOrder& o) { return svc->held(o); };
     e.bracket_flag = [svc](const QString& id) { return svc->bracket_flag(id); };
     e.leg = [svc](const QString& id, BracketRole r) { return svc->bracket_leg(id, r); };
+    e.leg_modify = rig.broker->capabilities().bracket_leg_modify;  // the demo broker modifies legs (B7: a leg's grip needs it)
     return e;
 }
 
@@ -116,12 +117,14 @@ TEST_CASE("a bracket draws three lines: the entry in its side's colour, the targ
         CHECK_FALSE(l.outside);
         CHECK_FALSE(l.draft);
     }
-    // The entry fills: its line goes (the Trades layer's open-position line takes over), the exits work as OCO, and their
+    // The entry fills: its line becomes the open-position line at the average fill (B7), the exits work as OCO, and their
     // P&L is from the average fill.
     rig.broker->fill(rig.order(r.order_refs[0]).broker_order_id, 10, 9.80);
     REQUIRE(rig.spin_until([&] { return rig.order(r.order_refs[0]).state == OrderState::Filled; }));
     const auto f = lines_of(rig);
-    REQUIRE(f.lines.size() == 2);
+    REQUIRE(f.lines.size() == 3);
+    CHECK(line_of(f, r.order_refs[0]) == nullptr);
+    REQUIRE(line_of(f, "position:" + rig.order(r.order_refs[0]).request.bracket_id));
     CHECK(line_of(f, r.order_refs[1])->state == QString::fromUtf8("WORKING · OCO"));
     CHECK(line_of(f, r.order_refs[1])->pnl.startsWith("+$6.00"));
     // The flag, when there is one, is under the stop loss's tag only.

@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "ui/app_context.hpp"
+#include "ui/chart_working.hpp"
 #include "ui/live_table_model.hpp"
 
 class QCheckBox;
@@ -30,6 +31,7 @@ class QPushButton;
 class QStackedWidget;
 class QTabBar;
 class QTableView;
+class QTimer;
 class QToolButton;
 
 namespace swa::orders {
@@ -100,6 +102,13 @@ public:
     QTabBar* tabs() const { return tabs_; }
     QComboBox* account_combo() const { return accounts_; }
     QLabel* banner() const { return banner_; }
+    // The close warning (bracket plan B7, D6): "SPY exits expire at 16:00 ET. The position stays open." for every filled
+    // bracket with a Day exit open, from 15 minutes before its session's close. Checked every 30 s and on order changes;
+    // tests replace the clock and the close.
+    QLabel* close_banner() const { return close_banner_; }
+    std::function<Millis()> clock;
+    SessionClose session_close;
+    void refresh_close_banner();
     QLabel* message() const { return message_; }
     QPushButton* amend_button() const { return amend_; }
     QPushButton* cancel_button() const { return cancel_; }
@@ -144,6 +153,8 @@ private:
     orders::OrderService* svc_;
     QComboBox* accounts_{nullptr};
     QLabel* banner_{nullptr};
+    QLabel* close_banner_{nullptr};
+    QTimer* close_clock_{nullptr};
     QCheckBox* earlier_{nullptr};
     QTabBar* tabs_{nullptr};
     QToolButton* columns_btn_{nullptr};

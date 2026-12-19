@@ -394,6 +394,10 @@ bool OrderService::positions_complete(const QString& broker_id) const {
            list.generation == b->router->connection_generation();
 }
 
+Millis OrderService::positions_as_of(const QString& broker_id) const {
+    return positions_complete(broker_id) ? positions_of(broker_id).time : 0;
+}
+
 std::optional<double> OrderService::position(const QString& broker_id, const QString& account, const QString& symbol) const {
     if (!positions_complete(broker_id)) return std::nullopt;
     double qty = 0;

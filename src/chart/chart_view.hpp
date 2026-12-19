@@ -199,11 +199,20 @@ public:
     // Placing a bracket (B6). The Bracket tool: while it is on, a ghost line follows the pointer over the main pane and a
     // left click there emits bracket_tool_clicked with its price. Draft lines (OrderLine::draft) can be dragged by the line,
     // its tag or its grip: order_drag_moved while the pointer moves, order_drag_finished on release.
+    // Working lines (B7): a line with a grip is dragged by its tag or its grip (never the line itself, which a pan crosses),
+    // once the pointer has moved kOrderDragStart px; a release before that is a click (order_clicked). A click on the tag of
+    // any other line of the app's (an open position, a held exit) is order_clicked too. A drag ends, with no
+    // order_drag_finished, when its line goes or loses its grip (the order filled or changed under it).
+    static constexpr int kOrderDragStart = 4;
     void set_bracket_tool(bool on);
     bool bracket_tool() const { return bracket_tool_; }
     // The price at a point in the main pane's plot, in the chart's own prices; none outside it or with a price converter.
     std::optional<double> price_at(const QPoint& pt) const;
     bool dragging_order() const { return drag_ == Drag::OrderLine; }
+    QString dragging_ref() const { return drag_ == Drag::OrderLine ? drag_ref_ : QString(); }
+    // Ends an order line's drag with no signal: the pointer's later moves and its release do nothing (B7: a move the
+    // window ended, by Esc, Undo or a change of the order, never comes back in the same drag).
+    void cancel_order_drag();
 
 Q_SIGNALS:
     // Indicator legend and plots: double-click the legend or a plotted line, or click the gear,
@@ -223,6 +232,8 @@ Q_SIGNALS:
     void bracket_tool_clicked(double price);
     void order_drag_moved(QString order_ref, double price);
     void order_drag_finished(QString order_ref);
+    void order_clicked(QString order_ref);  // B7: a click (no drag) on an app line's tag or grip
+    void order_drag_cancelled(QString order_ref);  // B7: another button pressed during an order line's drag ended it
     void escape_pressed();  // an Esc the view didn't use (no drawing tool to leave, no selection to clear)
     void bracket_tool_changed(bool on);
     void crosshair_moved(int index, Millis time);
@@ -428,7 +439,10 @@ private:
     QString close_pressed_;     // × pressed on this order: cancelled on release over the same ×
     qint64 close_sent_at_{0};   // when × last asked for a cancel: presses just after are ignored (a triple click)
     bool bracket_tool_{false};  // B6: the ghost line follows the pointer; a click drops the entry
-    QString drag_ref_;          // the draft line being dragged (Drag::OrderLine), by ref
+    QString drag_ref_;          // the draft or working line being dragged (Drag::OrderLine), by ref
+    bool drag_armed_{false};    // the drag has moved its line: a working line's waits for kOrderDragStart px (B7)
+    QString tag_pressed_;       // a press on a tag that doesn't drag: order_clicked on release over the same tag (B7)
+    bool menu_blocked_{false};  // the right press that ended an order drag opens no menu (B7)
     void render_bracket_ghost(QPainter& p);
     void render_order_lines(QPainter& p, const Pane& pane);
     const OrderGeo* order_geo(int line) const;

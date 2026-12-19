@@ -701,6 +701,74 @@ Tests: drag with ask on and off, on a bracket leg and on a single limit order; a
 back, for a leg and for a single order; a leg on a router with `bracket_leg_modify` false has no grip; Flatten never sends
 the close while an exit is working; the warning at 15:45 and on an early-close day.
 
+**As built (2026-12-18).**
+- **Which lines move.** A grip, and so a drag, only where a modify can be sent now: trading on for the chip's account
+  on a login (and a live account signed off); the app's order, Working or PartiallyFilled, not changed outside the app,
+  no amend or cancel of its own pending, not being replaced; a bracket's leg only where the router has
+  `bracket_leg_modify` (so none on Alpaca until D8). Single orders of the app's move by the same rules (D1). Outside
+  orders never move.
+- **How it moves.** By its tag or its grip, never the line itself (a pan crosses it), and only once the pointer has moved
+  4 px (`ChartView::kOrderDragStart`); a press and release in place is a click. Prices snap to the order's contract ladder.
+  A stop-limit's limit moves with its stop, keeping the gap. While it moves, the line is at the new price, state NOT
+  SENT, with the old price as a faint ghost ("old stop 582.50"), and its P&L and R (and its siblings' R) follow it.
+- **The switch** (`chart_order_drag_confirm`, Settings → Trading, default on). On: letting go shows the prompt under the
+  line's tag, "Move the stop to 583.00?  Undo · Send modify" (the mockup's step 4). Off: letting go sends. Either way:
+  - the service's checks run at the release: a refusal puts the line back at once, with its reason;
+  - a warning always gets the prompt, with an "I understand" box (Send modify is off until each is ticked); so does a
+    limit dragged through the market ("The market is at 10.00: this order would fill at once.", a working exit or a
+    single order; a stop through the market is refused by the service);
+  - the prompt names the account with its PAPER or LIVE badge, and is a confirmation like any other: it expires after
+    30 s (`kMovePromptMs`), a new broker connection ends it, and Send modify checks again first: if the checks changed
+    (a warning, a notice), the prompt shows them and waits for another press. A box ticked for one price is gone once
+    the line is dragged again;
+  - Send modify makes the amend from the move as shown (`amend_draft`, then `confirm` and `submit`): the one amend path,
+    with the quantity unchanged;
+  - Enter never sends; Esc and Undo put the line back. One move at a time.
+  - The move ends, with nothing sent, if its order fills, ends, is changed (here, in TWS or on the dashboard; its price
+    or its quantity) or leaves the chart, while the pointer is down or the prompt is open. A move that ends while the
+    button is still down (Esc, a change of the order, another mouse button) doesn't come back in the same drag: the
+    release does nothing, and the other button opens no menu.
+- **After the send.** An amend not yet confirmed is drawn at its new price with the old one as a ghost; a replace
+  (Alpaca's single orders) is drawn as its new order only. A refusal by the broker, now or later, puts the line back,
+  and the chart's status line says "Not modified: …"; a confirmation says "Modified.".
+- **Undo** is for a move not sent. A modify already sent is changed by moving the line again.
+- **Held and Working · OCO** come from B5 unchanged.
+- **The open-position line.** Once a bracket's entry has filled, an amber dashed line at its average fill ("BOUGHT 100 @
+  583.48  OPEN") is drawn while an exit is open. It is a label (ref `position:<bracket id>`): no grip, no ×. The Trades
+  layer's own open-trade line (0016 O8) is unchanged, so with the Trades layer on the same account both are drawn.
+- **The bracket's card** (`ui::BracketCard`, top left of the chart): opened by a click on the tag of any line of a
+  bracket, its open-position line included, or from the right-click menu (Show bracket, Cancel exits, Flatten N). It
+  shows the entry's fills ("Bought 100 @ 583.48 · 15:41 ET", the exchange's clock), the entry still working, the target
+  and the stop (with "→ 583.00 · not sent" while one moves), the bracket's flag and the close warning. It closes with
+  its × or Esc, when the chart changes to another symbol or account (unless Flatten is on it), or once nothing of the
+  bracket is open and nothing is held.
+- **Cancel exits**: once the entry is done (filled, or ended after filling some), not while it still works: what it
+  bought later would have no exit (the button says so; Flatten cancels the entry too). Asked first (the broker's
+  `bracket.cancel_all` text where one cancel takes the group, else "The 100 shares it bought stay open with no exit"),
+  then an ordinary cancel of each exit.
+- **Flatten (D5)**: asked first. It cancels every open order of the bracket (an entry still working too), waits until
+  each is final (filled, cancelled, rejected: an Unknown or pending order counts as open), and until the broker's
+  positions include the bracket's last fill (`OrderService::positions_as_of`, as the positions lag executions). Then it
+  opens the order ticket (`AppContext::open_ticket`) for the other side and what the bracket holds (entry fills less
+  exit fills), never more than the position on its side nor than `available_to_close`. It never sends the close itself.
+  It stops after 30 s with nothing sold, naming what is still open (an Unknown order: check it again or mark it
+  resolved) or that the positions haven't caught up, or at once when a cancel is refused (except where one cancel takes
+  the group: it waits for the broker's word). Its stop message says which exits it already cancelled ("the position has
+  no stop"). One Flatten at a time.
+- **The close warning (D6)**: from 15 minutes before the regular session's close (the calendar's, early closes included,
+  `ui::calendar_close`), every bracket of the app's whose entry has filled and that has a Day exit open gets "SPY exits
+  expire at 16:00 ET. The position stays open." under its stop loss's tag (after the bracket's flag), on its card, and
+  in the Orders dock's amber banner (naming the account when there is more than one). Checked every 30 s and on order
+  changes. No sound, nothing sent.
+- **Reviews.** The code review and the trading-safety review found: a drag going on after its move ended (then sent on
+  release), Cancel exits with the entry still working, Flatten sized from a lagging position list, the card's id read
+  after a question that can delete the card, a prompt that never expired, a release of any button ending a drag, no
+  check at Send that the order and the checks were unchanged, grips with trading off. All fixed, with tests; the key
+  fixes were mutation-checked. Left for the owner: whether a LIVE account should always ask, whatever the switch says
+  (today the switch applies to paper and live alike, and the prompt shows the LIVE badge).
+- **Tests:** `tests/app/test_chart_working.cpp` (`[chart][working]`). The hidden `[.screenshot]` test writes a filled
+  bracket with its stop dragged, the prompt open and the card (`SWA_WORKING_SHOT=<png>`, dark and `-light`).
+
 ### B8. Hardening and the owner's paper check (stocks)
 
 Documents, `requirements-traceability.md`, the user journey, screenshots in both themes. The owner's paper session on IB

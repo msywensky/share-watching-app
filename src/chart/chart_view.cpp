@@ -1751,11 +1751,13 @@ void ChartView::set_order_overlay(OrderOverlay o) {
     // The last paint's geometry is of the old lines: nothing is hit until the new ones are painted.
     order_geo_.clear();
     close_pressed_.clear();
-    // A drag whose draft line went away ends (the draft was discarded or sent).
+    // A drag whose line went away, or can't be dragged any more, ends: a draft discarded or sent (B6), a working order that
+    // filled, ended or changed under the pointer (B7). Nothing more is emitted for it.
     if (drag_ == Drag::OrderLine &&
-        std::none_of(orders_.lines.cbegin(), orders_.lines.cend(), [&](const OrderLine& l) { return l.draft && l.order_ref == drag_ref_; })) {
+        std::none_of(orders_.lines.cbegin(), orders_.lines.cend(), [&](const OrderLine& l) { return (l.draft || l.grip) && l.order_ref == drag_ref_; })) {
         drag_ = Drag::None;
         drag_ref_.clear();
+        drag_armed_ = false;
         setCursor(Qt::ArrowCursor);
     }
     invalidate();
@@ -1853,9 +1855,31 @@ void ChartView::render_order_lines(QPainter& p, const Pane& pane) {
         g.grip &= QRectF(plot);
         g.close &= QRectF(plot);
         g.seg = QLineF(QPointF(plot.left(), y), QPointF(g.tag.left(), y));
-        QPen pen(c, 1.5, l.draft ? Qt::DashLine : Qt::SolidLine);
+        QPen pen(c, 1.5, l.draft || l.role == OrderLineRole::Position ? Qt::DashLine : Qt::SolidLine);
         p.setPen(pen);
         p.drawLine(g.seg);
+        // Where a moved line was (B7): a faint dotted line and its text ("old stop 582.50"), until the broker confirms.
+        if (std::isfinite(l.was)) {
+            double wv = l.was;
+            if (convert_) wv = convert_(at, wv);
+            const double wy = std::isfinite(wv) ? y_of(pane, wv) : NAN;
+            if (std::isfinite(wy) && wy >= plot.top() && wy <= plot.bottom()) {
+                QColor faint = c;
+                faint.setAlpha(120);
+                p.setPen(QPen(faint, 1, Qt::DotLine));
+                p.drawLine(QPointF(plot.left(), wy), QPointF(plot.right() - 6, wy));
+                if (!l.was_text.isEmpty()) {
+                    p.setFont(small);
+                    const double tw = sfm.horizontalAdvance(l.was_text) + 8;
+                    const QRectF tr(plot.left() + plot.width() * 0.3, wy - sfm.height() / 2, tw, sfm.height());
+                    p.fillRect(tr, theme_.bg);
+                    p.setPen(faint);
+                    p.drawText(tr, Qt::AlignCenter, l.was_text);
+                    p.setFont(font());
+                }
+                push_log(QString("order ghost %1 %2").arg(l.order_ref.left(8), format_price(l.was, decimals_)));
+            }
+        }
         // The tag: filled in the line's colour (an outside order's outlined), text in the theme's background.
         QPainterPath path;
         path.addRoundedRect(g.tag, 3, 3);
@@ -3021,8 +3045,25 @@ QString ChartView::hit_drawing(const QPoint& pt, int* handle) const {
     return {};
 }
 
+void ChartView::cancel_order_drag() {
+    if (drag_ != Drag::OrderLine) return;
+    drag_ = Drag::None;
+    drag_ref_.clear();
+    drag_armed_ = false;
+    setCursor(Qt::ArrowCursor);
+}
+
 void ChartView::mousePressEvent(QMouseEvent* e) {
     setFocus();
+    // Another button during an order line's drag ends it, with nothing sent (B7): its release, and the menu, do nothing.
+    if (drag_ == Drag::OrderLine && e->button() != Qt::LeftButton) {
+        const QString ref = drag_ref_;
+        cancel_order_drag();
+        menu_blocked_ = true;
+        Q_EMIT order_drag_cancelled(ref);
+        return;
+    }
+    if (e->button() == Qt::LeftButton) menu_blocked_ = false;
     press_pos_ = e->pos();
     press_offset_ = right_offset_;
     press_spacing_ = spacing_;
@@ -3044,11 +3085,22 @@ void ChartView::mousePressEvent(QMouseEvent* e) {
     }
     if (tool_ == DrawTool::None) {
         const OrderHit hit = order_at(e->pos());
-        // A draft line (B6) is dragged by the line, its tag or its grip.
-        if (hit.part != OrderPart::None && hit.part != OrderPart::Close && hit.line >= 0 && hit.line < orders_.lines.size() &&
-            orders_.lines[hit.line].draft && orders_.lines[hit.line].order_ref == hit.order_ref) {
+        const OrderLine* line = hit.line >= 0 && hit.line < orders_.lines.size() && orders_.lines[hit.line].order_ref == hit.order_ref
+                                    ? &orders_.lines[hit.line]
+                                    : nullptr;
+        // A draft line (B6) is dragged by the line, its tag or its grip, at once.
+        if (line && line->draft && hit.part != OrderPart::None && hit.part != OrderPart::Close) {
             drag_ = Drag::OrderLine;
             drag_ref_ = hit.order_ref;
+            drag_armed_ = true;
+            setCursor(Qt::SizeVerCursor);
+            return;
+        }
+        // A working line with a grip (B7) by its tag or its grip, once the pointer has moved; else it was a click.
+        if (line && line->grip && (hit.part == OrderPart::Tag || hit.part == OrderPart::Grip)) {
+            drag_ = Drag::OrderLine;
+            drag_ref_ = hit.order_ref;
+            drag_armed_ = false;
             setCursor(Qt::SizeVerCursor);
             return;
         }
@@ -3056,7 +3108,10 @@ void ChartView::mousePressEvent(QMouseEvent* e) {
             if (QDateTime::currentMSecsSinceEpoch() - close_sent_at_ > 600) close_pressed_ = hit.order_ref;
             return;
         }
-        if (hit.part == OrderPart::Tag || hit.part == OrderPart::Grip) return;
+        if (hit.part == OrderPart::Tag || hit.part == OrderPart::Grip) {
+            if (line && !line->outside) tag_pressed_ = hit.order_ref;  // a click on it: order_clicked on release
+            return;
+        }
     }
     // Separator drag (between panes).
     for (int i = 1; i < panes_.size(); ++i)
@@ -3192,6 +3247,11 @@ void ChartView::mouseMoveEvent(QMouseEvent* e) {
             break;
         }
         case Drag::OrderLine: {
+            // A working line moves only once the pointer has gone kOrderDragStart px: a shaky click isn't a modify (B7).
+            if (!drag_armed_) {
+                if (std::abs(e->pos().y() - press_pos_.y()) < kOrderDragStart) break;
+                drag_armed_ = true;
+            }
             // The price under the pointer, kept inside the plot.
             if (const Pane* main = pane(0)) {
                 const int y = std::clamp(e->pos().y(), main->plot.top(), main->plot.bottom());
@@ -3232,12 +3292,14 @@ void ChartView::mouseMoveEvent(QMouseEvent* e) {
                 const auto part = legend_at(e->pos()).second;
                 const bool on_button = part == LegendPart::Eye || part == LegendPart::Settings || part == LegendPart::Remove;
                 const auto ohit = tool_ == DrawTool::None && !bracket_tool_ ? order_at(e->pos()) : OrderHit{};
-                const bool on_draft = ohit.part != OrderPart::None && ohit.part != OrderPart::Close && ohit.line >= 0 &&
-                                      ohit.line < orders_.lines.size() && orders_.lines[ohit.line].draft;
+                const OrderLine* ol = ohit.line >= 0 && ohit.line < orders_.lines.size() ? &orders_.lines[ohit.line] : nullptr;
+                const bool on_draft = ol && ohit.part != OrderPart::None && ohit.part != OrderPart::Close &&
+                                      (ol->draft || (ol->grip && ohit.part != OrderPart::Line));
+                const bool on_tag = ol && !ol->outside && (ohit.part == OrderPart::Tag || ohit.part == OrderPart::Close);
                 if (bracket_tool_) setCursor(Qt::CrossCursor);
                 else if (tool_ == DrawTool::None)
                     setCursor(on_draft  ? Qt::SizeVerCursor
-                              : on_button ? Qt::PointingHandCursor
+                              : on_button || on_tag ? Qt::PointingHandCursor
                               : on_sep  ? Qt::SplitVCursor
                               : e->pos().x() >= width() - axis_w_ ? Qt::SizeVerCursor
                                                                   : Qt::ArrowCursor);
@@ -3261,10 +3323,20 @@ void ChartView::mouseMoveEvent(QMouseEvent* e) {
 
 void ChartView::mouseReleaseEvent(QMouseEvent* e) {
     if (drag_ == Drag::OrderLine) {
+        if (e->button() != Qt::LeftButton) return;  // only the button that started the drag ends it
         drag_ = Drag::None;
         const QString ref = std::exchange(drag_ref_, QString());
+        const bool moved = std::exchange(drag_armed_, false);
         setCursor(Qt::ArrowCursor);
-        Q_EMIT order_drag_finished(ref);
+        if (moved) Q_EMIT order_drag_finished(ref);
+        else Q_EMIT order_clicked(ref);  // a working line pressed and released in place (B7)
+        return;
+    }
+    if (!tag_pressed_.isEmpty()) {
+        const QString ref = std::exchange(tag_pressed_, QString());
+        const OrderHit hit = order_at(e->pos());
+        if (e->button() == Qt::LeftButton && hit.order_ref == ref && (hit.part == OrderPart::Tag || hit.part == OrderPart::Grip))
+            Q_EMIT order_clicked(ref);
         return;
     }
     if (!close_pressed_.isEmpty()) {
@@ -3364,7 +3436,9 @@ void ChartView::keyPressEvent(QKeyEvent* e) {
         case Qt::Key_Escape:
         {
             // Esc does one thing: it leaves a drawing tool, or clears the selection, or else goes to the window, which
-            // leaves the Bracket tool or discards the draft (B6).
+            // leaves the Bracket tool or discards the draft (B6). An order line's drag ends here first: the window's Esc
+            // undoes a working line's move or discards the draft, and the drag must not carry on after it (B7).
+            cancel_order_drag();
             const bool used = tool_ != DrawTool::None || !selected_.isEmpty();
             if (tool_ != DrawTool::None) set_tool(DrawTool::None);
             selected_.clear();
@@ -3390,6 +3464,8 @@ void ChartView::leaveEvent(QEvent*) {
 }
 
 void ChartView::contextMenuEvent(QContextMenuEvent* e) {
+    if (std::exchange(menu_blocked_, false)) return;
+    if (drag_ == Drag::OrderLine) return;
     QString layer;
     const QString hit = hit_drawing(e->pos(), nullptr);
     if (!hit.isEmpty()) {

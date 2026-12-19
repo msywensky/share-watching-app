@@ -234,6 +234,19 @@ OrdersPanel::OrdersPanel(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
     banner_->setStyleSheet("background: #f9ab00; color: black; padding: 4px;");
     banner_->hide();
     v->addWidget(banner_);
+    // The close warning (B7, D6): a bracket's Day exits expire at the close, and the position stays open.
+    close_banner_ = new QLabel(this);
+    close_banner_->setObjectName("orders_close_banner");
+    close_banner_->setWordWrap(true);
+    close_banner_->setStyleSheet("background: #f5a524; color: black; padding: 4px;");
+    close_banner_->hide();
+    v->addWidget(close_banner_);
+    clock = [] { return QDateTime::currentMSecsSinceEpoch(); };
+    session_close = calendar_close(ctx_.calendar);
+    close_clock_ = new QTimer(this);
+    close_clock_->setInterval(30000);
+    connect(close_clock_, &QTimer::timeout, this, &OrdersPanel::refresh_close_banner);
+    close_clock_->start();
     tabs_ = new QTabBar(this);
     for (const char* t : {"Working", "Filled", "Cancelled/Rejected", "Unknown", "Positions", "Transactions"}) tabs_->addTab(t);
     // The columns of the Positions or Transactions tab, at the end of the tab bar (the header's right-click menu does
@@ -335,6 +348,7 @@ OrdersPanel::OrdersPanel(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
             schedule_counts();
             update_actions();
         });
+        connect(svc_, &orders::OrderService::order_changed, this, [this] { schedule_counts(); });  // the close warning too
         connect(svc_, &orders::OrderService::order_changed, model_, &OrdersModel::on_order_changed);
         connect(svc_, &orders::OrderService::accounts_changed, this, &OrdersPanel::refresh_accounts);
         connect(svc_, &orders::OrderService::unknown_changed, this, [this] {
@@ -410,6 +424,22 @@ void OrdersPanel::refresh_counts() {
     const auto n = model_->counts(key);
     for (int t = 0; t < 4; ++t) tabs_->setTabText(t, n[t] > 0 ? QString("%1 (%2)").arg(names[t]).arg(n[t]) : QString(names[t]));
     refresh_banner();
+    refresh_close_banner();
+}
+
+void OrdersPanel::refresh_close_banner() {
+    QStringList lines;
+    if (svc_ && clock && session_close) {
+        const auto list = expiring_brackets(svc_->orders(), clock(), session_close);
+        // With more than one account, each line names its account.
+        QSet<QString> accounts;
+        for (const auto& e : list) accounts.insert(e.broker + "/" + e.account);
+        for (const auto& e : list)
+            lines << (accounts.size() > 1 ? QString("%1 %2: ").arg(e.broker, base::mask_account(e.account)) : QString()) + e.text;
+    }
+    lines.removeDuplicates();
+    close_banner_->setText(lines.join("\n"));
+    close_banner_->setVisible(!lines.isEmpty());
 }
 
 void OrdersPanel::refresh_banner() {
