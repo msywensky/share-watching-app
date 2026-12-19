@@ -4,6 +4,7 @@
 
 #include <QJsonObject>
 #include <QPointer>
+#include <QSet>
 #include <QTimer>
 #include <QWidget>
 
@@ -15,6 +16,7 @@
 #include "market/broker.hpp"
 #include "trades/trade_history.hpp"
 #include "ui/app_context.hpp"
+#include "ui/chart_working.hpp"
 #include "ui/dialogs.hpp"
 #include "ui/panels.hpp"
 
@@ -31,6 +33,8 @@ namespace swa::ui {
 
 class LinkButton;
 class BracketTicket;
+class BracketCard;
+class OrderMovePrompt;
 struct ChartPrefs;
 
 class ChartWindow;
@@ -194,6 +198,41 @@ public:
     BracketTicket* bracket_ticket() const;
     QToolButton* bracket_button() const { return bracket_btn_; }
 
+    // Working orders on the chart (bracket plan B7). A working line with a grip is dragged to modify its order. While the
+    // pointer is down, and then while the prompt asks (Settings → Trading's chart_order_drag_confirm, default on), the line
+    // is a move not sent. Send modify sends an ordinary amend of that one order through OrderService (amend_draft, confirm,
+    // submit); with the switch off the release sends it, unless a warning needs its box ticked in the prompt. A refusal,
+    // now or later from the broker, puts the line back. One move at a time; the move ends, with nothing sent, when its order
+    // changes or ends under it.
+    QString moving_ref() const { return move_ref_; }
+    double moving_to() const { return move_to_; }
+    OrderMovePrompt* move_prompt() const;
+    void send_move();
+    void undo_move(const QString& why = {});
+    // The bracket's card: opened by a click on the tag of a bracket's line (its open-position line too).
+    void show_bracket_card(const QString& bracket_id);
+    BracketCard* bracket_card() const;
+    // Cancel exits: both exits of a bracket whose entry is done after filling, each an ordinary cancel, asked first. Not
+    // while the entry still works (what it buys later would have no exit): Flatten cancels it too. The id is a copy: the
+    // question runs an event loop, in which the card that asked may go.
+    void cancel_exits(QString bracket_id);
+    // Flatten (D5): asked first; cancels every open order of the bracket, waits until the broker reports each one done, then
+    // opens the order ticket for a close of what the bracket holds (no more than the position). It never sends the close
+    // itself, and never opens the ticket while an order of the bracket may still fill: after flatten_timeout_ms it stops,
+    // with nothing sold, naming what is still open. It waits too for the broker's positions to include the bracket's last
+    // fill, so the close is never sized from a list that lags.
+    void flatten_bracket(QString bracket_id);
+    bool flattening() const { return !flatten_id_.isEmpty(); }
+    int flatten_timeout_ms{30000};
+    // The close warning (D6): every filled bracket of the chip's account on this symbol with a Day exit open gets
+    // "SPY exits expire at 16:00 ET. The position stays open." under its stop loss's tag and on its card, from 15 minutes
+    // before the session's close (the calendar's, so early closes count). Tests replace the clock and the close.
+    std::function<Millis()> clock;
+    SessionClose session_close;
+    QString chart_status() const;  // the chart's status line (tests)
+    // The right-click menu's items for a bracket's line under the pointer (`ref`): Show bracket, Cancel exits, Flatten N.
+    void fill_working_menu(QMenu* m, const QString& ref);
+
 Q_SIGNALS:
     void trades_account_chosen(QString key);  // the account picked in this chart's Trades menu
     void symbol_chosen(int link_group, swa::Instrument in);
@@ -325,6 +364,40 @@ private:
     void update_bracket_controls();
     QToolButton* bracket_btn_{nullptr};
     QPointer<BracketTicket> bracket_ticket_;
+    // Working orders (B7): the move not sent, the prompt, the modify sent and watched until the broker answers, the card,
+    // Flatten's wait and the close warning's tick. UI state only: every order change goes through OrderService.
+    void order_dragged(const QString& ref, double price);
+    void order_drag_done(const QString& ref);
+    void order_line_clicked(const QString& ref);
+    std::optional<orders::Draft> move_draft() const;
+    // The service's issues for the move, and a notice when a limit's new price is already through the market (a working
+    // exit or a single order would fill at once): such a move always gets the prompt.
+    QVector<orders::Issue> move_issues(const orders::Draft& d) const;
+    bool can_modify(const QString& broker, const QString& account) const;
+    void show_move_prompt(const QVector<orders::Issue>& issues);
+    void place_move_prompt();
+    void check_move();     // the move's order is no longer as it was: the move ends
+    void check_modify();   // the modify sent: confirmed, or refused (the line is back), said on the status line
+    void refresh_card();
+    void flatten_step();
+    void stop_flatten(const QString& why);
+    QString flatten_exits_note() const;  // the exits Flatten already cancelled, for its stop message
+    QString move_ref_;
+    double move_from_{kNaN}, move_to_{kNaN};
+    double move_from_limit_{kNaN};  // the order's limit when the move began (a stop-limit's limit moves with its stop)
+    double move_from_qty_{kNaN};    // and its quantity
+    Millis move_asked_at_{0};       // when the prompt asked (it expires after kMovePromptMs)
+    quint64 move_generation_{0};    // the broker connection it asked on (a reconnect ends it)
+    QPointer<OrderMovePrompt> move_prompt_;
+    QString modify_ref_, modify_new_ref_;  // the order modified and the order the modify made (a replace's new order)
+    double modify_to_{kNaN};
+    QPointer<BracketCard> card_;
+    QString flatten_id_;
+    QSet<QString> flatten_sent_;
+    QString flatten_refused_;
+    QTimer flatten_deadline_;
+    QTimer close_clock_;
+    QHash<QString, QString> close_notices_;  // bracket id -> the close warning, as last computed
 };
 
 }  // namespace swa::ui

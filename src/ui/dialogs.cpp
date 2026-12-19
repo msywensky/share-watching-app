@@ -44,6 +44,7 @@
 #include "trades/round_trips.hpp"
 #include "trading/order_service.hpp"
 #include "ui/chart_bracket.hpp"
+#include "ui/chart_working.hpp"
 #include "ui/order_ticket.hpp"
 #include "ui/ui_font.hpp"
 #include "ui/chart_prefs.hpp"
@@ -1587,6 +1588,13 @@ TradingPage::TradingPage(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
         lf->addRow("Bracket stop loss starts at", bracket_stop_atr_);
         lf->addRow("Bracket take profit starts at", bracket_target_atr_);
         lf->addRow("Bracket stop-limit's limit", bracket_stop_limit_ticks_);
+        // Dragging a working order's line (B7, decision 0018): ask first (default), or send on release.
+        order_drag_confirm_ = new QCheckBox("Ask before a dragged order line changes the order", lim);
+        order_drag_confirm_->setObjectName("chart_order_drag_confirm");
+        order_drag_confirm_->setChecked(drag_confirm(ctx_.user));
+        order_drag_confirm_->setToolTip("On: a working order's line dragged on the chart asks \"Send modify / Undo\" before anything "
+                                        "is sent. Off: letting go of the line sends the modify (a warning still asks first).");
+        lf->addRow(order_drag_confirm_);
     }
     lf->addRow(new QLabel("Closing an existing position, up to its size, is never blocked by these limits.", lim));
     v->addWidget(lim);
@@ -1669,6 +1677,7 @@ void TradingPage::save() {
     u->set_setting(kBracketStopAtrKey, bracket_stop_atr_->value());
     u->set_setting(kBracketTargetAtrKey, bracket_target_atr_->value());
     u->set_setting(kBracketStopLimitTicksKey, bracket_stop_limit_ticks_->value());
+    u->set_setting(kChartOrderDragConfirmKey, order_drag_confirm_->isChecked());
     for (auto [edit, key, def] : {std::tuple{qty_shares_, "trading_qty_buttons_shares", kDefaultQtyButtonsShares},
                                   std::tuple{qty_options_, "trading_qty_buttons_options", kDefaultQtyButtonsOptions}}) {
         const auto parsed = parse_qty_buttons(edit->text());

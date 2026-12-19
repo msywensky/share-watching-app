@@ -276,6 +276,10 @@ public:
     // ---- positions (for the ticket's opens/closes/adds and the covered-close rule)
     std::optional<double> position(const QString& broker, const QString& account, const QString& symbol) const;  // only if complete
     bool positions_complete(const QString& broker) const;
+    // The time the broker's positions are as of (PositionList::time, on the router's clock), while they are complete; 0
+    // otherwise. An execution received at or before it is in the quantities: a caller sizing a close from position() after
+    // a fill waits until this reaches the fill's Execution::received (B7's Flatten).
+    Millis positions_as_of(const QString& broker) const;
     // How much of a position can still be closed: |position| minus every working, pending and Unknown closing order,
     // and minus the closing fills newer than the position list (the broker's positions lag its executions).
     double available_to_close(const QString& broker, const QString& account, const QString& symbol,

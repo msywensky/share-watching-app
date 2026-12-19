@@ -282,6 +282,8 @@ public:
     QDoubleSpinBox* bracket_stop_atr() const { return bracket_stop_atr_; }
     QDoubleSpinBox* bracket_target_atr() const { return bracket_target_atr_; }
     QSpinBox* bracket_stop_limit_ticks() const { return bracket_stop_limit_ticks_; }
+    // Dragging a working order's line on the chart (B7): ask before the modify is sent (default on).
+    QCheckBox* order_drag_confirm() const { return order_drag_confirm_; }
     // Fee estimates for the trade history (D6): a rate per contract and per share for each broker that doesn't report
     // commissions. Stored as Setting trade_history_fee_per_contract.<broker> and trade_history_fee_per_share.<broker>;
     // empty means no rate. Orders never read them.
@@ -301,6 +303,7 @@ private:
     QDoubleSpinBox* bracket_stop_atr_{nullptr};
     QDoubleSpinBox* bracket_target_atr_{nullptr};
     QSpinBox* bracket_stop_limit_ticks_{nullptr};
+    QCheckBox* order_drag_confirm_{nullptr};
 };
 
 class SettingsDialog : public QDialog {

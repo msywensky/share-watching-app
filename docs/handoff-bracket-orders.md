@@ -1,4 +1,4 @@
-# Handoff: bracket orders (2026-12-18)
+# Handoff: bracket orders (2026-12-18, after B7)
 
 Where the bracket work stands, for whoever picks it up next. The plan is `docs/bracket-orders-plan.md` (phases B0 to
 B10), and its decisions are in `docs/decisions/0018-*`. Each phase has an "As built" note in the plan. `docs/STATUS.md`
@@ -8,13 +8,13 @@ has one row per phase.
 
 | Phase | State | Branch / PR |
 |---|---|---|
-| B0 plan, B1 stop orders, B2 service and journal, B3 IB, B4 Alpaca | Merged into `main` | #82, #83, #85, #87, #88 |
-| B5 order lines on the chart (display only) | Open, on `main` | `feat/bracket-b5`, #90 |
-| B6 placing a bracket on the chart | Open, stacked on B5 | `feat/bracket-b6`, #92 (base `feat/bracket-b5`; retarget to `main` once #90 merges) |
-| B7 working brackets | Not started: next | (stack on `feat/bracket-b6` while #92 is open) |
-| B8 to B10 | Not started | |
+| B0 plan, B1 stop orders, B2 service and journal, B3 IB, B4 Alpaca, B5 order lines | Merged into `main` | #82, #83, #85, #87, #88, #90 |
+| B6 placing a bracket on the chart | Open, on `main` (conflicts with `main` since #90 and #91 merged: rebase or merge `main` first) | `feat/bracket-b6`, #92 |
+| B7 working brackets | Built, stacked on B6 | `feat/bracket-b7` (base `feat/bracket-b6` while #92 is open) |
+| B8 hardening and the owner's paper check | Not started: next | |
+| B9, B10 | Not started | |
 
-On B6 (macOS): full `swa_tests` passes (789 cases), and so does `ntf_tests`.
+On B7 (Windows MSVC): `[chart]` passes, with 31 new cases in `[chart][working]` (and a hidden screenshot), after both reviews.
 
 ## Waiting on the owner
 
@@ -28,31 +28,40 @@ On B6 (macOS): full `swa_tests` passes (789 cases), and so does `ntf_tests`.
 
   Put the results in 0018. `bracket_leg_modify` stays false on Alpaca until D8 is answered.
 - **B6 on paper.** Place a bracket from the chart on each broker.
+- **B7 on paper.**
+  - Drag a stop and a target on IB, with the switch on and off.
+  - Cancel exits and Flatten on each broker.
+  - The close warning on a trading day.
+  - A decision: should a dragged line on a LIVE account always ask, whatever the switch says? Today the switch applies to
+    paper and live alike; the prompt shows the LIVE badge.
 - **Windows CI.** It has failed two order-ticket layout tests on `main` since #84. The cause predates the bracket work.
+  On B7 (Windows MSVC, locally) these are "in a narrow window the chain scrolls sideways…" and "an option's name keeps its
+  strike and C/P in the header…" (`test_trading_ui.cpp`).
+- **A flaky B4 test.** "after a restart, Alpaca bracket legs are known by the ids…", section "the service gives the
+  exits' ids" (`test_alpaca_trading.cpp:2233`), failed about one run in five on Windows. It checks the recorder's state
+  as soon as the reconcile callback has run, without waiting for the hub's queued update. A `wait` on the state would
+  fix it, if that order of delivery is intended.
+- **Another flaky test, outside the bracket work.** "the demo lists a synthetic chain and models option quotes with local
+  greeks" (`test_options.cpp:926`, `delta < 1` came out as exactly 1.0) failed once in a full run and passed three times
+  alone.
 
-## B7: what to do next
+## B8: what to do next
 
-Scope (plan B7):
-- dragging a working line to modify it, behind a Settings switch (default "ask"), with a prompt and Undo;
-- the Held and Working · OCO labels;
-- the filled entry becoming the open-position line;
-- Cancel exits and Flatten (D5);
-- the warning 15 minutes before the close (D6, from the calendar, so early closes count).
+Scope (plan B8): documents, the traceability doc, the user journey, and screenshots in both themes. Then the owner's paper
+session on IB and Alpaca:
+- place, modify, let one exit fill, cancel, flatten;
+- sell part of the position from the ticket under working exits (the warning, then the flag).
 
-Tests: see the plan's B7 entry.
+If B3 and B4 showed that both brokers shrink the exits to a partial fill, the netting may be relaxed here, with tests.
+Stock brackets are done at the end of B8.
 
-Where to start:
-- **Dragging.** `ChartView` already drags **draft** lines by ref (`Drag::OrderLine`, `drag_ref_`, `order_drag_moved` /
-  `order_drag_finished`), and only lines with `OrderLine::draft`.
-  - B7 adds working lines: those with `OrderLine::grip` set, which is the app's own Working or PartiallyFilled orders
-    (`ui::chart_orders`).
-  - A bracket leg is draggable only where the router has `bracket_leg_modify`.
-  - Keep acting on order refs, never overlay indices: B5's review found a wrong-order cancel from stale indices.
-- **Modifying.** A modify goes through `OrderService` (validate, confirm, submit with an Amend draft), as the Orders panel's
-  amend does. A refusal puts the line back. Order state changes only through the service's apply rule.
-- **Settings.** The new key `chart_order_drag_confirm` (default true) is already named in the plan's "Store changes".
-  Record it in `docs/data-model/orm.json` (the Setting note and `checked_against`).
-- **Labels.** HELD and WORKING · OCO already come from the service (`held`, entry fills summed over the chain).
+What B7 left for B8 to check on paper:
+- **Alpaca.** A bracket leg has no grip there (`bracket_leg_modify` is false until D8 is answered). Single orders drag
+  and are replaced: the chart draws only the new order.
+- **Cancel exits on Alpaca.** One cancel takes the whole group. The chart asks with the service's `bracket.cancel_all`
+  text, and Flatten waits for the broker's word instead of stopping at the first refusal.
+- **The open-position line.** With the Trades layer on the same account, the chart draws both the open-position line
+  and the Trades layer's open-trade line (0016 O8). Decide whether one should give way.
 
 ## Conventions that bit us
 

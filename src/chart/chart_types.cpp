@@ -449,7 +449,8 @@ bool OrderOverlay::operator==(const OrderOverlay& o) const {
     for (int i = 0; i < lines.size(); ++i) {
         const auto &a = lines[i], &b = o.lines[i];
         const bool price = (std::isnan(a.price) && std::isnan(b.price)) || a.price == b.price;
-        if (!price || a.order_ref != b.order_ref || a.role != b.role || a.buy != b.buy || a.colour != b.colour || a.outside != b.outside ||
+        const bool was = (std::isnan(a.was) && std::isnan(b.was)) || a.was == b.was;
+        if (!price || !was || a.was_text != b.was_text || a.order_ref != b.order_ref || a.role != b.role || a.buy != b.buy || a.colour != b.colour || a.outside != b.outside ||
             a.draft != b.draft || a.grip != b.grip || a.cancellable != b.cancellable || a.text != b.text || a.pnl != b.pnl ||
             a.state != b.state || a.flag != b.flag)
             return false;
