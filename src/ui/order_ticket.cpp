@@ -1072,6 +1072,9 @@ void OrderTicket::open(const TicketRequest& r) {
     refresh_position();
     resolve_contract();
     if (limit_->value() <= 0) set_price(side() == Side::Sell ? 0 : 2);
+    // The notional row's texts before the first show: revalidate() runs only once the ticket is visible, and texts that
+    // arrive after the window was sized widen it a moment after it opens (a jump of 15 px on Windows' fonts).
+    refresh_notional();
     show();
     raise();
     activateWindow();
@@ -1120,6 +1123,7 @@ void OrderTicket::open_amend(const QString& order_ref) {
     watch_quote();
     refresh_quote();
     refresh_position();
+    refresh_notional();  // before the first show, as in open()
     show();
     raise();
     activateWindow();
