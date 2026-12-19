@@ -3337,10 +3337,16 @@ TEST_CASE("in a narrow window the chain scrolls sideways around Strike instead o
     auto* view = c.p->view();
     auto* qt = c.qt();
     c.load_call_ask();
-    REQUIRE(view->horizontalScrollBar()->maximum() == 0);  // 1500 px: everything fits, the columns stretch
+    // Wide: every column fits at its minimum, so they stretch. The minimum follows the font, so the width is worked out
+    // rather than fixed (1500 px left the view 1100 px for 15 columns of 88 on Windows' fonts).
+    auto* hh = view->horizontalHeader();
+    const int besides = c.p->width() - view->viewport()->width();
+    const int wide = std::max(1500, besides + hh->minimumSectionSize() * c.p->model()->columnCount() + 40);
+    c.p->resize(wide, 420);
+    spin(50);
+    REQUIRE(view->horizontalScrollBar()->maximum() == 0);
     c.p->resize(640, 420);
     spin(50);
-    auto* hh = view->horizontalHeader();
     for (int col = 0; col < c.p->model()->columnCount(); ++col) CHECK(hh->sectionSize(col) >= hh->minimumSectionSize());
     CHECK(hh->minimumSectionSize() >= view->fontMetrics().horizontalAdvance("00,000"));
     CHECK(view->horizontalScrollBar()->maximum() > 0);
@@ -3351,7 +3357,7 @@ TEST_CASE("in a narrow window the chain scrolls sideways around Strike instead o
     CHECK(qt->mapTo(c.p.get(), QPoint(qt->width(), 0)).x() <= c.p->width());
     CHECK(qt->buy_button()->isVisibleTo(c.p.get()));
     CHECK(qt->sell_button()->geometry().right() <= qt->width());
-    c.p->resize(1500, 420);
+    c.p->resize(wide, 420);
     spin(50);
     CHECK(view->horizontalScrollBar()->maximum() == 0);
 }

@@ -41,7 +41,7 @@ const char* kAccountJson = R"({"account_number":"PA1234567","status":"ACTIVE","c
 const char* kPositionsJson = R"([
   {"symbol":"AAPL","asset_class":"us_equity","qty":"10","side":"long","avg_entry_price":"190.5",
    "current_price":"195.0","market_value":"1950","unrealized_pl":"45","unrealized_intraday_pl":"5"},
-  {"symbol":"AAPL261218C00250000","asset_class":"us_option","qty":"-2","side":"short",
+  {"symbol":"AAPL991218C00250000","asset_class":"us_option","qty":"-2","side":"short",
    "avg_entry_price":"6.05","market_value":"-1210"}])";
 
 }  // namespace
@@ -290,7 +290,7 @@ TEST_CASE("the account reads the account and positions, and publishes a complete
     REQUIRE(!lists.empty());
     CHECK(lists.back().positions.size() == 2);
     CHECK(account.held("AAPL") == std::optional<double>(10.0));
-    CHECK(account.held("AAPL261218C00250000") == std::optional<double>(-2.0));
+    CHECK(account.held("AAPL991218C00250000") == std::optional<double>(-2.0));
     CHECK(account.held("MSFT") == std::optional<double>(0.0));
 }
 
@@ -432,7 +432,7 @@ TEST_CASE("a fractional stock position is parsed with its available quantity", "
 
 TEST_CASE("an option's available quantity is read from qty_available; a missing one stays empty", "[alpaca][trading][parse]") {
     const auto list = alp_trading::parse_positions(
-        R"([{"symbol":"AAPL261218C00250000","asset_class":"us_option","qty":"-2","side":"short","avg_entry_price":"6.05","qty_available":"0"},
+        R"([{"symbol":"AAPL991218C00250000","asset_class":"us_option","qty":"-2","side":"short","avg_entry_price":"6.05","qty_available":"0"},
             {"symbol":"MSFT","asset_class":"us_equity","qty":"3","side":"long","avg_entry_price":"300"}])",
         "PA1", 0);
     REQUIRE(list.size() == 2);
@@ -551,13 +551,14 @@ namespace {
 const char* kAssetJson = R"({"id":"b0b6dd9d-8b9b-48a9-ba46-b9d54906e420","class":"us_equity","exchange":"NASDAQ",
     "symbol":"AAPL","name":"Apple Inc. Common Stock","status":"active","tradable":true})";
 
-// A synthetic option record: 250 call expiring 18 December 2026, standard, not in the penny program.
-const char* kOptionJson = R"({"id":"a1b2c3d4-0000-4000-8000-000000000001","symbol":"AAPL261218C00250000",
-    "name":"AAPL Dec 2026 250 Call","status":"active","tradable":true,"expiration_date":"2026-12-18",
+// A synthetic option record: 250 call expiring 18 December 2099, standard, not in the penny program. The expiry is far
+// out because the router refuses a contract that expired before today (it read 2026-12-18 until that date passed).
+const char* kOptionJson = R"({"id":"a1b2c3d4-0000-4000-8000-000000000001","symbol":"AAPL991218C00250000",
+    "name":"AAPL Dec 2099 250 Call","status":"active","tradable":true,"expiration_date":"2099-12-18",
     "root_symbol":"AAPL","underlying_symbol":"AAPL","type":"call","style":"american","strike_price":"250",
     "multiplier":"100","size":"100","ppind":false})";
 
-const char* kOCC = "AAPL261218C00250000";
+const char* kOCC = "AAPL991218C00250000";
 
 Instrument stock_instrument(const QString& code) {
     Instrument in;
@@ -572,7 +573,7 @@ Instrument option_instrument(const QString& code) {
     in.code = code;
     in.kind = InstrumentKind::Option;
     in.exchange = "USOPT";
-    in.expiry = QDate(2026, 12, 18);
+    in.expiry = QDate(2099, 12, 18);
     in.strike = 250;
     in.right = QChar('C');
     in.multiplier = 100;
@@ -636,7 +637,7 @@ TEST_CASE("an option contract record is standard unless its size, multiplier or 
     CHECK_FALSE(standard.adjusted());
     CHECK_FALSE(standard.penny);
     CHECK(standard.status == "active");
-    CHECK(standard.contract.instrument.expiry == QDate(2026, 12, 18));
+    CHECK(standard.contract.instrument.expiry == QDate(2099, 12, 18));
 
     const auto penny = alpaca::parse_option_contract(QByteArray(kOptionJson).replace("\"ppind\":false", "\"ppind\":true"), &ok);
     CHECK(penny.penny);
@@ -699,7 +700,7 @@ TEST_CASE("the ticket is refused, with the reason, for a contract Alpaca won't t
     }
     SECTION("an expired option") {
         RouterRig rig([](const market::HttpRequest& r) {
-            return answer_contracts(r, kAssetJson, QByteArray(kOptionJson).replace("2026-12-18", "2020-01-17"));
+            return answer_contracts(r, kAssetJson, QByteArray(kOptionJson).replace("2099-12-18", "2020-01-17"));
         });
         Instrument in = option_instrument(kOCC);
         in.expiry = QDate(2020, 1, 17);
@@ -779,7 +780,7 @@ TEST_CASE("a chain's cached contract is complete: its ticket resolves from the c
     alpaca::AlpacaOptionChainProvider chain(*rig.rest, cal, rig.stores.user.get());
     Instrument aapl = stock_instrument("AAPL");
     std::optional<market::ChainContracts> got;
-    chain.contracts(aapl, QDate(2026, 12, 18), "AAPL", 1, [&](market::ChainContracts c) { got = c; });
+    chain.contracts(aapl, QDate(2099, 12, 18), "AAPL", 1, [&](market::ChainContracts c) { got = c; });
     REQUIRE(wait_until([&] { return got.has_value(); }, 3000));
     REQUIRE(got->contracts.size() == 1);
     REQUIRE(wait_until([&] { return rig.stores.user->broker_contract("alpaca", kOCC).has_value(); }, 3000));
@@ -1146,7 +1147,8 @@ struct OrderRig {
     void open() {
         router->start_stream();
         account->reload();
-        REQUIRE(wait_until([&] { return router->listening() && account->info().has_value(); }, 4000));
+        // The read back after the stream connects holds writes until it ends: a send before then is refused.
+        REQUIRE(wait_until([&] { return router->listening() && !router->reconciling() && account->info().has_value(); }, 4000));
     }
 };
 
@@ -2147,13 +2149,19 @@ TEST_CASE("Alpaca refusing a bracket rejects its three orders; an unclear answer
     const auto ops = alpaca_bracket(rig);
     SECTION("refused") {
         rig.book.next_write = FakeOrderBook::Trick::Refuse;
-        for (const auto& r : send_alpaca_bracket(rig, ops)) CHECK(r.sent);  // written: Alpaca answered
+        for (const auto& r : send_alpaca_bracket(rig, ops)) {
+            INFO(r.message.toStdString());
+            CHECK(r.sent);
+        }  // written: Alpaca answered
         for (const auto& op : ops)
             REQUIRE(swa_test::conformance::wait([&] { return rec.state(op.request.order_ref) == market::OrderState::Rejected; }));
     }
     SECTION("the reply is lost: the entry is looked up, the legs found by the next reconcile") {
         rig.book.lost_reply_ = true;
-        for (const auto& r : send_alpaca_bracket(rig, ops)) CHECK(r.sent);
+        for (const auto& r : send_alpaca_bracket(rig, ops)) {
+            INFO(r.message.toStdString());
+            CHECK(r.sent);
+        }
         REQUIRE(swa_test::conformance::wait([&] { return rec.state(ops[0].request.order_ref) == market::OrderState::Working; }));
         std::optional<market::ReconcileResult> res;
         rig.router->reconcile([&](market::ReconcileResult r) { res = r; });
@@ -2205,7 +2213,10 @@ TEST_CASE("after a restart, Alpaca bracket legs are known by the ids the order s
     OrderRig rig;
     rig.open();
     const auto ops = alpaca_bracket(rig);
-    for (const auto& r : send_alpaca_bracket(rig, ops)) CHECK(r.sent);
+    for (const auto& r : send_alpaca_bracket(rig, ops)) {
+        INFO(r.message.toStdString());
+        CHECK(r.sent);
+    }
     swa_test::spin(100);
     // A new router: the app restarted. It knows nothing of the bracket.
     auto lt = std::make_unique<FakeHttp>();
@@ -2221,7 +2232,10 @@ TEST_CASE("after a restart, Alpaca bracket legs are known by the ids the order s
         std::optional<market::ReconcileResult> res;
         rig.router->reconcile([&](market::ReconcileResult r) { res = r; });
         REQUIRE(swa_test::conformance::wait([&] { return res.has_value(); }));
-        for (int k = 1; k < 3; ++k) CHECK(rec.state(ops[k].request.order_ref) == market::OrderState::Working);
+        // The recorder hears the hub's queued delivery, which can still be on its way when the reconcile answers (the
+        // order service's own checks are queued behind it): wait for the state rather than reading it at once.
+        for (int k = 1; k < 3; ++k)
+            CHECK(swa_test::conformance::wait([&] { return rec.state(ops[k].request.order_ref) == market::OrderState::Working; }));
         // An exit the reads don't return is looked up by its Alpaca id, never by a client id.
         rig.book.orders[rig.book.last_bracket[2]]["status"] = "canceled";
         rig.book.orders[rig.book.last_bracket[2]]["submitted_at"] = "2020-01-01T00:00:00Z";
@@ -2230,7 +2244,7 @@ TEST_CASE("after a restart, Alpaca bracket legs are known by the ids the order s
         rig.router->reconcile([&](market::ReconcileResult r) { res = r; });
         REQUIRE(swa_test::conformance::wait([&] { return res.has_value(); }));
         CHECK(rig.book.id_reads > by_id);
-        CHECK(rec.state(ops[2].request.order_ref) == market::OrderState::Cancelled);
+        CHECK(swa_test::conformance::wait([&] { return rec.state(ops[2].request.order_ref) == market::OrderState::Cancelled; }));
     }
     SECTION("the app stopped before the reply: the exits are the entry's, by role") {
         rig.router->watch_orders({{ops[0].request.order_ref, "PA1234567", true, {}, market::BracketRole::Entry}});
@@ -2238,6 +2252,11 @@ TEST_CASE("after a restart, Alpaca bracket legs are known by the ids the order s
         std::optional<market::ReconcileResult> res;
         rig.router->reconcile([&](market::ReconcileResult r) { res = r; });
         REQUIRE(swa_test::conformance::wait([&] { return res.has_value(); }));
+        const auto exits = [&] {
+            return std::count_if(rec.updates.begin(), rec.updates.end(),
+                                 [](const market::OrderUpdate& u) { return u.details && market::is_exit(u.details->bracket_role); });
+        };
+        CHECK(swa_test::conformance::wait([&] { return exits() >= 2; }));  // the hub's delivery may still be queued
         int legs = 0;
         for (const auto& u : rec.updates)
             if (u.details && market::is_exit(u.details->bracket_role)) {
@@ -2260,7 +2279,10 @@ TEST_CASE("Alpaca bracket legs held for their entry are not published as outside
     rig.book.bracket_entry_event = false;
     rig.lane_shared->delay = [](const market::HttpRequest& r) { return r.method == "POST" ? 4500 : 0; };
     const auto ops = alpaca_bracket(rig);
-    for (const auto& r : send_alpaca_bracket(rig, ops)) CHECK(r.sent);
+    for (const auto& r : send_alpaca_bracket(rig, ops)) {
+        INFO(r.message.toStdString());
+        CHECK(r.sent);
+    }
     for (int k = 1; k < 3; ++k)
         REQUIRE(swa_test::conformance::wait([&] { return rec.broker_id_of(ops[k].request.order_ref) == rig.book.last_bracket[k]; }, 9000));
     for (const auto& u : rec.updates) CHECK(u.app_owned);
@@ -2308,7 +2330,10 @@ TEST_CASE("after a restart, the legs of the app's Alpaca bracket take their refs
     OrderRig rig;
     rig.open();
     const auto ops = alpaca_bracket(rig);
-    for (const auto& r : send_alpaca_bracket(rig, ops)) CHECK(r.sent);
+    for (const auto& r : send_alpaca_bracket(rig, ops)) {
+        INFO(r.message.toStdString());
+        CHECK(r.sent);
+    }
     swa_test::spin(100);
     auto lt = std::make_unique<FakeHttp>();
     lt->shared->handler = [&](const market::HttpRequest& r) { return rig.book.answer(r); };
@@ -2321,5 +2346,6 @@ TEST_CASE("after a restart, the legs of the app's Alpaca bracket take their refs
     std::optional<market::ReconcileResult> res;
     rig.router->reconcile([&](market::ReconcileResult r) { res = r; });
     REQUIRE(swa_test::conformance::wait([&] { return res.has_value(); }));
-    for (int k = 1; k < 3; ++k) CHECK(rec.broker_id_of(ops[k].request.order_ref) == rig.book.last_bracket[k]);
+    for (int k = 1; k < 3; ++k)  // the hub's delivery may still be queued when the reconcile answers
+        CHECK(swa_test::conformance::wait([&] { return rec.broker_id_of(ops[k].request.order_ref) == rig.book.last_bracket[k]; }));
 }
