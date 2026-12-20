@@ -105,7 +105,13 @@ void key_request(QByteArray& k, const market::OrderRequest& r) {
          QByteArray::number(int(r.side)) + '\x1f' + QByteArray::number(r.quantity, 'g', 17) + '\x1f' +
          QByteArray::number(r.limit_price, 'g', 17) + '\x1f' + QByteArray::number(r.stop_price, 'g', 17) + '\x1f' +
          QByteArray::number(int(r.type)) + '\x1f' +
-         QByteArray::number(int(r.tif)) + '\x1f' + QByteArray::number(int(r.effect)) + '\x1e';
+         QByteArray::number(int(r.tif)) + '\x1f' + QByteArray::number(int(r.effect)) + '\x1f';
+    if (r.trigger) {
+        const auto& t = *r.trigger;
+        k += t.contract_ref.toUtf8() + '\x1f' + QByteArray::number(qlonglong(t.instrument)) + '\x1f' + (t.at_or_above ? '1' : '0') +
+             QByteArray::number(t.price, 'g', 17) + '\x1f' + QByteArray::number(int(t.method)) + (t.regular_hours_only ? '1' : '0');
+    }
+    k += '\x1e';
 }
 
 // What validation, the cancel rule and the netting read of an order, as bytes: two orders with the same key are the same
@@ -115,7 +121,8 @@ QByteArray order_key(const TrackedOrder& o) {
     k += QByteArray::number(int(o.state)) + '\x1f' + o.broker.toUtf8() + '\x1f' + o.account.toUtf8() + '\x1f' +
          o.broker_order_id.toUtf8() + '\x1f' + o.perm_ref.toUtf8() + '\x1f' + o.broker_status.toUtf8() + '\x1f' +
          o.replaced_by.toUtf8() + '\x1f' + o.replaces.toUtf8() + '\x1f';
-    const bool flags[] = {o.app_owned, o.final_from_error, o.amend_waiting, o.pending_cancel, o.resolved, o.dispatched, o.maybe_sent};
+    const bool flags[] = {o.app_owned,  o.final_from_error, o.amend_waiting,   o.pending_cancel,    o.resolved,
+                          o.dispatched, o.maybe_sent,       o.changed_outside, o.conditions_outside};
     for (bool f : flags) k += f ? '1' : '0';
     k += '\x1f' + QByteArray::number(o.status_filled, 'g', 17) + '\x1f' + QByteArray::number(o.net_floor, 'g', 17) + '\x1e';
     key_request(k, o.request);
@@ -148,6 +155,10 @@ bool is_echo(const TrackedOrder& o, const market::OrderUpdate& u) {
         if (market::has_limit(d.type) && !same_price(d.limit_price, r.limit_price)) return false;
         if (market::has_stop(d.type) && !same_price(d.stop_price, r.stop_price)) return false;
         if (!o.app_owned && d.symbol != r.instrument.code) return false;
+        // B9: conditions changed in TWS come in a report that says nothing else new. An order already known to have
+        // conditions the app can't read stays an echo, so a reconcile doesn't journal it again.
+        if (!market::same_trigger(d.trigger, r.trigger)) return false;
+        if (d.conditions_unread && !o.conditions_outside) return false;
     }
     return true;
 }
@@ -702,9 +713,13 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
             return out;
         }
         if (target->changed_outside && d.kind == market::OrderOp::Amend) {
-            add(Issue::Refusal, "order.changed_outside",
-                tr("This order was changed outside the app to another type (%1). Change it where it was changed, or cancel it here.")
-                    .arg(market::order_type_code(target->request.type)));
+            if (target->conditions_outside)
+                add(Issue::Refusal, "order.changed_outside",
+                    tr("This order's conditions were changed outside the app. Change it where it was changed, or cancel it here."));
+            else
+                add(Issue::Refusal, "order.changed_outside",
+                    tr("This order was changed outside the app to another type (%1). Change it where it was changed, or cancel it here.")
+                        .arg(market::order_type_code(target->request.type)));
             return out;
         }
         // An amend or cancel goes by the broker's order id, which names the order only for the client that placed it: sent as
@@ -855,13 +870,28 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
                 tr("The total quantity must be more than the %1 already filled.").arg(qty_text(filled)));
         }
         auto same = [](double a, double b) { return (std::isnan(a) && std::isnan(b)) || std::abs(a - b) < kEps; };
-        const bool same_price = same(r.limit_price, target->request.limit_price) && same(r.stop_price, target->request.stop_price);
+        const bool same_price = same(r.limit_price, target->request.limit_price) && same(r.stop_price, target->request.stop_price) &&
+                                market::same_trigger(r.trigger, target->request.trigger);
         if (std::abs(r.quantity - target->request.quantity) < kEps && same_price)
             add(Issue::Refusal, "amend.nochange", tr("Nothing to change: the quantity and price are the same."));
+        // B9: an amend may move a trigger's level, nothing else of it. Added, dropped, or watching another contract, side,
+        // price kind or session, the exit would fire where the owner didn't confirm it (or, without one, at once).
+        if (!market::same_trigger_shape(r.trigger, target->request.trigger))
+            add(Issue::Refusal, "amend.trigger", tr("A change can move the price this order waits for, but not add, remove or redirect it."));
     }
     if (!caps.order_types.contains(r.type)) add(Issue::Refusal, "type", tr("The broker doesn't take this order type here."));
     if (!caps.tifs.contains(r.tif)) add(Issue::Refusal, "tif", tr("The broker doesn't take this time in force here."));
     if (r.instrument.is_option() && !caps.options) add(Issue::Refusal, "options", tr("The broker doesn't take option orders here."));
+    // B9: an order that waits for another contract's price. Only an option bracket's exits do (B10), on a broker that holds
+    // the condition (IB). The routers refuse one they can't hold too (op_problem).
+    if (r.trigger) {
+        if (!caps.conditional_exits)
+            add(Issue::Refusal, "trigger.broker", tr("The broker can't hold an order that waits for another contract's price."));
+        else if (!market::is_exit(r.bracket_role) || !r.instrument.is_option())
+            add(Issue::Refusal, "trigger.where", tr("Only an option bracket's exits wait for the underlying's price."));
+        else if (r.trigger->contract_ref.isEmpty() || !market::valid_price(r.trigger->price))
+            add(Issue::Refusal, "trigger.incomplete", tr("The price this exit waits for is incomplete: its contract or its level is missing."));
+    }
     if (r.contract.ref.isEmpty()) {
         add(Issue::Refusal, "contract.unresolved", tr("The broker hasn't identified this contract."));
         return out;
@@ -2120,7 +2150,30 @@ bool amend_landed(const TrackedOrder& o, const market::OrderUpdate& u) {
     const auto& a = *o.pending_amend;
     return std::abs(u.details->quantity - a.quantity) < kEps &&
            (!market::has_limit(a.type) || std::abs(u.details->limit_price - a.limit_price) < kEps) &&
-           (!market::has_stop(a.type) || std::abs(u.details->stop_price - a.stop_price) < kEps);
+           (!market::has_stop(a.type) || std::abs(u.details->stop_price - a.stop_price) < kEps) && !u.details->conditions_unread &&
+           market::same_trigger(u.details->trigger, a.trigger);
+}
+
+// The broker holds other conditions than the app sent (B9): added or removed in TWS, watching something else, or
+// conditions the app can't read. An app amend re-sends the whole order, its conditions with it, so it would undo that
+// change. A trigger whose level alone differs is the broker's truth about it, as a limit price is (an app amend that
+// didn't land, or one moved in TWS): the app takes the broker's level.
+bool conditions_changed(const market::OrderRequest& r, const market::OrderDetails& d) {
+    return d.conditions_unread || !market::same_trigger_shape(d.trigger, r.trigger);
+}
+
+// An app order whose conditions were changed outside the app: it shows the broker's trigger (none, if the app can't read
+// it), and the app keeps its hands off but for a cancel.
+void adopt_changed_conditions(TrackedOrder& o, const market::OrderDetails& d) {
+    std::optional<market::PriceTrigger> t = d.trigger;
+    // The broker names the watched contract by its ref only: the app's names for it carry over while it's the same one.
+    if (t && o.request.trigger && t->contract_ref == o.request.trigger->contract_ref) {
+        t->instrument = o.request.trigger->instrument;
+        t->symbol = o.request.trigger->symbol;
+    }
+    o.request.trigger = t;
+    o.changed_outside = true;
+    o.conditions_outside = true;
 }
 
 // An app order changed outside the app to another type: it takes the broker's type, prices and quantity (never its symbol
@@ -2142,6 +2195,7 @@ void apply_outside_details(TrackedOrder& o, const market::OrderDetails& d) {
     o.request.type = d.type;
     o.request.limit_price = d.limit_price;
     o.request.stop_price = d.stop_price;
+    o.request.trigger = d.trigger;
     o.request.tif = d.tif;
 }
 
@@ -2309,6 +2363,14 @@ void OrderService::on_update(const QString& broker_id, const market::OrderUpdate
             o->message = tr("Changed outside the app to %1: the app no longer modifies it, but can cancel it.")
                              .arg(market::order_type_code(u.details->type));
         } else if (o->app_owned && u.details && live_next && u.details->quantity > 0 && u.details->type == o->request.type) {
+            if (conditions_changed(o->request, *u.details) && !amend_landed(*o, u)) {
+                // B9: the broker holds other conditions than the app sent (changed in TWS, or added there). The app would
+                // undo them with its next amend, so it no longer amends the order; it shows the broker's, each time. A
+                // pending amend stays in the netting, as with a changed type.
+                if (!o->conditions_outside)
+                    o->message = tr("Its conditions were changed outside the app: the app no longer modifies it, but can cancel it.");
+                adopt_changed_conditions(*o, *u.details);
+            }
             if (amend_landed(*o, u)) {
                 o->request = *o->pending_amend;
                 clear_pending_amend(*o);
@@ -2316,6 +2378,9 @@ void OrderService::on_update(const QString& broker_id, const market::OrderUpdate
                 o->request.quantity = u.details->quantity;  // what is shown; the netting still counts the amend
                 if (std::isfinite(u.details->limit_price)) o->request.limit_price = u.details->limit_price;
                 if (std::isfinite(u.details->stop_price)) o->request.stop_price = u.details->stop_price;
+                // B9: the same shape (taken above when it wasn't), so only the level can differ.
+                if (o->request.trigger && u.details->trigger && market::valid_price(u.details->trigger->price))
+                    o->request.trigger->price = u.details->trigger->price;
             }
         }
     }
@@ -2458,23 +2523,32 @@ void OrderService::reconcile(const QString& broker_id) {
         const quint64 asked = ++reconcile_seq_;
         b->router->reconcile([self, id, asked](market::ReconcileResult r) {
             if (!self) return;
-            auto* br = self->broker(id);
-            if (!br) return;
-            br->last_reconcile = self->now();
-            if (r.ok) br->reconciled_ok_seq = std::max(br->reconciled_ok_seq, asked);
-            for (auto& o : self->orders_)
-                if (o.broker == id && o.state == OrderState::Unknown) {
-                    o.checked = r.sources;
-                    if (!r.ok && !r.message.isEmpty()) o.message = r.message;
-                    self->changed(o);
-                }
-            qInfo().noquote() << "Orders reconciled with" << id << (r.ok ? "" : "(incomplete: " + r.message + ")") << r.sources.join(", ");
-            // Every bracket of this broker is checked again: a check lost to a restart (the journal already said the entry
-            // ended; the broker's report is an echo) or a cancel that failed is made here (B2).
-            for (auto it = self->brackets_.cbegin(); it != self->brackets_.cend(); ++it)
-                if (const auto* e = self->order(it.value().value(0)); e && e->broker == id) self->schedule_orphan_check(it.key());
+            // One queued turn later: the router's reports reach the service through the hub, one more queued step than this
+            // answer. Every report the router published before it answered is applied first, so an exit TWS listed isn't
+            // taken for one it never had (the bracket's orphan check reads the reconcile's count; found in B9's tests).
+            QMetaObject::invokeMethod(self, [self, id, asked, r] {
+                if (self) self->reconciled(id, asked, r);
+            }, Qt::QueuedConnection);
         });
     }
+}
+
+void OrderService::reconciled(const QString& id, quint64 asked, const market::ReconcileResult& r) {
+    auto* br = broker(id);
+    if (!br) return;
+    br->last_reconcile = now();
+    if (r.ok) br->reconciled_ok_seq = std::max(br->reconciled_ok_seq, asked);
+    for (auto& o : orders_)
+        if (o.broker == id && o.state == OrderState::Unknown) {
+            o.checked = r.sources;
+            if (!r.ok && !r.message.isEmpty()) o.message = r.message;
+            changed(o);
+        }
+    qInfo().noquote() << "Orders reconciled with" << id << (r.ok ? "" : "(incomplete: " + r.message + ")") << r.sources.join(", ");
+    // Every bracket of this broker is checked again: a check lost to a restart (the journal already said the entry ended;
+    // the broker's report is an echo) or a cancel that failed is made here (B2).
+    for (auto it = brackets_.cbegin(); it != brackets_.cend(); ++it)
+        if (const auto* e = order(it.value().value(0)); e && e->broker == id) schedule_orphan_check(it.key());
 }
 
 void OrderService::watch_open_orders(Broker& b) const {
@@ -2571,6 +2645,7 @@ TrackedOrder OrderService::from_journal(const JournalOrder& j) const {
     for (const auto& x : j.executions) o.executions[x.exec_id] = x;
     // The broker last described it as another type: it was changed outside the app before the restart.
     if (j.reported && j.reported->type != o.request.type) adopt_changed_type(o, *j.reported);
+    else if (j.reported && o.app_owned && conditions_changed(o.request, *j.reported)) adopt_changed_conditions(o, *j.reported);
     const auto st = j.state.value_or(OrderState::Submitting);
     if (terminal(st)) {
         o.state = st;

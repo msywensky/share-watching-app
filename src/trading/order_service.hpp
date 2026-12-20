@@ -154,6 +154,9 @@ struct TrackedOrder {
     // An app order whose type the broker now reports differently (changed in TWS, say). It shows the broker's order, and
     // the app refuses to amend it: an amend from the app would send the old type back. Cancel still works.
     bool changed_outside{false};
+    // B9: what changed outside is the order's conditions (the broker holds another trigger than the app sent, or conditions
+    // the app can't read). changed_outside is set with it.
+    bool conditions_outside{false};
     QStringList checked;       // sources the last reconciliation checked
     quint64 reconcile_mark{0}; // the service's reconcile count when this order was added, then when it was sent (B3); 0 for one read from the journal
     Millis created{0}, updated{0};
@@ -458,6 +461,7 @@ private:
                     const QString& exclude_bracket) const;
     // Exits whose entry ended with nothing filled are cancelled by the app (queued: checked once the event loop turns).
     void schedule_orphan_check(const QString& bracket_id);
+    void reconciled(const QString& broker_id, quint64 asked, const market::ReconcileResult& r);  // a reconcile's answer, applied
     void cancel_orphans(const QString& bracket_id);
     // What a bracket's legs in one role have filled, across a replace chain.
     double role_filled(const QString& bracket_id, market::BracketRole role) const;

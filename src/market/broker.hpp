@@ -39,6 +39,31 @@ inline bool is_exit(BracketRole r) { return r == BracketRole::TakeProfit || r ==
 QString bracket_role_key(BracketRole r);                          // "entry", "take_profit", "stop_loss"; "" for None
 BracketRole bracket_role_from_key(const QString& key);            // None for anything else
 enum class Tif : std::uint8_t { Day };
+
+// The price an order waits for at the broker before the broker sends it (decision 0018, B9): IB's price condition on
+// another contract. An option bracket's exits wait for the underlying's price (B10). The broker holds the condition, so
+// it works with the app closed.
+enum class TriggerMethod : std::uint8_t {
+    Last,      // the last trade
+    Midpoint,  // the midpoint of the bid and the ask
+};
+QString trigger_method_key(TriggerMethod m);                          // "last", "mid"
+std::optional<TriggerMethod> trigger_method_from_key(const QString& key);
+struct PriceTrigger {
+    InstrumentId instrument{0};   // the watched contract as the app knows it (an option's underlying); 0 where unknown
+    QString symbol;               // its symbol, for display
+    QString contract_ref;         // its broker identity (IB's conId), from IOrderRouter::resolve()
+    bool at_or_above{true};       // met at or above `price` (true), or at or below it (false)
+    double price{kNaN};
+    TriggerMethod method{TriggerMethod::Last};
+    bool regular_hours_only{true};  // judged only in the watched contract's regular trading hours
+};
+// The same condition at the broker but for its price: both or neither, and then the same contract, direction, method and
+// hours. What an amend may not change.
+bool same_trigger_shape(const std::optional<PriceTrigger>& a, const std::optional<PriceTrigger>& b);
+// The same condition at the broker: the same shape and price (within kEps). Two empty ones are the same.
+bool same_trigger(const std::optional<PriceTrigger>& a, const std::optional<PriceTrigger>& b);
+
 // Whether an order opens or closes a position (Alpaca's position_intent, with the side). Decided by OrderService at the
 // confirmation from the complete positions, net of the open closing orders, and pinned by the confirmation's hash. Unset
 // on an order from outside the app, or one journaled before A4.
@@ -86,6 +111,9 @@ struct BrokerCapabilities {
     bool bracket_leg_modify{false};
     // Cancelling one order of a bracket cancels the rest of its group (Alpaca): the entry and the other exit with it.
     bool cancel_cancels_bracket{false};  // a working leg can be amended (IB re-sends it; Alpaca may not: D8)
+    // The broker holds an order until another contract's price meets a trigger (OrderRequest::trigger; B9: IB's price
+    // conditions). A router without it refuses an op that carries a trigger (op_problem).
+    bool conditional_exits{false};
     // The broker takes an open-or-close intent with each option order (Alpaca's position_intent). The order service then
     // never guesses one: an option order is refused while the positions aren't loaded, or are older than a fill on that
     // contract (Alpaca plan, decision 7).
@@ -171,6 +199,11 @@ struct OrderDetails {
     // (IB's OCA group, Alpaca's group_id). B4: the leg's role, where the broker says it (Alpaca's group_role).
     QString parent_broker_id, oca_group;
     BracketRole bracket_role{BracketRole::None};
+    // B9: the order's condition as the broker holds it, where the app can read it (one price condition, a method it
+    // knows). conditions_unread: the order has conditions the app can't represent (several, another kind, a condition
+    // that cancels the order, ...); `trigger` is then empty.
+    std::optional<PriceTrigger> trigger;
+    bool conditions_unread{false};
 };
 
 struct OrderUpdate {
@@ -227,6 +260,9 @@ struct OrderRequest {
     QString bracket_id;
     BracketRole bracket_role{BracketRole::None};
     QString parent_ref;
+    // B9: the order waits at the broker for this price on another contract (an option bracket's exit, B10). Bound by the
+    // confirmation's hash and journaled. A router without BrokerCapabilities::conditional_exits refuses it.
+    std::optional<PriceTrigger> trigger;
 };
 
 struct OrderPreview {
@@ -263,11 +299,14 @@ struct OrderOp {
     std::function<QString()> still_valid;
 };
 
-// The checks a router makes before it writes an op, in one place (both routers call it, at the front and at the write):
-// the op's connection generation against the current one, a block on trading, the deadline, then the order service's
-// still_valid. "" = it may be written; otherwise the reason it may not. `late` is the reason given once the deadline has passed.
+// The checks a router makes before it writes an op, in one place (every router calls it, at the front and at the write):
+// a trigger the router can't hold, the op's connection generation against the current one, a block on trading, the
+// deadline, then the order service's still_valid. "" = it may be written; otherwise the reason it may not. `late` is the
+// reason given once the deadline has passed. `conditional_exits` is the router's capability: a router that doesn't pass it
+// refuses every place or amend that carries a trigger, because sent without its trigger an exit would go to the market as
+// soon as its entry fills.
 QString op_problem(const OrderOp& op, quint64 current_generation, const QString& blocked, Millis now, Millis deadline,
-                   const QString& late);
+                   const QString& late, bool conditional_exits = false);
 
 // What happened when a router was handed an op. `sent` means the bytes went to the broker (the socket write,
 // or the HTTP request); refused ops were never transmitted.

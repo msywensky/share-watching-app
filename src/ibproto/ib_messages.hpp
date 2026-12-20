@@ -390,7 +390,22 @@ bool decode_pnl_single(FieldReader& r, PnlSingle& out);
 // execDetails and commissionReport were not seen (no orders on the paper account): their layouts come from
 // ib_async only. execDetails and commissionReport are confirmed in Phase 7 (fills from TWS, the portfolio's
 // [.ib-live] check), orderStatus and completedOrder in Phase 8 with the first paper orders. Single-leg orders only: no combo
-// legs, algos, conditions, scale or hedge fields are ever sent.
+// legs, algos, scale or hedge fields are ever sent. Price conditions are (bracket B9).
+
+// An order condition on a contract's price (bracket B9: an option exit that waits for its underlying). The layout is
+// ib_async 2.1.0's (order.py PriceCondition; client.py placeOrder; decoder.py openOrder and completedOrder): the type
+// (1), the conjunction, isMore, price, conId, exchange, triggerMethod. Confirmed on paper by the B9 spike
+// ("a real paper TWS takes an option bracket whose exits wait for the underlying's price").
+struct PriceCondition {
+    bool is_more{true};     // met at or above `price` (true), at or below it (false)
+    double price{0};
+    qint64 con_id{0};       // the contract whose price is watched
+    QString exchange;       // where its price is watched
+    int trigger_method{0};  // what counts as the price: 0 IB's default; the others in IB's order-condition documentation
+    bool or_next{false};    // joined to the next condition with "or" ("o") rather than "and" ("a")
+
+    bool operator==(const PriceCondition&) const = default;
+};
 
 // What we choose when placing an order. Everything else is sent as the server's default.
 struct OrderParams {
@@ -408,6 +423,10 @@ struct OrderParams {
     int parent_id{0};
     bool transmit{true};
     bool outside_rth{false};
+    // The order waits at IB until its conditions are met, then is sent (or, with conditions_cancel_order, cancelled).
+    QList<PriceCondition> conditions;
+    bool conditions_ignore_rth{false};    // the conditions are also judged outside regular trading hours
+    bool conditions_cancel_order{false};  // a met condition cancels the order instead of sending it
 };
 
 // A single-leg order only. Returns nothing for a combo (BAG) contract.
@@ -448,9 +467,13 @@ struct OrderInfo {
     int parent_id{0};
     bool what_if{false};
     double filled_quantity{0};  // completed orders only
-    // Orders with conditions carry condition fields whose layouts we do not decode. The state and the
-    // fields above are valid; the rest of the frame is skipped, and the caller must not modify the order.
+    // Conditions. Price conditions are read in full. A condition of any other kind (time, margin, ...: set in TWS) sets
+    // `conditions_unread`: the rest of the frame is skipped (the fields above stay valid; price_conditions may hold only
+    // those before it), and the caller must not modify the order.
     bool has_conditions{false};
+    QList<PriceCondition> price_conditions;
+    bool conditions_unread{false};
+    bool conditions_ignore_rth{false}, conditions_cancel_order{false};
 };
 
 struct OpenOrder {

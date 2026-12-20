@@ -43,7 +43,8 @@ the wire format, so message layouts were taken from two sources (decision 0009, 
 (1) loopback observation of the owner's own application talking to their paper TWS, and
 (2) `ib_async` 2.1.0, a reference only (not linked or vendored): BSD 2-Clause, Copyright (c) 2019-2023
 Ewald de Wit, Copyright (c) 2024 Matt Stancliff. Its licence text is reproduced in
-`docs/licenses/ib_async-BSD-2-Clause.txt`.
+`docs/licenses/ib_async-BSD-2-Clause.txt`. The layout of price conditions on orders (bracket plan B9) comes from it too,
+and was confirmed by a paper spike (decision 0018).
 (3) `rust-ibapi` (Rust, wboayue/rust-ibapi, MIT, Copyright (c) 2022 Wil Boayue), a reference only (not linked or
 vendored). Its `docs/wire-facts/orders.md` records behaviour observed by its author on paper Gateway and TWS sessions
 (servers 220 to 226). Only those observed facts are used (for example, that a whatIf answer can come in two frames, and

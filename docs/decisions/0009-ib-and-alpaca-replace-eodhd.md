@@ -307,6 +307,7 @@ connection closes on any leftover (fail closed), so a clean live run against pap
 | Orders | cancelOrder, reqIds, reqAllOpenOrders, reqCompletedOrders, reqExecutions and their end markers | Requests sent live and answered with the end markers; the encoded layouts match `ib_async`. Confirm in Phase 8 with real paper orders |
 | Orders | execDetails, commissionReport | `ib_async` only (no fills on the paper account). Confirm in Phase 7, which first shows fills (from orders entered in TWS), together with whether they arrive live for orders from outside the app ("a real paper TWS reports the portfolio messages") |
 | Orders | orderStatus, completedOrder | `ib_async` only (no orders on the paper account). Confirm in Phase 8 with the first paper orders |
+| Orders | Price conditions in placeOrder, openOrder and completedOrder (bracket plan B9) | `ib_async` 2.1.0 (`client.py` placeOrder, `decoder.py` openOrder and completedOrder, `order.py` PriceCondition), confirmed on paper on 2026-12-19 (decision 0018, "B9 paper spike"): the spike's placeOrder frames were taken and its openOrder frames read back as sent, and a completed-orders request then read 18 of its cancelled orders through their conditions, the connection reading every frame. Other condition kinds are not decoded (the rest of the frame is skipped, as before) |
 
 Findings worth keeping:
 

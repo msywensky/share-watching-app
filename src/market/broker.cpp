@@ -117,6 +117,26 @@ QString bracket_role_key(BracketRole r) {
     return {};
 }
 
+QString trigger_method_key(TriggerMethod m) {
+    return m == TriggerMethod::Midpoint ? QStringLiteral("mid") : QStringLiteral("last");
+}
+
+std::optional<TriggerMethod> trigger_method_from_key(const QString& key) {
+    if (key == QLatin1String("last")) return TriggerMethod::Last;
+    if (key == QLatin1String("mid")) return TriggerMethod::Midpoint;
+    return std::nullopt;
+}
+
+bool same_trigger_shape(const std::optional<PriceTrigger>& a, const std::optional<PriceTrigger>& b) {
+    if (!a || !b) return !a && !b;
+    return a->contract_ref == b->contract_ref && a->at_or_above == b->at_or_above && a->method == b->method &&
+           a->regular_hours_only == b->regular_hours_only;
+}
+
+bool same_trigger(const std::optional<PriceTrigger>& a, const std::optional<PriceTrigger>& b) {
+    return same_trigger_shape(a, b) && (!a || std::abs(a->price - b->price) < kEps);
+}
+
 BracketRole bracket_role_from_key(const QString& key) {
     if (key == QLatin1String("entry")) return BracketRole::Entry;
     if (key == QLatin1String("take_profit")) return BracketRole::TakeProfit;
@@ -167,7 +187,13 @@ PriceCheck price_for(const MarketQuote& q, Side side, Strictness strictness, Mil
 }
 
 QString op_problem(const OrderOp& op, quint64 current_generation, const QString& blocked, Millis now, Millis deadline,
-                   const QString& late) {
+                   const QString& late, bool conditional_exits) {
+    if (op.kind != OrderOp::Cancel && op.request.trigger) {
+        if (!conditional_exits) return QObject::tr("This broker can't hold an order that waits for another contract's price.");
+        const PriceTrigger& t = *op.request.trigger;
+        if (t.contract_ref.isEmpty() || !valid_price(t.price))
+            return QObject::tr("The price this order waits for is incomplete: its contract or its level is missing.");
+    }
     if (op.connection_generation != current_generation) return QObject::tr("The connection changed since the order was confirmed.");
     if (!blocked.isEmpty()) return blocked;
     if (deadline > 0 && now > deadline) return late;

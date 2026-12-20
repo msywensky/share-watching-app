@@ -106,7 +106,7 @@ refuses it, and the chart doesn't offer the tool for that account.
 
 **The two exits are one OCO pair on every broker.** When one exit fills, the broker cancels the other. IB: the two
 children share the entry as parent **and** one OCA group (`oca_group` = the bracket id, OCA type "cancel the others with
-block"). IB treats a bracket's attached children as one-cancels-all by itself. The explicit group costs nothing, the
+block"; the B9 spike saw IB rename an option bracket's group to its own number, so a modify carries the name TWS reports). IB treats a bracket's attached children as one-cancels-all by itself. The explicit group costs nothing, the
 encoder writes it already, and it doesn't depend on that default. B3's paper check confirms that a fill cancels the
 sibling. Alpaca: the `bracket` order class is documented as OCO; B4 confirms it on paper. The demo broker cancels the
 sibling on fill, and the conformance suite requires it of every router with `brackets`.
@@ -883,6 +883,24 @@ be relaxed here, with tests. Stock brackets are done here.
 - Encoding price conditions in `encode_place_order` (from IB's public documentation), `conditional_exits` capability.
 - Reading our own conditions back from openOrder, so the app's exits aren't "conditions the app doesn't read".
 - The trigger method and regular-hours setting.
+
+**As built (2026-12-19).** The spike ran on paper: IB takes the conditions on attached children, holds them in one OCA group
+(named by IB) and reads them back as sent. The results, and the open question about market data, are in 0018 "B9 paper
+spike". The code is described in 0018 "B9 as built". In short:
+- The layout comes from `ib_async` 2.1.0, as decision 0009 allows, not from IB's public documentation, which doesn't give
+  the wire format. The spike confirms it.
+- `market::PriceTrigger` is on the request, journaled only when present and bound by the confirmation's hash. Every
+  router without `conditional_exits` refuses a trigger (`op_problem`), and IB re-sends it with every modify.
+- The order service takes a trigger only on an option bracket's exit (none before B10), lets an amend move only its
+  level, and stops amending an app order whose conditions were changed in TWS.
+- **Moved to B10:** the trigger method and the regular-hours choice are fields of the trigger, and their Settings →
+  Trading fields come with B10's ticket.
+- **For B10:** it refuses an option bracket whose underlying the app can't see live from IB, since the spike couldn't
+  show what IB does without the data.
+
+`[ibproto]` covers the conditions' encoding and read-back; `[ib][orders][trigger]` the router; `[trading][trigger]` the
+order service and the journal; `[conformance]` the refusal by a router without them. The spike is the hidden `[.ib-live]`
+test "a real paper TWS takes an option bracket whose exits wait for the underlying's price".
 
 ### B10. Option brackets on the chart (IB)
 

@@ -764,3 +764,27 @@ TEST_CASE("an outside row a bracket leg made before it was named never takes the
     publish(rig, u);
     REQUIRE(rig.spin_until([&] { return leg(rig, r, 2).state == OrderState::Cancelled; }));
 }
+
+TEST_CASE("a broker that can't hold conditions gets no order with a trigger (B9)", "[trading][trigger]") {
+    TradeRig rig;  // the demo broker: no conditional exits
+    REQUIRE_FALSE(rig.broker->capabilities().conditional_exits);
+    swa::orders::Draft d;
+    d.request = rig.request(TradeRig::stock(), Side::Sell, 10, 10.40);
+    market::PriceTrigger t;
+    t.contract_ref = "demo:DEMO2";
+    t.price = 12;
+    d.request.trigger = t;
+    CHECK(has(rig.svc->validate(d), "trigger.broker", Issue::Refusal));
+    CHECK_FALSE(rig.svc->confirm(d, {}));
+    // A confirmation made some other way is refused at the submit, and the router would refuse it too (conformance).
+    const int before = rig.broker->dispatched();
+    swa::orders::Confirmation forged;
+    forged.draft = d;
+    forged.hash = swa::orders::payload_hash(d.kind, d.request, {});
+    forged.generation = rig.broker->connection_generation();
+    forged.account = d.request.account;
+    forged.paper = market::PaperFlag::Paper;
+    forged.expires_at = QDateTime::currentMSecsSinceEpoch() + 30000;
+    CHECK_FALSE(rig.svc->submit(forged).sent);
+    CHECK(rig.broker->dispatched() == before);
+}

@@ -46,7 +46,7 @@ What the brokers document (checked 2026-12-16):
   exits is warned about before a sell from the ticket and flagged after.
 - The chart gains an order overlay built in `swa_ui`, as the Trades layer is (0016).
 - Option brackets depend on a paper check (B9): whether IB accepts price conditions on attached orders. If it doesn't, the
-  plan comes back for review.
+  plan comes back for review. It does: see "B9 paper spike" below.
 
 ## B1 as built (2026-12-16)
 
@@ -144,3 +144,115 @@ happened against what the app showed:
   open line. Should one give way?
 - **The gallery.** `SWA_BRACKET_GALLERY=<dir> swa_tests "[.screenshot][gallery]"` writes the bracket's states in both
   themes, for review.
+
+## B9 paper spike (2026-12-19)
+
+Run by the assistant at the owner's go-ahead, on the owner's IB Gateway (paper, a DU account, port 4002, server version 178),
+with `SWA_IB_LIVE_PORT=4002 swa_tests "a real paper TWS takes an option bracket whose exits wait for the underlying's price"`.
+It was a Saturday: IB held every order, with warning 399 ("will not be placed at the exchange until 2026-12-21 09:30:00
+US/Eastern"). Each bracket:
+- **Entry:** a limit buy of one deep in-the-money SPY call (the highest strike at most 90% of the last close, the first
+  expiry a week or more out) at $0.05, sent untransmitted.
+- **Exits:** two option orders, each with one price condition on SPY, at +50% and -50% of the close. Both were attached
+  to the entry, in one OCA group (type 2), and the stop's write transmitted the bracket.
+- **Ending:** the entry's cancel.
+
+Every bracket the spike placed ended with all three legs Cancelled. (The repo records no prices, contracts or ids from
+the runs: THIRD_PARTY_NOTICES, "Market data".)
+
+| Question | On paper |
+|---|---|
+| Does IB take a price condition on an attached child? | **Yes.** Both exits were PreSubmitted under the entry. The only message was 399 (market closed) |
+| Do the children stay one OCA group? | **Yes.** IB put both in one group, but named it itself (a nine-digit number), replacing the name sent |
+| Are the conditions read back as sent? | **Yes:** the conjunction (`a`), above or below, the price, the underlying's conId, `SMART`, the trigger method, `conditionsIgnoreRth` and `conditionsCancelOrder`. The connection read every openOrder frame (it closes on one it can't read), which confirms `ib_async` 2.1.0's layout for price conditions |
+| Are completed orders read too? | **Yes.** After the runs, `[.ib-live]` "a real paper TWS previews an order and answers the order queries" asked for the completed orders (a what-if preview, no order). It read the spike's 18 cancelled exits through their price conditions to the end of each frame, with no unread conditions, and the connection stayed open |
+| Exit types and trigger methods | Accepted: a market exit and a limit exit; methods 0 (IB's default), 2 (last) and 8 (midpoint); conditions also judged outside regular hours |
+| Can a held exit's condition be moved? | **Yes,** when the modify carries the parent and the OCA group TWS reports. The router has done that since B3 (`legs_`, from openOrder). Re-sent with the app's own group name, the modify was refused with 10326 "OCA group revision is not allowed", and the order kept its condition |
+| Does the entry's cancel take the exits? | Yes, all three |
+| What happens without real-time data for the watched stock? | **Not answered:** SPY and NSRGY (OTC) both had real-time data on this account (reqMktData, real-time only, no error). IB took NSRGY's conditions as it took SPY's |
+
+Not answered on a weekend:
+- whether and when an exit fires;
+- which price (last or midpoint) IB uses then;
+- what it does without data.
+
+Those are B10's paper check, in regular hours.
+
+**The caveat, and the rule it sets for B10.** IB evaluates a price condition on its own servers. The spike could not show
+what IB does when the account has no real-time data for the watched contract. So B10 takes the plan's cautious branch:
+it refuses an option bracket whose underlying the app can't see live from IB (a real-time stream, not delayed), so a
+bracket that can't fire never looks healthy. If the owner's account lacks a subscription for some underlying, a paper
+run with `SWA_IB_SPIKE_NODATA=<that symbol>` answers the question.
+
+**The OCA group's name.** IB names an attached child's OCA group itself. Nothing in the app finds a bracket's legs by the
+group's name, and a modify carries what TWS reports. Whether IB renames a **stock** bracket's group too was not checked:
+B3's paper test now prints which name TWS reports.
+
+## B9 as built (2026-12-19)
+
+- **The wire.** `ibproto::PriceCondition`. `encode_place_order` writes the conditions after `randomizePrice`: the count,
+  then each condition, then `conditionsIgnoreRth` and `conditionsCancelOrder` (the last two only when there are any).
+  `decode_open_order` and `decode_completed_order` read price conditions in full and keep reading the frame after them.
+  A condition of any other kind (time, margin, ...) still skips the rest of the frame, as every condition did before
+  (`conditions_unread`), because only the price layout is confirmed on paper.
+- **The model.** `market::PriceTrigger` holds the watched contract (its broker ref), at-or-above or at-or-below, the
+  price, the method (`Last` or `Midpoint`) and regular hours only. It is on `OrderRequest::trigger` and, as the broker
+  reports it, on `OrderDetails::trigger`. `OrderDetails::conditions_unread` marks conditions the app can't represent.
+  `BrokerCapabilities::conditional_exits` is true on IB only.
+- **The routers.** `op_problem`, the check every router makes at the front and at the write, refuses a place or amend
+  that carries a trigger unless the router passes `conditional_exits`. It also refuses an incomplete trigger, with no
+  contract or no price. Alpaca and the demo broker refuse triggers without a change of their own, and so will a new
+  router. IB:
+  - writes the trigger as one price condition: on `SMART`, method 2 or 8, `conditionsIgnoreRth` from the regular-hours
+    flag;
+  - re-sends it with every modify (a modify without it would drop it);
+  - refuses an order whose trigger has no IB conId, a bracket with such a leg whole, and its preview.
+
+  Read back, one price condition on `SMART` by method 2 or 8 that sends the order is the app's kind of condition. Anything
+  else is "Has conditions the app doesn't read".
+- **The order service.**
+  - A trigger is taken only on an option bracket's exit, on a broker with `conditional_exits` (`trigger.broker`,
+    `trigger.where`, `trigger.incomplete`). Option brackets are still refused (`bracket.options`), so no order carries
+    one before B10.
+  - An amend may move the trigger's level and nothing else of it (`amend.trigger`), and a moved level is a change (no
+    `amend.nochange`).
+  - An app order whose conditions differ in shape at the broker is changed outside the app, and the app no longer
+    amends it (`TrackedOrder::conditions_outside`): a trigger added, removed or redirected in TWS, or conditions the app
+    can't read. Live, after a restart (from the journal) and from a reconcile alike. A cancel still works. Before B9, an
+    amend from the app would have re-sent such an order without its conditions.
+  - A level alone that differs is taken from the broker, as a limit price is.
+- **The journal.** The request's `trigger` is in `order_op.payload_json` only when present, so every other payload and
+  its hash are unchanged. It is bound by the confirmation's hash. A trigger that can't be read in full is kept present
+  but incomplete, so nothing sends the order without it. A status event's `raw_json` records the reported `trigger`, or
+  `conditions: "unread"`. No schema change.
+- **After the reviews.** The code review and the trading-safety review found one bug that matters:
+  - **The bug:** a report that changed only an order's conditions was dropped as a repeat (`is_echo`) once the order
+    was Working. A condition changed in TWS was missed until a restart, and the next drag from the app would have
+    re-sent the old one.
+  - **Now:** `is_echo` compares the trigger, and conditions it can't read count until the order is marked. The order
+    key (`order_key`, which the write's still-valid check reads) holds the trigger and both outside flags.
+  - **A second gate in IB's router:** it keeps each own order's conditions as TWS last reported them (`conditions_`),
+    and at the write it refuses a modify whose conditions differ in shape from them. That covers a change in TWS
+    between the order service's check and the write.
+  - **Other hardening:**
+    - `params_for` returns nothing when it can't write a trigger, and every caller refuses then, so nothing can drop one.
+    - A watched contract's ref must be IB's conId exactly as IB writes it back.
+    - A condition at a level of 0 or below isn't the app's.
+    - Taking the broker's conditions keeps the app's names for the watched contract.
+- **A B3 bug found by B9's tests.**
+  - **The race:** the order service took a reconcile's answer as soon as the router gave it. The router's reports
+    reach the service through the hub, one queued step later, so the answer could overtake reports TWS had sent before
+    it.
+  - **The effect:** an orphan check (B3) that ran in that gap took an exit TWS had listed for one that never reached
+    it, and cancelled the bracket. That could happen after a restart, with a working stock bracket whose exits are
+    held under their entry.
+  - **The fix:** the answer is now applied one queued turn later (`OrderService::reconciled`), after every report
+    published before it.
+- **Older builds.** A build from before B9 doesn't read the request's `trigger`, and has no "conditions changed outside"
+  rule. On a data folder where B10 placed option brackets, such a build could amend an exit without its condition, and
+  IB would then send it as soon as its entry fills. The journal's `user_version` doesn't protect against this: B9 changed
+  no schema, and the stores open a newer version anyway. The rule: **don't run a build from before B9 on a data folder
+  with option brackets open.** B10 should make a build refuse trading on an orders store newer than it knows.
+- **Not in B9: the settings.** The plan put "the trigger method and regular-hours setting" in B9. They are fields of the
+  trigger, bound by the confirmation, and their Settings → Trading fields come with B10's ticket, the first thing that
+  fills them in. Proposed defaults: the last price (what the chart draws) and regular hours only.

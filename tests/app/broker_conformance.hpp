@@ -364,6 +364,28 @@ inline void broker_conformance(BrokerTarget& t) {
         CHECK_FALSE(rec.state(op.request.order_ref).has_value());
     }
 
+    SECTION("an order that waits for another contract's price is refused untransmitted where the router can't hold it (B9)") {
+        // Sent without its trigger, an exit would go to the market as soon as its entry fills: a router without
+        // conditional_exits refuses any trigger, and every router refuses one with no contract or level.
+        auto incomplete = cf::place_op(t, cf::resolve(t), 1, t.working_price);
+        incomplete.request.trigger = PriceTrigger{};
+        CHECK_FALSE(cf::dispatch(t, incomplete).sent);
+        if (!caps.conditional_exits) {
+            auto op = cf::place_op(t, cf::resolve(t), 1, t.working_price);
+            PriceTrigger trig;
+            trig.contract_ref = "999";
+            trig.price = 1;
+            op.request.trigger = trig;
+            const auto r = cf::dispatch(t, op);
+            CHECK_FALSE(r.sent);
+            CHECK(r.message.contains("waits for another contract's price"));
+            spin(50);
+            CHECK_FALSE(rec.state(op.request.order_ref).has_value());
+        }
+        spin(50);
+        CHECK_FALSE(rec.state(incomplete.request.order_ref).has_value());
+    }
+
     const auto bc = cf::resolve(t);
     const auto op = cf::place_op(t, bc, 2, t.working_price);
     const QString ref = op.request.order_ref;
