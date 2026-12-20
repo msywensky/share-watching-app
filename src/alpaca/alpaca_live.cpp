@@ -485,6 +485,8 @@ void AlpacaLiveProvider::handle(const Value& msg) {
             std::lock_guard l(m_);
             e.generation = generation_;
             if ((e.updates & hub::TradeUpdatesLast) && std::isfinite(e.price)) last_price_.insert(sym, e.price);
+            if ((e.updates & hub::TradeUpdatesSessionLast) && std::isfinite(e.price) && e.time > session_last_time_.value(sym, 0))
+                session_last_time_.insert(sym, e.time);
             e.last = last_price_.value(sym, kNaN);
         }
         hub_.publish(hub::TradeTopic{id}, e);
@@ -538,12 +540,16 @@ void AlpacaLiveProvider::handle(const Value& msg) {
         st.low = d(msg.find("l"));
         st.last = d(msg.find("c"));
         st.volume = d(msg.find("v"));
-        st.time = now_ms();
+        // The bar covers every trade so far (as_of), but its close is the latest trade that set the session close.
+        // After hours that is the regular close, not the clock: with the clock's time the close would replace the
+        // after-hours last price. Unknown (no such trade streamed yet) is 0, which never replaces a known last price.
+        st.as_of = now_ms();
         const Millis t = ms(msg.find("t"));
         if (t) st.session_open_time = cal_.daily_bar_time("US", QDateTime::fromMSecsSinceEpoch(t, QTimeZone::UTC).date());
         st.provider = kId;
         {
             std::lock_guard l(m_);
+            st.time = session_last_time_.value(sym, 0);
             st.previous_close = prev_close_.value(sym, kNaN);
             st.generation = generation_;
         }

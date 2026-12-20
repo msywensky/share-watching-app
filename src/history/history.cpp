@@ -614,8 +614,10 @@ void HistoryService::ensure_live_sub(InstrumentId id) {
         hub::LiveBar lb;
         lb.instrument = st.instrument;
         lb.session = true;
-        lb.bar.t = st.time;
-        lb.bar.t_end = st.time + 60000;
+        // The figures cover every minute up to as_of (the minutes before it are part of the session bar).
+        const Millis at = st.as_of ? st.as_of : st.time;
+        lb.bar.t = at;
+        lb.bar.t_end = at + 60000;
         lb.bar.o = std::isfinite(st.open) ? st.open : st.last;
         lb.bar.h = std::isfinite(st.high) ? std::max(st.high, st.last) : st.last;
         lb.bar.l = std::isfinite(st.low) ? std::min(st.low, st.last) : st.last;

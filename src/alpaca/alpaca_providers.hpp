@@ -316,6 +316,7 @@ private:
     QHash<QString, InstrumentId> by_symbol_;
     QHash<QString, double> prev_close_;
     QHash<QString, double> last_price_;  // the last price that counts (SIP rules), per symbol
+    QHash<QString, Millis> session_last_time_;  // time of the latest streamed trade that set the session close, per symbol
     quint64 generation_{0};
     QString state_{"off"}, message_;
     QVector<hub::BrokerAccountStatus> accounts_;  // guarded by m_

@@ -559,6 +559,45 @@ TEST_CASE("a daily-bar subscription gets its previous close from one snapshot ca
     CHECK(stats.last().last == 11);
     CHECK(stats.last().previous_close == 9.0);
     CHECK(stats.last().origin == hub::FieldOrigin::Stream);
+    CHECK(stats.last().time == 0);  // no trade that sets the close streamed yet: unknown, never the clock
+    CHECK(stats.last().as_of > 0);
+    // After hours the daily bar's close is the regular close: its time is the trade that set it, not the clock.
+    const Millis close_trade = utc(2025, 11, 24, 20, 59) + 59000;  // 15:59:59 New York
+    rig.server.send_trade("SYNA", 11, close_trade, {"@"}, "C");
+    rig.server.send_trade("SYNA", 11.5, utc(2025, 11, 24, 22, 0), {"@", "T"}, "C");  // 17:00, extended hours: not the session close
+    rig.server.send_bar("d", "SYNA", utc(2025, 11, 24, 5), 11);
+    REQUIRE(wait_until([&] { return stats.size() >= 3; }));
+    CHECK(stats.last().time == close_trade);
+    CHECK(stats.last().as_of > close_trade);
+}
+
+TEST_CASE("session figures without a known time never replace the last price", "[alpaca][sip][quotes]") {
+    TempStores ts;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    history::QuoteService quotes(hub, cal);
+    Instrument in = stock(9, "SYNA");
+    quotes.watch(in);
+    const Millis post = utc(2025, 11, 24, 22, 0);  // 17:00 New York
+    hub::TradeEvent e;
+    e.instrument = in.id;
+    e.price = 11.5;
+    e.last = 11.5;
+    e.time = post;
+    e.updates = hub::TradeUpdatesLast | hub::TradeUpdatesVolume;
+    hub.publish(hub::TradeTopic{in.id}, e);
+    spin(150);
+    hub::SessionStats st;  // a streamed daily bar after hours: the regular close, with no trade time known
+    st.instrument = in.id;
+    st.last = 11;
+    st.volume = 5000;
+    st.as_of = post + 60000;
+    hub.publish(hub::SessionTopic{in.id}, st);
+    spin(50);
+    REQUIRE(quotes.snapshot(in.id));
+    CHECK(quotes.snapshot(in.id)->last == 11.5);
+    CHECK(quotes.snapshot(in.id)->time == post);
+    CHECK(quotes.snapshot(in.id)->volume == 5000);
 }
 
 // ================================================================ history service: stream and splits
