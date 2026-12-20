@@ -1390,9 +1390,13 @@ void QuoteService::watch(const Instrument& in) {
         // (an odd lot or an average-price print doesn't). `last` carries the qualifying price.
         const double last = std::isfinite(e.last) ? e.last : (e.updates & hub::TradeUpdatesLast) ? e.price : kNaN;
         if (!std::isfinite(last)) return;
-        s.last = last;
-        s.time = e.time;
-        s.last_origin = e.origin;
+        // The time is the qualifying trade's: a print that doesn't count (an official close at 20:00:00.004) leaves
+        // the last price and its time alone, else the chart reads the session phase from the wrong trade.
+        if ((e.updates & hub::TradeUpdatesLast) || !std::isfinite(s.last)) {
+            s.last = last;
+            s.time = e.time;
+            s.last_origin = e.origin;
+        }
         if (e.updates & hub::TradeUpdatesSessionHighLow) {
             if (std::isfinite(s.high) && e.price > s.high) s.high = e.price;
             if (std::isfinite(s.low) && e.price < s.low) s.low = e.price;
