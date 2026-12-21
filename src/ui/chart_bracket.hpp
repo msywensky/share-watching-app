@@ -95,11 +95,15 @@ struct BracketPlan {
     // B10: an option bracket (decision 0018). The lines are the underlying's prices: the entry is drawn at the underlying
     // now (`reference`), the target and the stop are the levels the exits wait for, on the trigger grid. The side is the
     // chart's direction: a buy bracket buys a call, a sell bracket a put; the option itself is always bought, at
-    // `option_limit`.
+    // `option_limit` or at the market.
     bool option{false};
     Instrument contract;  // the option; invalid until one is chosen
     double multiplier{100};
-    double option_limit{kNaN};
+    market::OrderType option_entry_type{market::OrderType::Limit};  // Limit or Market
+    double option_limit{kNaN};  // a limit entry's limit (it follows the mid until typed; kept while Market is chosen)
+    double option_ask{kNaN};    // the option's ask now: ≈ what a market entry pays
+    // What the entry is reckoned to pay per contract unit: the limit, or ≈ the ask for a market entry.
+    double option_entry_price() const { return option_entry_type == market::OrderType::Market ? option_ask : option_limit; }
     market::OrderType exit_type{market::OrderType::Market};  // Market or Limit
     double target_exit_limit{kNaN}, stop_exit_limit{kNaN};   // Limit exits: their limits on the option
     market::TriggerMethod method{market::TriggerMethod::Last};
@@ -109,7 +113,7 @@ struct BracketPlan {
 
     double entry_level() const { return option || entry_type == market::OrderType::Market ? reference : entry; }
     // Per share, from the entry level: the loss at the stop and the gain at the target (positive when on the right side).
-    // An option bracket's are per contract unit, from the option's limit to the estimates.
+    // An option bracket's are per contract unit, from option_entry_price() to the estimates.
     double risk() const;
     double reward() const;
 };
@@ -143,7 +147,8 @@ orders::BracketDraft bracket_draft(const BracketPlan& p, const QString& broker, 
                                    const std::optional<market::BrokerContract>& contract,
                                    const std::optional<market::BrokerContract>& option_contract = std::nullopt);
 
-// The draft's three dashed lines, with their P&L and R (refs kDraftEntryRef, kDraftTargetRef, kDraftStopRef).
+// The draft's three dashed lines (refs kDraftEntryRef, kDraftTargetRef, kDraftStopRef). Each names its order and its P&L
+// and R; the chart draws a draft as its line alone, with its price on the axis, and the ticket shows the rest.
 inline constexpr const char* kDraftEntryRef = "draft:entry";
 inline constexpr const char* kDraftTargetRef = "draft:tp";
 inline constexpr const char* kDraftStopRef = "draft:sl";
@@ -202,6 +207,7 @@ public:
     QSpinBox* quantity_box() const { return qty_; }
     QComboBox* entry_type_box() const { return entry_type_; }
     QComboBox* stop_type_box() const { return stop_type_; }
+    // The plan's side. In option mode they read Call and Put: either buys its option, a call for a rise, a put for a fall.
     QPushButton* sell_button() const { return sell_; }
     QPushButton* buy_button() const { return buy_; }
     const QVector<orders::Issue>& issues() const { return issues_; }
@@ -210,6 +216,7 @@ public:
     QPushButton* options_button() const { return options_; }
     QComboBox* expiry_box() const { return expiry_; }
     QComboBox* strike_box() const { return strike_; }
+    QComboBox* option_entry_type_box() const { return option_entry_type_; }
     QDoubleSpinBox* option_limit_box() const { return option_limit_; }
     QComboBox* method_box() const { return method_; }
     QCheckBox* rth_box() const { return rth_; }
@@ -252,7 +259,8 @@ private:
     void place_option_exits();              // the levels from the ATR around the underlying now
     void show_mode();                       // shares' or options' rows
     // A tick (the underlying's or the option's): the estimates' labels, and only the boxes whose price follows the quote (the
-    // option's limit at the mid, a limit exit at its estimate), never one being typed in (load_boxes would reset its text).
+    // option's limit at the mid, or the ask for a market entry; a limit exit at its estimate), never one being typed in
+    // (load_boxes would reset its text).
     void load_quote_boxes();
     AppContext& ctx_;
     orders::OrderService* svc_;
@@ -304,7 +312,7 @@ private:
     QComboBox* strike_{nullptr};
     QLabel* right_{nullptr};
     QLabel* entry_label_{nullptr};
-    QLabel* option_entry_label_{nullptr};
+    QComboBox* option_entry_type_{nullptr};  // Limit or Market
     QDoubleSpinBox* option_limit_{nullptr};
     QLabel* option_quote_{nullptr};
     QLabel* target_label_{nullptr};

@@ -483,7 +483,8 @@ private:
     // the broker that holds the condition: its quote from that broker, not delayed, two-sided from the stream and fresh.
     // Otherwise nothing, with why in `why`.
     std::optional<double> watched_price(const Instrument& in, const QString& broker_id, market::TriggerMethod method, QString* why) const;
-    // An option bracket's own rules (B10): bought to open at a limit, the exits watching the option's own underlying, the
+    // An option bracket's own rules (B10): bought to open at a limit or at the market, the exits watching the option's own
+    // underlying, the
     // levels on the trigger grid, in order, and not yet reached by the underlying seen live from the broker.
     void option_bracket_issues(QVector<Issue>& out, const OptionExits& o, const std::array<market::OrderRequest, 3>& legs) const;
     // A trigger against the underlying now: refused (code.data, code.side) without live data from the broker or when its level

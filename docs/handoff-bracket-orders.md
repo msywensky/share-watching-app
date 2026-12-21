@@ -78,6 +78,15 @@ owner's paper checks.
   trade · regular hours only").
 - **A live option exit's modify at the write** now skips the option-quote check, as validation does (`transmit_check`).
   No test covers it: live accounts need the owner's sign-off, and the rigs run paper.
+- **An indicative option quote counts as real-time** (found in the market-entry review, 2026-12-21; it predates it). On
+  a live IB account whose option chain comes from Alpaca's Basic plan, the indicative quote (streamed, not marked
+  delayed, not the NBBO) passes the strict check of a live option market order: a single one, and now an option
+  bracket's market entry. IB fills at the real ask, which the app never saw. Alpaca's own router refuses such an order
+  (`market_order_feed_ok`); IB's has no such check. The fix: mark an indicative tick as not the NBBO (`OptionTick`,
+  `QuoteSnapshot`), set by `AlpacaOptions` when its feed is indicative, and have the strict check refuse it.
+- **The mouse wheel changes an order-type box** (Limit/Market, the exit type, the method) without a click, as a
+  QComboBox does; the ticket floats over the chart, where the wheel zooms. The confirmation names the type and cautions
+  a market entry, so nothing goes out unseen.
 - **Exits whose conditions were changed in TWS** to another contract leave the underlying's chart (the app can't say what
   they watch); the card stays there by the option's root and says "a condition set in TWS".
 

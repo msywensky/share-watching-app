@@ -2982,13 +2982,15 @@ void ChartWindow::fill_bracket_menu(QMenu* m, std::optional<double> price) {
         a->setObjectName(buy ? "bracket_buy_market" : "bracket_sell_market");
         a->setData(int(market::OrderType::Market));
     }
-    // B10: an option bracket (a call for a buy, a put for a sell), where the broker holds its exits.
+    // B10: an option bracket, where the broker holds its exits. Either one buys its option: a call for a rise (the plan's Buy
+    // side) or a put for a fall (its Sell side). The items say what is bought, never "Sell", which for an option reads as
+    // writing one.
     if (option_brackets_offered(ctx_, orders_account().section('/', 0, 0), in_))
         for (const auto side : {market::Side::Buy, market::Side::Sell}) {
-            const bool buy = side == market::Side::Buy;
-            auto* a = m->addAction(buy ? QString::fromUtf8("Buy option bracket · call") : QString::fromUtf8("Sell option bracket · put"),
+            const bool call = side == market::Side::Buy;
+            auto* a = m->addAction(QString::fromUtf8("Buy option bracket · %1").arg(call ? "call" : "put"),
                                    [this, side] { start_option_bracket(side); });
-            a->setObjectName(buy ? "bracket_buy_option" : "bracket_sell_option");
+            a->setObjectName(call ? "bracket_call_option" : "bracket_put_option");
         }
     m->addSeparator();
 }

@@ -184,13 +184,13 @@ double snap_price(double v, const market::TickLadder& ladder) {
 }
 
 double BracketPlan::risk() const {
-    if (option) return option_limit - stop_estimate;  // the option bought, sold at the stop's estimate
+    if (option) return option_entry_price() - stop_estimate;  // the option bought, sold at the stop's estimate
     const double e = entry_level();
     return side == Side::Buy ? e - stop : stop - e;
 }
 
 double BracketPlan::reward() const {
-    if (option) return target_estimate - option_limit;
+    if (option) return target_estimate - option_entry_price();
     const double e = entry_level();
     return side == Side::Buy ? target - e : e - target;
 }
@@ -249,14 +249,15 @@ orders::BracketDraft bracket_draft(const BracketPlan& p, const QString& broker, 
     r.broker = broker;
     r.account = account;
     if (p.option) {
-        // B10: the option bought to open at its limit; the exits watch the chart's stock by its broker identity.
+        // B10: the option bought to open at its limit, or at the market; the exits watch the chart's stock by its broker
+        // identity.
         r.instrument = p.contract;
         if (option_contract) r.contract = *option_contract;
         r.side = Side::Buy;
         r.quantity = p.quantity;
-        r.type = OrderType::Limit;
+        r.type = p.option_entry_type == OrderType::Market ? OrderType::Market : OrderType::Limit;
         r.tif = market::Tif::Day;
-        r.limit_price = p.option_limit;
+        r.limit_price = r.type == OrderType::Limit ? p.option_limit : kNaN;
         orders::OptionExits x;
         x.underlying = in;
         if (contract) x.underlying_ref = contract->ref;
@@ -308,7 +309,8 @@ QVector<chart::OrderLine> option_draft_lines(const BracketPlan& p, int decimals,
         entry.colour = up ? chart::TradeColourRole::Buy : chart::TradeColourRole::Sell;
         entry.draft = true;
         entry.grip = false;  // its price is the option's: the ticket sets it
-        entry.text = QString("BUY %1 %2 · LMT %3").arg(qty, what, fmt::price_text(p.option_limit));
+        entry.text = p.option_entry_type == OrderType::Market ? QString("BUY %1 %2 · MKT").arg(qty, what)
+                                                              : QString("BUY %1 %2 · LMT %3").arg(qty, what, fmt::price_text(p.option_limit));
         entry.pnl = QString("%1 now %2").arg(sym, price(e));
         entry.state = "DRAFT";
         out << entry;
@@ -329,8 +331,8 @@ QVector<chart::OrderLine> option_draft_lines(const BracketPlan& p, int decimals,
                  QString::fromUtf8("→ SELL ") + qty + " " + short_name + " " + exit_order;
         if (std::isfinite(estimate)) {
             l.pnl = QString::fromUtf8("≈ ") + fmt::price_text(estimate);
-            if (std::isfinite(p.option_limit))
-                l.pnl += QString::fromUtf8(" · ≈ ") + money_signed((estimate - p.option_limit) * p.quantity * p.multiplier, currency);
+            if (std::isfinite(p.option_entry_price()))
+                l.pnl += QString::fromUtf8(" · ≈ ") + money_signed((estimate - p.option_entry_price()) * p.quantity * p.multiplier, currency);
         }
         l.state = "DRAFT";
         out << l;
@@ -535,15 +537,18 @@ void BracketTicket::build_ui() {
                     if (!allowed.contains(OrderType(entry_type_->itemData(k).toInt()))) model->item(k)->setEnabled(false);
     entry_ = price_box("bracket_entry");
     entry_label_ = key("Entry");
-    // B10: an option's entry is a limit on the option, with its bid and ask.
-    option_entry_label_ = new QLabel("Limit", this);
+    // B10: an option's entry is a limit on the option, or a market order, with its bid and ask.
+    option_entry_type_ = new QComboBox(this);
+    option_entry_type_->setObjectName("bracket_option_entry_type");
+    option_entry_type_->addItem("Limit", int(OrderType::Limit));
+    option_entry_type_->addItem("Market", int(OrderType::Market));
     option_limit_ = price_box("bracket_option_limit");
     option_quote_ = new QLabel(this);
     option_quote_->setObjectName("bracket_option_quote");
     option_quote_->setStyleSheet(QString("color: %1;").arg(muted.name()));
     g->addWidget(entry_label_, row, 0);
     g->addWidget(entry_type_, row, 1);
-    g->addWidget(option_entry_label_, row, 1);
+    g->addWidget(option_entry_type_, row, 1);
     g->addWidget(entry_, row, 2);
     g->addWidget(option_limit_, row, 2);
     g->addWidget(option_quote_, row++, 3);
@@ -636,7 +641,7 @@ void BracketTicket::build_ui() {
     status_->setWordWrap(true);
     status_->setMaximumWidth(320);
     v->addWidget(status_);
-    auto* hint = new QLabel("Drag a line or its tag to move a price. Esc discards the draft.", this);
+    auto* hint = new QLabel("Drag a line to move a price. Esc discards the draft.", this);
     hint->setStyleSheet(QString("color: %1;").arg(muted.name()));
     hint->setWordWrap(true);
     hint->setMaximumWidth(320);
@@ -723,8 +728,15 @@ void BracketTicket::build_ui() {
         if (loading_ || sending()) return;
         choose_contract();
     });
-    connect(option_limit_, &QDoubleSpinBox::valueChanged, this, [this] {
+    connect(option_entry_type_, &QComboBox::currentIndexChanged, this, [this] {
         if (loading_ || sending() || !plan_.option) return;
+        plan_.option_entry_type = OrderType(option_entry_type_->currentData().toInt());
+        load_boxes();
+        revalidate();
+        Q_EMIT changed();
+    });
+    connect(option_limit_, &QDoubleSpinBox::valueChanged, this, [this] {
+        if (loading_ || sending() || !plan_.option || plan_.option_entry_type == OrderType::Market) return;
         plan_.option_limit = snap_price(option_limit_->value(), option_ladder());
         option_limit_chosen_ = true;  // typed: the mid no longer moves it
         load_boxes();
@@ -842,7 +854,8 @@ void BracketTicket::set_option_mode(bool on) {
         plan_.quantity = qty_buttons_for(ctx_, true).value(0, 1);
         plan_.reference = underlying_now();
         plan_.contract = {};
-        plan_.option_limit = plan_.target_exit_limit = plan_.stop_exit_limit = kNaN;
+        plan_.option_entry_type = OrderType::Limit;
+        plan_.option_limit = plan_.option_ask = plan_.target_exit_limit = plan_.stop_exit_limit = kNaN;
         option_limit_chosen_ = target_limit_chosen_ = stop_limit_chosen_ = false;
         place_option_exits();
         if (!chain_) {
@@ -891,7 +904,7 @@ void BracketTicket::show_mode() {
                                      live ? "LIVE" : paper == market::PaperFlag::Paper ? "PAPER" : "?", broker_name.toHtmlEscaped(),
                                      base::mask_account(account_)));
     mode_row_->setVisible(opt || options_offered());
-    for (QWidget* w : std::initializer_list<QWidget*>{contract_label_, contract_row_, option_entry_label_, option_limit_, option_quote_, target_label_,
+    for (QWidget* w : std::initializer_list<QWidget*>{contract_label_, contract_row_, option_entry_type_, option_limit_, option_quote_, target_label_,
                                                       stop_label_, method_label_, watch_row_, exit_type_label_, exit_type_, held_note_,
                                                       estimate_note_})
         w->setVisible(opt);
@@ -903,6 +916,13 @@ void BracketTicket::show_mode() {
     for (QWidget* w : std::initializer_list<QWidget*>{target_exit_label_, target_exit_limit_, stop_exit_label_, stop_exit_limit_})
         w->setVisible(exit_limits);
     qty_->setSuffix(opt ? " contracts" : " shares");
+    // The side is the underlying's direction. With options both buy, so the buttons name the contract, not Buy/Sell (a
+    // "Sell" with options reads as writing one).
+    buy_->setText(opt ? "Call" : "Buy");
+    sell_->setText(opt ? "Put" : "Sell");
+    const QString sym = in_.symbol().toHtmlEscaped();
+    buy_->setToolTip(opt ? QString("Buy a call: it gains as %1 rises.").arg(sym) : QString());
+    sell_->setToolTip(opt ? QString("Buy a put: it gains as %1 falls.").arg(sym) : QString());
     if (opt)
         held_note_->setText(QString("<b>Held by %1.</b> Conditional sell orders, linked so one cancels the other. They work with this "
                                     "app closed.").arg(broker_name.toHtmlEscaped()));
@@ -992,7 +1012,7 @@ void BracketTicket::choose_contract() {
     if (found.valid() && found.id == plan_.contract.id) return;
     plan_.contract = found;
     plan_.multiplier = found.multiplier > 0 ? found.multiplier : 100;
-    plan_.option_limit = plan_.target_exit_limit = plan_.stop_exit_limit = kNaN;
+    plan_.option_limit = plan_.option_ask = plan_.target_exit_limit = plan_.stop_exit_limit = kNaN;
     option_limit_chosen_ = target_limit_chosen_ = stop_limit_chosen_ = false;
     iv_ = kNaN;
     option_core_->release_quote();
@@ -1016,6 +1036,8 @@ void BracketTicket::option_quote_moved() {
     option_quote_->setText(q && (std::isfinite(q->bid) || std::isfinite(q->ask))
                                ? QString::fromUtf8("%1 × %2").arg(fmt::price_text(q->bid), fmt::price_text(q->ask))
                                : QString());
+    // What a market entry is reckoned to pay: the ask now.
+    plan_.option_ask = q && std::isfinite(q->ask) && q->ask > 0 ? q->ask : kNaN;
     // The entry starts at the mid, on the option's ladder (down for a buy), until a price is typed.
     if (q && !option_limit_chosen_) {
         const double p = followed_price(*q, Follow::Mid, Side::Buy, option_ladder(), MidRounding::Passive);
@@ -1036,7 +1058,10 @@ void BracketTicket::load_quote_boxes() {
         b->setValue(std::isfinite(v) ? v : 0);
     };
     loading_ = true;
-    if (!option_limit_chosen_) follow(option_limit_, plan_.option_limit);
+    // A market entry's box (disabled, nothing typed in it; "—" with no ask) shows the ask it is reckoned to pay; a limit's
+    // follows the mid until typed.
+    if (plan_.option_entry_type == OrderType::Market) option_limit_->setValue(std::isfinite(plan_.option_ask) ? plan_.option_ask : 0);
+    else if (!option_limit_chosen_) follow(option_limit_, plan_.option_limit);
     if (plan_.exit_type == OrderType::Limit) {
         if (!target_limit_chosen_) follow(target_exit_limit_, plan_.target_exit_limit);
         if (!stop_limit_chosen_) follow(stop_exit_limit_, plan_.stop_exit_limit);
@@ -1143,13 +1168,19 @@ void BracketTicket::load_boxes() {
         const bool up = plan_.side == Side::Buy;
         target_label_->setText(in_.symbol() + (up ? QString::fromUtf8(" ≥") : QString::fromUtf8(" ≤")));
         stop_label_->setText(in_.symbol() + (up ? QString::fromUtf8(" ≤") : QString::fromUtf8(" ≥")));
-        const double op = std::isfinite(plan_.option_limit) ? plan_.option_limit : 1;
+        const double op = std::isfinite(plan_.option_entry_price()) ? plan_.option_entry_price() : std::isfinite(plan_.option_limit) ? plan_.option_limit : 1;
         const double ostep = option_ladder().tiers.isEmpty() ? fallback_increment(op) : option_ladder().increment_at(op);
         for (auto* b : {option_limit_, target_exit_limit_, stop_exit_limit_}) {
             b->setDecimals(decimals_for(op));
             b->setSingleStep(ostep);
         }
-        option_limit_->setValue(std::isfinite(plan_.option_limit) ? plan_.option_limit : 0);
+        const bool market_entry = plan_.option_entry_type == OrderType::Market;
+        option_entry_type_->setCurrentIndex(option_entry_type_->findData(int(market_entry ? OrderType::Market : OrderType::Limit)));
+        option_limit_->setEnabled(!market_entry);
+        option_limit_->setSpecialValueText(market_entry ? QString::fromUtf8("—") : QString());  // no ask: a dash, not 0.00
+        option_limit_->setToolTip(market_entry ? QString("A market entry buys at the ask when it arrives. The ask now is shown.") : QString());
+        const double shown = market_entry ? plan_.option_ask : plan_.option_limit;
+        option_limit_->setValue(std::isfinite(shown) ? shown : 0);
         target_exit_limit_->setValue(std::isfinite(plan_.target_exit_limit) ? plan_.target_exit_limit : 0);
         stop_exit_limit_->setValue(std::isfinite(plan_.stop_exit_limit) ? plan_.stop_exit_limit : 0);
         method_->setCurrentIndex(method_->findData(int(plan_.method)));
@@ -1301,10 +1332,12 @@ void BracketTicket::set_line_price(const QString& ref, double price) {
 
 void BracketTicket::refresh_summary() {
     if (plan_.option) {
-        // Per contract unit × multiplier × contracts: the cost at the limit, and "≈" the loss and gain at the estimates.
+        // Per contract unit × multiplier × contracts: the cost at the limit (≈ at the ask for a market entry), and "≈" the
+        // loss and gain at the estimates.
         const double units = plan_.quantity * plan_.multiplier;
         QStringList parts;
-        if (std::isfinite(plan_.option_limit)) parts << "Cost " + money_plain(plan_.option_limit * units, in_.currency);
+        if (const double paid = plan_.option_entry_price(); std::isfinite(paid))
+            parts << (plan_.option_entry_type == OrderType::Market ? QString::fromUtf8("≈ Cost ") : QString("Cost ")) + money_plain(paid * units, in_.currency);
         const double risk = plan_.risk() * units, reward = plan_.reward() * units;
         if (std::isfinite(risk)) parts << QString::fromUtf8("≈ Risk ") + money_plain(std::max(0.0, risk), in_.currency);
         if (std::isfinite(reward)) parts << QString::fromUtf8("≈ Reward ") + money_plain(std::max(0.0, reward), in_.currency);
@@ -1414,24 +1447,32 @@ void BracketTicket::review() {
     const auto& legs = c->legs;
     const double qty = legs[0].quantity;
     if (plan_.option) {
-        // B10: the option's cost at its limit; the loss and gain only as estimates (the exits' prices aren't known).
+        // B10: the option's cost at its limit (≈ at the ask for a market entry); the loss and gain only as estimates (the
+        // exits' prices aren't known).
         const double units = qty * plan_.multiplier;
-        const double limit = legs[0].limit_price;
-        details.cost = money_plain(limit * units, in_.currency);
-        if (std::isfinite(plan_.stop_estimate))
+        // A market entry is reckoned at the ask now: "≈" what it costs, and the loss and gain from there.
+        const bool market_entry = legs[0].type == OrderType::Market;
+        const auto oq = svc_->quote(plan_.contract);
+        const double limit = market_entry ? (oq && std::isfinite(oq->ask) && oq->ask > 0 ? oq->ask : plan_.option_ask) : legs[0].limit_price;
+        if (std::isfinite(limit)) details.cost = (market_entry ? QString::fromUtf8("≈ ") : QString()) + money_plain(limit * units, in_.currency);
+        if (std::isfinite(plan_.stop_estimate) && std::isfinite(limit))
             details.max_loss = QString::fromUtf8("≈ ") + money_signed((plan_.stop_estimate - limit) * units, in_.currency) +
                                QString(" (estimated, if it sells near %1 at the stop's level)").arg(fmt::price_text(plan_.stop_estimate));
-        if (std::isfinite(plan_.target_estimate))
+        if (std::isfinite(plan_.target_estimate) && std::isfinite(limit))
             details.gain = QString::fromUtf8("≈ ") + money_signed((plan_.target_estimate - limit) * units, in_.currency) +
                            QString(" (estimated, if it sells near %1 at the target's level)").arg(fmt::price_text(plan_.target_estimate));
         QStringList now;
-        if (const auto q = svc_->quote(plan_.contract); q && (std::isfinite(q->bid) || std::isfinite(q->ask)))
-            now << QString("option bid %1 · ask %2").arg(fmt::price_text(q->bid), fmt::price_text(q->ask));
+        if (oq && (std::isfinite(oq->bid) || std::isfinite(oq->ask)))
+            now << QString("option bid %1 · ask %2").arg(fmt::price_text(oq->bid), fmt::price_text(oq->ask));
         if (std::isfinite(plan_.reference)) now << QString("%1 %2").arg(in_.symbol(), fmt::price_text(plan_.reference));
         details.quote_now = now.join(QString::fromUtf8(" · "));
         for (const auto& i : issues)
             if (i.level == orders::Issue::Notice && ((i.code.endsWith("spread") && i.highlight) || i.code == "bracket.option.hours"))
                 details.cautions << i.text;
+        if (market_entry)
+            details.cautions << QString("A market entry buys at the option's ask when it arrives, whatever it is then (%1 now). With a wide "
+                                        "spread or in a fast market it can cost well above the mid.")
+                                    .arg(std::isfinite(limit) ? fmt::price_text(limit) : QString("no ask"));
         if (plan_.exit_type == OrderType::Market)
             details.cautions << QString("A market exit sells at the option's bid once %1 reaches its level. In a fast market the bid can be "
                                         "far below the estimate.").arg(in_.symbol());
@@ -1482,6 +1523,7 @@ void BracketTicket::review() {
     dialog_ = nullptr;
     snap_all();    // a contract that resolved while the dialog was open
     load_boxes();  // anything typed while the dialog was open is put back: the plan didn't change
+    if (plan_.option) option_quote_moved();  // the option's quote froze while the dialog was open: the ask and mid now
     if (std::exchange(chain_stale_, false)) {  // the chain changed meanwhile: its lists now (the contract kept while listed)
         load_expiries();
         load_strikes();

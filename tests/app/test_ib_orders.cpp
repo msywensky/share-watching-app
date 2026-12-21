@@ -409,6 +409,16 @@ TEST_CASE("IB stop and stop-limit orders go out as STP and STP LMT with the stop
     CHECK(sd.type == market::OrderType::Stop);
     CHECK(std::isnan(sd.limit_price));
     CHECK(sd.stop_price == Catch::Approx(1.45));
+
+    // A MKT (an option bracket's market entry, working while it waits for an offer): TWS's 0 in lmtPrice isn't a limit.
+    auto m = open_order_frame(r.broker_order_id.toInt(), rig.client_id, "ref-m", "Submitted");
+    m[15] = "MKT";
+    m[16] = "0";
+    rig.server.send_frame(m);
+    REQUIRE(wait_for([&] { return rig.last_update("ref-m") && rig.last_update("ref-m")->details.has_value(); }));
+    const auto& md = *rig.last_update("ref-m")->details;
+    CHECK(md.type == market::OrderType::Market);
+    CHECK(std::isnan(md.limit_price));
 }
 
 TEST_CASE("IB trading is blocked by Read-Only API and by TWS losing its link", "[ib][orders]") {

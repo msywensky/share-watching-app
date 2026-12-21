@@ -291,7 +291,7 @@ struct OrderLine {
     // colour.
     TradeColourRole colour{TradeColourRole::Buy};
     bool outside{false};      // placed outside the app: dimmed, no grip, no ×
-    bool draft{false};        // not sent yet (B6): dashed
+    bool draft{false};        // not sent yet (B6): a dashed line alone, with no tag (text, pnl and state aren't drawn)
     bool grip{false};         // drawn with a drag grip: a working line that can be dragged to modify its order (B7)
     bool cancellable{false};  // × on its tag cancels it, through the normal cancel
     QString text;             // "TP SELL LMT 100 585.50"

@@ -918,7 +918,8 @@ void IbOrderRouter::on_open_order(const ibproto::OpenOrder& oo, bool completed) 
     d.quantity = o.quantity;
     // Other IB types (trailing, pegged, ...) read as a limit order, as before B1: shown, never changed by the app.
     d.type = market::order_type_from_code(o.order_type).value_or(market::OrderType::Limit);
-    d.limit_price = d.type == market::OrderType::Stop ? kNaN : o.lmt_price.value_or(kNaN);
+    // A limit only where the type has one: TWS can put anything (0) in lmtPrice for a STP or a MKT order.
+    d.limit_price = d.type == market::OrderType::Stop || d.type == market::OrderType::Market ? kNaN : o.lmt_price.value_or(kNaN);
     if (market::has_stop(d.type)) d.stop_price = o.aux_price.value_or(kNaN);
     if (o.parent_id > 0) d.parent_broker_id = id_text(o.parent_id, o.client_id);
     d.oca_group = o.oca_group;

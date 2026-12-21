@@ -87,6 +87,21 @@ struct BracketRig {
             if (lines[i].order_ref == ref) return i;
         return -1;
     }
+    // A point on a line, from the last paint: the middle of the band where the view finds the line itself, at `x_frac` of
+    // the view's width. None found: (-1, -1).
+    QPointF on_line(const QString& ref, double x_frac = 0.5) const {
+        const auto* v = w->view();
+        const int x = int(v->width() * x_frac);
+        int lo = -1, hi = -1;
+        for (int y = 0; y < v->height(); ++y) {
+            const auto hit = v->order_at(QPoint(x, y));
+            if (hit.order_ref == ref && hit.part == chart::ChartView::OrderPart::Line) {
+                if (lo < 0) lo = y;
+                hi = y;
+            }
+        }
+        return lo < 0 ? QPointF(-1, -1) : QPointF(x, (lo + hi) / 2.0);
+    }
     void paint() {
         w->show();
         spin(50);
@@ -378,10 +393,9 @@ TEST_CASE("dragging a draft line and typing in the ticket agree", "[chart][brack
     c.paint();
     const int tp = c.line_index(ui::kDraftTargetRef);
     REQUIRE(tp >= 0);
-    const QRectF tag = c.w->view()->order_tag_rect(tp);
-    REQUIRE_FALSE(tag.isEmpty());
-    // Press on the target's tag and move 30 px down: the price under the pointer, snapped, in the ticket and on the line.
-    const QPointF from = tag.center();
+    // Press on the target's line and move 30 px down: the price under the pointer, snapped, in the ticket and on the line.
+    const QPointF from = c.on_line(ui::kDraftTargetRef);
+    REQUIRE(from.y() >= 0);
     const QPointF to = from + QPointF(0, 30);
     const auto expect = c.w->view()->price_at(to.toPoint());
     REQUIRE(expect);
@@ -396,20 +410,53 @@ TEST_CASE("dragging a draft line and typing in the ticket agree", "[chart][brack
     CHECK_FALSE(c.w->view()->dragging_order());
     // The entry drags the exits with it.
     (void)c.w->view()->grab();
-    const int en = c.line_index(ui::kDraftEntryRef);
-    const QRectF etag = c.w->view()->order_tag_rect(en);
-    REQUIRE_FALSE(etag.isEmpty());
+    const QPointF efrom = c.on_line(ui::kDraftEntryRef, 0.7);
+    REQUIRE(efrom.y() >= 0);
     const double gap = c.ticket()->plan().target - c.ticket()->plan().entry;
-    const QPointF eto = etag.center() + QPointF(0, -20);
+    const QPointF eto = efrom + QPointF(0, -20);
     const auto eprice = c.w->view()->price_at(eto.toPoint());
     REQUIRE(eprice);
-    c.mouse(QEvent::MouseButtonPress, etag.center());
+    c.mouse(QEvent::MouseButtonPress, efrom);
     c.mouse(QEvent::MouseMove, eto);
     c.mouse(QEvent::MouseButtonRelease, eto);
     CHECK(c.ticket()->plan().entry == Approx(ui::snap_price(*eprice, {})));
     CHECK(c.ticket()->plan().target - c.ticket()->plan().entry == Approx(gap));
     // A working order's line isn't dragged in B6: a press on it doesn't start a drag.
     CHECK(c.w->view()->order_overlay().lines.size() == 3);
+}
+
+TEST_CASE("a draft is drawn as its line alone, with its price on the axis", "[chart][bracket]") {
+    BracketRig c;
+    c.s.user->set_setting(ui::kBracketStopAtrKey, 0.2);
+    c.s.user->set_setting(ui::kBracketTargetAtrKey, 0.4);
+    c.w->view()->set_render_log(true);
+    c.w->start_bracket(market::Side::Buy, 9.80);
+    REQUIRE(c.ticket());
+    c.paint();
+    const auto* v = c.w->view();
+    const QStringList log = v->render_log();
+    // Where a working line's tag would end, just inside the price axis.
+    const int right = v->width() - v->price_axis_width() - 3;
+    for (const char* ref : {ui::kDraftEntryRef, ui::kDraftTargetRef, ui::kDraftStopRef}) {
+        CAPTURE(ref);
+        const int i = c.line_index(ref);
+        REQUIRE(i >= 0);
+        // No tag, grip or close: the ticket shows the order, the P&L and the R.
+        CHECK(v->order_tag_rect(i).isEmpty());
+        CHECK(v->order_grip_rect(i).isEmpty());
+        CHECK(v->order_close_rect(i).isEmpty());
+        // The line runs across the plot to the axis, through where a tag would be, and is what a press there finds.
+        const QPointF on = c.on_line(ref);
+        REQUIRE(on.y() >= 0);
+        const auto hit = v->order_at(QPoint(right, int(std::lround(on.y()))));
+        CHECK(hit.order_ref == ref);
+        CHECK(hit.part == chart::ChartView::OrderPart::Line);
+        // Its price stays on the axis.
+        CHECK(log.contains("order axis tag " + QString::number(c.line(ref)->price, 'f', 2)));
+    }
+    // The ticket's hint names the line, not a tag.
+    const auto labels = c.ticket()->findChildren<QLabel*>();
+    CHECK(std::any_of(labels.cbegin(), labels.cend(), [](const QLabel* l) { return l->text().startsWith("Drag a line to move a price."); }));
 }
 
 TEST_CASE("the Bracket tool drops the entry where the chart is clicked", "[chart][bracket]") {
