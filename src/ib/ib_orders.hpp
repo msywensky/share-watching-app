@@ -86,12 +86,17 @@ private:
     QString ref_of(int order_id) const;
     QString id_text(int order_id, int client_id) const;
     bool own(int client_id) const;
-    ibproto::OrderParams params_for(const market::OrderRequest& r) const;
+    // Nothing when the request's trigger can't be written (B9): the caller refuses the order rather than send it without.
+    std::optional<ibproto::OrderParams> params_for(const market::OrderRequest& r) const;
     void cancel_inert(const QStringList& accounts);  // feed thread, on a new connection: only orders of these accounts
 
     struct Leg {  // a bracket child of ours: what TWS knows it by, re-sent with every modify
         int parent_id{0};
         QString oca_group;
+    };
+    struct Conditions {  // an order of ours: its conditions as TWS last reported them (B9)
+        std::optional<market::PriceTrigger> trigger;
+        bool unread{false};
     };
     struct Inert {  // an order of ours TWS may hold untransmitted
         QString ref, account;
@@ -117,6 +122,9 @@ private:
     std::map<int, market::OrderPreview> preview_partial_;             // whatIf order id -> its first frame, when that had no margins
     // Kept across connections (order ids are this client's, and TWS keeps the orders):
     QHash<int, Leg> legs_;                // bracket child order id -> its parent and OCA group (written, or as TWS reports it)
+    // Order id of ours -> its conditions as TWS last reported them (B9). A modify re-sends the whole order: one whose
+    // conditions differ in shape from these (changed in TWS since the app last looked) is refused at the write.
+    QHash<int, Conditions> conditions_;
     // Order id -> ref and account: TWS may hold it untransmitted (the bracket's stop never reached TWS, or never was
     // confirmed before the connection was lost). Cancelled on the next connection to the same accounts; never amended.
     QHash<int, Inert> inert_;

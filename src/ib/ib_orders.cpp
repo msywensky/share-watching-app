@@ -41,6 +41,54 @@ bool refuses_modify(int code) { return code == 104 || code == 105 || code == 135
 // A bracket child's OCA type: reduce the other exit by each fill, with overfill protection (B3). Checked on paper.
 constexpr int kBracketOcaType = 2;
 
+// Price conditions (decision 0018, B9; the B9 paper spike): IB holds an order until another contract's price meets its
+// condition, and takes them on a bracket's attached children. The router passes this to op_problem.
+constexpr bool kConditionalExits = true;
+// IB's trigger methods for a price condition, from its order-conditions documentation: 2 the last price, 8 the midpoint.
+// The app sends only these two; a condition read back with another (0, IB's default, or a bid/ask method) isn't the app's.
+constexpr int kTriggerLast = 2;
+constexpr int kTriggerMidpoint = 8;
+const QString kConditionExchange = QStringLiteral("SMART");
+
+// The IB condition for an order's trigger; nothing if it can't be written (no valid conId or price).
+std::optional<ibproto::PriceCondition> condition_of(const market::PriceTrigger& t) {
+    bool ok = false;
+    const qint64 con_id = t.contract_ref.toLongLong(&ok);
+    // The ref as IB writes it back ("+5" or "05" would read back as another contract, and the order as changed outside).
+    if (!ok || con_id <= 0 || QString::number(con_id) != t.contract_ref || !market::valid_price(t.price)) return std::nullopt;
+    ibproto::PriceCondition c;
+    c.is_more = t.at_or_above;
+    c.price = t.price;
+    c.con_id = con_id;
+    c.exchange = kConditionExchange;
+    c.trigger_method = t.method == market::TriggerMethod::Midpoint ? kTriggerMidpoint : kTriggerLast;
+    return c;
+}
+
+// An order's conditions as the app reads them: exactly one price condition, watched on SMART with a method the app sends,
+// that sends the order (rather than cancels it). Anything else reads as nothing: conditions the app doesn't read.
+std::optional<market::PriceTrigger> trigger_of(const ibproto::OrderInfo& o) {
+    if (!o.has_conditions || o.conditions_unread || o.conditions_cancel_order || o.price_conditions.size() != 1) return std::nullopt;
+    const ibproto::PriceCondition& c = o.price_conditions.front();
+    if ((c.trigger_method != kTriggerLast && c.trigger_method != kTriggerMidpoint) || c.exchange != kConditionExchange || c.con_id <= 0 ||
+        !market::valid_price(c.price))
+        return std::nullopt;
+    market::PriceTrigger t;
+    t.contract_ref = QString::number(c.con_id);
+    t.at_or_above = c.is_more;
+    t.price = c.price;
+    t.method = c.trigger_method == kTriggerMidpoint ? market::TriggerMethod::Midpoint : market::TriggerMethod::Last;
+    t.regular_hours_only = !o.conditions_ignore_rth;
+    return t;
+}
+
+// Why an op's trigger can't be written to IB, or "". op_problem has refused an incomplete one already; this is IB's own
+// form (a conId).
+QString unsendable_trigger(const market::OrderOp& op) {
+    if (op.kind == market::OrderOp::Cancel || !op.request.trigger || condition_of(*op.request.trigger)) return {};
+    return QObject::tr("The contract this order's trigger watches has no IB contract id: it can't be sent.");
+}
+
 // The answer is definite and in time: OrderService tells the owner "not sent" (or Unknown) at its acknowledgement
 // timeout, so an op that is still waiting (for a contract lookup, the feed thread, or the rate limit's queue) at its
 // deadline is refused, and nothing writes it afterwards. The gate decides, exactly once, between "refused" and
@@ -164,6 +212,7 @@ market::BrokerCapabilities IbOrderRouter::capabilities() const {
     c.modify_keeps_id = true;
     c.brackets = true;            // B3: a parent and two attached children, only the last write transmitting
     c.bracket_leg_modify = true;  // a child is modified by re-sending it with its id, parentId and OCA group
+    c.conditional_exits = kConditionalExits;  // B9: price conditions, re-sent with every modify
     return c;
 }
 
@@ -220,7 +269,7 @@ market::TickLadder IbOrderRouter::ladder_from(const ibproto::MarketRule& rule) {
     return l;
 }
 
-ibproto::OrderParams IbOrderRouter::params_for(const market::OrderRequest& r) const {
+std::optional<ibproto::OrderParams> IbOrderRouter::params_for(const market::OrderRequest& r) const {
     ibproto::OrderParams p;
     p.action = r.side == market::Side::Buy ? "BUY" : "SELL";
     p.quantity = r.quantity;
@@ -233,6 +282,14 @@ ibproto::OrderParams IbOrderRouter::params_for(const market::OrderRequest& r) co
     p.order_ref = r.order_ref;
     p.transmit = true;
     p.outside_rth = false;
+    // B9: the trigger as IB's price condition. A modify re-sends the whole order, so every write carries it: a modify
+    // without it would remove it, and the exit would go to the market as soon as its entry fills.
+    if (r.trigger) {
+        const auto c = condition_of(*r.trigger);
+        if (!c) return std::nullopt;  // never sent without it (every caller checks unsendable_trigger first)
+        p.conditions = {*c};
+        p.conditions_ignore_rth = !r.trigger->regular_hours_only;
+    }
     return p;
 }
 
@@ -324,6 +381,12 @@ void IbOrderRouter::preview(const market::OrderRequest& req, std::function<void(
         done(p);
         return;
     }
+    if (req.trigger && !condition_of(*req.trigger)) {  // previewed without it, it would be another order
+        market::OrderPreview p;
+        p.message = tr("The contract this order's trigger watches has no IB contract id: it can't be previewed.");
+        done(p);
+        return;
+    }
     QPointer<IbOrderRouter> self(this);
     with_contract(req, [self, req, done](std::optional<ibproto::Contract> c) {
         if (!self) return;
@@ -333,7 +396,14 @@ void IbOrderRouter::preview(const market::OrderRequest& req, std::function<void(
             done(p);
             return;
         }
-        const auto params = self->params_for(req);
+        const auto made = self->params_for(req);
+        if (!made) {
+            market::OrderPreview p;
+            p.message = tr("The contract this order's trigger watches has no IB contract id: it can't be previewed.");
+            done(p);
+            return;
+        }
+        const ibproto::OrderParams params = *made;
         auto fail = [self, done] {
             QMetaObject::invokeMethod(self, [done] {
                 market::OrderPreview p;
@@ -386,7 +456,11 @@ void IbOrderRouter::dispatch(const market::OrderOp& op, std::function<void(marke
     const QString too_late = op.deadline > 0 ? tr("The order waited too long for the broker and was not sent. Confirm it again.")
                                              : tr("The order waited too long for the broker (over %1 s) and was not sent. Confirm it again.")
                                                    .arg(dispatch_max_age_ms_ / 1000);
-    if (const QString why = market::op_problem(op, connection_generation(), trading_blocked(), start, deadline, too_late); !why.isEmpty()) {
+    if (const QString why = market::op_problem(op, connection_generation(), trading_blocked(), start, deadline, too_late, kConditionalExits); !why.isEmpty()) {
+        done({false, {}, why});
+        return;
+    }
+    if (const QString why = unsendable_trigger(op); !why.isEmpty()) {
         done({false, {}, why});
         return;
     }
@@ -419,7 +493,7 @@ void IbOrderRouter::dispatch(const market::OrderOp& op, std::function<void(marke
             // The same checks as at the front, again at the write (and when a queued op is taken): the shared helper, which
             // runs the order service's still_valid too. It reads only copies and atomics, so it is safe on this thread.
             auto problem = [self, op, deadline, too_late]() -> QString {
-                return market::op_problem(op, self->connection_generation(), self->trading_blocked(), now_ms(), deadline, too_late);
+                return market::op_problem(op, self->connection_generation(), self->trading_blocked(), now_ms(), deadline, too_late, kConditionalExits);
             };
             if (const QString why = problem(); !why.isEmpty()) {
                 refused(why);
@@ -441,6 +515,16 @@ void IbOrderRouter::dispatch(const market::OrderOp& op, std::function<void(marke
                 held_back = self->inert_.contains(id) || self->cleaning_.contains(id);
                 for (const auto& g : std::as_const(self->unconfirmed_))
                     if (g.ids[0] == id || g.ids[1] == id) held_back = true;
+            }
+            if (op.kind == market::OrderOp::Amend) {
+                // B9: a modify re-sends the order's conditions. Ones changed in TWS since the order service last looked (it
+                // refuses an amend of an order whose conditions changed outside) would be undone: refused.
+                std::lock_guard l(self->m_);
+                if (auto it = self->conditions_.constFind(id); it != self->conditions_.cend() &&
+                    (it->unread || !market::same_trigger_shape(it->trigger, op.request.trigger))) {
+                    refused(tr("This order's conditions were changed in TWS: the app doesn't change it. Change it in TWS, or cancel it."));
+                    return;
+                }
             }
             if (held_back) {
                 // A modify transmits: of an order TWS may hold untransmitted, it would send the entry without its stop.
@@ -504,7 +588,12 @@ void IbOrderRouter::dispatch(const market::OrderOp& op, std::function<void(marke
             refuse(too_late);
             return;
         }
-        write(c, self->params_for(op.request));
+        const auto params = self->params_for(op.request);
+        if (!params) {
+            refuse(unsendable_trigger(op));
+            return;
+        }
+        write(c, *params);
     });
 }
 
@@ -553,7 +642,7 @@ void IbOrderRouter::dispatch_bracket(const market::OrderOp& entry, const market:
     auto problem = [self, ops, deadline, too_late]() -> QString {
         if (!self) return tr("The broker connection was closed.");
         for (const auto& op : ops)
-            if (QString why = market::op_problem(op, self->connection_generation(), self->trading_blocked(), now_ms(), deadline, too_late);
+            if (QString why = market::op_problem(op, self->connection_generation(), self->trading_blocked(), now_ms(), deadline, too_late, kConditionalExits);
                 !why.isEmpty())
                 return why;
         return {};
@@ -575,6 +664,11 @@ void IbOrderRouter::dispatch_bracket(const market::OrderOp& entry, const market:
         done(all(tr("Not a bracket this router can send: a stock entry and its two exits, for one contract and quantity.")));
         return;
     }
+    for (const auto& op : ops)
+        if (const QString why = unsendable_trigger(op); !why.isEmpty()) {
+            done(all(why));
+            return;
+        }
     auto gate = std::make_shared<Gate>();
     auto answer = [self, gate, done](QVector<market::DispatchResult> rs) {
         if (!gate->first_answer()) return;
@@ -600,8 +694,15 @@ void IbOrderRouter::dispatch_bracket(const market::OrderOp& entry, const market:
             refuse(too_late);
             return;
         }
-        std::array<ibproto::OrderParams, 3> params{self->params_for(ops[0].request), self->params_for(ops[1].request),
-                                                   self->params_for(ops[2].request)};
+        std::array<ibproto::OrderParams, 3> params;
+        for (int k = 0; k < 3; ++k) {
+            const auto made = self->params_for(ops[k].request);
+            if (!made) {
+                refuse(unsendable_trigger(ops[k]));
+                return;
+            }
+            params[k] = *made;
+        }
         const QString oca = ops[0].request.bracket_id;
         for (int k = 0; k < 3; ++k) {
             params[k].transmit = k == 2;  // only the last write transmits: TWS sends nothing to IB before the whole group is in
@@ -691,7 +792,10 @@ void IbOrderRouter::on_order_status(const ibproto::OrderStatus& s) {
         acked_.insert(s.order_id);  // IB knows this order: an error about it later is not a rejection
         unconfirmed_.remove(s.order_id);  // a bracket's stop reported: TWS has the whole bracket
         cleaning_.remove(s.order_id);     // TWS answered the cleanup (an error about the id later is about the order again)
-        if (s.status == "Filled" || s.status == "Cancelled" || s.status == "ApiCancelled") legs_.remove(s.order_id);
+        if (s.status == "Filled" || s.status == "Cancelled" || s.status == "ApiCancelled") {
+            legs_.remove(s.order_id);
+            conditions_.remove(s.order_id);
+        }
     }
     market::OrderUpdate u;
     u.handle = {kId, own(s.client_id) ? ref_of(s.order_id) : QString(), id_text(s.order_id, s.client_id)};
@@ -789,8 +893,17 @@ void IbOrderRouter::on_open_order(const ibproto::OpenOrder& oo, bool completed) 
     if (market::has_stop(d.type)) d.stop_price = o.aux_price.value_or(kNaN);
     if (o.parent_id > 0) d.parent_broker_id = id_text(o.parent_id, o.client_id);
     d.oca_group = o.oca_group;
+    if (o.has_conditions) {
+        d.trigger = trigger_of(o);  // B9: the app's own kind of condition, read back
+        d.conditions_unread = !d.trigger;
+    }
+    if (o.order_id > 0 && own(o.client_id)) {
+        std::lock_guard l(m_);
+        if (completed) conditions_.remove(o.order_id);
+        else conditions_.insert(o.order_id, {d.trigger, d.conditions_unread});
+    }
     u.details = d;
-    if (o.has_conditions) u.message = tr("Has conditions the app doesn't read: change it in TWS.");
+    if (d.conditions_unread) u.message = tr("Has conditions the app doesn't read: change it in TWS.");
     u.source = completed ? "completed_order" : "open_order";
     u.time = now_ms();
     QMetaObject::invokeMethod(this, [this, u] { publish(u); }, Qt::QueuedConnection);

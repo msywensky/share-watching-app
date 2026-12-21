@@ -71,6 +71,36 @@ namespace {
 QJsonValue num(double v) { return std::isfinite(v) ? QJsonValue(v) : QJsonValue(); }
 double num_from(const QJsonValue& v) { return v.isDouble() ? v.toDouble() : kNaN; }
 
+// B9: an order's trigger (market::PriceTrigger), in the request and in a status event's details.
+QJsonObject trigger_to_json(const market::PriceTrigger& t) {
+    QJsonObject j;
+    j["instrument"] = qint64(t.instrument);
+    j["symbol"] = t.symbol;
+    j["ref"] = t.contract_ref;
+    j["above"] = t.at_or_above;
+    j["price"] = num(t.price);
+    j["method"] = market::trigger_method_key(t.method);
+    j["rth"] = t.regular_hours_only;
+    return j;
+}
+
+// A trigger that can't be read in full keeps no contract and no price: it is still there, so the order is never taken for
+// one without a trigger, and it is incomplete, so the order service and the routers refuse to send it (fail closed).
+market::PriceTrigger trigger_from_json(const QJsonObject& j) {
+    market::PriceTrigger t;
+    const auto method = market::trigger_method_from_key(j["method"].toString());
+    const bool whole = j["ref"].isString() && j["price"].isDouble() && j["above"].isBool() && j["rth"].isBool() && method;
+    if (!whole) return t;
+    t.instrument = j["instrument"].toInteger();
+    t.symbol = j["symbol"].toString();
+    t.contract_ref = j["ref"].toString();
+    t.at_or_above = j["above"].toBool();
+    t.price = num_from(j["price"]);
+    t.method = *method;
+    t.regular_hours_only = j["rth"].toBool();
+    return t;
+}
+
 QString text_of(const QJsonObject& o) { return QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)); }
 QJsonObject obj_of(const QString& s) { return QJsonDocument::fromJson(s.toUtf8()).object(); }
 
@@ -120,6 +150,8 @@ QJsonObject request_to_json(const market::OrderRequest& r) {
     if (r.bracket_role != market::BracketRole::None) o["bracket_role"] = market::bracket_role_key(r.bracket_role);
     if (!r.bracket_id.isEmpty()) o["bracket_id"] = r.bracket_id;
     if (!r.parent_ref.isEmpty()) o["parent_ref"] = r.parent_ref;
+    // B9: written only on an order that has one, so every other payload, and its hash, is as before.
+    if (r.trigger) o["trigger"] = trigger_to_json(*r.trigger);
     return o;
 }
 
@@ -164,6 +196,7 @@ market::OrderRequest request_from_json(const QJsonObject& o) {
     r.bracket_role = market::bracket_role_from_key(o["bracket_role"].toString());
     r.bracket_id = o["bracket_id"].toString();
     r.parent_ref = o["parent_ref"].toString();
+    if (o.contains("trigger")) r.trigger = trigger_from_json(o["trigger"].toObject());
     return r;
 }
 
@@ -251,6 +284,9 @@ void OrderJournal::append_update(const QString& order_ref, const market::OrderUp
         raw["type"] = market::order_type_code(u.details->type);
         raw["limit"] = num(u.details->limit_price);
         if (market::has_stop(u.details->type)) raw["stop"] = num(u.details->stop_price);
+        // B9: the order's conditions as the broker reported them, so a restart knows they were changed outside the app.
+        if (u.details->trigger) raw["trigger"] = trigger_to_json(*u.details->trigger);
+        if (u.details->conditions_unread) raw["conditions"] = "unread";
     }
     const QString source = u.source.isEmpty() ? QString("order_status") : u.source;
     const Millis at = u.time ? u.time : QDateTime::currentMSecsSinceEpoch();
@@ -444,6 +480,8 @@ QVector<JournalOrder> OrderJournal::load(Millis since, const QString& order_ref)
                     d.quantity = raw["quantity"].toDouble();
                     d.limit_price = num_from(raw["limit"]);
                     d.stop_price = num_from(raw["stop"]);
+                    if (raw.contains("trigger")) d.trigger = trigger_from_json(raw["trigger"].toObject());
+                    d.conditions_unread = raw["conditions"].toString() == "unread";
                     o.reported = d;
                 }
             }

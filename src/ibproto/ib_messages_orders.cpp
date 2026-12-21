@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // swa_ibproto: order and execution messages (see ib_messages.hpp for provenance and what was seen on the
 // wire). Decoders consume every field of a frame so that the connection can fail closed on a layout it
-// does not know. The one exception is an order with conditions: see OrderInfo::has_conditions.
+// does not know. The one exception is an order with a condition of a kind we don't know: see
+// OrderInfo::conditions_unread.
 #include "ibproto/ib_messages.hpp"
 
 namespace ibproto {
@@ -76,6 +77,39 @@ void read_order_state_margins(FieldReader& r, OrderState& st) {
     st.warning_text = r.text();
 }
 
+// The conditions section of openOrder and completedOrder (ib_async 2.1.0, decoder.py; the layouts in order.py): the
+// count, then each condition as its type and that type's fields, then conditionsIgnoreRth and conditionsCancelOrder (only
+// when there are conditions). Only price conditions are read: their layout is confirmed on paper (bracket B9). Any other
+// kind sets conditions_unread and skips the rest of the frame, as every condition did before B9; the caller then stops
+// reading. Returns false on a corrupt frame.
+bool read_conditions(FieldReader& r, OrderInfo& o) {
+    const int n = r.i32();
+    if (r.failed() || n < 0 || n > kMaxCount) return false;
+    if (n == 0) return true;
+    o.has_conditions = true;
+    for (int i = 0; i < n; ++i) {
+        const int type = r.i32();
+        if (r.failed()) return false;
+        if (type != 1) {
+            o.conditions_unread = true;
+            r.skip_rest();
+            return true;
+        }
+        PriceCondition c;  // conjunction, isMore, price, conId, exchange, triggerMethod
+        c.or_next = r.text() == QStringLiteral("o");
+        c.is_more = r.boolean();
+        c.price = r.f64();
+        c.con_id = r.i64();
+        c.exchange = r.text();
+        c.trigger_method = r.i32();
+        if (r.failed()) return false;
+        o.price_conditions.push_back(c);
+    }
+    o.conditions_ignore_rth = r.boolean();
+    o.conditions_cancel_order = r.boolean();
+    return !r.failed();
+}
+
 void read_contract_11(FieldReader& r, Contract& c) {
     c.con_id = r.i64();
     c.symbol = r.text();
@@ -142,7 +176,19 @@ std::optional<FieldWriter> encode_place_order(int order_id, const Contract& c, c
     w.put_bool(what_if);
     w.put_empty();                            // orderMiscOptions
     w.put_bool(false).put_bool(false).put_bool(false);  // solicited, randomizeSize, randomizePrice
-    w.put_int(0);                             // number of conditions
+    // Conditions (ib_async 2.1.0, client.py placeOrder): the count; each condition as its type and fields; then, only when
+    // there are any, conditionsIgnoreRth and conditionsCancelOrder.
+    w.put_int(int(o.conditions.size()));
+    for (const PriceCondition& c : o.conditions) {
+        w.put_int(1)  // a price condition
+            .put_str(c.or_next ? QStringLiteral("o") : QStringLiteral("a"))
+            .put_bool(c.is_more)
+            .put_double(c.price)
+            .put_i64(c.con_id)
+            .put_str(c.exchange)
+            .put_int(c.trigger_method);
+    }
+    if (!o.conditions.isEmpty()) w.put_bool(o.conditions_ignore_rth).put_bool(o.conditions_cancel_order);
     w.put_empty().put_empty().put_empty().put_empty().put_empty().put_empty();  // adjusted order fields
     w.put_int(0);                             // adjustableTrailingUnit
     w.put_empty();                            // extOperator
@@ -255,11 +301,9 @@ bool decode_open_order(FieldReader& r, OpenOrder& out) {
     read_order_state_margins(r, oo.state);
     skip(r, 2);  // randomizeSize, randomizePrice
     if (o.order_type == QStringLiteral("PEG BENCH") || o.order_type == QStringLiteral("PEGBENCH")) skip(r, 5);
-    const int n_conditions = r.i32();
-    if (r.failed() || n_conditions < 0 || n_conditions > kMaxCount) return false;
-    if (n_conditions > 0) {
-        o.has_conditions = true;
-        r.skip_rest();  // condition layouts are not decoded; nothing we need follows them
+    if (!read_conditions(r, o)) return false;
+    if (o.conditions_unread) {
+        // the rest is skipped: nothing we need follows the conditions
     } else {
         // adjustedOrderType, triggerPrice, trailStopPrice, lmtPriceOffset, adjustedStopPrice,
         // adjustedStopLimitPrice, adjustedTrailingAmount, adjustableTrailingUnit,
@@ -323,11 +367,9 @@ bool decode_completed_order(FieldReader& r, OpenOrder& out) {
     oo.state.status = r.text();
     skip(r, 2);  // randomizeSize, randomizePrice
     if (o.order_type == QStringLiteral("PEG BENCH") || o.order_type == QStringLiteral("PEGBENCH")) skip(r, 5);
-    const int n_conditions = r.i32();
-    if (r.failed() || n_conditions < 0 || n_conditions > kMaxCount) return false;
-    if (n_conditions > 0) {
-        o.has_conditions = true;
-        r.skip_rest();
+    if (!read_conditions(r, o)) return false;
+    if (o.conditions_unread) {
+        // the rest is skipped: the fill quantity and completion time are lost with it
     } else {
         skip(r, 2);  // trailStopPrice, lmtPriceOffset
         r.raw();     // cashQty

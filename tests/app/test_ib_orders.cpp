@@ -3,6 +3,7 @@
 // the shared outgoing message limit (market::MessageBucket). Synthetic only: made-up accounts, contract ids, symbols
 // and prices; no recorded IB traffic.
 #include <QDateTime>
+#include <QJsonObject>
 #include <QUuid>
 
 #include <array>
@@ -829,10 +830,14 @@ std::optional<QHostAddress> lan_address() {
 struct SvcRig : OrderRig {
     std::unique_ptr<swa::orders::OrderJournal> journal;
     std::unique_ptr<swa::orders::OrderService> svc;
+    QList<QList<QByteArray>> open_orders;  // what the fake TWS lists when a reconcile asks for the open orders
 
     // `seed` writes to the journal before the service loads it (an order from an earlier run of the app).
-    explicit SvcRig(const QHostAddress& remote = {}, const std::function<void(swa::orders::OrderJournal&)>& seed = {}) : OrderRig(remote) {
-        script = [this](const QList<QByteArray>& f) { answer_reconcile(*this, f); };
+    // `open` is what TWS lists from the first reconcile on (the one the service starts with).
+    explicit SvcRig(const QHostAddress& remote = {}, const std::function<void(swa::orders::OrderJournal&)>& seed = {},
+                    QList<QList<QByteArray>> open = {})
+        : OrderRig(remote), open_orders(std::move(open)) {
+        script = [this](const QList<QByteArray>& f) { answer_reconcile(*this, f, open_orders); };
         journal = std::make_unique<swa::orders::OrderJournal>(*stores.user);
         if (seed) {
             seed(*journal);
@@ -1521,6 +1526,654 @@ TEST_CASE("the IB router sends no option bracket and no bracket that isn't one",
     }
     swa_test::spin(50);
     CHECK(rig.sent("3").isEmpty());
+}
+
+// ---------------------------------------------------------------- B9: price conditions
+
+namespace {
+
+constexpr int kPlaceConditions = 89;  // the condition count in a place frame (with the message id first)
+
+market::PriceTrigger test_trigger() {
+    market::PriceTrigger t;
+    t.instrument = 42;
+    t.symbol = "TESTU";
+    t.contract_ref = "900001";
+    t.at_or_above = false;
+    t.price = 582.5;
+    t.method = market::TriggerMethod::Midpoint;
+    t.regular_hours_only = true;
+    return t;
+}
+
+// An openOrder frame for `ref` with these fields in place of its condition count (the count first).
+QList<QByteArray> with_conditions(QList<QByteArray> f, const QList<QByteArray>& conds) {
+    const int at = int(f.size()) - 25;
+    REQUIRE(f.value(at) == "0");
+    f.removeAt(at);
+    for (int i = 0; i < conds.size(); ++i) f.insert(at + i, conds[i]);
+    return f;
+}
+
+}  // namespace
+
+TEST_CASE("an IB order's trigger goes out as a price condition and is re-sent with every modify", "[ib][orders][trigger]") {
+    OrderRig rig;
+    CHECK(rig.router->capabilities().conditional_exits);
+    const auto bc = rig.resolve("TESTA");
+    auto op = rig.place_op(bc, "ref-c");
+    op.request.trigger = test_trigger();
+    const auto r = rig.dispatch(op);
+    REQUIRE(r.sent);
+    REQUIRE(wait_for([&] { return rig.sent("3").size() == 1; }));
+    CHECK(rig.sent("3").back().mid(kPlaceConditions, 10) ==
+          QList<QByteArray>{"1", "1", "a", "0", "582.5", "900001", "SMART", "8", "0", "0"});  // midpoint, regular hours only
+
+    // A modify re-sends the whole order: the condition with it, at its new level (without it, IB would drop it).
+    auto amend = op;
+    amend.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    amend.kind = market::OrderOp::Amend;
+    amend.broker_order_id = r.broker_order_id;
+    amend.request.trigger->price = 580;
+    amend.request.trigger->method = market::TriggerMethod::Last;
+    amend.request.trigger->regular_hours_only = false;
+    REQUIRE(rig.dispatch(amend).sent);
+    REQUIRE(wait_for([&] { return rig.sent("3").size() == 2; }));
+    CHECK(rig.sent("3").back().value(1) == r.broker_order_id.toLatin1());
+    CHECK(rig.sent("3").back().mid(kPlaceConditions, 10) ==
+          QList<QByteArray>{"1", "1", "a", "0", "580.0", "900001", "SMART", "2", "1", "0"});  // last, outside hours too
+
+    // An order without one has none, as before.
+    REQUIRE(rig.dispatch(rig.place_op(bc, "ref-plain")).sent);
+    REQUIRE(wait_for([&] { return rig.sent("3").size() == 3; }));
+    CHECK(rig.sent("3").back().value(kPlaceConditions) == "0");
+    CHECK(rig.sent("3").back().size() == 114);
+}
+
+TEST_CASE("an IB order whose trigger can't be written is refused, never sent without it", "[ib][orders][trigger]") {
+    OrderRig rig;
+    const auto bc = rig.resolve("TESTA");
+    auto op = rig.place_op(bc, "ref-bad");
+    op.request.trigger = test_trigger();
+    SECTION("no IB contract id") {
+        op.request.trigger->contract_ref = "TESTU";
+        const auto r = rig.dispatch(op);
+        CHECK_FALSE(r.sent);
+        CHECK(r.message.contains("contract id"));
+        std::optional<market::OrderPreview> p;
+        rig.router->preview(op.request, [&](market::OrderPreview x) { p = x; });
+        REQUIRE(wait_for([&] { return p.has_value(); }));
+        CHECK_FALSE(p->ok);
+        CHECK(p->message.contains("contract id"));
+    }
+    SECTION("an IB contract id not written as IB writes it") {
+        for (const QString ref : {QStringLiteral("+900001"), QStringLiteral("0900001"), QStringLiteral(" 900001")}) {
+            op.request.trigger->contract_ref = ref;  // it would read back as another contract: changed outside the app
+            const auto r = rig.dispatch(op);
+            CHECK_FALSE(r.sent);
+            CHECK(r.message.contains("contract id"));
+        }
+    }
+    SECTION("no contract") {
+        op.request.trigger->contract_ref.clear();
+        const auto r = rig.dispatch(op);
+        CHECK_FALSE(r.sent);
+        CHECK(r.message.contains("incomplete"));
+    }
+    SECTION("no level") {
+        op.request.trigger->price = kNaN;
+        CHECK_FALSE(rig.dispatch(op).sent);
+    }
+    SECTION("a bracket with one such exit is refused whole") {
+        auto ops = bracket_ops(rig, bc);
+        ops[2].request.trigger = test_trigger();
+        ops[2].request.trigger->contract_ref = "TESTU";
+        for (const auto& x : dispatch_bracket(rig, ops)) CHECK_FALSE(x.sent);
+    }
+    swa_test::spin(50);
+    CHECK(rig.sent("3").isEmpty());
+}
+
+TEST_CASE("an IB order's own kind of condition reads back as its trigger; any other is unread", "[ib][orders][trigger]") {
+    OrderRig rig;
+    const auto base = open_order_frame(41, rig.client_id, "ref-r", "PreSubmitted");
+    auto report = [&](const QList<QByteArray>& conds) -> const market::OrderUpdate* {
+        const int before = rig.updates.size();
+        rig.server.send_frame(with_conditions(base, conds));
+        REQUIRE(wait_for([&] { return rig.updates.size() > before; }));
+        const auto* u = rig.last_update("ref-r");
+        REQUIRE(u);
+        REQUIRE(u->details);
+        return u;
+    };
+    SECTION("one price condition, on SMART, by the last price or the midpoint") {
+        const auto* u = report({"1", "1", "a", "1", "585.5", "900001", "SMART", "2", "0", "0"});
+        REQUIRE(u->details->trigger);
+        CHECK_FALSE(u->details->conditions_unread);
+        const auto& t = *u->details->trigger;
+        CHECK(t.contract_ref == "900001");
+        CHECK(t.at_or_above);
+        CHECK(t.price == Catch::Approx(585.5));
+        CHECK(t.method == market::TriggerMethod::Last);
+        CHECK(t.regular_hours_only);
+        CHECK(u->message.isEmpty());
+        const auto* m = report({"1", "1", "a", "0", "582.0", "900001", "SMART", "8", "1", "0"});
+        REQUIRE(m->details->trigger);
+        CHECK(m->details->trigger->method == market::TriggerMethod::Midpoint);
+        CHECK_FALSE(m->details->trigger->regular_hours_only);
+    }
+    auto unread = [&](const QList<QByteArray>& conds) {
+        const auto* u = report(conds);
+        CHECK(u->details->conditions_unread);
+        CHECK_FALSE(u->details->trigger);
+        CHECK(u->message.contains("doesn't read"));
+    };
+    SECTION("two conditions") {
+        unread({"2", "1", "a", "1", "585.5", "900001", "SMART", "2", "1", "o", "0", "582.0", "900001", "SMART", "2", "0", "0"});
+    }
+    SECTION("IB's default trigger method") { unread({"1", "1", "a", "1", "585.5", "900001", "SMART", "0", "0", "0"}); }
+    SECTION("another exchange") { unread({"1", "1", "a", "1", "585.5", "900001", "ARCA", "2", "0", "0"}); }
+    SECTION("a condition that cancels the order") { unread({"1", "1", "a", "1", "585.5", "900001", "SMART", "2", "0", "1"}); }
+    SECTION("a condition of another kind") { unread({"1", "3", "a", "1", "20261221 10:00:00"}); }
+    SECTION("a level the app would never send") { unread({"1", "1", "a", "1", "0", "900001", "SMART", "2", "0", "0"}); }
+    SECTION("no conditions: no trigger, nothing unread") {
+        const auto* u = report({"0"});
+        CHECK_FALSE(u->details->trigger);
+        CHECK_FALSE(u->details->conditions_unread);
+    }
+}
+
+TEST_CASE("an IB modify is refused at the write when TWS reports other conditions than it would re-send", "[ib][orders][trigger]") {
+    OrderRig rig;
+    const auto bc = rig.resolve("TESTA");
+    auto op = rig.place_op(bc, "ref-g");
+    op.request.trigger = test_trigger();
+    const auto placed = rig.dispatch(op);
+    REQUIRE(placed.sent);
+    REQUIRE(wait_for([&] { return rig.sent("3").size() == 1; }));
+    const int id = placed.broker_order_id.toInt();
+    const auto base = open_order_frame(id, rig.client_id, "ref-g", "PreSubmitted");
+    auto report = [&](const QList<QByteArray>& conds) {
+        const int before = rig.updates.size();
+        rig.server.send_frame(with_conditions(base, conds));
+        REQUIRE(wait_for([&] { return rig.updates.size() > before; }));
+    };
+    auto amend = op;
+    amend.kind = market::OrderOp::Amend;
+    amend.broker_order_id = placed.broker_order_id;
+    amend.request.trigger->price = 580;  // the app moves its level: the same shape
+    auto modify = [&] {
+        amend.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        return rig.dispatch(amend);
+    };
+    // TWS reports the condition as the app sent it: a modify goes, with the condition.
+    report({"1", "1", "a", "0", "582.5", "900001", "SMART", "8", "0", "0"});
+    REQUIRE(modify().sent);
+    REQUIRE(wait_for([&] { return rig.sent("3").size() == 2; }));
+    SECTION("turned the other way in TWS") { report({"1", "1", "a", "1", "580.0", "900001", "SMART", "8", "0", "0"}); }
+    SECTION("removed in TWS") { report({"0"}); }
+    SECTION("conditions the app can't read") { report({"1", "3", "a", "1", "20261221 10:00:00"}); }
+    const auto r = modify();
+    CHECK_FALSE(r.sent);
+    CHECK(r.message.contains("changed in TWS"));
+    swa_test::spin(50);
+    CHECK(rig.sent("3").size() == 2);  // nothing re-sent the order over what TWS holds
+    // Cancelled, the order is forgotten; a cancel is never refused for its conditions.
+    auto cancel = op;
+    cancel.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    cancel.kind = market::OrderOp::Cancel;
+    cancel.broker_order_id = placed.broker_order_id;
+    CHECK(rig.dispatch(cancel).sent);
+}
+
+namespace {
+
+// An order of the app's from an earlier run, dispatched as `broker_id`: a limit buy of 10 TESTA at 1.5, with `trigger`.
+void seed_order(swa::orders::OrderJournal& j, const QString& ref, const QString& broker_id, std::optional<market::PriceTrigger> trigger) {
+    market::OrderOp op;
+    op.op_id = "op-" + ref;
+    op.kind = market::OrderOp::Place;
+    op.profile = "ib";
+    op.account = "DU0000001";
+    op.paper = market::PaperFlag::Paper;
+    op.request.broker = "ib";
+    op.request.account = "DU0000001";
+    op.request.instrument.id = 1;
+    op.request.instrument.code = "TESTA";
+    op.request.contract.ref = "111";
+    op.request.contract.tradable = true;
+    op.request.contract.standard = true;
+    op.request.contract.multiplier = 1;
+    op.request.side = market::Side::Buy;
+    op.request.quantity = 10;
+    op.request.type = market::OrderType::Limit;
+    op.request.limit_price = 1.5;
+    op.request.order_ref = ref;
+    op.request.trigger = trigger;
+    REQUIRE(j.record_op(op, QDateTime::currentMSecsSinceEpoch()));
+    j.mark_dispatched(op.op_id, QDateTime::currentMSecsSinceEpoch(), broker_id);
+}
+
+// The broker's report of that order, working, with these conditions.
+market::OrderUpdate report_of(const QString& ref, const QString& broker_id, std::optional<market::PriceTrigger> trigger, bool unread = false) {
+    market::OrderUpdate u;
+    u.handle = {"ib", ref, broker_id};
+    u.state = market::OrderState::Working;
+    u.account = "DU0000001";
+    u.app_owned = true;
+    u.source = "open_order";
+    market::OrderDetails d;
+    d.symbol = "TESTA";
+    d.side = market::Side::Buy;
+    d.quantity = 10;
+    d.type = market::OrderType::Limit;
+    d.limit_price = 1.5;
+    d.trigger = trigger;
+    d.conditions_unread = unread;
+    u.details = d;
+    return u;
+}
+
+}  // namespace
+
+TEST_CASE("the order service takes a trigger only on an option bracket's exit, and an amend may move only its level", "[trading][trigger][ib]") {
+    SvcRig rig({}, [](swa::orders::OrderJournal& j) { seed_order(j, "ref-t", "700", test_trigger()); });
+    const auto bc = rig.resolve("TESTA");
+
+    SECTION("a trigger on a single order is refused") {
+        auto d = rig.draft(bc, "ref-new");
+        d.request.trigger = test_trigger();
+        CHECK(rig.has_issue(rig.svc->validate(d), "trigger.where", swa::orders::Issue::Refusal));
+        d.request.trigger.reset();
+        CHECK_FALSE(rig.has_issue(rig.svc->validate(d), "trigger.where", swa::orders::Issue::Refusal));
+    }
+    SECTION("an amend") {
+        rig.hub.publish(market::OrdersTopic{"ib"}, report_of("ref-t", "700", test_trigger()));
+        REQUIRE(wait_for([&] {
+            const auto* o = rig.svc->order("ref-t");
+            return o && o->state == market::OrderState::Working;
+        }));
+        CHECK_FALSE(rig.svc->order("ref-t")->changed_outside);
+        REQUIRE(rig.svc->order("ref-t")->request.trigger);
+        const auto amend = rig.svc->amend_draft("ref-t", 10, 1.5);
+        REQUIRE(amend);
+        REQUIRE(amend->request.trigger);  // the order's trigger goes with every amend
+        CHECK(rig.has_issue(rig.svc->validate(*amend), "amend.nochange", swa::orders::Issue::Refusal));
+        auto moved = *amend;
+        moved.request.trigger->price = 581;
+        CHECK_FALSE(rig.has_issue(rig.svc->validate(moved), "amend.nochange", swa::orders::Issue::Refusal));
+        CHECK_FALSE(rig.has_issue(rig.svc->validate(moved), "amend.trigger", swa::orders::Issue::Refusal));
+        auto dropped = *amend;
+        dropped.request.trigger.reset();
+        CHECK(rig.has_issue(rig.svc->validate(dropped), "amend.trigger", swa::orders::Issue::Refusal));
+        auto flipped = moved;
+        flipped.request.trigger->at_or_above = true;
+        CHECK(rig.has_issue(rig.svc->validate(flipped), "amend.trigger", swa::orders::Issue::Refusal));
+        auto other = moved;
+        other.request.trigger->contract_ref = "900002";
+        CHECK(rig.has_issue(rig.svc->validate(other), "amend.trigger", swa::orders::Issue::Refusal));
+        auto method = moved;
+        method.request.trigger->method = market::TriggerMethod::Last;
+        CHECK(rig.has_issue(rig.svc->validate(method), "amend.trigger", swa::orders::Issue::Refusal));
+        auto hours = moved;
+        hours.request.trigger->regular_hours_only = false;
+        CHECK(rig.has_issue(rig.svc->validate(hours), "amend.trigger", swa::orders::Issue::Refusal));
+    }
+}
+
+TEST_CASE("an app order whose conditions were changed in TWS is no longer amended by the app", "[trading][trigger][ib]") {
+    std::optional<market::PriceTrigger> sent;                     // the trigger the app placed the order with
+    std::optional<market::PriceTrigger> reported = test_trigger();  // what TWS reports it holds
+    bool unread = false;
+    SECTION("a condition added to an order that had none") {}
+    SECTION("the trigger watching the other way") {
+        sent = test_trigger();
+        reported->at_or_above = !sent->at_or_above;
+    }
+    SECTION("the trigger watching another contract") {
+        sent = test_trigger();
+        reported->contract_ref = "900002";
+    }
+    SECTION("the trigger removed") {
+        sent = test_trigger();
+        reported.reset();
+    }
+    SECTION("conditions the app can't read") {
+        sent = test_trigger();
+        reported.reset();
+        unread = true;
+    }
+    SvcRig rig({}, [&](swa::orders::OrderJournal& j) { seed_order(j, "ref-o", "700", sent); });
+    rig.hub.publish(market::OrdersTopic{"ib"}, report_of("ref-o", "700", reported, unread));
+    REQUIRE(wait_for([&] {
+        const auto* o = rig.svc->order("ref-o");
+        return o && o->changed_outside;
+    }));
+    const auto* o = rig.svc->order("ref-o");
+    CHECK(o->conditions_outside);
+    CHECK(market::same_trigger(o->request.trigger, reported));  // it shows the broker's (none, if unread)
+    CHECK(o->message.contains("conditions were changed outside"));
+    const auto amend = rig.svc->amend_draft("ref-o", 10, 1.55);
+    REQUIRE(amend);
+    const auto issues = rig.svc->validate(*amend);
+    REQUIRE(rig.has_issue(issues, "order.changed_outside", swa::orders::Issue::Refusal));
+    bool says_conditions = false;
+    for (const auto& i : issues) says_conditions = says_conditions || (i.code == "order.changed_outside" && i.text.contains("conditions"));
+    CHECK(says_conditions);
+    // A cancel still goes.
+    CHECK(rig.svc->cancel("ref-o").sent);
+    REQUIRE(wait_for([&] { return !rig.sent("4").isEmpty(); }));
+    CHECK(rig.sent("4").back().value(2) == "700");
+}
+
+TEST_CASE("a trigger whose level alone differs at the broker takes the broker's level, as a limit price does", "[trading][trigger][ib]") {
+    SvcRig rig({}, [](swa::orders::OrderJournal& j) { seed_order(j, "ref-l", "700", test_trigger()); });
+    auto reported = test_trigger();
+    reported.price = 575;
+    rig.hub.publish(market::OrdersTopic{"ib"}, report_of("ref-l", "700", reported));
+    REQUIRE(wait_for([&] {
+        const auto* o = rig.svc->order("ref-l");
+        return o && o->state == market::OrderState::Working;
+    }));
+    const auto* o = rig.svc->order("ref-l");
+    CHECK_FALSE(o->changed_outside);
+    REQUIRE(o->request.trigger);
+    CHECK(o->request.trigger->price == Catch::Approx(575));
+    // The next amend starts from the broker's level.
+    const auto amend = rig.svc->amend_draft("ref-l", 10, 1.55);
+    REQUIRE(amend);
+    REQUIRE(amend->request.trigger);
+    CHECK(amend->request.trigger->price == Catch::Approx(575));
+}
+
+TEST_CASE("conditions changed in TWS on a working order are seen, not taken for a repeat of its last report", "[trading][trigger][ib]") {
+    std::optional<market::PriceTrigger> sent = test_trigger();  // what the app placed the order with
+    std::optional<market::PriceTrigger> later = test_trigger();  // what TWS reports next, with nothing else changed
+    bool unread = false, outside = true;
+    SECTION("the level moved in TWS: taken, as a limit price is") {
+        later->price = 575;
+        outside = false;
+    }
+    SECTION("turned the other way") { later->at_or_above = !sent->at_or_above; }
+    SECTION("removed") { later.reset(); }
+    SECTION("conditions the app can't read") {
+        later.reset();
+        unread = true;
+    }
+    SECTION("added to an order that had none") { sent.reset(); }
+    SECTION("conditions the app can't read, added to an order that had none") {
+        sent.reset();
+        later.reset();
+        unread = true;
+    }
+    SvcRig rig({}, [&](swa::orders::OrderJournal& j) { seed_order(j, "ref-e", "700", sent); });
+    rig.hub.publish(market::OrdersTopic{"ib"}, report_of("ref-e", "700", sent));
+    REQUIRE(wait_for([&] {
+        const auto* o = rig.svc->order("ref-e");
+        return o && o->state == market::OrderState::Working;
+    }));
+    REQUIRE_FALSE(rig.svc->order("ref-e")->changed_outside);
+    // The same status, ids, fills and prices: only the conditions differ.
+    rig.hub.publish(market::OrdersTopic{"ib"}, report_of("ref-e", "700", later, unread));
+    if (outside) {
+        REQUIRE(wait_for([&] { return rig.svc->order("ref-e")->conditions_outside; }));
+        CHECK(rig.svc->order("ref-e")->changed_outside);
+        const auto amend = rig.svc->amend_draft("ref-e", 10, 1.55);
+        REQUIRE(amend);
+        CHECK(rig.has_issue(rig.svc->validate(*amend), "order.changed_outside", swa::orders::Issue::Refusal));
+    } else {
+        REQUIRE(wait_for([&] {
+            const auto& t = rig.svc->order("ref-e")->request.trigger;
+            return t && t->price == Catch::Approx(575);
+        }));
+        CHECK_FALSE(rig.svc->order("ref-e")->changed_outside);
+        CHECK(rig.svc->order("ref-e")->request.trigger->symbol == "TESTU");  // the app's names for the contract stay
+    }
+}
+
+namespace {
+
+// An option bracket of the app's from an earlier run, as B10 will place it: an entry (a limit buy of 10 at 1.5, "700"),
+// a take profit (a sell limit at 2.0, "701") and a stop (a sell stop at 1.2, "702"), each exit waiting for `stop_trigger`'s
+// contract (the target above 600, the stop at `stop_trigger`). Prices as child_open_frame's.
+void seed_option_bracket(swa::orders::OrderJournal& j, const market::PriceTrigger& stop_trigger) {
+    auto target_trigger = stop_trigger;
+    target_trigger.at_or_above = true;
+    target_trigger.price = 600;
+    const QString refs[3] = {"o-entry", "o-target", "o-stop"};
+    const QString ids[3] = {"700", "701", "702"};
+    for (int k = 0; k < 3; ++k) {
+        market::OrderOp op;
+        op.op_id = "op-" + refs[k];
+        op.kind = market::OrderOp::Place;
+        op.profile = "ib";
+        op.account = "DU0000001";
+        op.paper = market::PaperFlag::Paper;
+        op.request.broker = "ib";
+        op.request.account = "DU0000001";
+        op.request.instrument.id = 2;
+        op.request.instrument.code = "TESTU 28 Dec 26 500 C";
+        op.request.instrument.kind = InstrumentKind::Option;
+        op.request.contract.ref = "111";
+        op.request.contract.tradable = true;
+        op.request.contract.standard = true;
+        op.request.contract.multiplier = 100;
+        op.request.quantity = 10;
+        op.request.order_ref = refs[k];
+        op.request.bracket_id = "ob-1";
+        op.request.bracket_role = k == 0 ? market::BracketRole::Entry : k == 1 ? market::BracketRole::TakeProfit : market::BracketRole::StopLoss;
+        op.request.side = k == 0 ? market::Side::Buy : market::Side::Sell;
+        op.request.type = k == 2 ? market::OrderType::Stop : market::OrderType::Limit;
+        op.request.limit_price = k == 0 ? 1.5 : k == 1 ? 2.0 : kNaN;
+        op.request.stop_price = k == 2 ? 1.2 : kNaN;
+        if (k > 0) {
+            op.request.parent_ref = refs[0];
+            op.request.trigger = k == 1 ? target_trigger : stop_trigger;
+        }
+        REQUIRE(j.record_op(op, QDateTime::currentMSecsSinceEpoch()));
+        j.mark_dispatched(op.op_id, QDateTime::currentMSecsSinceEpoch(), ids[k]);
+    }
+}
+
+// The broker's report of that bracket's stop, held under its entry, with these conditions.
+market::OrderUpdate stop_report(std::optional<market::PriceTrigger> trigger, bool unread = false) {
+    auto u = report_of("o-stop", "702", trigger, unread);
+    u.details->side = market::Side::Sell;
+    u.details->type = market::OrderType::Stop;
+    u.details->limit_price = kNaN;
+    u.details->stop_price = 1.2;
+    u.details->parent_broker_id = "700";
+    u.perm_ref = "5551702";
+    return u;
+}
+
+}  // namespace
+
+TEST_CASE("an amend of a trigger's level lands only when the broker reports that level", "[trading][trigger][ib]") {
+    // TWS lists the bracket from the first reconcile on: the entry working, its exits held under it in one OCA group, with
+    // their conditions.
+    constexpr int kClient = 17;    // OrderRig's client id
+    constexpr int kOpenPerm = 25;  // each leg its own permanent id, as IB gives them
+    auto target_frame = child_open_frame(701, kClient, "o-target", 700, "77");
+    target_frame[kOpenType] = "LMT";
+    target_frame[kOpenLmt] = "2.0";
+    target_frame[kOpenAux] = "";
+    target_frame[kOpenPerm] = "5551701";
+    auto stop_frame = child_open_frame(702, kClient, "o-stop", 700, "77");
+    stop_frame[kOpenPerm] = "5551702";
+    const QList<QList<QByteArray>> open{
+        open_order_frame(700, kClient, "o-entry", "Submitted", false, 5551700),
+        with_conditions(target_frame, {"1", "1", "a", "1", "600.0", "900001", "SMART", "8", "0", "0"}),
+        with_conditions(stop_frame, {"1", "1", "a", "0", "582.5", "900001", "SMART", "8", "0", "0"})};
+    SvcRig rig({}, [](swa::orders::OrderJournal& j) { seed_option_bracket(j, test_trigger()); }, open);
+    REQUIRE(rig.client_id == kClient);
+    const bool all_working = wait_for([&] {
+        for (const char* ref : {"o-entry", "o-target", "o-stop"}) {
+            const auto* o = rig.svc->order(ref);
+            if (!o || o->state != market::OrderState::Working) return false;
+        }
+        return true;
+    });
+    REQUIRE(all_working);
+    REQUIRE_FALSE(rig.svc->order("o-stop")->changed_outside);
+    // The router knows the option's contract (in the app, it resolved it again for the order ticket or the chart).
+    rig.contract_script = [&](const QList<QByteArray>& f) {
+        if (f.value(5) != "OPT") return false;
+        const int req = f.value(2).toInt();
+        rig.server.send_frame(option_details_frame(req, f.value(13), 111));
+        rig.server.send_frame({"52", "1", num(req)});
+        return true;
+    };
+    const QDate expiry(2026, 12, 28);
+    Instrument option;
+    option.id = 2;
+    option.code = market::symbology::occ_compact({"TESTU", expiry, 'C', 500.0});
+    option.kind = InstrumentKind::Option;
+    option.expiry = expiry;
+    option.strike = 500;
+    option.right = QChar('C');
+    option.multiplier = 100;
+    option.option_root = "TESTU";
+    std::optional<market::BrokerContract> known;
+    rig.router->resolve(option, [&](market::BrokerContract bc) { known = bc; });
+    REQUIRE(wait_for([&] { return known.has_value(); }));
+    REQUIRE(known->ref == "111");
+
+    auto amend = rig.svc->amend_draft("o-stop", 10, kNaN, 1.2);
+    REQUIRE(amend);
+    REQUIRE(amend->request.trigger);
+    amend->request.trigger->price = 581;
+    amend->request.contract.ladder.tiers = {{0, 0.01}};  // the journal doesn't keep the contract's tick rule
+    QSet<QString> acks;
+    for (const auto& i : rig.svc->validate(*amend)) {
+        UNSCOPED_INFO(i.code.toStdString() << ": " << i.text.toStdString());
+        if (i.level == swa::orders::Issue::Warning) acks.insert(i.code);
+    }
+    QVector<swa::orders::Issue> why_not;
+    const auto c = rig.svc->confirm(*amend, acks, &why_not);
+    for (const auto& i : why_not) UNSCOPED_INFO("confirm: " << int(i.level) << " " << i.code.toStdString() << ": " << i.text.toStdString());
+    REQUIRE(c);
+    REQUIRE(rig.svc->submit(*c).sent);
+    const bool written = wait_for([&] { return !rig.sent("3").isEmpty(); });
+    UNSCOPED_INFO("stop: " << int(rig.svc->order("o-stop")->state) << " " << rig.svc->order("o-stop")->message.toStdString());
+    REQUIRE(written);
+    const auto modify = rig.sent("3").back();
+    CHECK(modify.value(1) == "702");
+    CHECK(modify.value(kPlaceParent) == "700");
+    CHECK(modify.mid(kPlaceConditions, 5) == QList<QByteArray>{"1", "1", "a", "0", "581.0"});
+    REQUIRE(wait_for([&] { return rig.svc->order("o-stop")->state == market::OrderState::PendingReplace; }));
+    auto pending = [&] {
+        const auto* o = rig.svc->order("o-stop");
+        return o->state == market::OrderState::PendingReplace && o->pending_amend.has_value();
+    };
+    // A report from before the modify (the old level) says nothing about it.
+    rig.hub.publish(market::OrdersTopic{"ib"}, stop_report(test_trigger()));
+    swa_test::spin(100);
+    CHECK(pending());
+    CHECK(rig.svc->order("o-stop")->request.trigger->price == Catch::Approx(582.5));
+    auto moved = test_trigger();
+    moved.price = 581;
+    SECTION("conditions the app can't read beside the new level: not the amend") {
+        rig.hub.publish(market::OrdersTopic{"ib"}, stop_report(moved, true));
+        swa_test::spin(100);
+        CHECK(pending());
+    }
+    SECTION("the new level: the amend landed") {
+        rig.hub.publish(market::OrdersTopic{"ib"}, stop_report(moved));
+        REQUIRE(wait_for([&] { return !pending(); }));
+        const auto* o = rig.svc->order("o-stop");
+        CHECK(o->state == market::OrderState::Working);
+        CHECK(o->request.trigger->price == Catch::Approx(581));
+        CHECK(o->request.trigger->symbol == "TESTU");
+        CHECK_FALSE(o->changed_outside);
+    }
+}
+
+TEST_CASE("conditions changed outside the app are known again after a restart, from the journal and from a reconcile", "[trading][trigger][ib]") {
+    SECTION("the journal recorded the broker's report") {
+        SvcRig rig({}, [](swa::orders::OrderJournal& j) {
+            seed_order(j, "ref-j", "700", std::nullopt);
+            j.append_update("ref-j", report_of("ref-j", "700", test_trigger()), "op-ref-j");
+        });
+        REQUIRE(wait_for([&] { return rig.svc->order("ref-j") != nullptr; }));
+        CHECK(rig.svc->order("ref-j")->changed_outside);
+        CHECK(rig.svc->order("ref-j")->conditions_outside);
+    }
+    SECTION("the journal recorded conditions the app can't read") {
+        SvcRig rig({}, [](swa::orders::OrderJournal& j) {
+            seed_order(j, "ref-u", "700", test_trigger());
+            j.append_update("ref-u", report_of("ref-u", "700", std::nullopt, true), "op-ref-u");
+        });
+        REQUIRE(wait_for([&] { return rig.svc->order("ref-u") != nullptr; }));
+        CHECK(rig.svc->order("ref-u")->conditions_outside);
+    }
+    SECTION("the journal recorded the app's own trigger") {
+        SvcRig rig({}, [](swa::orders::OrderJournal& j) {
+            seed_order(j, "ref-k", "700", test_trigger());
+            j.append_update("ref-k", report_of("ref-k", "700", test_trigger()), "op-ref-k");
+        });
+        REQUIRE(wait_for([&] { return rig.svc->order("ref-k") != nullptr; }));
+        CHECK_FALSE(rig.svc->order("ref-k")->changed_outside);
+        REQUIRE(rig.svc->order("ref-k")->request.trigger);
+    }
+    SECTION("a reconcile reads TWS's open order with a condition added there") {
+        SvcRig rig({}, [](swa::orders::OrderJournal& j) { seed_order(j, "ref-r", "700", std::nullopt); });
+        rig.open_orders = {with_conditions(open_order_frame(700, rig.client_id, "ref-r", "Submitted"),
+                                           {"1", "1", "a", "0", "582.5", "900001", "SMART", "8", "0", "0"})};
+        rig.svc->reconcile("ib");
+        REQUIRE(wait_for([&] {
+            const auto* o = rig.svc->order("ref-r");
+            return o && o->changed_outside;
+        }));
+        CHECK(rig.svc->order("ref-r")->conditions_outside);
+        CHECK(market::same_trigger(rig.svc->order("ref-r")->request.trigger, test_trigger()));
+    }
+}
+
+TEST_CASE("a trigger is journaled with its order, bound by the confirmation's hash, and read back whole or not at all", "[trading][trigger]") {
+    market::OrderRequest r;
+    r.broker = "ib";
+    r.account = "DU0000001";
+    r.instrument.code = "TESTA";
+    r.quantity = 1;
+    r.limit_price = 1.5;
+    const QJsonObject plain = swa::orders::request_to_json(r);
+    CHECK_FALSE(plain.contains("trigger"));  // an order without one: the payload, and its hash, are as before
+    const QByteArray plain_hash = swa::orders::payload_hash(market::OrderOp::Place, r, {});
+
+    r.trigger = test_trigger();
+    const QJsonObject with = swa::orders::request_to_json(r);
+    REQUIRE(with.contains("trigger"));
+    const auto back = swa::orders::request_from_json(with);
+    REQUIRE(back.trigger);
+    CHECK(market::same_trigger(back.trigger, r.trigger));
+    CHECK(back.trigger->instrument == 42);
+    CHECK(back.trigger->symbol == "TESTU");
+    const QByteArray hash = swa::orders::payload_hash(market::OrderOp::Place, r, {});
+    CHECK(hash != plain_hash);
+    auto moved = r;
+    moved.trigger->price = 581;
+    CHECK(swa::orders::payload_hash(market::OrderOp::Place, moved, {}) != hash);  // the confirmed level is bound
+    auto midpoint = r;
+    midpoint.trigger->method = market::TriggerMethod::Last;
+    CHECK(swa::orders::payload_hash(market::OrderOp::Place, midpoint, {}) != hash);
+
+    SECTION("a trigger that can't be read in full is kept, incomplete, so nothing sends the order without it") {
+        QJsonObject broken = with;
+        QJsonObject t = broken["trigger"].toObject();
+        SECTION("its level is missing") { t.remove("price"); }
+        SECTION("its contract isn't text") { t["ref"] = 900001; }
+        SECTION("its method is unknown") { t["method"] = "bid"; }
+        broken["trigger"] = t;
+        const auto b = swa::orders::request_from_json(broken);
+        REQUIRE(b.trigger);
+        CHECK(b.trigger->contract_ref.isEmpty());
+        CHECK_FALSE(market::valid_price(b.trigger->price));
+        market::OrderOp op;
+        op.kind = market::OrderOp::Amend;
+        op.request = b;
+        CHECK(market::op_problem(op, 0, {}, 0, 0, {}, true).contains("incomplete"));
+    }
 }
 
 TEST_CASE("an IB reconcile asked for while one runs gets its own, not the earlier answer", "[ib][orders][bracket]") {
