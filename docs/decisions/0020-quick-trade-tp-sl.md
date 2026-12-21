@@ -1,7 +1,8 @@
 # 0020: TP / SL on Quick Trade
 
 Status: accepted (owner, 2026-12-21). The owner chose the design, then accepted the plan and its open questions T1 to
-T8 as recommended, on 2026-12-21. The plan and its phases QB0 to QB6 are in [`docs/quick-trade-tpsl-plan.md`](../quick-trade-tpsl-plan.md). The
+T8 as recommended, on 2026-12-21. Revised the same day after an outside review: see "Changed after review" below,
+which corrects T4 and T5. The plan and its phases QB0 to QB6 are in [`docs/quick-trade-tpsl-plan.md`](../quick-trade-tpsl-plan.md). The
 mockup is [`docs/mockups/quicktrade-tpsl.html`](../mockups/quicktrade-tpsl.html). It amends the scope of
 [0017](0017-quick-trade.md), whose plan left multi-leg orders out of Quick Trade, and it touches
 [0018](0018-bracket-orders.md) and [0019](0019-alpaca-option-brackets.md) where noted.
@@ -35,7 +36,8 @@ What exists:
 ## Accepted with the plan (owner, 2026-12-21)
 
 - **A bracket buys to open.** TP / SL is for BUY; SELL is off while the switch is on. The exits sell what the bracket
-  bought, pinned Close, so 0017's "only sells what is held" stands.
+  bought, pinned Close, so 0017's "only sells what is held" stands. An entry is refused while the account holds the
+  option short, for both bases.
 - **Premium exits are a new, explicit kind.** `BracketDraft::exit_basis` is `Own`, `Underlying` or `Premium`, bound by
   the hash and journaled. A draft whose basis and exits disagree is refused, so an option bracket that lost its
   conditions can never pass as a premium bracket.
@@ -43,8 +45,8 @@ What exists:
   planned single `option_bracket_mode`, because IB offers two modes. Whichever of QB2 and AB3 comes first adds it.
 - **IB premium exits are IB's own bracket on the option**: a limit take profit and a stop or stop-limit stop loss,
   attached children in one OCA group, held by IB. QB1's paper spike must confirm IB takes them before QB2 starts.
-- **The panel holds the underlying's quote** while Stock price is chosen, so B10's data rule can pass with no chart
-  open.
+- **Stock price needs no chart.** The chain already holds the underlying's quote; the panel resolves the
+  underlying's IB contract itself, so B10's data rule and its conditions work with no chart open.
 - **Defaults** (T1): +50% and −25% of the entry premium, in Settings → Trading.
 - **Switching the basis converts the levels** (T2) through B10's estimate and its inverse
   (`market::underlying_for_price`, which AB5 needs too).
@@ -56,9 +58,29 @@ What exists:
 - **The order path gains a third bracket kind.** It goes through the same `confirm_bracket` / `submit_bracket`, the same
   journal-before-dispatch rule and the same one apply rule. IB's `dispatch_bracket` takes an option bracket with
   conditions on both exits or on neither, matching the basis, and nothing in between.
-- **The downgrade guard is bumped once** (B10's `store.newer`), shared with AB3 if it lands first.
+- **The downgrade guard is bumped by QB2** (B10's `store.newer`). AB3 bumps it again: two builds at one version can't
+  tell each other's payloads apart, so the two never share a bump.
 - **Quick Trade reaches a bracket in fewer steps than the chart.** The three-row confirmation stays mandatory.
-- **The Alpaca part waits on AB.** QB5 needs AB0 accepted, AB3, AB4, and AB6's Orders dock rows and quit prompt.
+- **The Alpaca part waits on AB.** QB5 needs AB0 accepted, AB3, AB4, and from AB6 the Orders dock's rows and stages,
+  Send exits again in the Orders dock and the quit prompt. It shares the app-target confirmation with AB5, and Alpaca's
+  Option price is offered only under AB's own enablement gate.
+- **Quick Trade is a second way into an option bracket.** 0018 and 0019 made the chart the only one; for option
+  brackets that no longer holds.
+
+## Changed after review (2026-12-21)
+
+An outside review, checked against the code, changed the plan before any work started. The decisions above are
+unchanged except where this says so; the plan's "Changed after review" lists everything.
+
+- **T4 and T5 rested on saved settings that don't exist.** There is no saved bracket stop type or exit type: the chart
+  ticket's dropdowns start at Stop and Market. So the premium stop's type is a new Settings → Trading field,
+  `quick_trade_stop_type` (Stop by default, only the types QB1 verifies), and stock-price exits are always Market.
+- **The live stop's quote** must come from the account's own broker, streaming, and is checked again at the write by
+  a group guard on the entry, since today's per-leg check exempts held exits.
+- **The basis is stored on every leg of an option bracket**, with a fixed set of allowed shapes; a group that fits none
+  is never amended or re-sent, and can always be cancelled. Amends are checked by the leg's basis.
+- **QB1 must answer quantities**, not only acceptance, and brings back a fail-closed rule if IB leaves children larger
+  than the fill.
 
 ## QB1 paper spike (to fill in)
 

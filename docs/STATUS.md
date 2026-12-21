@@ -75,12 +75,12 @@ checked against a live broker, unless the row says so.
 | Alpaca brackets AB5 | Option bracket ticket on the underlying's chart (shared with B10) | Not started | — | — |
 | Alpaca brackets AB6 | Working option brackets: stages, drag, card, Send exits again, Orders dock rows, quit prompt | Not started | — | — |
 | Alpaca brackets AB7 | Hardening and the owner's paper session | Not started | — | — |
-| Quick Trade TP/SL QB0 | Decisions and documents: the plan, decision 0020 (amends 0017: Quick Trade places a bracket; the levels in the option's price or the stock's), the mockup (`docs/mockups/quicktrade-tpsl.html`, design C) | Accepted (owner, 2026-12-21): T1 to T8 stand as recommended | — | — |
-| Quick Trade TP/SL QB1 | IB paper spike: an option bracket with exits on its own price (LMT and STP children), a market parent | Not started | — | Needs the owner's go-ahead (places paper orders), in regular hours; can share a session with B10's paper check |
+| Quick Trade TP/SL QB0 | Decisions and documents: the plan, decision 0020 (amends 0017: Quick Trade places a bracket; the levels in the option's price or the stock's), the mockup (`docs/mockups/quicktrade-tpsl.html`, design C) | Accepted (owner, 2026-12-21): T1 to T8 stand as recommended. Revised after an outside review the same day (T4 and T5 corrected) | — | — |
+| Quick Trade TP/SL QB1 | IB paper spike: an option bracket with exits on its own price (LMT with STP, and with STP LMT, children), a market parent, the quantities after fills, cleanup | Not started | — | Needs the owner's go-ahead (places paper orders), in regular hours; can share a session with B10's paper check |
 | Quick Trade TP/SL QB2 | Premium exits in the order path: `exit_basis`, `option_bracket_modes`, the rules, IB's premium bracket shape, demo broker, conformance | Not started | — | Waits on QB1 |
 | Quick Trade TP/SL QB3 | The panel on IB and demo: switch, Option price / Stock price, the two rows, the conversion, the confirmation | Not started | — | — |
 | Quick Trade TP/SL QB4 | IB polish and the owner's paper check | Not started | — | — |
-| Quick Trade TP/SL QB5 | The panel on Alpaca (option price through AB's app-target bracket) | Not started | — | Waits on AB0 accepted, AB3, AB4, and AB6's Orders dock rows and quit prompt |
+| Quick Trade TP/SL QB5 | The panel on Alpaca (option price through AB's app-target bracket) | Not started | — | Waits on AB0 accepted, AB3, AB4, and AB6's Orders dock rows, Send exits again there and the quit prompt; shares AB5's app-target confirmation; enabled under AB's gate |
 | Quick Trade TP/SL QB6 | Alpaca owner's paper check | Not started | — | Folded into AB7's session where it can be |
 
 PR numbers are for `msywensky/share-watching-app`. Dates are the merge dates on `main`.
