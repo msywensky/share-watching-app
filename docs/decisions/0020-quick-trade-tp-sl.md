@@ -1,7 +1,7 @@
 # 0020: TP / SL on Quick Trade
 
-Status: proposed (2026-12-21). The owner chose the design on 2026-12-21. The plan and its open questions T1 to T8 await
-review. The plan and its phases QB0 to QB6 are in [`docs/quick-trade-tpsl-plan.md`](../quick-trade-tpsl-plan.md). The
+Status: accepted (owner, 2026-12-21). The owner chose the design, then accepted the plan and its open questions T1 to
+T8 as recommended, on 2026-12-21. The plan and its phases QB0 to QB6 are in [`docs/quick-trade-tpsl-plan.md`](../quick-trade-tpsl-plan.md). The
 mockup is [`docs/mockups/quicktrade-tpsl.html`](../mockups/quicktrade-tpsl.html). It amends the scope of
 [0017](0017-quick-trade.md), whose plan left multi-leg orders out of Quick Trade, and it touches
 [0018](0018-bracket-orders.md) and [0019](0019-alpaca-option-brackets.md) where noted.
@@ -32,7 +32,7 @@ What exists:
 - **Little text.** The levels, the move from the entry or the "≈" option price, and one status line. The detail is in
   the confirmation, which every bracket goes through.
 
-## Proposed in the plan (for review)
+## Accepted with the plan (owner, 2026-12-21)
 
 - **A bracket buys to open.** TP / SL is for BUY; SELL is off while the switch is on. The exits sell what the bracket
   bought, pinned Close, so 0017's "only sells what is held" stands.

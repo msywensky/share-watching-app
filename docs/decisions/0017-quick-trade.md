@@ -3,7 +3,7 @@
 Status: accepted (owner, 2026-12-15). The plan and its phases Q0 to Q4 are in
 [`docs/quick-trade-plan.md`](../quick-trade-plan.md). The mockup is
 [`docs/mockups/quicktrade-v2.png`](../mockups/quicktrade-v2.png) (source `quicktrade-v2.html`; the owner's sketch, a capture
-with real market data, is kept outside the repo). TP / SL on the panel (a bracket) is proposed in
+with real market data, is kept outside the repo). TP / SL on the panel (a bracket) is decided in
 [0020](0020-quick-trade-tp-sl.md).
 
 ## Context

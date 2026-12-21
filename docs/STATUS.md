@@ -75,7 +75,7 @@ checked against a live broker, unless the row says so.
 | Alpaca brackets AB5 | Option bracket ticket on the underlying's chart (shared with B10) | Not started | — | — |
 | Alpaca brackets AB6 | Working option brackets: stages, drag, card, Send exits again, Orders dock rows, quit prompt | Not started | — | — |
 | Alpaca brackets AB7 | Hardening and the owner's paper session | Not started | — | — |
-| Quick Trade TP/SL QB0 | Decisions and documents: the plan, decision 0020 (amends 0017: Quick Trade places a bracket; the levels in the option's price or the stock's), the mockup (`docs/mockups/quicktrade-tpsl.html`, design C) | Draft for the owner's review (2026-12-21) | — | The owner accepts the plan and T1 to T8 |
+| Quick Trade TP/SL QB0 | Decisions and documents: the plan, decision 0020 (amends 0017: Quick Trade places a bracket; the levels in the option's price or the stock's), the mockup (`docs/mockups/quicktrade-tpsl.html`, design C) | Accepted (owner, 2026-12-21): T1 to T8 stand as recommended | — | — |
 | Quick Trade TP/SL QB1 | IB paper spike: an option bracket with exits on its own price (LMT and STP children), a market parent | Not started | — | Needs the owner's go-ahead (places paper orders), in regular hours; can share a session with B10's paper check |
 | Quick Trade TP/SL QB2 | Premium exits in the order path: `exit_basis`, `option_bracket_modes`, the rules, IB's premium bracket shape, demo broker, conformance | Not started | — | Waits on QB1 |
 | Quick Trade TP/SL QB3 | The panel on IB and demo: switch, Option price / Stock price, the two rows, the conversion, the confirmation | Not started | — | — |

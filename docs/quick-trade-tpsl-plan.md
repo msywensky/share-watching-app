@@ -1,6 +1,6 @@
 # Plan: TP / SL on Quick Trade
 
-Status: **Draft for the owner's review, 2026-12-21.** Written 2026-12-21, checked against `main` at `6bb4f09` (B10
+Status: **Accepted by the owner, 2026-12-21**: T1 to T8 stand as recommended. Written 2026-12-21, checked against `main` at `6bb4f09` (B10
 merged). PR #99, still open then, adds the option bracket's market entry this plan reuses. Phases are numbered **QB0
 to QB6**. Decisions go in [`decisions/0020-quick-trade-tp-sl.md`](decisions/0020-quick-trade-tp-sl.md), which amends the
 scope of 0017 (Quick Trade). It builds on:
@@ -172,9 +172,9 @@ second, explicit kind.
 - Reused from the chart's bracket defaults: the stop type and stop-limit ticks, the trigger method and regular hours,
   and the exit type for stock-price exits.
 
-## Open questions for review
+## Open questions
 
-Each has a recommendation. Say nothing and the recommendation is what gets built.
+Each had a recommendation. The owner accepted all eight as recommended on 2026-12-21.
 
 - **T1. Starting levels.** +50% and −25% of the entry premium, set in Settings → Trading. Stock price starts at the
   matching underlying levels.
@@ -204,7 +204,7 @@ the `trading-safety-reviewer`, and their key fixes are mutation-checked. Work is
 - This plan; decision 0020, with a pointer from 0017 and from 0019 (`option_bracket_modes`).
 - The mockup, `docs/mockups/quicktrade-tpsl.html`.
 - STATUS rows QB0 to QB6; a CLAUDE.md line for the plan.
-- Done when the owner accepts T1 to T8.
+- Done when the owner accepts T1 to T8: accepted 2026-12-21.
 
 ### QB1. IB paper spike: premium exits
 
