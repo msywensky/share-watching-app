@@ -1588,6 +1588,21 @@ TradingPage::TradingPage(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
         lf->addRow("Bracket stop loss starts at", bracket_stop_atr_);
         lf->addRow("Bracket take profit starts at", bracket_target_atr_);
         lf->addRow("Bracket stop-limit's limit", bracket_stop_limit_ticks_);
+        // Option brackets (B10): what a new bracket's exits watch on the underlying, and when.
+        bracket_trigger_method_ = new QComboBox(lim);
+        bracket_trigger_method_->setObjectName("bracket_trigger_method");
+        bracket_trigger_method_->addItem("Last trade", int(market::TriggerMethod::Last));
+        bracket_trigger_method_->addItem("Midpoint", int(market::TriggerMethod::Midpoint));
+        bracket_trigger_method_->setCurrentIndex(bracket_trigger_method_->findData(int(d.trigger_method)));
+        bracket_trigger_method_->setToolTip("An option bracket's exits start watching this price of the underlying: its last trade, or "
+                                            "the midpoint of its bid and ask. Each bracket can change it.");
+        bracket_trigger_rth_ = new QCheckBox("Option bracket exits watch regular hours only", lim);
+        bracket_trigger_rth_->setObjectName("bracket_trigger_rth");
+        bracket_trigger_rth_->setChecked(d.trigger_rth);
+        bracket_trigger_rth_->setToolTip("On: the broker judges an option bracket's levels only in the underlying's regular trading "
+                                         "hours. Each bracket can change it.");
+        lf->addRow("Option bracket exits watch", bracket_trigger_method_);
+        lf->addRow(bracket_trigger_rth_);
         // Dragging a working order's line (B7, decision 0018): ask first (default), or send on release.
         order_drag_confirm_ = new QCheckBox("Ask before a dragged order line changes the order", lim);
         order_drag_confirm_->setObjectName("chart_order_drag_confirm");
@@ -1677,6 +1692,8 @@ void TradingPage::save() {
     u->set_setting(kBracketStopAtrKey, bracket_stop_atr_->value());
     u->set_setting(kBracketTargetAtrKey, bracket_target_atr_->value());
     u->set_setting(kBracketStopLimitTicksKey, bracket_stop_limit_ticks_->value());
+    u->set_setting(kBracketTriggerMethodKey, market::trigger_method_key(market::TriggerMethod(bracket_trigger_method_->currentData().toInt())));
+    u->set_setting(kBracketTriggerRthKey, bracket_trigger_rth_->isChecked());
     u->set_setting(kChartOrderDragConfirmKey, order_drag_confirm_->isChecked());
     for (auto [edit, key, def] : {std::tuple{qty_shares_, "trading_qty_buttons_shares", kDefaultQtyButtonsShares},
                                   std::tuple{qty_options_, "trading_qty_buttons_options", kDefaultQtyButtonsOptions}}) {

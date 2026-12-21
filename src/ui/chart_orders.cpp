@@ -16,8 +16,18 @@ using market::BracketRole;
 using market::OrderState;
 using orders::TrackedOrder;
 
-// Where the line goes: a stop's (or stop-limit's) stop, else the limit. A market order has none.
-double line_price(const market::OrderRequest& r) { return market::has_stop(r.type) ? r.stop_price : r.limit_price; }
+// Where the line goes: the level an order waits for on another contract (B10), else a stop's (or stop-limit's) stop, else the
+// limit. A market order has none.
+double line_price(const market::OrderRequest& r) {
+    if (drawn_at_trigger(r)) return r.trigger->price;
+    return market::has_stop(r.type) ? r.stop_price : r.limit_price;
+}
+
+// An option's short name on its underlying's chart: "585C".
+QString short_option(const Instrument& in) {
+    if (!in.is_option() || !std::isfinite(in.strike)) return in.code;
+    return QString::number(in.strike, 'f', std::abs(in.strike - std::round(in.strike)) < 1e-9 ? 0 : 2) + in.right;
+}
 
 QString money(double v, const QString& currency) {
     const QString n = QString::number(std::abs(v), 'f', 2);
@@ -48,6 +58,13 @@ bool order_open(const TrackedOrder& o) {
 
 bool may_fill(const TrackedOrder& o) { return order_open(o) || o.state == OrderState::Unknown; }
 
+bool drawn_at_trigger(const market::OrderRequest& r) { return r.trigger && !r.trigger->symbol.isEmpty(); }
+
+QString bracket_chart_symbol(const market::OrderRequest& entry) {
+    if (entry.instrument.is_option() && !entry.instrument.option_root.isEmpty()) return entry.instrument.option_root;
+    return entry.instrument.symbol();
+}
+
 chart::OrderOverlay chart_orders(const std::deque<TrackedOrder>& all, const QString& symbol, const QString& broker,
                                  const QString& account, const ChartOrdersEnv& env) {
     chart::OrderOverlay out;
@@ -55,8 +72,10 @@ chart::OrderOverlay chart_orders(const std::deque<TrackedOrder>& all, const QStr
     QVector<QString> app_bracket;  // each app line's bracket (empty for a single order), for the bracket's flag
     if (symbol.isEmpty() || account.isEmpty()) return out;
     auto on_chart = [&](const TrackedOrder& o) {
-        return o.broker == broker && o.account == account && o.request.instrument.code.compare(symbol, Qt::CaseInsensitive) == 0 &&
-               !o.request.instrument.is_option();
+        if (o.broker != broker || o.account != account) return false;
+        // B10: an order that waits for this chart's price is drawn here, at its level, whatever it trades.
+        if (drawn_at_trigger(o.request)) return o.request.trigger->symbol.compare(symbol, Qt::CaseInsensitive) == 0;
+        return o.request.instrument.code.compare(symbol, Qt::CaseInsensitive) == 0 && !o.request.instrument.is_option();
     };
     // A replace (Alpaca, B7): the order being replaced is drawn as its new order only, with the old price as a ghost while
     // the broker hasn't confirmed it. A refused replace ends the new order, and the old one is drawn again.
@@ -139,7 +158,14 @@ chart::OrderOverlay chart_orders(const std::deque<TrackedOrder>& all, const QStr
         QString amount = qty(r.quantity);
         if (filled > 1e-9 && filled < r.quantity) amount = qty(r.quantity - filled) + " of " + qty(r.quantity);
         QString at = QString::number(price, 'f', env.decimals);
-        if (r.type == market::OrderType::StopLimit && std::isfinite(r.limit_price)) {
+        if (drawn_at_trigger(r)) {
+            // B10: "TP SPY ≥ 585.50 → SELL 2 585C MKT": the level it waits for, then the order it becomes.
+            market::PriceTrigger t = *r.trigger;
+            t.price = price;
+            l.text = role + market::trigger_text(t, env.decimals) + QString::fromUtf8(" → ") + (l.buy ? "BUY " : "SELL ") + amount + " " +
+                     short_option(r.instrument) + " " + market::order_type_code(r.type) +
+                     (market::has_limit(r.type) && std::isfinite(r.limit_price) ? " " + QString::number(r.limit_price, 'f', 2) : QString());
+        } else if (r.type == market::OrderType::StopLimit && std::isfinite(r.limit_price)) {
             // A dragged stop-limit's limit moves with its stop.
             const double limit = !moving(o)                          ? r.limit_price
                                  : std::isfinite(env.moving_limit)     ? env.moving_limit
@@ -147,7 +173,7 @@ chart::OrderOverlay chart_orders(const std::deque<TrackedOrder>& all, const QStr
                                                                        : r.limit_price;
             at += " / " + QString::number(limit, 'f', env.decimals);
         }
-        l.text = role + (l.buy ? "BUY " : "SELL ") + market::order_type_code(r.type) + " " + amount + " " + at;
+        if (!drawn_at_trigger(r)) l.text = role + (l.buy ? "BUY " : "SELL ") + market::order_type_code(r.type) + " " + amount + " " + at;
         // The state: Held, Working · OCO once the entry has fills, else the order's own; a dragged line NOT SENT.
         const bool exit = market::is_exit(r.bracket_role);
         const TrackedOrder* entry = exit && env.leg ? env.leg(r.bracket_id, BracketRole::Entry) : nullptr;
@@ -158,7 +184,17 @@ chart::OrderOverlay chart_orders(const std::deque<TrackedOrder>& all, const QStr
         else l.state = market::order_state_name(o.state).toUpper();
         // An exit's P&L at its level from the entry (its average fill once it has fills, else its price), and R: the
         // distance in units of the stop's risk.
-        if (exit && entry && env.leg) {
+        if (exit && entry && env.leg && r.instrument.is_option()) {
+            // B10: an option's exit at its level: ≈ the option's price there, and the P&L from the entry's fill (else its limit).
+            const double est = env.option_estimate ? env.option_estimate(r.instrument, price) : kNaN;
+            const auto& er = entry->pending_amend ? *entry->pending_amend : entry->request;
+            const double from = f.entry_filled > 1e-9 ? f.entry_cost / f.entry_filled : er.limit_price;
+            const double mult = r.contract.multiplier > 0 ? r.contract.multiplier : r.instrument.multiplier > 0 ? r.instrument.multiplier : 100;
+            if (std::isfinite(est)) {
+                l.pnl = QString::fromUtf8("≈ ") + QString::number(est, 'f', 2);
+                if (std::isfinite(from)) l.pnl += QString::fromUtf8(" · ≈ ") + money((est - from) * (r.quantity - filled) * mult, env.currency);
+            }
+        } else if (exit && entry && env.leg) {
             const double from = f.entry_filled > 1e-9 ? f.entry_cost / f.entry_filled : level(*entry);
             const TrackedOrder* sl = env.leg(r.bracket_id, BracketRole::StopLoss);
             if (std::isfinite(from)) {

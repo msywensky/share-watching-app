@@ -114,6 +114,13 @@ CREATE VIEW order_current AS
     // order_event.op_id and order_event.remaining stay: they are written from this version on.
     R"SQL(
 ALTER TABLE order_op DROP COLUMN perm_id;
+)SQL",
+    // v4 (decision 0018, B10): no schema change. The journal may now hold option brackets, whose exits wait for the
+    // underlying's price (order_op.payload_json's trigger, B9). A build that knows only v3 doesn't read that trigger and
+    // could amend such an exit without it; a build from B10 on refuses trading on a file newer than it knows
+    // (UserStore::newer_than_build). The migration also leaves user2.db.bak-v3 next to the file, as every migration does.
+    R"SQL(
+SELECT 1;
 )SQL"};
 
 
@@ -750,11 +757,14 @@ void MarketStore::vacuum() {
 qint64 MarketStore::file_size() const { return QFileInfo(path_).size() + QFileInfo(path_ + "-wal").size(); }
 
 // ================================================================ UserStore
+int UserStore::known_version() { return int(kUserMigrations.size()); }
+
 std::unique_ptr<UserStore> UserStore::open(const QString& path, QString* error) {
     std::unique_ptr<UserStore> s(new UserStore());
     s->db_ = Db::open(path, false, error);
     if (!s->db_) return nullptr;
-    if (!migrate(*s->db_, kUserMigrations, error)) return nullptr;
+    // The version migrate() read and migrated from: one read, so the guard and the migrations can't see different files.
+    if (!migrate(*s->db_, kUserMigrations, error, &s->opened_version_)) return nullptr;
     s->writer_ = std::make_unique<StoreWriter>(*s->db_, s->m_);
     return s;
 }

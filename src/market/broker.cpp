@@ -4,6 +4,7 @@
 
 #include <QObject>
 
+#include <algorithm>
 #include <cmath>
 #include <iterator>
 
@@ -135,6 +136,34 @@ bool same_trigger_shape(const std::optional<PriceTrigger>& a, const std::optiona
 
 bool same_trigger(const std::optional<PriceTrigger>& a, const std::optional<PriceTrigger>& b) {
     return same_trigger_shape(a, b) && (!a || std::abs(a->price - b->price) < kEps);
+}
+
+double trigger_increment(double level) { return std::abs(level) < 1 ? 0.0001 : 0.01; }
+
+bool on_trigger_grid(double level) {
+    if (!valid_price(level)) return false;
+    const double inc = trigger_increment(level);
+    const double n = level / inc;
+    return std::abs(n - std::round(n)) < 1e-6;  // 1e-6 of a tick: a cent level read back from a double is never further off
+}
+
+double snap_trigger(double level) {
+    if (!std::isfinite(level)) return level;
+    const double inc = trigger_increment(level);
+    const int dec = inc < 0.001 ? 4 : 2;
+    const double p = std::pow(10.0, dec);
+    return std::round(std::round(level / inc) * inc * p) / p;
+}
+
+QString trigger_text(const PriceTrigger& t, int decimals) {
+    const int grid = valid_price(t.price) && t.price < 1.0 ? 4 : 2;
+    return QString("%1 %2 %3").arg(t.symbol.isEmpty() ? QObject::tr("the underlying") : t.symbol,
+                                   t.at_or_above ? QString::fromUtf8("≥") : QString::fromUtf8("≤"),
+                                   QString::number(t.price, 'f', std::max(decimals, grid)));
+}
+
+QString trigger_method_name(TriggerMethod m) {
+    return m == TriggerMethod::Midpoint ? QObject::tr("midpoint") : QObject::tr("last trade");
 }
 
 BracketRole bracket_role_from_key(const QString& key) {

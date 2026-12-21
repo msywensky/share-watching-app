@@ -142,8 +142,9 @@ bool Transaction::commit() {
     return db_.exec("COMMIT");
 }
 
-bool migrate(Db& db, const std::vector<QString>& migrations, QString* error) {
+bool migrate(Db& db, const std::vector<QString>& migrations, QString* error, int* from_out) {
     const int from = db.user_version();
+    if (from_out) *from_out = from;
     if (from >= static_cast<int>(migrations.size())) return true;
     if (from > 0 && QFileInfo::exists(db.path())) {
         db.exec("PRAGMA wal_checkpoint(TRUNCATE)");

@@ -36,6 +36,10 @@ public:
         QString client_id;           // an API client id, as IB has (tests): each order is reported with the one it was placed as
         bool position_intent{false}; // tests: report that option orders carry an open-or-close intent (as Alpaca's do)
         bool no_stop_bracket_entry{false};  // tests: a bracket's entry is a limit or market order only (as Alpaca's)
+        // Tests (B10): hold an order's price condition on another contract, as IB does (BrokerCapabilities::conditional_exits).
+        // Such an order waits until the watched contract's price meets it (the mid stands in for the last trade), then works
+        // as its own type. Off, as in the demo itself: the decision keeps option brackets on IB.
+        bool conditional_exits{false};
     };
     struct Faults {
         bool drop_acks{false};       // no status after a place, amend or cancel (the order stays unacknowledged)
@@ -109,6 +113,7 @@ private:
         double filled{0}, value{0};
         QString replaced_by;
         bool triggered{false};  // a stop or stop-limit whose stop the market has touched (B1)
+        bool condition_met{false};  // its price condition was met (B10): from then on it works as its own type
         // A bracket's exit (B2): its entry's broker id and the OCA group the two exits share. Held while the entry has
         // filled nothing; it fills at most what the entry filled, less what both exits filled; one filled cancels the other.
         QString parent_id, oca;

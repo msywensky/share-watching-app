@@ -256,3 +256,92 @@ B3's paper test now prints which name TWS reports.
 - **Not in B9: the settings.** The plan put "the trigger method and regular-hours setting" in B9. They are fields of the
   trigger, bound by the confirmation, and their Settings → Trading fields come with B10's ticket, the first thing that
   fills them in. Proposed defaults: the last price (what the chart draws) and regular hours only.
+
+## B10 as built (2026-12-21)
+
+- **What an option bracket is.** A buy-to-open of one option at a limit, with two exits on the same contract. The chart's
+  direction picks the right: a buy bracket buys a call (it gains as the underlying rises), a sell bracket buys a put. A
+  short option bracket isn't offered (`bracket.option.side`), and the entry is always a limit (`bracket.option.entry`).
+  So the exits sell what the entry bought, and are pinned Close.
+- **The exits.** `orders::OptionExits` on `BracketDraft` holds:
+  - the underlying and its broker identity (IB's conId);
+  - the method (`Last`, the default, or `Midpoint`) and regular hours only (default on);
+  - the target's and the stop's levels;
+  - the exit type (`Market`, the default, or `Limit`) and each limit.
+
+  `BracketDraft::legs()` clears any trigger on the entry and gives each exit its own. The target waits for at-or-above
+  on a call and at-or-below on a put, and the stop the other way.
+- **Levels on a grid.** A level is the underlying's price on the US stock grid (`market::trigger_increment`: a cent from
+  $1, a hundredth of a cent below). The ticket and a dragged line snap to it (`snap_trigger`), and the service refuses a
+  level off it (`*.trigger.tick`). So IB never rounds a level, and an amend lands on the level sent.
+- **The data rule** (the spike's caveat). The order service refuses an option bracket unless it sees the underlying live
+  from the broker that watches it (`bracket.option.data`, `OrderService::watched_price`). That means all of:
+  - the bid and ask come from the router's broker (`"ib"` for both), and for the last-trade method the last trade does
+    too: `QuoteSnapshot` keeps each source (`quote_provider`, `provider`);
+  - it isn't delayed, and the broker's feed status for the symbol, when it published one, is streaming (not offline after
+    a lost connection, off or a snapshot);
+  - it has a strict two-sided quote from the stream, no older than the live-order limit (Settings → Trading, 1 to 15 s,
+    default 5), never the portfolio's display freshness (up to 10 minutes).
+
+  The same rule applies to a moved level and to an entry amended before it fills (`trigger.data`).
+- **Not already reached.** A level the underlying has reached would fire the exit as soon as the entry fills. Each level
+  is judged against the watched price, the last trade and the mid alike, whichever is worse, and for the last-trade
+  method against the bid and the ask too, since the next print can be at either (`bracket.option.target`/`stop`,
+  `trigger.side` on a move). An entry amended before it fills is checked against its
+  exits' levels again (`take_profit.trigger.*`, `stop_loss.trigger.*`).
+- **Warnings and notices.**
+  - Limit exits are a warning (`bracket.option.limit`): the option may trade below the limit, and the position then has
+    no exit.
+  - Exits judged outside regular hours are a notice (`bracket.option.hours`).
+  - A market exit's risk (it sells at the bid, whatever it is) is a caution in the confirmation.
+- **The "≈" prices** are display only. Black-Scholes is run at the option's implied volatility from its mid now, with
+  the underlying at each level and at today's time to expiry (`ui::option_iv`, `option_estimate`). They feed the lines,
+  the ticket's summary and the confirmation's loss and gain, marked "≈" and "estimated". Nothing on the order path reads
+  them. A limit exit's limit starts at its estimate in the ticket; the owner sees it, can type another, and confirms it.
+- **Market exits with a trigger** skip the market-order session and quote checks, at validation and at the write
+  (`transmit_check`): they become market orders only when the level is reached, at a time the app doesn't know.
+- **The live-data check is broker-neutral.** It compares the quote's provider with the router's id. A future broker with
+  `conditional_exits` would need its live data to carry the same id.
+- **ETFs.** `validate_bracket` and IB's `dispatch_bracket` refused anything but `InstrumentKind::Stock`, and the Nasdaq
+  Trader files mark SPY as an ETF. So a stock bracket on SPY was refused from B2 to B9. Both now take Stock and ETF (and
+  options with their exits' triggers).
+- **The store's version.**
+  - The user store goes to version 4: an empty migration that marks a store B10 has opened.
+  - `UserStore` keeps the version it opened (`opened_version()`). The order service refuses placing and amending orders
+    when that version is newer than the build knows (`store.newer`). Cancelling still works.
+  - Builds from B10 on therefore won't amend an option exit they can't read. Builds from B9 back don't have the guard:
+    the rule "don't run a build from before B9 on a data folder with option brackets open" stands for them.
+- **The journal** is unchanged. An option bracket's exits carry their trigger in `order_op.payload_json`, as B9 made
+  them. `OrderService::current_request` now remaps the trigger's instrument id by symbol, as it does the order's.
+- **The demo broker** holds conditions only under a test switch (`DemoBroker::Options::conditional_exits`). It judges the
+  condition on the underlying's mid, re-sends it with a modify, and reports it back. The demo in the app keeps it off:
+  option brackets stay an IB feature.
+- **From the reviews** (code and trading safety, 2026-12-21):
+  - IB's router refuses an option order whose condition watches another conId than the option's own underlying, as IB
+    names it (`underConId` from the contract details; `IbOrderRouter::wrong_underlying`), at a bracket's send and at a
+    modify. Unknown underlying: refused too.
+  - Flatten refuses before cancelling anything when the close couldn't be placed (`OrderService::place_refusal`: trading
+    off, `store.newer`, live not signed off). Cancelling the exits first would leave the position with none.
+  - The single-order confirmation (a modify from the Orders panel) shows an order's condition: "When SPY ≥ 585.50 · last
+    trade · regular hours only".
+  - An order whose condition the app can't name (changed in TWS to another contract, an outside order's) is drawn at its
+    own price on its own chart, as before B10. An option bracket's card stays on its underlying's chart by the option's
+    root, its exit rows saying "a condition set in TWS".
+  - The ticket: a quote tick no longer writes into a box being typed in; a typed level updates its "≈" price at once;
+    each limit exit's limit is chosen on its own; the contract stays as confirmed while the dialog is open (the chain is
+    read again after it); the ticket's own chain follows the app's when Settings → Brokers changes the chain provider, so
+    it never holds a provider that was destroyed.
+  - A level is written with as many places as the grid has (four below $1), so no text rounds what is sent.
+  - The store's opened version is the one `migrate()` read, so the guard and the migrations can't see different values.
+
+## B10 paper check (owner, to fill in)
+
+In regular hours, on IB paper (the assistant asks before placing anything):
+1. An option bracket on SPY from its chart (IB live data for SPY), with the levels a few cents either side of SPY. Does IB
+   send an exit when SPY crosses its level, and does the other exit cancel?
+2. Which price fires it: compare the method sent (last or midpoint) with SPY's prints at the time.
+3. After an exit fired, does IB still report its condition on the order? If not, every fired exit reads as "conditions
+   changed outside", and that needs a rule.
+4. Drag a level on the chart while the entry is held, and after it fills; the modify lands on the level sent.
+5. If some underlying lacks a real-time subscription: what IB does with a condition on it (B9's open question,
+   `SWA_IB_SPIKE_NODATA`).

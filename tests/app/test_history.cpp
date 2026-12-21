@@ -122,9 +122,9 @@ TEST_CASE("store schemas start at version 1 and leave the legacy files untouched
         REQUIRE(f.open(QIODevice::ReadOnly));
         CHECK(f.readAll() == before[name]);
     }
-    // The user db is at version 3 (the order journal: Phase 8, then order_op.perm_id dropped); the market db at 2 (the option
-    // chain cache, Phase 3).
-    for (const auto& [file, version] : {std::pair{QString(store::kUserDbFile), 3}, std::pair{QString(store::kDemoMarketDbFile), 2}}) {
+    // The user db is at version 4 (the order journal: Phase 8, then order_op.perm_id dropped, then B10's marker for option
+    // brackets); the market db at 2 (the option chain cache, Phase 3).
+    for (const auto& [file, version] : {std::pair{QString(store::kUserDbFile), 4}, std::pair{QString(store::kDemoMarketDbFile), 2}}) {
         auto db = store::Db::open(dir.path() + "/" + file, true);
         REQUIRE(db);
         CHECK(db->user_version() == version);
@@ -968,7 +968,7 @@ TEST_CASE("the user db's v3 migration drops order_op.perm_id and keeps the journ
     REQUIRE(user);
     std::lock_guard lock(user->mutex());
     auto& db = user->db();
-    CHECK(db.user_version() == 3);
+    CHECK(db.user_version() == store::UserStore::known_version());  // v3, then the later migrations
     QStringList columns;
     auto info = db.prepare("SELECT name FROM pragma_table_info('order_op')");
     while (info.step()) columns << info.text(0);

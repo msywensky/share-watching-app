@@ -908,6 +908,46 @@ test "a real paper TWS takes an option bracket whose exits wait for the underlyi
 - Option rules: whole contracts, the option's tick ladder for the entry, exits pinned Close, the contract limits.
 - The paper check: an option bracket where SPY crosses a level and IB sends the exit.
 
+**As built (2026-12-21).** The code is described in 0018 "B10 as built". In short:
+- **The ticket.** The chart's bracket ticket has a Shares/Options toggle, and the menu has "Buy option bracket · call" and
+  "Sell option bracket · put". Both are offered where the account's broker holds conditions (`conditional_exits`, IB
+  only) and an option chain is there. The contract comes from the ticket's own `OptionChainService`: the first expiry
+  after today, and the strike nearest the underlying. A buy bracket takes the call, a sell bracket the put. The option
+  is bought to open at a limit that starts at its mid, on its own tick ladder.
+- **The lines.** They are the underlying's prices. The entry sits at the underlying now with no grip, since its price is
+  the option's. The target and the stop are levels on the stock tick grid, each with its "≈" option price and P&L:
+  Black-Scholes at the option's implied volatility now, at today's time to expiry.
+- **The exits.** Each is a market order, or a limit that starts at its estimate, once the underlying reaches its level.
+  The watched price (last trade or midpoint) and regular hours only come from two new Settings → Trading fields, and
+  each bracket can change them. The "Held by IB" note says the exits work with the app closed. The confirmation names
+  each exit's level, and how they work.
+- **The rules** (the order service, `bracket.option.*`):
+  - bought to open at a limit, so the exits are pinned Close;
+  - whole contracts, and the contract limits, as for any option order;
+  - the exits wait for the option's own underlying, at levels on the grid, in order and not already reached;
+  - the app sees that underlying live from the broker that watches it: its bid and ask (and last trade, for the last-trade
+    method) from that broker, its feed streaming, the quote within the live-order age limit. The spike couldn't show what
+    IB does without data, so the bracket is refused rather than look healthy and never fire;
+  - for the last-trade method, a level inside the bid and ask counts as reached: the next print can be at either.
+- **Working option brackets.** Their exits are drawn on the underlying's chart, at their levels. A dragged exit moves its
+  level only, checked as a new one. An entry changed before it fills is checked against the exits' levels. The card,
+  Cancel exits and Flatten speak of contracts.
+- **IB's router** sends an option bracket: the option's contract, a condition on each exit and none on the entry. It
+  refuses exits that watch another stock than the one IB says the option is on.
+- **From the reviews:** Flatten refuses before cancelling anything when the close couldn't be placed; a modify from the
+  Orders panel confirms the exit's condition; a tick no longer overwrites a box being typed in; the ticket's chain follows
+  a change of the app's chain provider (0018, "B10 as built", "From the reviews").
+- **Fixed on the way:** a bracket on an ETF (SPY) was refused, by the service ("Brackets are for stocks for now") and by
+  IB's router. ETFs now take stock brackets.
+- **The store's version** goes to 4 (no schema change). A build refuses placing and changing orders on a store newer than
+  it knows (`store.newer`); cancelling still works. That makes the "Don't run an older build" rule hold from B10 on.
+
+`test_option_bracket.cpp` covers the pieces, the rules, the demo broker's held conditions end to end, a moved level, the
+store guard, the restart's remap of the watched stock, the ticket (typing, a provider switch), the settings and the
+working lines (`[option]`). `[chart][working][flatten]` covers Flatten refusing before it cancels. `[ib][orders][bracket]` covers IB's option and
+ETF brackets. The hidden `[.screenshot]` "an option bracket draft on the underlying's chart, as a picture" draws the ticket
+(`SWA_OPTION_BRACKET_SHOT=<png>`). The paper check, in regular hours, is the owner's (0018, "B10 paper check").
+
 ## Risks
 
 - **Three orders, one decision.** A partial send on IB leaves untransmitted orders in TWS. They have no exposure, because
@@ -927,8 +967,8 @@ test "a real paper TWS takes an option bracket whose exits wait for the underlyi
   only mitigation.
 - **IB conditions and market data** (B9). An option exit's condition may never trigger without IB data for the
   underlying; B9 checks this, and B10 refuses such a bracket if IB doesn't.
-- **Estimated option prices** (B10) can be far off near expiry or when volatility moves. They are labelled "≈" and never
-  used as an order price.
+- **Estimated option prices** (B10) can be far off near expiry or when volatility moves. They are labelled "≈", and the
+  only order price one sets is a limit exit's starting limit, which the owner sees and confirms.
 
 ## Later (not in this plan)
 

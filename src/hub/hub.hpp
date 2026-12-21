@@ -109,7 +109,8 @@ struct QuoteSnapshot {
     bool live{false};
     bool stale{false};
     QString source;  // "stream", "snapshot", "store", "demo"
-    QString provider;
+    QString provider;        // of the last trade and the session
+    QString quote_provider;  // of bid/ask (B10: an option bracket's live-data rule checks both)
     quint64 generation{0};
 };
 struct FeedStatus {

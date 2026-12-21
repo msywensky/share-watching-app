@@ -37,10 +37,24 @@ bool drag_confirm(store::UserStore* u) {
 }
 
 // ---------------------------------------------------------------- a dragged line
-double line_price(const market::OrderRequest& r) { return market::has_stop(r.type) ? r.stop_price : r.limit_price; }
+double line_price(const market::OrderRequest& r) {
+    if (drawn_at_trigger(r)) return r.trigger->price;
+    return market::has_stop(r.type) ? r.stop_price : r.limit_price;
+}
+
+QString line_symbol(const market::OrderRequest& r) { return drawn_at_trigger(r) ? r.trigger->symbol : r.instrument.symbol(); }
 
 LineMove line_move(const market::OrderRequest& r, double price) {
     LineMove m;
+    if (drawn_at_trigger(r)) {
+        // B10: the level moves on the trigger grid; the order's own prices stay.
+        const double at = market::snap_trigger(price);
+        if (!std::isfinite(at) || !(at > 0)) return m;
+        m.line = m.trigger = at;
+        m.limit = r.limit_price;
+        m.stop = r.stop_price;
+        return m;
+    }
     const auto& ladder = r.contract.ladder;
     const double at = snap_price(price, ladder);
     if (!std::isfinite(at) || !(at > 0)) return m;
@@ -75,6 +89,11 @@ QString price_text(double v, int decimals) { return QString::number(v, 'f', deci
 }  // namespace
 
 QString move_question(const market::OrderRequest& r, const LineMove& m, int decimals) {
+    if (r.trigger) {
+        market::PriceTrigger t = *r.trigger;
+        t.price = m.line;
+        return "Move the " + role_noun(r) + " to <b>" + market::trigger_text(t, decimals).toHtmlEscaped() + "</b>?";
+    }
     QString q = "Move the " + role_noun(r) + " to <b>" + price_text(m.line, decimals) + "</b>";
     if (r.type == OrderType::StopLimit && std::isfinite(m.limit)) q += " (limit " + price_text(m.limit, decimals) + ")";
     return q + "?";
@@ -138,7 +157,8 @@ QVector<ExpiringBracket> expiring_brackets(const std::deque<TrackedOrder>& all, 
         e.bracket_id = id;
         e.broker = b.exit->broker;
         e.account = b.exit->account;
-        e.symbol = b.exit->request.instrument.symbol();
+        const auto& xi = b.exit->request.instrument;
+        e.symbol = xi.is_option() ? xi.display_name() : xi.symbol();  // B10: an option bracket's by its contract
         e.close = end->at;
         e.text = QString("%1 exits expire at %2. The position stays open.").arg(e.symbol, end->text);
         out.push_back(e);
@@ -155,7 +175,8 @@ BracketPosition bracket_position(const orders::OrderService& svc, const QString&
         const double f = o->filled();
         if (o->request.bracket_role == BracketRole::Entry) {
             p.side = o->request.side;
-            p.symbol = o->request.instrument.symbol();
+            p.option = o->request.instrument.is_option();
+            p.symbol = p.option ? o->request.instrument.display_name() : o->request.instrument.symbol();
             if (f > 1e-9) {
                 p.entry_filled += f;
                 p.entry_cost += f * o->avg_fill();
@@ -163,7 +184,8 @@ BracketPosition bracket_position(const orders::OrderService& svc, const QString&
             }
         } else if (market::is_exit(o->request.bracket_role)) {
             p.exits_filled += f;
-            if (p.symbol.isEmpty()) p.symbol = o->request.instrument.symbol();
+            if (p.symbol.isEmpty())
+                p.symbol = o->request.instrument.is_option() ? o->request.instrument.display_name() : o->request.instrument.symbol();
         }
     }
     return p;
@@ -376,7 +398,7 @@ bool BracketCard::refresh(const orders::OrderService& svc, int decimals, const Q
         return o && order_open(*o);
     });
     if (!any_open && !(pos.held() > 1e-9) && !flattening) return false;
-    title_->setText("<b>Bracket · " + pos.symbol.toHtmlEscaped() + "</b>");
+    title_->setText(QString("<b>%1 · ").arg(pos.option ? "Option bracket" : "Bracket") + pos.symbol.toHtmlEscaped() + "</b>");
     const bool bought = pos.entry_filled > 1e-9;
     const bool entry_open = order_open(*e);
     QString badge = flattening              ? "FLATTENING"
@@ -405,7 +427,14 @@ bool BracketCard::refresh(const orders::OrderService& svc, int decimals, const Q
     }
     auto exit_row = [&](const QString& k, const TrackedOrder* o) {
         if (!o) return;
-        QString t = price_text(line_price(o->request), decimals);
+        // B10: an option's exit by the level it waits for ("SPY ≥ 585.50") and the order it becomes.
+        const auto& tr = o->request.trigger;
+        const QString becomes = QString::fromUtf8("→ ") + market::order_type_code(o->request.type) +
+                                (market::has_limit(o->request.type) ? " " + price_text(o->request.limit_price, 2) : QString());
+        // A condition the app can't name any more (changed in TWS to another contract) is said as such, never as a level.
+        QString t = drawn_at_trigger(o->request) ? market::trigger_text(*tr, decimals).toHtmlEscaped() + " " + becomes
+                    : tr                         ? "a condition set in TWS " + becomes
+                                                 : price_text(line_price(o->request), decimals);
         if (o->order_ref == moving_ref && std::isfinite(moving_to))
             t += QString::fromUtf8(" → ") + price_text(moving_to, decimals) + QString::fromUtf8(" · not sent");
         else

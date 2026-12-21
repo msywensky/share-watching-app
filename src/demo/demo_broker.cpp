@@ -69,6 +69,7 @@ market::BrokerCapabilities DemoBroker::capabilities() const {
     if (opts_.no_stop_bracket_entry) c.bracket_entry_types = {market::OrderType::Limit, market::OrderType::Market};
     c.bracket_leg_modify = !opts_.replace_mode;  // a replacing broker may not replace a bracket's legs (D8)
     c.cancel_cancels_bracket = opts_.replace_mode;  // the Alpaca-like demo says so (the demo itself cancels only the one order)
+    c.conditional_exits = opts_.conditional_exits;  // tests only (B10)
     return c;
 }
 
@@ -144,7 +145,7 @@ void DemoBroker::dispatch_now(const market::OrderOp& op, std::function<void(mark
         return;
     }
     if (const QString why = market::op_problem(op, generation_, {}, now_ms(), op.deadline,
-                                               QObject::tr("The order waited too long and was not sent."));
+                                               QObject::tr("The order waited too long and was not sent."), opts_.conditional_exits);
         !why.isEmpty()) {
         done({false, {}, why});
         return;
@@ -174,6 +175,7 @@ void DemoBroker::dispatch_now(const market::OrderOp& op, std::function<void(mark
             it->second.request.quantity = op.request.quantity;
             it->second.request.limit_price = op.request.limit_price;
             it->second.request.stop_price = op.request.stop_price;
+            it->second.request.trigger = op.request.trigger;  // a modify re-sends the condition, as IB's does
             done({true, it->first, {}});
             if (ack) {
                 const QString id = it->first;
@@ -281,6 +283,18 @@ void DemoBroker::tick() {
         if (held(o)) continue;  // a bracket exit waits for its entry
         const double can = std::min(remaining, exit_capacity(o));
         if (can <= kEps) continue;
+        // An order that waits for another contract's price (tests, B10): until it is met, it isn't at the market at all.
+        if (o.request.trigger && !o.condition_met) {
+            const auto& t = *o.request.trigger;
+            Instrument watched;
+            watched.id = t.instrument;
+            watched.code = t.symbol;
+            const auto w = quote(watched);
+            if (!w || !(std::isfinite(w->first) && std::isfinite(w->second))) continue;
+            const double px = (w->first + w->second) / 2;
+            if (!(t.at_or_above ? px >= t.price - kEps : px <= t.price + kEps)) continue;
+            o.condition_met = true;
+        }
         const bool buy = o.request.side == Side::Buy;
         const double exec = buy ? ask : bid;
         if (!(std::isfinite(exec) && exec > 0)) continue;
@@ -355,7 +369,7 @@ void DemoBroker::dispatch_bracket_now(QVector<market::OrderOp> ops, std::functio
     // All three or none: the first leg that can't be written refuses the three, with its reason.
     for (const auto& op : ops)
         if (const QString why = market::op_problem(op, generation_, {}, now_ms(), op.deadline,
-                                                   QObject::tr("The order waited too long and was not sent."));
+                                                   QObject::tr("The order waited too long and was not sent."), opts_.conditional_exits);
             !why.isEmpty()) {
             done(all(why));
             return;
@@ -568,6 +582,7 @@ void DemoBroker::publish_order(const Order& o, const QString& source) {
     d.type = o.request.type;
     d.limit_price = o.request.limit_price;
     d.stop_price = o.request.stop_price;
+    d.trigger = o.request.trigger;  // read back as sent, as IB's openOrder does (B9)
     u.details = d;
     u.source = source;
     u.time = now_ms();

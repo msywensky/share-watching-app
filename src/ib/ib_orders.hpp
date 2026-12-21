@@ -88,6 +88,10 @@ private:
     bool own(int client_id) const;
     // Nothing when the request's trigger can't be written (B9): the caller refuses the order rather than send it without.
     std::optional<ibproto::OrderParams> params_for(const market::OrderRequest& r) const;
+    // B10: an option order's condition watches the stock the option is on, as IB names it (the contract's underConId).
+    // Empty when it does, or when the order has no condition or isn't an option's; why not otherwise. GUI thread, after the
+    // option's contract was resolved.
+    QString wrong_underlying(const market::OrderRequest& r) const;
     void cancel_inert(const QStringList& accounts);  // feed thread, on a new connection: only orders of these accounts
 
     struct Leg {  // a bracket child of ours: what TWS knows it by, re-sent with every modify
@@ -133,6 +137,7 @@ private:
 
     // GUI thread.
     QHash<QString, ibproto::Contract> contracts_by_ref_;              // conId -> the contract orders are sent for
+    QHash<QString, qint64> under_by_ref_;                             // an option's conId -> its underlying's (B10)
     QHash<int, market::TickLadder> rules_;                            // market rule id -> ladder
     QHash<int, std::vector<std::function<void(market::TickLadder)>>> rule_waiting_;
     std::unique_ptr<Rec> rec_;

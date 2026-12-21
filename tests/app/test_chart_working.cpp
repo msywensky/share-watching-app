@@ -644,6 +644,26 @@ TEST_CASE("Flatten cancels the exits, waits until both are done, then opens the 
     CHECK(c.rig.svc->position("demo", "DEMO001", "DEMO1") == std::optional<double>(10));
 }
 
+TEST_CASE("Flatten cancels nothing when the close couldn't be placed after it", "[chart][working][flatten]") {
+    WorkRig c;
+    const auto r = c.working_bracket();
+    c.fill_entry(r);
+    c.rig.wait_position("DEMO1", 10);
+    // Trading switched off for the account (a data folder a newer version used is refused the same way): the exits would go,
+    // and the close would then be refused, leaving the position with no exit.
+    c.rig.svc->set_account_enabled("demo", "DEMO001", false);
+    const int before = c.rig.broker->dispatched();
+    c.w->flatten_bracket(c.bracket_id(r));
+    CHECK_FALSE(c.w->flattening());
+    CHECK(c.asked == 0);
+    CHECK(c.w->chart_status().startsWith("Not flattened: Trading is off"));
+    CHECK(c.w->chart_status().contains("Nothing was cancelled."));
+    spin(50);
+    CHECK(c.rig.broker->dispatched() == before);
+    CHECK(c.rig.order(r.order_refs[1]).state == OrderState::Working);
+    CHECK(c.rig.order(r.order_refs[2]).state == OrderState::Working);
+}
+
 TEST_CASE("Flatten never opens the close while an exit is still working, and stops with nothing sold", "[chart][working][flatten]") {
     WorkRig c;
     const auto r = c.working_bracket();

@@ -1,0 +1,1061 @@
+// SPDX-License-Identifier: Apache-2.0
+// Option brackets on the chart, B10 (docs/bracket-orders-plan.md, decision 0018): the trigger grid, the "≈" option prices,
+// the order service's option-bracket rules (bought to open at a limit, exits that wait for the underlying, live data from
+// the broker that watches it), the demo broker's held conditions end to end, a moved level, the store-version guard, the
+// ticket's option mode, Settings → Trading's two fields and the working exits on the underlying's chart. Offscreen;
+// synthetic instruments, quotes and chains, and the demo broker with its test-only conditions switch.
+#include <catch_amalgamated.hpp>
+
+#include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDoubleSpinBox>
+#include <QLabel>
+#include <QMenu>
+#include <QMouseEvent>
+#include <QPushButton>
+#include <QSpinBox>
+#include <QTimer>
+
+#include "test_support.hpp"
+#include "trading_rig.hpp"
+
+#include "chart/chart_view.hpp"
+#include "market/black_scholes.hpp"
+#include "market/symbology.hpp"
+#include "options/options.hpp"
+#include "store/db.hpp"
+#include "store/stores.hpp"
+#include "ui/app_context.hpp"
+#include "ui/chart_bracket.hpp"
+#include "ui/chart_orders.hpp"
+#include "ui/chart_window.hpp"
+#include "ui/chart_working.hpp"
+#include "ui/dialogs.hpp"
+#include "ui/order_ticket.hpp"
+
+using namespace swa_test;
+using swa::market::BracketRole;
+using swa::market::OrderType;
+using swa::market::TriggerMethod;
+using swa::orders::BracketDraft;
+using swa::orders::OptionExits;
+using Catch::Approx;
+
+namespace {
+
+constexpr const char* kUnd = "TESTU";
+
+Instrument underlying(InstrumentId id = 1) {
+    Instrument in;
+    in.id = id;
+    in.code = kUnd;
+    in.kind = InstrumentKind::Etf;  // as the Nasdaq Trader files mark SPY
+    return in;
+}
+
+Instrument option_on(const Instrument& und, QChar right, double strike = 580, QDate expiry = QDate(2027, 3, 19), InstrumentId id = 0) {
+    Instrument in;
+    in.id = id ? id : (right == QChar('C') ? 2 : 3);
+    in.code = market::symbology::occ_compact({kUnd, expiry, right, strike});
+    in.exchange = "USOPT";
+    in.kind = InstrumentKind::Option;
+    in.underlying = und.id;
+    in.expiry = expiry;
+    in.strike = strike;
+    in.right = right;
+    in.multiplier = 100;
+    in.option_root = kUnd;
+    return in;
+}
+
+demo::DemoBroker::Options conditions(bool on = true) {
+    demo::DemoBroker::Options o;
+    o.conditional_exits = on;
+    return o;
+}
+
+// The order service over the demo broker, with the underlying's and the option's quotes apart: the underlying live from
+// the demo broker (its provider id), streaming and fresh unless a test says otherwise.
+struct OptionRig {
+    TradeRig rig;
+    Instrument und = underlying();
+    Instrument call = option_on(und, 'C'), put = option_on(und, 'P');
+    double und_bid{580.00}, und_ask{580.04}, und_last{580.02};
+    QString und_provider{"demo"};
+    QString und_quote_provider;  // the bid and ask's source when it isn't the last trade's
+    QString und_feed;            // the symbol's feed status, when one was published
+    InstrumentId und_quote_id{0};  // when set, the underlying's quote is found by this id only (a store's own id for it)
+    bool und_delayed{false}, und_stream{true}, have_und{true};
+    Millis und_age{0};
+    double opt_bid{9.80}, opt_ask{10.00};
+
+    explicit OptionRig(bool with_conditions = true) : rig(conditions(with_conditions)) { quotes(); }
+    void quotes() {
+        auto env = rig.make_env();
+        env.quote = [this](const Instrument& in) -> std::optional<market::MarketQuote> {
+            market::MarketQuote q;
+            if (und_quote_id ? in.id == und_quote_id : in.id == und.id || in.code == und.code) {
+                if (!have_und) return std::nullopt;
+                q.bid = und_bid;
+                q.ask = und_ask;
+                q.last = und_last;
+                q.bid_time = q.ask_time = q.last_time = rig.clock - und_age;
+                q.stream = und_stream;
+                q.delayed = und_delayed;
+                q.provider = und_provider;
+                q.quote_provider = und_quote_provider.isEmpty() ? und_provider : und_quote_provider;
+                q.feed = und_feed;
+                return q;
+            }
+            if (!in.is_option()) return std::nullopt;
+            q.bid = opt_bid;
+            q.ask = opt_ask;
+            q.last = (opt_bid + opt_ask) / 2;
+            q.bid_time = q.ask_time = q.last_time = rig.clock;
+            q.stream = true;
+            q.provider = "demo";
+            return q;
+        };
+        rig.svc->set_env(env);
+        // The demo broker fills from the same prices, and judges a condition on the underlying's mid.
+        rig.broker->set_quote_fn([this](const Instrument& in) -> std::optional<std::pair<double, double>> {
+            if (in.id == und.id || in.code == und.code) return std::pair{und_bid, und_ask};
+            if (in.is_option()) return std::pair{opt_bid, opt_ask};
+            return std::nullopt;
+        });
+    }
+    QString und_ref() {
+        QString ref;
+        rig.broker->resolve(und, [&](market::BrokerContract c) { ref = c.ref; });
+        return ref;
+    }
+    // Buy 2 of the call (or the put) at 9.90 to open; exits at the market when the underlying reaches the levels.
+    BracketDraft draft(bool up = true, double target = kNaN, double stop = kNaN) {
+        BracketDraft d;
+        d.entry = rig.request(up ? call : put, Side::Buy, 2, 9.90);
+        d.entry.tif = market::Tif::Day;
+        OptionExits x;
+        x.underlying = und;
+        x.underlying_ref = und_ref();
+        x.target_level = std::isfinite(target) ? target : up ? 585.50 : 574.50;
+        x.stop_level = std::isfinite(stop) ? stop : up ? 577.25 : 583.00;
+        d.option = x;
+        return d;
+    }
+    QVector<Issue> issues(const BracketDraft& d, const QSet<QString>& acks = {}) { return rig.svc->validate_bracket(d, acks); }
+    swa::orders::BracketSubmitResult send(const BracketDraft& d, const QSet<QString>& acks = {}) {
+        QVector<Issue> list;
+        auto c = rig.svc->confirm_bracket(d, acks, &list);
+        if (!c) {
+            swa::orders::BracketSubmitResult r;
+            r.message = "not confirmed: " + codes(list);
+            return r;
+        }
+        return rig.svc->submit_bracket(*c);
+    }
+    bool working(const swa::orders::BracketSubmitResult& r) {
+        for (const auto& ref : r.order_refs)
+            if (rig.order(ref).state != OrderState::Working) return false;
+        return true;
+    }
+};
+
+bool refused(const QVector<Issue>& list) {
+    return std::any_of(list.cbegin(), list.cend(), [](const Issue& i) { return i.level == Issue::Refusal; });
+}
+
+}  // namespace
+
+// ================================================================ the pieces
+TEST_CASE("a trigger's text shows its level as sent: four places below $1", "[trading][bracket][option]") {
+    market::PriceTrigger t;
+    t.symbol = "PENNY";
+    t.at_or_above = true;
+    t.price = 0.5025;
+    CHECK(market::trigger_text(t) == QString::fromUtf8("PENNY ≥ 0.5025"));
+    t.price = 585.5;
+    CHECK(market::trigger_text(t) == QString::fromUtf8("PENNY ≥ 585.50"));
+    CHECK(market::trigger_text(t, 3) == QString::fromUtf8("PENNY ≥ 585.500"));
+}
+
+TEST_CASE("trigger levels are on a stock's grid: a cent from $1, a hundredth of a cent below", "[trading][bracket][option]") {
+    CHECK(market::trigger_increment(585.5) == Approx(0.01));
+    CHECK(market::trigger_increment(0.5) == Approx(0.0001));
+    CHECK(market::on_trigger_grid(585.50));
+    CHECK(market::on_trigger_grid(0.1234));
+    CHECK_FALSE(market::on_trigger_grid(585.505));
+    CHECK_FALSE(market::on_trigger_grid(kNaN));
+    CHECK_FALSE(market::on_trigger_grid(0));
+    CHECK(market::snap_trigger(585.506) == Approx(585.51));
+    market::PriceTrigger t;
+    t.symbol = kUnd;
+    t.at_or_above = true;
+    t.price = 585.5;
+    CHECK(market::trigger_text(t) == QString::fromUtf8("TESTU ≥ 585.50"));
+    t.at_or_above = false;
+    CHECK(market::trigger_text(t) == QString::fromUtf8("TESTU ≤ 585.50"));
+    t.symbol.clear();
+    CHECK(market::trigger_text(t).startsWith("the underlying"));
+    CHECK(market::trigger_method_name(TriggerMethod::Midpoint) == "midpoint");
+}
+
+TEST_CASE("the ≈ option prices are Black-Scholes at the option's implied volatility now", "[ui][bracket][option]") {
+    const double years = 60.0 / 365, rate = 0.04;
+    const double mid = market::bs::price({580, 580, years, rate, 0.18, true});
+    const auto iv = ui::option_iv(580, 580, years, rate, true, mid);
+    REQUIRE(iv);
+    CHECK(*iv == Approx(0.18).epsilon(1e-4));
+    // At today's price the estimate is the mid; a call is worth more above it and less below, a put the other way.
+    CHECK(ui::option_estimate(580, 580, years, rate, true, *iv) == Approx(mid).epsilon(1e-6));
+    CHECK(ui::option_estimate(590, 580, years, rate, true, *iv) > mid);
+    CHECK(ui::option_estimate(570, 580, years, rate, true, *iv) < mid);
+    // Nothing without the inputs.
+    CHECK_FALSE(ui::option_iv(580, 580, 0, rate, true, mid));
+    CHECK_FALSE(ui::option_iv(580, 580, years, rate, true, kNaN));
+    CHECK(std::isnan(ui::option_estimate(580, 580, years, rate, true, kNaN)));
+}
+
+TEST_CASE("an option bracket starts on the first expiry after today", "[ui][bracket][option]") {
+    const QDate today(2026, 12, 21);
+    CHECK(ui::default_bracket_expiry({today, today.addDays(4), today.addDays(11)}, today) == today.addDays(4));
+    CHECK(ui::default_bracket_expiry({today.addDays(11), today.addDays(4)}, today) == today.addDays(4));
+    CHECK(ui::default_bracket_expiry({today}, today) == today);  // only today's: that one
+    CHECK(ui::default_bracket_expiry({today.addDays(-3)}, today) == QDate());
+    CHECK(ui::default_bracket_expiry({}, today) == QDate());
+}
+
+TEST_CASE("an option bracket's legs: the option bought with no trigger, each exit waiting for the underlying", "[trading][bracket][option]") {
+    OptionRig o;
+    SECTION("a call: the target above, the stop below, market exits") {
+        auto d = o.draft(true);
+        d.entry.trigger = market::PriceTrigger{};  // never carried by the entry
+        const auto legs = d.legs();
+        CHECK_FALSE(legs[0].trigger);
+        CHECK(legs[0].instrument.code == o.call.code);
+        for (int k = 1; k < 3; ++k) {
+            const auto& x = legs[k];
+            CHECK(x.side == Side::Sell);
+            CHECK(x.quantity == 2);
+            CHECK(x.type == OrderType::Market);
+            CHECK(std::isnan(x.limit_price));
+            CHECK(x.instrument.code == o.call.code);
+            REQUIRE(x.trigger);
+            CHECK(x.trigger->instrument == o.und.id);
+            CHECK(x.trigger->symbol == kUnd);
+            CHECK(x.trigger->contract_ref == o.und_ref());
+            CHECK(x.trigger->method == TriggerMethod::Last);
+            CHECK(x.trigger->regular_hours_only);
+        }
+        CHECK(legs[1].trigger->at_or_above);
+        CHECK(legs[1].trigger->price == Approx(585.50));
+        CHECK_FALSE(legs[2].trigger->at_or_above);
+        CHECK(legs[2].trigger->price == Approx(577.25));
+    }
+    SECTION("a put: the target below, the stop above") {
+        const auto legs = o.draft(false).legs();
+        CHECK_FALSE(legs[1].trigger->at_or_above);
+        CHECK(legs[2].trigger->at_or_above);
+    }
+    SECTION("limit exits carry their own limits") {
+        auto d = o.draft(true);
+        d.option->exit_type = OrderType::Limit;
+        d.option->target_limit = 14.20;
+        d.option->stop_limit = 6.10;
+        d.option->method = TriggerMethod::Midpoint;
+        d.option->regular_hours_only = false;
+        const auto legs = d.legs();
+        CHECK(legs[1].type == OrderType::Limit);
+        CHECK(legs[1].limit_price == Approx(14.20));
+        CHECK(legs[2].limit_price == Approx(6.10));
+        CHECK(legs[1].trigger->method == TriggerMethod::Midpoint);
+        CHECK_FALSE(legs[2].trigger->regular_hours_only);
+    }
+}
+
+// ================================================================ the order service's rules
+TEST_CASE("the order service takes an option bracket only where the broker holds its exits", "[trading][bracket][option]") {
+    SECTION("a broker that holds conditions: accepted") {
+        OptionRig o;
+        const auto list = o.issues(o.draft());
+        INFO(codes(list).toStdString());
+        CHECK_FALSE(refused(list));
+        CHECK(has(list, "bracket.order", Issue::Pass));
+    }
+    SECTION("a broker that doesn't: refused") {
+        OptionRig o(false);
+        const auto list = o.issues(o.draft());
+        CHECK(has(list, "bracket.options", Issue::Refusal));
+    }
+}
+
+TEST_CASE("an option bracket buys to open at a limit, its levels in order and not yet reached", "[trading][bracket][option]") {
+    OptionRig o;
+    auto d = o.draft();
+    QString code;
+    SECTION("a sell entry") {
+        d.entry.side = Side::Sell;
+        code = "bracket.option.side";
+    }
+    SECTION("a stop entry") {
+        d.entry.type = OrderType::Stop;
+        d.entry.stop_price = 10.50;
+        d.entry.limit_price = kNaN;
+        code = "bracket.option.entry";
+    }
+    SECTION("another stock's price") {
+        d.option->underlying.id = 99;
+        d.option->underlying.code = "OTHER";
+        code = "bracket.option.underlying";
+    }
+    SECTION("a level off the grid") {
+        d.option->target_level = 585.505;
+        code = "take_profit.trigger.tick";
+    }
+    SECTION("a missing level") {
+        d.option->stop_level = kNaN;
+        code = "stop_loss.trigger";
+    }
+    SECTION("the stop above the target on a call") {
+        d.option->target_level = 581.00;
+        d.option->stop_level = 586.00;
+        code = "bracket.exits.order";
+    }
+    SECTION("a target the underlying has reached") {
+        d.option->target_level = 580.01;  // the last is 580.02
+        code = "bracket.option.target";
+    }
+    SECTION("a stop the underlying has reached") {
+        d.option->stop_level = 580.01;
+        o.und_last = 580.00;  // the last trade is below it (the mid, 580.02, isn't): either fires the stop
+        code = "bracket.option.stop";
+    }
+    SECTION("a put's target the underlying has reached") {
+        d = o.draft(false, 580.10, 583.00);
+        code = "bracket.option.target";
+    }
+    SECTION("an option without its exits' levels") {
+        d.option.reset();
+        code = "bracket.option.exits";
+    }
+    SECTION("a stock's bracket with option exits") {
+        auto s = o.draft();
+        s.entry = o.rig.request(o.und, Side::Buy, 10, 579.50);
+        s.target_price = 585;
+        s.stop_price = 575;
+        d = s;
+        code = "bracket.option.exits";
+    }
+    const auto list = o.issues(d);
+    INFO(codes(list).toStdString());
+    CHECK(has(list, code, Issue::Refusal));
+}
+
+TEST_CASE("an option bracket needs the underlying live from the broker that watches it", "[trading][bracket][option]") {
+    OptionRig o;
+    SECTION("no quote") { o.have_und = false; }
+    SECTION("another source's quote") { o.und_provider = "alpaca"; }
+    SECTION("a delayed quote") { o.und_delayed = true; }
+    SECTION("a stale quote") { o.und_age = 10 * 60 * 1000; }
+    SECTION("a snapshot, not the stream") { o.und_stream = false; }
+    SECTION("a quote older than the trading limit, though the display allows ten minutes") {
+        o.rig.svc->set_freshness_ms(10 * 60 * 1000);
+        o.und_age = 10 * 1000;  // the live-order limit is 5 s by default
+    }
+    SECTION("the bid and ask from another source than the last trade") { o.und_quote_provider = "alpaca"; }
+    SECTION("the broker's feed for it offline (its connection lost)") { o.und_feed = "offline"; }
+    SECTION("the broker's feed for it only a snapshot") { o.und_feed = "snapshot"; }
+    SECTION("an underlying the symbol list doesn't know") {
+        auto d = o.draft();
+        d.option->underlying.id = 0;
+        const auto list = o.issues(d);
+        CHECK(has(list, "bracket.option.data", Issue::Refusal));
+        return;
+    }
+    const auto list = o.issues(o.draft());
+    INFO(codes(list).toStdString());
+    CHECK(has(list, "bracket.option.data", Issue::Refusal));
+    CHECK_FALSE(has(list, "bracket.order", Issue::Pass));
+}
+
+TEST_CASE("the live-data rule takes a streaming feed and a quote within the trading limit", "[trading][bracket][option]") {
+    OptionRig o;
+    o.und_feed = "live";
+    o.und_age = 4 * 1000;
+    const auto list = o.issues(o.draft());
+    INFO(codes(list).toStdString());
+    CHECK_FALSE(refused(list));
+    CHECK(has(list, "bracket.order", Issue::Pass));
+}
+
+TEST_CASE("with the last-trade method, a level inside the bid and ask is reached at the next print", "[trading][bracket][option]") {
+    OptionRig o;  // TESTU 580.00 × 580.04, last 580.02
+    SECTION("last trade: a target at 580.03 is refused") {
+        auto d = o.draft(true, 580.03, 577.25);
+        d.option->method = market::TriggerMethod::Last;
+        CHECK(has(o.issues(d), "bracket.option.target", Issue::Refusal));
+    }
+    SECTION("midpoint: the mid is 580.02, so a target at 580.03 waits") {
+        auto d = o.draft(true, 580.03, 577.25);
+        d.option->method = market::TriggerMethod::Midpoint;
+        const auto list = o.issues(d);
+        INFO(codes(list).toStdString());
+        CHECK_FALSE(refused(list));
+    }
+    SECTION("last trade: a stop at 580.01 is refused") {
+        auto d = o.draft(true, 585.50, 580.01);
+        d.option->method = market::TriggerMethod::Last;
+        CHECK(has(o.issues(d), "bracket.option.stop", Issue::Refusal));
+    }
+}
+
+TEST_CASE("an option bracket's market exits aren't market orders now: the session isn't checked for them", "[trading][bracket][option]") {
+    OptionRig o;
+    o.rig.session = false;
+    const auto list = o.issues(o.draft());
+    INFO(codes(list).toStdString());
+    for (const auto& i : list) CHECK_FALSE((i.level == Issue::Refusal && i.code.endsWith("market.session")));
+}
+
+TEST_CASE("limit exits warn, and exits outside regular hours are a notice", "[trading][bracket][option]") {
+    OptionRig o;
+    auto d = o.draft();
+    d.option->exit_type = OrderType::Limit;
+    d.option->target_limit = 14.00;
+    d.option->stop_limit = 6.00;
+    d.option->regular_hours_only = false;
+    auto list = o.issues(d);
+    INFO(codes(list).toStdString());
+    CHECK(has(list, "bracket.option.limit", Issue::Warning));
+    CHECK(has(list, "bracket.option.hours", Issue::Notice));
+    CHECK(swa::orders::blocks(list, {}));
+    CHECK_FALSE(swa::orders::blocks(o.issues(d, {"bracket.option.limit"}), {"bracket.option.limit"}));
+    // A watched midpoint is judged on the mid.
+    d.option->exit_type = OrderType::Market;
+    d.option->method = TriggerMethod::Midpoint;
+    CHECK_FALSE(refused(o.issues(d)));
+}
+
+TEST_CASE("an ETF's bracket is a stock's", "[trading][bracket][option]") {
+    // SPY is an ETF: B9 and earlier refused it ("Brackets are for stocks for now").
+    OptionRig o;
+    BracketDraft d;
+    d.entry = o.rig.request(o.und, Side::Buy, 10, 579.50);
+    d.target_price = 585;
+    d.stop_price = 575;
+    const auto list = o.issues(d);
+    INFO(codes(list).toStdString());
+    CHECK_FALSE(has(list, "bracket.kind", Issue::Refusal));
+    CHECK_FALSE(refused(list));
+}
+
+// ================================================================ end to end on the demo broker
+TEST_CASE("an option bracket goes out held, and its exit fires when the underlying reaches its level", "[trading][bracket][option]") {
+    OptionRig o;
+    const auto r = o.send(o.draft());
+    INFO(r.message.toStdString());
+    REQUIRE(r.sent);
+    REQUIRE(o.rig.spin_until([&] { return o.working(r); }));
+    for (int k = 1; k < 3; ++k) {
+        REQUIRE(o.rig.order(r.order_refs[k]).request.trigger);
+        CHECK(o.rig.svc->held(o.rig.order(r.order_refs[k])));
+    }
+    // The entry fills at its limit.
+    o.opt_ask = 9.90;
+    o.rig.broker->tick();
+    REQUIRE(o.rig.spin_until([&] { return o.rig.order(r.order_refs[0]).state == OrderState::Filled; }));
+    // Below the target nothing sells, though the exits are free now.
+    o.rig.broker->tick();
+    spin(30);
+    CHECK(o.rig.order(r.order_refs[1]).filled() == 0);
+    CHECK(o.rig.order(r.order_refs[2]).filled() == 0);
+    // The underlying reaches 585.50: the take profit sells at the option's bid, and the stop loss is cancelled (OCO).
+    o.und_bid = 585.50;
+    o.und_ask = 585.54;
+    o.opt_bid = 14.10;
+    o.rig.broker->tick();
+    REQUIRE(o.rig.spin_until([&] { return o.rig.order(r.order_refs[1]).state == OrderState::Filled; }));
+    CHECK(o.rig.order(r.order_refs[1]).avg_fill() == Approx(14.10));
+    REQUIRE(o.rig.spin_until([&] { return o.rig.order(r.order_refs[2]).state == OrderState::Cancelled; }));
+    // The journal reads the exits back with their triggers.
+    const auto before = *o.rig.order(r.order_refs[2]).request.trigger;
+    o.rig.restart();
+    const auto& sl = o.rig.order(r.order_refs[2]);
+    REQUIRE(sl.request.trigger);
+    CHECK(market::same_trigger(*sl.request.trigger, before));
+}
+
+TEST_CASE("a moved level is checked as a new one: on the grid, in order, not reached, live", "[trading][bracket][option]") {
+    OptionRig o;
+    const auto r = o.send(o.draft());
+    REQUIRE(r.sent);
+    REQUIRE(o.rig.spin_until([&] { return o.working(r); }));
+    const QString tp = r.order_refs[1], sl = r.order_refs[2];
+    auto moved = [&](const QString& ref, double level) {
+        const auto d = o.rig.svc->amend_draft(ref, 2, kNaN, kNaN, level);
+        REQUIRE(d);
+        return o.rig.svc->validate(*d);
+    };
+    SECTION("a level on the grid, in order: sent, and the demo moves it") {
+        const auto list = moved(tp, 586.00);
+        INFO(codes(list).toStdString());
+        REQUIRE_FALSE(refused(list));
+        const auto d = o.rig.svc->amend_draft(tp, 2, kNaN, kNaN, 586.00);
+        REQUIRE(o.rig.send(*d).sent);
+        REQUIRE(o.rig.spin_until([&] { return o.rig.order(tp).request.trigger->price == Approx(586.00); }));
+        CHECK(o.rig.order(tp).request.trigger->at_or_above);
+        CHECK(o.rig.order(tp).request.type == OrderType::Market);
+    }
+    SECTION("off the grid") { CHECK(has(moved(tp, 586.005), "trigger.tick", Issue::Refusal)); }
+    SECTION("a target inside the bid and ask, watched on the last trade") { CHECK(has(moved(tp, 580.03), "trigger.side", Issue::Refusal)); }
+    SECTION("a target the underlying has reached") { CHECK(has(moved(tp, 579.00), "trigger.side", Issue::Refusal)); }
+    SECTION("a stop the underlying has reached") { CHECK(has(moved(sl, 581.00), "trigger.side", Issue::Refusal)); }
+    SECTION("the stop past the target") {
+        o.und_bid = o.und_ask = o.und_last = 590.00;  // so the level itself isn't reached
+        CHECK(has(moved(sl, 586.00), "bracket.exits.order", Issue::Refusal));
+    }
+    SECTION("without the underlying live") {
+        o.und_provider = "alpaca";
+        CHECK(has(moved(tp, 586.00), "trigger.data", Issue::Refusal));
+    }
+}
+
+TEST_CASE("an option bracket's entry changed before it fills is checked against its exits' levels now", "[trading][bracket][option]") {
+    OptionRig o;
+    const auto r = o.send(o.draft());
+    REQUIRE(r.sent);
+    REQUIRE(o.rig.spin_until([&] { return o.working(r); }));
+    const auto d = o.rig.svc->amend_draft(r.order_refs[0], 2, 9.95);
+    REQUIRE(d);
+    CHECK_FALSE(refused(o.rig.svc->validate(*d)));
+    // The underlying falls through the stop's level while the entry works: the exit would sell as soon as it fills.
+    o.und_bid = 577.00;
+    o.und_ask = 577.04;
+    o.und_last = 577.02;
+    const auto list = o.rig.svc->validate(*d);
+    INFO(codes(list).toStdString());
+    CHECK(has(list, "stop_loss.trigger.side", Issue::Refusal));
+}
+
+TEST_CASE("an option exit's watched stock is found again by its symbol after a restart", "[trading][bracket][option]") {
+    OptionRig o;
+    const auto r = o.send(o.draft());
+    REQUIRE(r.sent);
+    REQUIRE(o.rig.spin_until([&] { return o.working(r); }));
+    const QString tp = r.order_refs[1];
+    SECTION("TESTU has another id in this store: the trigger takes it, and a moved level is judged on that quote") {
+        o.rig.master_lookup = [&](const Instrument& in) -> std::optional<Instrument> {
+            Instrument now = in;
+            if (in.code == o.und.code) now.id = 777;
+            return now;
+        };
+        o.und_quote_id = 777;  // the old id finds no quote any more
+        o.rig.restart();
+        o.quotes();
+        REQUIRE(o.rig.order(tp).request.trigger);
+        CHECK(o.rig.order(tp).request.trigger->instrument == 777);
+        const auto d = o.rig.svc->amend_draft(tp, 2, kNaN, kNaN, 586.00);
+        REQUIRE(d);
+        const auto list = o.rig.svc->validate(*d);
+        INFO(codes(list).toStdString());
+        CHECK_FALSE(refused(list));
+        CHECK(has(list, "trigger.side", Issue::Pass));
+    }
+    SECTION("TESTU unknown here: no id, and a moved level is refused for want of live data") {
+        o.rig.master_lookup = [&](const Instrument& in) -> std::optional<Instrument> {
+            if (in.code == o.und.code) return std::nullopt;
+            return in;
+        };
+        o.rig.restart();
+        o.quotes();
+        REQUIRE(o.rig.order(tp).request.trigger);
+        CHECK(o.rig.order(tp).request.trigger->instrument == 0);
+        const auto d = o.rig.svc->amend_draft(tp, 2, kNaN, kNaN, 586.00);
+        REQUIRE(d);
+        CHECK(has(o.rig.svc->validate(*d), "trigger.data", Issue::Refusal));
+    }
+}
+
+// ================================================================ the store's version
+TEST_CASE("a data folder a newer build wrote keeps placing and changing orders off, and cancelling on", "[trading][store][option]") {
+    TradeRig rig;
+    const auto placed = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.90));
+    REQUIRE(placed.sent);
+    REQUIRE(rig.spin_until([&] { return rig.order(placed.order_ref).state == OrderState::Working; }));
+    CHECK_FALSE(rig.user->newer_than_build());
+    // This build opens the folder after a newer one moved its store on.
+    const QString path = rig.dir.path() + "/user2.db";
+    rig.svc.reset();
+    rig.journal->flush();
+    rig.journal.reset();
+    rig.user.reset();
+    {
+        auto db = store::Db::open(path);
+        REQUIRE(db);
+        db->set_user_version(store::UserStore::known_version() + 1);
+    }
+    rig.user = store::UserStore::open(path);
+    REQUIRE(rig.user);
+    CHECK(rig.user->newer_than_build());
+    CHECK(rig.user->opened_version() == store::UserStore::known_version() + 1);
+    rig.make_service();
+    REQUIRE(rig.spin_until([&] { return rig.svc->paper_of("demo", "DEMO001") == market::PaperFlag::Paper; }));
+    CHECK(has(rig.issues(rig.place(TradeRig::stock(), Side::Buy, 5, 9.80)), "store.newer", Issue::Refusal));
+    // What Flatten asks before it cancels any exit: a close couldn't be placed either.
+    const auto no = rig.svc->place_refusal("demo", "DEMO001");
+    REQUIRE(no);
+    CHECK(no->code == "store.newer");
+    const auto amend = rig.svc->amend_draft(placed.order_ref, 10, 9.85);
+    REQUIRE(amend);
+    CHECK(has(rig.svc->validate(*amend), "store.newer", Issue::Refusal));
+    swa::orders::Draft cancel;
+    cancel.kind = market::OrderOp::Cancel;
+    cancel.target_ref = placed.order_ref;
+    CHECK_FALSE(has(rig.svc->validate(cancel), "store.newer", Issue::Refusal));
+    CHECK(rig.svc->cancel(placed.order_ref).sent);
+}
+
+// ================================================================ the ticket
+namespace {
+
+QDate in_days(int n) { return QDate::currentDate().addDays(n); }
+
+// Two expiries of TESTU options a month and two out, strikes 570 to 590 by 5.
+struct UndChain final : market::IOptionChainProvider {
+    QVector<double> ks{570, 575, 580, 585, 590};
+    QString name{"fake"};  // the chain caches contracts by provider id: another provider, another id
+    QString id() const override { return name; }
+    QString feed() const override { return "test"; }
+    void expiries(const Instrument&, quint64 gen, std::function<void(market::ChainSpec)> done) override {
+        market::ChainSpec s;
+        s.provider = id();
+        s.feed = feed();
+        s.generation = gen;
+        s.expiries = {in_days(30), in_days(58)};
+        s.strikes = ks;
+        s.roots = {{kUnd, 100, true}};
+        done(s);
+    }
+    void contracts(const Instrument&, const QDate& expiry, const QString& root, quint64 gen,
+                   std::function<void(market::ChainContracts)> done) override {
+        market::ChainContracts r;
+        r.generation = gen;
+        for (double k : ks)
+            for (QChar right : {QChar('C'), QChar('P')}) {
+                market::ChainContract c;
+                c.instrument.code = market::symbology::occ_compact({root, expiry, right, k});
+                c.instrument.exchange = "USOPT";
+                c.instrument.kind = InstrumentKind::Option;
+                c.instrument.expiry = expiry;
+                c.instrument.strike = k;
+                c.instrument.right = right;
+                c.instrument.multiplier = 100;
+                c.instrument.option_root = root;
+                c.instrument.synthetic = true;
+                r.contracts.push_back(c);
+            }
+        done(r);
+    }
+};
+
+BarRec bar_at(Millis t, double o, double h, double l, double c) { return bar(t, o, h, l, c, 1000, 300000); }
+
+// The chart of TESTU with the order service, an option chain and the demo broker that holds conditions.
+struct OptionUi {
+    OptionRig o;
+    TempStores s;
+    market::MarketCalendar cal{*s.market, SWA_TEST_TZDATA};
+    market::InstrumentMaster master{*s.market};
+    history::HistoryService hist{*s.market, cal, master, o.rig.hub};
+    indicators::IndicatorHost host{hist, master, cal, SWA_TEST_TZDATA};
+    std::unique_ptr<UndChain> fake = std::make_unique<UndChain>();
+    options::OptionChainService chain{o.rig.hub, master, cal};
+    ui::AppContext ctx;
+    std::unique_ptr<ui::ChartWindow> w;
+
+    explicit OptionUi(bool with_conditions = true) : o(with_conditions) {
+        Instrument u = underlying(0);
+        o.und = u;
+        o.und.id = master.ensure(u);
+        o.und.kind = InstrumentKind::Etf;
+        chain.set_provider(fake.get());
+        ctx.hub = &o.rig.hub;
+        ctx.market = s.market.get();
+        ctx.user = s.user.get();
+        ctx.calendar = &cal;
+        ctx.master = &master;
+        ctx.history = &hist;
+        ctx.indicators = &host;
+        ctx.orders = o.rig.svc.get();
+        ctx.chain = &chain;
+        ctx.chain_provider = "fake";
+        w = std::make_unique<ui::ChartWindow>(ctx, "chart-option-bracket");
+        w->resize(1000, 520);
+        w->set_instrument(o.und);
+        w->clock = [this] { return o.rig.clock; };
+        bars();
+        w->view()->set_render_log(true);
+    }
+    // 60 bars of 576 to 584 around 580.
+    void bars() {
+        auto series = std::make_shared<BarSeries>();
+        for (int k = 0; k < 60; ++k) series->bars.push_back(bar_at(1'800'000'000'000 + k * 300000LL, 580.0, 584.0, 576.0, 580.02));
+        series->interval = Interval::M5;
+        w->view()->set_series(series, false);
+    }
+    ui::BracketTicket* ticket() const { return w->bracket_ticket(); }
+    const chart::OrderLine* line(const QString& ref) const {
+        for (const auto& l : w->view()->order_overlay().lines)
+            if (l.order_ref == ref) return &l;
+        return nullptr;
+    }
+    // The ticket in its option mode, with a contract chosen and its quote read.
+    void option_ticket(Side side = Side::Buy) {
+        w->start_option_bracket(side);
+        REQUIRE(ticket());
+        REQUIRE(wait_until([&] { return ticket()->plan().contract.valid() && std::isfinite(ticket()->plan().option_limit); }, 3000));
+        ticket()->option_quote_moved();
+    }
+};
+
+// Typed into a spin box as the owner types: its text, not committed (no Enter), so its value hasn't changed.
+void type_into(QAbstractSpinBox* b, const QString& text) {
+    b->selectAll();
+    for (const QChar ch : text) {
+        QKeyEvent press(QEvent::KeyPress, ch.unicode(), Qt::NoModifier, QString(ch));
+        QApplication::sendEvent(b, &press);
+        QKeyEvent release(QEvent::KeyRelease, ch.unicode(), Qt::NoModifier, QString(ch));
+        QApplication::sendEvent(b, &release);
+    }
+}
+
+QAction* action(QMenu& m, const QString& name) {
+    for (auto* a : m.actions())
+        if (a->objectName() == name) return a;
+    return nullptr;
+}
+
+}  // namespace
+
+TEST_CASE("the ticket's option mode: the contract from the chain, the levels on the underlying, the ≈ prices", "[ui][bracket][option]") {
+    OptionUi c;
+    c.option_ticket();
+    auto* t = c.ticket();
+    const auto& p = t->plan();
+    CHECK(p.option);
+    CHECK(t->options_button()->isChecked());
+    CHECK(t->expiry_box()->count() == 2);
+    CHECK(t->expiry_box()->currentData().toDate() == in_days(30));
+    CHECK(t->strike_box()->currentData().toDouble() == Approx(580));  // the strike nearest the underlying
+    CHECK(p.contract.right == QChar('C'));
+    CHECK(p.contract.underlying == c.o.und.id);
+    CHECK(p.option_limit == Approx(9.90));  // the mid, on the option's ladder
+    // The levels around the underlying now, on the grid, the target above and the stop below for a call.
+    CHECK(p.reference == Approx(580.02));
+    CHECK(p.target > p.reference);
+    CHECK(p.stop < p.reference);
+    CHECK(market::on_trigger_grid(p.target));
+    CHECK(market::on_trigger_grid(p.stop));
+    // The estimates: worth more at the target, less at the stop.
+    REQUIRE(std::isfinite(t->implied_vol()));
+    CHECK(p.target_estimate > p.option_limit);
+    CHECK(p.stop_estimate < p.option_limit);
+    CHECK_FALSE(t->held_note()->isHidden());
+    CHECK(t->held_note()->text().contains("Held by"));
+    CHECK(t->estimate_note()->text().contains("IV"));
+    CHECK(t->quantity_box()->suffix() == " contracts");
+    // Ready: the service passes the bracket.
+    INFO(codes(t->issues()).toStdString());
+    CHECK(t->review_button()->isEnabled());
+    // Its lines are the underlying's: the entry without a grip, each exit with its level and ≈ price.
+    const auto* tp = c.line(ui::kDraftTargetRef);
+    REQUIRE(tp);
+    CHECK(tp->price == Approx(p.target));
+    CHECK(tp->text.contains(QString::fromUtf8("TESTU ≥")));
+    CHECK(tp->text.contains("580C"));
+    CHECK(tp->pnl.startsWith(QString::fromUtf8("≈ ")));
+    const auto* entry = c.line(ui::kDraftEntryRef);
+    REQUIRE(entry);
+    CHECK_FALSE(entry->grip);
+    CHECK(entry->price == Approx(580.02));
+
+    SECTION("a sell bracket buys the put at the same strike, the levels on the other side") {
+        t->sell_button()->click();
+        REQUIRE(wait_until([&] { return t->plan().contract.right == QChar('P'); }, 3000));
+        CHECK(t->plan().target < t->plan().reference);
+        CHECK(t->plan().stop > t->plan().reference);
+        CHECK(c.line(ui::kDraftTargetRef)->text.contains(QString::fromUtf8("TESTU ≤")));
+    }
+    SECTION("a dragged level moves on the grid and the estimate follows") {
+        const double before = t->plan().target_estimate, from = t->plan().target;
+        t->set_line_price(ui::kDraftTargetRef, from + 2.004);  // further up: a call is worth more there
+        CHECK(t->plan().target == Approx(from + 2.00));
+        CHECK(t->plan().target_estimate > before);
+        CHECK(c.line(ui::kDraftTargetRef)->price == Approx(from + 2.00));
+        t->set_line_price(ui::kDraftEntryRef, 579.00);  // the entry's line has no grip: nothing moves
+        CHECK(t->plan().reference == Approx(580.02));
+    }
+    SECTION("limit exits start at their estimates") {
+        t->exit_type_box()->setCurrentIndex(t->exit_type_box()->findData(int(OrderType::Limit)));
+        CHECK_FALSE(t->target_limit_box()->isHidden());
+        CHECK(t->plan().target_exit_limit == Approx(t->plan().target_estimate).margin(0.06));
+        CHECK(t->plan().stop_exit_limit == Approx(t->plan().stop_estimate).margin(0.06));
+        CHECK(has(t->issues(), "bracket.option.limit", Issue::Warning));
+    }
+    SECTION("a price being typed isn't put back by a tick") {
+        type_into(t->target_box(), "586");
+        type_into(t->option_limit_box(), "9.5");
+        REQUIRE(t->target_box()->cleanText() == "586");
+        c.o.opt_bid = 9.70;  // the option's quote moves, and the underlying's is read again
+        t->option_quote_moved();
+        CHECK(t->target_box()->cleanText() == "586");
+        CHECK(t->option_limit_box()->cleanText() == "9.5");
+    }
+    SECTION("a typed level's ≈ price follows it at once") {
+        const double before = t->plan().target_estimate;
+        t->target_box()->setValue(t->plan().target + 2.00);
+        CHECK(t->plan().target_estimate > before);
+    }
+    SECTION("each limit exit's limit on its own: one typed, the other still follows its estimate") {
+        t->exit_type_box()->setCurrentIndex(t->exit_type_box()->findData(int(OrderType::Limit)));
+        t->stop_exit_limit_box()->setValue(5.00);
+        REQUIRE(t->plan().stop_exit_limit == Approx(5.00));
+        const double before = t->plan().target_exit_limit;
+        t->target_box()->setValue(t->plan().target + 2.00);
+        CHECK(t->plan().target_exit_limit > before);         // at its estimate, now higher
+        CHECK(t->plan().stop_exit_limit == Approx(5.00));    // as typed
+    }
+    SECTION("back to shares: a stock draft again") {
+        t->shares_button()->click();
+        CHECK_FALSE(t->plan().option);
+        CHECK(t->quantity_box()->suffix() == " shares");
+        CHECK(t->held_note()->isHidden());
+    }
+}
+
+TEST_CASE("the ticket's confirmation names each exit's level, and the bracket goes out with it", "[ui][bracket][option]") {
+    OptionUi c;
+    c.option_ticket();
+    auto* t = c.ticket();
+    REQUIRE(t->review_button()->isEnabled());
+    QStringList rows;
+    QString how;
+    t->on_confirm_dialog = [&](ui::BracketConfirmDialog* d) {
+        rows = d->rows();
+        if (auto* l = d->findChild<QLabel*>("bracket_confirm_how")) how = l->text();
+        QTimer::singleShot(0, d, [d] { d->place_button()->click(); });
+    };
+    const double target = t->plan().target, stop = t->plan().stop;
+    t->review_button()->click();
+    REQUIRE(rows.size() == 3);
+    CHECK(rows[0].startsWith("1 | Entry | BUY | 1 | Limit 9.90"));
+    CHECK(rows[1].contains(QString::fromUtf8("When TESTU ≥ %1").arg(QString::number(target, 'f', 2))));
+    CHECK(rows[1].contains("| Market |"));
+    CHECK(rows[2].contains(QString::fromUtf8("When TESTU ≤ %1").arg(QString::number(stop, 'f', 2))));
+    CHECK(how.contains("last trade"));
+    CHECK(how.contains("regular hours only"));
+    CHECK(how.contains("with this app closed"));
+    REQUIRE(c.o.rig.svc->orders().size() == 3);
+    int with_trigger = 0;
+    for (const auto& ord : c.o.rig.svc->orders()) {
+        CHECK(ord.request.instrument.is_option());
+        if (ord.request.trigger) {
+            ++with_trigger;
+            CHECK(ord.request.trigger->symbol == kUnd);
+            CHECK(ord.request.trigger->instrument == c.o.und.id);
+            // The levels sent are the levels confirmed.
+            if (ord.request.bracket_role == market::BracketRole::TakeProfit) CHECK(ord.request.trigger->price == Approx(target));
+            if (ord.request.bracket_role == market::BracketRole::StopLoss) CHECK(ord.request.trigger->price == Approx(stop));
+        }
+    }
+    CHECK(with_trigger == 2);
+}
+
+TEST_CASE("the ticket's chain follows the app's when Settings changes its provider", "[ui][bracket][option]") {
+    OptionUi c;
+    c.option_ticket();
+    auto* t = c.ticket();
+    REQUIRE(t->strike_box()->count() == 5);
+    auto next = std::make_unique<UndChain>();
+    next->ks = {595, 600, 605};
+    next->name = "fake2";
+    // As the app does: the shared chain takes the new provider, then the old one is destroyed.
+    c.chain.set_provider(next.get());
+    c.fake.reset();
+    REQUIRE(wait_until([&] { return t->strike_box()->count() == 3; }, 3000));
+    CHECK(t->strike_box()->itemData(0).toDouble() == Approx(595));
+    // Another expiry is asked of the new provider (the old one's memory is gone).
+    t->expiry_box()->setCurrentIndex(1);
+    REQUIRE(wait_until([&] { return t->plan().contract.valid() && t->plan().contract.expiry == in_days(58); }, 3000));
+    CHECK(t->plan().contract.strike == Approx(595));
+    c.fake = std::move(next);
+}
+
+TEST_CASE("option brackets are offered only where the broker holds their exits", "[ui][bracket][option]") {
+    SECTION("the demo with conditions: the menu items and the ticket's toggle") {
+        OptionUi c;
+        QMenu m;
+        c.w->fill_bracket_menu(&m, std::nullopt);
+        CHECK(action(m, "bracket_buy_option"));
+        CHECK(action(m, "bracket_sell_option"));
+        c.w->start_bracket(Side::Buy, std::nullopt);
+        REQUIRE(c.ticket());
+        CHECK(c.ticket()->options_offered());
+    }
+    SECTION("without conditions: neither") {
+        OptionUi c(false);
+        QMenu m;
+        c.w->fill_bracket_menu(&m, std::nullopt);
+        CHECK_FALSE(action(m, "bracket_buy_option"));
+        c.w->start_bracket(Side::Buy, std::nullopt);
+        REQUIRE(c.ticket());
+        QString why;
+        CHECK_FALSE(c.ticket()->options_offered(&why));
+        CHECK(why.contains("can't hold"));
+        c.ticket()->set_option_mode(true);
+        CHECK_FALSE(c.ticket()->plan().option);
+    }
+}
+
+TEST_CASE("Settings → Trading keeps what option bracket exits watch", "[ui][bracket][option][settings]") {
+    OptionUi c;
+    ui::TradingPage page(c.ctx);
+    REQUIRE(page.bracket_trigger_method());
+    CHECK(page.bracket_trigger_method()->currentData().toInt() == int(TriggerMethod::Last));
+    CHECK(page.bracket_trigger_rth()->isChecked());
+    page.bracket_trigger_method()->setCurrentIndex(page.bracket_trigger_method()->findData(int(TriggerMethod::Midpoint)));
+    page.bracket_trigger_rth()->setChecked(false);
+    page.save();
+    const auto d = ui::BracketDefaults::load(c.s.user.get());
+    CHECK(d.trigger_method == TriggerMethod::Midpoint);
+    CHECK_FALSE(d.trigger_rth);
+    // A new option bracket starts from them.
+    c.option_ticket();
+    CHECK(c.ticket()->plan().method == TriggerMethod::Midpoint);
+    CHECK_FALSE(c.ticket()->plan().regular_hours_only);
+    CHECK(has(c.ticket()->issues(), "bracket.option.hours", Issue::Notice));
+    // A damaged value keeps the safer default.
+    c.s.user->set_setting(ui::kBracketTriggerMethodKey, "sometimes");
+    c.s.user->set_setting(ui::kBracketTriggerRthKey, "maybe");
+    const auto e = ui::BracketDefaults::load(c.s.user.get());
+    CHECK(e.trigger_method == TriggerMethod::Last);
+    CHECK(e.trigger_rth);
+}
+
+// ================================================================ working exits on the underlying's chart
+TEST_CASE("a working option bracket's exits are drawn on the underlying's chart at their levels", "[ui][bracket][option][chart]") {
+    OptionUi c;
+    auto d = c.o.draft(true, 583.00, 577.25);
+    d.entry.instrument = option_on(c.o.und, 'C', 580, in_days(30), c.master.ensure(option_on(c.o.und, 'C', 580, in_days(30))));
+    c.o.rig.broker->resolve(d.entry.instrument, [&](market::BrokerContract bc) { d.entry.contract = bc; });
+    d.option->underlying = c.o.und;
+    const auto r = c.o.send(d);
+    INFO(r.message.toStdString());
+    REQUIRE(r.sent);
+    REQUIRE(c.o.rig.spin_until([&] { return c.o.working(r); }));
+    REQUIRE(wait_until([&] { return c.line(r.order_refs[1]) && c.line(r.order_refs[2]); }, 3000));
+    CHECK(c.line(r.order_refs[0]) == nullptr);  // the entry's price is the option's: no line on the stock
+    const auto* tp = c.line(r.order_refs[1]);
+    CHECK(tp->price == Approx(583.00));
+    CHECK(tp->text == QString::fromUtf8("TP TESTU ≥ 583.00 → SELL 2 580C MKT"));
+    CHECK(tp->state == "HELD");
+    CHECK(tp->grip);
+    CHECK(tp->pnl.startsWith(QString::fromUtf8("≈ ")));
+    const auto* sl = c.line(r.order_refs[2]);
+    CHECK(sl->price == Approx(577.25));
+    CHECK(sl->text.startsWith(QString::fromUtf8("SL TESTU ≤ 577.25")));
+    // The card is the option bracket's, its exits by their levels.
+    c.w->show_bracket_card(r.bracket_id);
+    REQUIRE(c.w->bracket_card());
+    const QString card = c.w->bracket_card()->text();
+    CHECK(card.contains("Option bracket"));
+    CHECK(card.contains(QString::fromUtf8("TESTU ≥ 583.00")));
+    // The option's own chart (none here) would not draw them: the lines go by the level's symbol.
+    ui::ChartOrdersEnv env;
+    CHECK(ui::chart_orders(c.o.rig.svc->orders(), d.entry.instrument.code, "demo", "DEMO001", env).lines.isEmpty());
+
+    SECTION("a modify from the Orders panel confirms the exit with what it waits for") {
+        swa::orders::Confirmation conf;
+        conf.draft.kind = market::OrderOp::Amend;
+        conf.draft.request = c.o.rig.order(r.order_refs[1]).request;
+        conf.paper = market::PaperFlag::Paper;
+        conf.account = "DEMO001";
+        ui::OrderConfirmDialog dlg(conf, {}, nullptr);
+        QStringList texts;
+        for (auto* l : dlg.findChildren<QLabel*>()) texts << l->text();
+        INFO(texts.join(" | ").toStdString());
+        CHECK(texts.contains("When"));
+        CHECK(texts.contains(QString::fromUtf8("TESTU ≥ 583.00 · last trade · regular hours only")));
+    }
+    SECTION("exits whose conditions were changed in TWS to another contract: off the stock's chart, the card stays") {
+        for (int k = 1; k < 3; ++k) {
+            auto req = c.o.rig.order(r.order_refs[k]).request;
+            req.trigger->symbol.clear();  // what the service keeps when the broker names another contract
+            req.trigger->contract_ref = "5";
+            CHECK_FALSE(ui::drawn_at_trigger(req));
+            CHECK(std::isnan(ui::line_price(req)));  // a market exit: no level of its own to draw
+        }
+        CHECK(ui::bracket_chart_symbol(d.entry) == kUnd);
+    }
+    SECTION("a dragged level asks in the underlying's terms and moves only the level") {
+        const auto m = ui::line_move(c.o.rig.order(r.order_refs[1]).request, 584.004);
+        CHECK(m.trigger == Approx(584.00));
+        CHECK(m.line == Approx(584.00));
+        CHECK(std::isnan(m.limit));
+        CHECK(ui::move_question(c.o.rig.order(r.order_refs[1]).request, m, 2) == QString::fromUtf8("Move the target to <b>TESTU ≥ 584.00</b>?"));
+        const auto amend = c.o.rig.svc->amend_draft(r.order_refs[1], 2, m.limit, m.stop, m.trigger);
+        REQUIRE(amend);
+        INFO(codes(c.o.rig.svc->validate(*amend)).toStdString());
+        REQUIRE(c.o.rig.send(*amend).sent);
+        REQUIRE(c.o.rig.spin_until([&] { return c.o.rig.order(r.order_refs[1]).request.trigger->price == Approx(584.00); }));
+        REQUIRE(wait_until([&] { return c.line(r.order_refs[1]) && c.line(r.order_refs[1])->price == Approx(584.00); }, 3000));
+    }
+}
+
+TEST_CASE("an order whose condition the app can't name is drawn at its own price on its own chart", "[ui][chart][option]") {
+    std::deque<swa::orders::TrackedOrder> all(1);
+    auto& o = all.front();
+    o.order_ref = "ext:demo:9";
+    o.broker = "demo";
+    o.account = "DEMO001";
+    o.state = OrderState::Working;
+    o.app_owned = false;
+    o.request.instrument = TradeRig::stock("TESTA");
+    o.request.side = Side::Sell;
+    o.request.type = OrderType::Limit;
+    o.request.limit_price = 101.50;
+    o.request.quantity = 10;
+    market::PriceTrigger t;  // a condition set in TWS on a contract the app has no name for
+    t.contract_ref = "5";
+    t.at_or_above = true;
+    t.price = 50;
+    o.request.trigger = t;
+    ui::ChartOrdersEnv env;
+    env.decimals = 2;
+    auto lines = [&](const QString& symbol) { return ui::chart_orders(all, symbol, "demo", "DEMO001", env).lines; };
+    REQUIRE(lines("TESTA").size() == 1);
+    CHECK(lines("TESTA").front().price == Approx(101.50));
+    CHECK(ui::line_symbol(o.request) == "TESTA");
+    // Named, it is drawn on the watched stock's chart at its level, and not on its own.
+    o.request.trigger->symbol = "TESTU";
+    CHECK(lines("TESTA").isEmpty());
+    REQUIRE(lines("TESTU").size() == 1);
+    CHECK(lines("TESTU").front().price == Approx(50));
+}
+
+TEST_CASE("an option bracket draft on the underlying's chart, as a picture", "[.screenshot][ui][bracket][option]") {
+    // SWA_OPTION_BRACKET_SHOT=<png>: the option ticket and its lines over the underlying's chart.
+    const QString path = qEnvironmentVariable("SWA_OPTION_BRACKET_SHOT");
+    if (path.isEmpty()) return;
+    OptionUi c;
+    c.s.user->set_setting(ui::kBracketStopAtrKey, 0.3);
+    c.s.user->set_setting(ui::kBracketTargetAtrKey, 0.5);
+    c.w->resize(1100, 760);
+    c.option_ticket();
+    REQUIRE(wait_until([&] { return c.ticket()->review_button()->isEnabled(); }, 3000));
+    c.w->show();
+    spin(80);
+    c.bars();
+    (void)c.w->view()->grab();
+    CHECK(c.w->grab().save(path));
+}

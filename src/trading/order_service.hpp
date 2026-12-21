@@ -70,16 +70,36 @@ struct Confirmation {
     Millis expires_at{0};
 };
 
+// An option bracket's exits (decision 0018, B10): option orders that wait at the broker for the underlying's price, so the
+// broker holds them (IB's price conditions) and they work with the app closed. The entry buys the option to open: a call
+// for a bracket that gains when the underlying rises, a put for one that gains when it falls. The take profit waits for
+// the underlying to reach `target_level`, the stop loss for `stop_level`; each then sells the option at the market or at
+// its own limit.
+struct OptionExits {
+    Instrument underlying;          // the option's underlying stock (the chart's)
+    QString underlying_ref;         // its broker identity (IB's conId), what the condition names
+    market::TriggerMethod method{market::TriggerMethod::Last};
+    bool regular_hours_only{true};
+    double target_level{kNaN}, stop_level{kNaN};          // the underlying's prices, on the trigger grid
+    market::OrderType exit_type{market::OrderType::Market};  // Market or Limit
+    double target_limit{kNaN}, stop_limit{kNaN};         // Limit only: each exit's limit on the option
+    // The direction the bracket gains in: up for a call bought, down for a put bought.
+    static bool gains_up(const market::OrderRequest& entry);
+};
+
 // A bracket being prepared (decision 0018, B2): the entry as a complete request (account, contract, side, quantity, type
 // and prices), the take profit's limit, and the stop loss as a stop or a stop-limit. The exits are built from the entry:
-// the other side, the same quantity, contract and account, Day.
+// the other side, the same quantity, contract and account, Day. An option bracket (B10) has `option` instead of the stock
+// exits' prices: the exits then carry the underlying's price as their trigger.
 struct BracketDraft {
     market::OrderRequest entry;
     double target_price{kNaN};
     market::OrderType stop_type{market::OrderType::Stop};  // Stop or StopLimit
     double stop_price{kNaN};
     double stop_limit_price{kNaN};  // StopLimit only
-    // The three requests (entry, take profit, stop loss) with their roles; no ids or refs yet.
+    std::optional<OptionExits> option;  // set exactly for an option entry
+    // The three requests (entry, take profit, stop loss) with their roles; no ids or refs yet. The entry never carries a
+    // trigger; an option bracket's exits carry their own, and a stock bracket's none.
     std::array<market::OrderRequest, 3> legs() const;
 };
 
@@ -244,7 +264,9 @@ public:
     void preview(const market::OrderRequest& r, std::function<void(market::OrderPreview)> done);
     // Builds an amend draft from an order (new total quantity and price).
     // A stop price given changes a stop order's stop (B1); NaN keeps it. The limit price applies to Limit and StopLimit.
-    std::optional<Draft> amend_draft(const QString& order_ref, double total_quantity, double limit_price, double stop_price = kNaN) const;
+    // A trigger level given moves the level of the price the order waits for (B10: a dragged option exit); NaN keeps it.
+    std::optional<Draft> amend_draft(const QString& order_ref, double total_quantity, double limit_price, double stop_price = kNaN,
+                                     double trigger_level = kNaN) const;
 
     // ---- brackets (decision 0018, B2)
     // Each leg's checks (an exit's are the ones that apply to an order held until the entry fills) and the bracket's own:
@@ -297,6 +319,12 @@ public:
     // is an order against a complete position on the other side that fits in what is free to close (the covered-close rule);
     // anything else opens. An amend keeps its order's.
     market::PositionEffect position_effect(const Draft& d) const;
+    // Why a new order for this account would be refused before any of its own checks (no router, unknown or live and not
+    // signed off, trading off, a store newer than the build), or nothing. Flatten asks it before cancelling any exit: a close
+    // it couldn't then place would leave the position without exits (B10).
+    std::optional<Issue> place_refusal(const QString& broker_id, const QString& account) const {
+        return account_refusal(broker_id, account, false);
+    }
     std::optional<market::MarketQuote> quote(const Instrument& in) const;
     // The price an order is estimated at (its cost, before a fill): the executable side at any age, else the mid or the
     // last. The ticket shows it; validation uses the same rule.
@@ -451,6 +479,19 @@ private:
     // An entry that trades at once (a market order, a limit through the market) fills now: its stop loss must already be on
     // the right side of the market. Strict on a live account. For a new bracket and for an amend of a held bracket's entry.
     void entry_fill_stop_issues(QVector<Issue>& out, const market::OrderRequest& entry, const market::OrderRequest& sl) const;
+    // B10. The watched stock's price now as the trigger reads it (the last trade, or the mid), when the app sees it live from
+    // the broker that holds the condition: its quote from that broker, not delayed, two-sided from the stream and fresh.
+    // Otherwise nothing, with why in `why`.
+    std::optional<double> watched_price(const Instrument& in, const QString& broker_id, market::TriggerMethod method, QString* why) const;
+    // An option bracket's own rules (B10): bought to open at a limit, the exits watching the option's own underlying, the
+    // levels on the trigger grid, in order, and not yet reached by the underlying seen live from the broker.
+    void option_bracket_issues(QVector<Issue>& out, const OptionExits& o, const std::array<market::OrderRequest, 3>& legs) const;
+    // A trigger against the underlying now: refused (code.data, code.side) without live data from the broker or when its level
+    // is already reached. `name` prefixes the text ("Take profit"). True when it passes.
+    bool trigger_now_issues(QVector<Issue>& out, const market::PriceTrigger& t, const QString& broker_id, const QString& code,
+                            const QString& name) const;
+    // An amend that moves a trigger's level (a dragged exit line): on the grid, and on its side of the underlying now.
+    void trigger_move_issues(QVector<Issue>& out, const market::OrderRequest& r, const QString& broker_id) const;
     // bracket_flag's "Position 40, exits for 100" part.
     QString bracket_size_flag(const QString& bracket_id, const TrackedOrder& entry, const std::function<bool(const TrackedOrder&)>& live) const;
     // How much a symbol's working bracket exits hold back, counted once per bracket at the larger remaining of its exits.
