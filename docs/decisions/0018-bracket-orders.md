@@ -22,7 +22,9 @@ What the brokers document (checked 2026-12-16):
 
 - **Scope.** Stock brackets on IB and Alpaca first. Then option brackets on IB only, with exits that trigger on the
   underlying's price and are held by IB. Exits held by the app were considered and **ruled out**: they would not work
-  with the app closed. So there are no option brackets on Alpaca.
+  with the app closed. So there are no option brackets on Alpaca. *Amended 2026-12-21 by
+  [0019](0019-alpaca-option-brackets.md): the owner asked for Alpaca option brackets with the stop held by Alpaca and
+  the target watched by the app.*
 - **Entry point.** On the chart only: the right-click menu and a Bracket tool. The order ticket and Quick Trade stay
   single-order forms.
 - **Starting target and stop.** ATR based: the stop 1 × ATR(14) of the chart's interval from the entry, the target
