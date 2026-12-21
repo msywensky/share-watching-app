@@ -292,7 +292,11 @@ QVector<Snapshot> parse_snapshots(const QByteArray& body) {
             x.last = num(t.value("p"));
             x.last_size = num(t.value("s"));
         } else {  // e.g. an odd lot: the latest minute bar's close is the last that counts
-            x.last = num(s.value("minuteBar").toObject().value("c"));
+            // The time goes with the price: an official close ('M') stamped 20:00:00.004 is past the after-hours
+            // session, and its time would hide the Post tag behind a price from 19:59.
+            const auto m = s.value("minuteBar").toObject();
+            x.last = num(m.value("c"));
+            if (std::isfinite(x.last) && when(m.value("t")) > 0) x.last_time = when(m.value("t"));
             if (!std::isfinite(x.last)) x.last = num(s.value("dailyBar").toObject().value("c"));
         }
         const auto q = s.value("latestQuote").toObject();

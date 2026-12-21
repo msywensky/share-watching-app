@@ -559,6 +559,45 @@ TEST_CASE("a daily-bar subscription gets its previous close from one snapshot ca
     CHECK(stats.last().last == 11);
     CHECK(stats.last().previous_close == 9.0);
     CHECK(stats.last().origin == hub::FieldOrigin::Stream);
+    CHECK(stats.last().time == 0);  // no trade that sets the close streamed yet: unknown, never the clock
+    CHECK(stats.last().as_of > 0);
+    // After hours the daily bar's close is the regular close: its time is the trade that set it, not the clock.
+    const Millis close_trade = utc(2025, 11, 24, 20, 59) + 59000;  // 15:59:59 New York
+    rig.server.send_trade("SYNA", 11, close_trade, {"@"}, "C");
+    rig.server.send_trade("SYNA", 11.5, utc(2025, 11, 24, 22, 0), {"@", "T"}, "C");  // 17:00, extended hours: not the session close
+    rig.server.send_bar("d", "SYNA", utc(2025, 11, 24, 5), 11);
+    REQUIRE(wait_until([&] { return stats.size() >= 3; }));
+    CHECK(stats.last().time == close_trade);
+    CHECK(stats.last().as_of > close_trade);
+}
+
+TEST_CASE("session figures without a known time never replace the last price", "[alpaca][sip][quotes]") {
+    TempStores ts;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    history::QuoteService quotes(hub, cal);
+    Instrument in = stock(9, "SYNA");
+    quotes.watch(in);
+    const Millis post = utc(2025, 11, 24, 22, 0);  // 17:00 New York
+    hub::TradeEvent e;
+    e.instrument = in.id;
+    e.price = 11.5;
+    e.last = 11.5;
+    e.time = post;
+    e.updates = hub::TradeUpdatesLast | hub::TradeUpdatesVolume;
+    hub.publish(hub::TradeTopic{in.id}, e);
+    spin(150);
+    hub::SessionStats st;  // a streamed daily bar after hours: the regular close, with no trade time known
+    st.instrument = in.id;
+    st.last = 11;
+    st.volume = 5000;
+    st.as_of = post + 60000;
+    hub.publish(hub::SessionTopic{in.id}, st);
+    spin(50);
+    REQUIRE(quotes.snapshot(in.id));
+    CHECK(quotes.snapshot(in.id)->last == 11.5);
+    CHECK(quotes.snapshot(in.id)->time == post);
+    CHECK(quotes.snapshot(in.id)->volume == 5000);
 }
 
 // ================================================================ history service: stream and splits
@@ -1018,6 +1057,32 @@ TEST_CASE("the watchlist's last price moves only on trades that count", "[alpaca
     CHECK(quotes.snapshot(in.id)->last == 101);
 }
 
+TEST_CASE("a print that doesn't count leaves the last price's time alone", "[alpaca][sip][quotes]") {
+    TempStores ts;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    history::QuoteService quotes(hub, cal);
+    Instrument in = stock(9, "SYNA");
+    quotes.watch(in);
+    auto trade = [&](Millis t, std::uint8_t updates) {
+        hub::TradeEvent e;
+        e.instrument = in.id;
+        e.price = 100;
+        e.size = 10;
+        e.time = t;
+        e.updates = updates;
+        e.last = 100;
+        hub.publish(hub::TradeTopic{in.id}, e);
+        spin(150);
+    };
+    const Millis at_1959 = utc(2025, 11, 25, 0, 59);  // 19:59 New York, after hours
+    trade(at_1959, hub::TradeUpdatesAll);
+    trade(utc(2025, 11, 25, 1, 0) + 4, std::uint8_t{0});  // the official close ('M') at 20:00:00.004
+    REQUIRE(quotes.snapshot(in.id));
+    CHECK(quotes.snapshot(in.id)->time == at_1959);
+    CHECK(cal.session_phase("US", quotes.snapshot(in.id)->time) == market::SessionPhase::AfterHours);
+}
+
 TEST_CASE("the stream tags trades with their SIP flags and carries the last price that counts", "[alpaca][sip][stream]") {
     StreamRig rig;
     const auto a = rig.add("SYNA");
@@ -1053,6 +1118,21 @@ TEST_CASE("a snapshot whose latest trade is an odd lot shows the latest minute b
     CHECK(a.last_updates == hub::TradeUpdatesVolume);
     CHECK(b.last == 20.5);
     CHECK(b.last_size == 100);
+    CHECK(a.last_time == utc(2025, 11, 24, 15, 0));  // the minute bar's time goes with its close
+    CHECK(b.last_time == utc(2025, 11, 24, 15, 0) + 30000);
+}
+
+TEST_CASE("a snapshot whose latest trade is the official close keeps the after-hours price and time", "[alpaca][sip][parse]") {
+    // Tape B 'M' (Market Center Official Close) at 20:00:00.004 New York: past the after-hours session.
+    const auto s = alpaca::parse_snapshots(R"({"SYNA":{"latestTrade":{"t":"2025-11-25T01:00:00.004Z","p":10.0,"s":4000000,"c":[" ","M"],"z":"B"},
+        "minuteBar":{"t":"2025-11-25T00:59:00Z","o":10.4,"h":10.5,"l":10.3,"c":10.4,"v":500},
+        "dailyBar":{"t":"2025-11-24T05:00:00Z","o":9,"h":11,"l":8,"c":10.0,"v":9000},"prevDailyBar":{"c":9.5}}})");
+    REQUIRE(s.size() == 1);
+    CHECK(s[0].last == 10.4);
+    CHECK(s[0].last_time == utc(2025, 11, 25, 0, 59));
+    TempStores ts;
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    CHECK(cal.session_phase("US", s[0].last_time) == market::SessionPhase::AfterHours);
 }
 
 TEST_CASE("the option stream subscribes contracts explicitly, publishes quotes and learns a symbol limit", "[alpaca][options][stream]") {

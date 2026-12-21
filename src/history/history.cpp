@@ -614,8 +614,10 @@ void HistoryService::ensure_live_sub(InstrumentId id) {
         hub::LiveBar lb;
         lb.instrument = st.instrument;
         lb.session = true;
-        lb.bar.t = st.time;
-        lb.bar.t_end = st.time + 60000;
+        // The figures cover every minute up to as_of (the minutes before it are part of the session bar).
+        const Millis at = st.as_of ? st.as_of : st.time;
+        lb.bar.t = at;
+        lb.bar.t_end = at + 60000;
         lb.bar.o = std::isfinite(st.open) ? st.open : st.last;
         lb.bar.h = std::isfinite(st.high) ? std::max(st.high, st.last) : st.last;
         lb.bar.l = std::isfinite(st.low) ? std::min(st.low, st.last) : st.last;
@@ -1390,9 +1392,13 @@ void QuoteService::watch(const Instrument& in) {
         // (an odd lot or an average-price print doesn't). `last` carries the qualifying price.
         const double last = std::isfinite(e.last) ? e.last : (e.updates & hub::TradeUpdatesLast) ? e.price : kNaN;
         if (!std::isfinite(last)) return;
-        s.last = last;
-        s.time = e.time;
-        s.last_origin = e.origin;
+        // The time is the qualifying trade's: a print that doesn't count (an official close at 20:00:00.004) leaves
+        // the last price and its time alone, else the chart reads the session phase from the wrong trade.
+        if ((e.updates & hub::TradeUpdatesLast) || !std::isfinite(s.last)) {
+            s.last = last;
+            s.time = e.time;
+            s.last_origin = e.origin;
+        }
         if (e.updates & hub::TradeUpdatesSessionHighLow) {
             if (std::isfinite(s.high) && e.price > s.high) s.high = e.price;
             if (std::isfinite(s.low) && e.price < s.low) s.low = e.price;

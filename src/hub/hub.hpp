@@ -90,7 +90,8 @@ struct LiveBar {
 struct SessionStats {
     InstrumentId instrument{0};
     double open{kNaN}, high{kNaN}, low{kNaN}, last{kNaN}, volume{kNaN}, previous_close{kNaN};
-    Millis time{0};               // of the last price
+    Millis time{0};               // of the last price (0 = unknown: it never replaces a known last price)
+    Millis as_of{0};              // when the figures were taken, if that is later than `time` (0 = `time`)
     Millis session_open_time{0};  // the session's daily bar time (0 = unknown)
     FieldOrigin origin{FieldOrigin::Stream};
     QString provider;
