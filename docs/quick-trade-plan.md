@@ -265,5 +265,6 @@ Review: `code-reviewer` and `trading-safety-reviewer`. Their changes (2026-12-16
 - One-click sending without the confirmation dialog, including for paper.
 - Keeping the quantity between contracts.
 - Covered calls, cash-secured puts or any sell to open from this panel.
-- Multi-leg orders, time in force other than DAY, the broker's margin and commission preview.
+- Multi-leg orders, time in force other than DAY, the broker's margin and commission preview. *A bracket bought from the
+  panel (TP / SL) is planned in [`quick-trade-tpsl-plan.md`](quick-trade-tpsl-plan.md), decision 0020.*
 - Modifying or cancelling orders from the panel. That stays in the Orders panel.

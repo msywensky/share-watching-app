@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Quick Trade with TP / SL (docs/quick-trade-tpsl-plan.md, decision 0020). Static mockup: synthetic numbers, no market
+     data. The owner chose this design (C) on 2026-12-21 over A (levels in the option's price only) and B (levels on the
+     stock's price only). -->
+<title>Quick Trade, TP / SL on the option or the stock</title>
+<style>
+body{margin:0}
+.qt{width:310px;flex:none;background:#1a1d26;border:1px solid #2c303c;display:flex;flex-direction:column}
+.hd{display:flex;align-items:center;justify-content:space-between;padding:0 12px;height:36px;border-bottom:1px solid #2c303c}
+.acct{display:flex;align-items:center;gap:6px;border:1px solid #2c303c;border-radius:5px;padding:3px 7px 3px 3px;font-size:12px;background:none;color:#d7dae1;font-family:inherit}
+.badge{font-size:10px;font-weight:700;letter-spacing:.06em;padding:3px 6px;border-radius:3px;color:#fff;background:#2563eb}
+.ct{padding:10px 12px;border-bottom:1px solid #2c303c}
+.row{display:flex;align-items:center;gap:7px;padding:0 12px;height:38px;border-bottom:1px solid #2c303c}
+.lbl{width:40px;flex:none;color:#9aa0ad}
+.b{box-sizing:border-box;border:1px solid #2c303c;border-radius:5px;height:28px;background:#14171e;color:#d7dae1;font-family:inherit;font-size:13px}
+.pm{width:30px;padding:0}
+.in{width:70px;text-align:right;padding:0 8px}
+.seg{padding:0 14px;color:#9aa0ad;background:none}
+.seg.on{border-color:#6366f1;color:#d7dae1;background:#1d2036}
+.dd{width:124px;padding:0 8px;display:flex;align-items:center;justify-content:space-between}
+.btns{display:flex;gap:10px;padding:10px 12px 6px}
+.btn{flex:1;height:36px;border-radius:6px;border:0;font-family:inherit;font-size:13px;font-weight:700;color:#fff;background:#10b981}
+.btn.off{background:#2a2e38;color:#6b7180}
+.st{padding:2px 12px 12px;min-height:34px;font-size:12px;line-height:1.4;color:#9aa0ad}
+.sw{position:relative;width:36px;height:20px;border-radius:10px;border:1px solid #10b981;background:#10b981;padding:0;flex:none}
+.sw span{position:absolute;top:2px;left:18px;width:14px;height:14px;border-radius:7px;background:#fff}
+.menu{position:absolute;top:31px;left:0;width:178px;z-index:2;background:#22262f;border:1px solid #3a3f4c;border-radius:6px;padding:4px;box-shadow:0 8px 20px rgba(0,0,0,.5);display:flex;flex-direction:column}
+.mi{display:flex;align-items:center;gap:8px;height:30px;padding:0 8px;border:0;border-radius:4px;background:none;color:#d7dae1;font-family:inherit;font-size:13px;text-align:left}
+.capt{width:310px;margin-top:8px;font-size:12px;line-height:1.45;color:#9aa0ad}
+</style>
+</head>
+<body>
+<div style="width: 1040px; min-height: 760px; box-sizing: border-box; padding: 24px; background: #0e1015; color: #d7dae1; font-family: 'Segoe UI', -apple-system, sans-serif; font-size: 13px">
+<h1 style="margin: 0 0 6px; font-size: 13px; font-weight: 600; letter-spacing: .08em; color: #9aa0ad">C · TP / SL ON THE OPTION OR THE STOCK</h1>
+<p style="margin: 0 0 16px; font-size: 12px; color: #9aa0ad">A dropdown beside the switch says what the levels are: the option's price (A) or the stock's price (B).</p>
+<div style="display: flex; gap: 24px; align-items: flex-start">
+
+<div>
+<section class="qt" aria-label="Quick Trade, TP and SL in the option's price">
+<div class="hd"><span style="color: #9aa0ad; font-weight: 600; letter-spacing: .04em">QUICK TRADE</span><button class="acct"><span class="badge">PAPER</span>••4521 ▾</button></div>
+<div class="ct"><div style="font-size: 15px; font-weight: 700">AAA 97.5 <span style="color: #19b5ad">CALL</span> <span style="font-size: 12px; font-weight: 400; color: #9aa0ad">16 Dec 2026</span></div><div style="margin-top: 4px; color: #9aa0ad">Bid <span style="color: #d7dae1">4.05</span> · Ask <span style="color: #d7dae1">4.20</span> · AAA <span style="color: #d7dae1">100.00</span></div></div>
+<div class="row"><label class="lbl" for="c1q">Qty</label><button class="b pm" aria-label="Less">−</button><input id="c1q" class="b in" value="2" readonly><button class="b pm" aria-label="More">+</button></div>
+<div class="row"><label class="lbl" for="c1p">Price</label><button class="b pm" aria-label="Lower">−</button><input id="c1p" class="b in" value="4.20" readonly><button class="b pm" aria-label="Higher">+</button><button class="b" style="width: 74px; border-color: #3b82f6; color: #7db0ff">↑ Ask ▾</button></div>
+<div class="row"><span class="lbl">Type</span><button class="b seg on">Limit</button><button class="b seg">Market</button></div>
+<div class="row"><span style="color: #9aa0ad; width: 56px; flex: none">TP / SL</span><button class="sw" aria-pressed="true" aria-label="TP and SL"><span></span></button><button class="b dd" aria-label="TP and SL levels are in">Option price<span style="color: #9aa0ad">▾</span></button></div>
+<div class="row"><label class="lbl" for="c1t" style="color: #19b5ad; font-weight: 700">TP</label><button class="b pm" aria-label="Lower">−</button><input id="c1t" class="b in" value="6.30" readonly><button class="b pm" aria-label="Higher">+</button><span style="color: #19b5ad">+50%</span></div>
+<div class="row"><label class="lbl" for="c1s" style="color: #f0554e; font-weight: 700">SL</label><button class="b pm" aria-label="Lower">−</button><input id="c1s" class="b in" value="3.15" readonly><button class="b pm" aria-label="Higher">+</button><span style="color: #f0554e">−25%</span></div>
+<div class="row"><span style="color: #9aa0ad; width: 72px">Est. cost</span>$840.00</div>
+<div class="row"><span style="color: #9aa0ad; width: 72px">Held</span>0 contracts</div>
+<div class="btns"><button class="btn">BUY + TP/SL</button><button class="btn off">SELL</button></div>
+<div class="st">Risk $210 · Reward $420</div>
+</section>
+<div class="capt"><b style="display: block; color: #d7dae1; margin-bottom: 2px">Option price</b>The levels are premiums: sell the option at 6.30, or stop out at 3.15.</div>
+</div>
+
+<div>
+<section class="qt" aria-label="Quick Trade, TP and SL on the stock's price">
+<div class="hd"><span style="color: #9aa0ad; font-weight: 600; letter-spacing: .04em">QUICK TRADE</span><button class="acct"><span class="badge">PAPER</span>••4521 ▾</button></div>
+<div class="ct"><div style="font-size: 15px; font-weight: 700">AAA 97.5 <span style="color: #19b5ad">CALL</span> <span style="font-size: 12px; font-weight: 400; color: #9aa0ad">16 Dec 2026</span></div><div style="margin-top: 4px; color: #9aa0ad">Bid <span style="color: #d7dae1">4.05</span> · Ask <span style="color: #d7dae1">4.20</span> · AAA <span style="color: #d7dae1">100.00</span></div></div>
+<div class="row"><label class="lbl" for="c2q">Qty</label><button class="b pm" aria-label="Less">−</button><input id="c2q" class="b in" value="2" readonly><button class="b pm" aria-label="More">+</button></div>
+<div class="row"><label class="lbl" for="c2p">Price</label><button class="b pm" aria-label="Lower">−</button><input id="c2p" class="b in" value="4.20" readonly><button class="b pm" aria-label="Higher">+</button><button class="b" style="width: 74px; border-color: #3b82f6; color: #7db0ff">↑ Ask ▾</button></div>
+<div class="row"><span class="lbl">Type</span><button class="b seg on">Limit</button><button class="b seg">Market</button></div>
+<div class="row"><span style="color: #9aa0ad; width: 56px; flex: none">TP / SL</span><button class="sw" aria-pressed="true" aria-label="TP and SL"><span></span></button><button class="b dd" aria-label="TP and SL levels are in">Stock price<span style="color: #9aa0ad">▾</span></button></div>
+<div class="row"><label class="lbl" for="c2t" style="color: #19b5ad; font-weight: 700">TP</label><span style="width: 46px; color: #9aa0ad">AAA ≥</span><input id="c2t" class="b in" value="102.50" readonly><span style="color: #9aa0ad">≈ 6.10</span></div>
+<div class="row"><label class="lbl" for="c2s" style="color: #f0554e; font-weight: 700">SL</label><span style="width: 46px; color: #9aa0ad">AAA ≤</span><input id="c2s" class="b in" value="98.00" readonly><span style="color: #9aa0ad">≈ 2.90</span></div>
+<div class="row"><span style="color: #9aa0ad; width: 72px">Est. cost</span>$840.00</div>
+<div class="row"><span style="color: #9aa0ad; width: 72px">Held</span>0 contracts</div>
+<div class="btns"><button class="btn">BUY + TP/SL</button><button class="btn off">SELL</button></div>
+<div class="st">≈ Risk $260 · ≈ Reward $380</div>
+</section>
+<div class="capt"><b style="display: block; color: #d7dae1; margin-bottom: 2px">Stock price</b>The levels are AAA's price, and ≈ is the option's estimated price there. On a put, ≥ and ≤ swap.</div>
+</div>
+
+<div>
+<section class="qt" aria-label="Quick Trade on an Alpaca account, the level dropdown open">
+<div class="hd"><span style="color: #9aa0ad; font-weight: 600; letter-spacing: .04em">QUICK TRADE</span><button class="acct"><span class="badge">PAPER</span>Alpaca ••9012 ▾</button></div>
+<div class="ct"><div style="font-size: 15px; font-weight: 700">AAA 97.5 <span style="color: #19b5ad">CALL</span> <span style="font-size: 12px; font-weight: 400; color: #9aa0ad">16 Dec 2026</span></div><div style="margin-top: 4px; color: #9aa0ad">Bid <span style="color: #d7dae1">4.05</span> · Ask <span style="color: #d7dae1">4.20</span> · AAA <span style="color: #d7dae1">100.00</span></div></div>
+<div class="row"><label class="lbl" for="c3q">Qty</label><button class="b pm" aria-label="Less">−</button><input id="c3q" class="b in" value="1" readonly><button class="b pm" aria-label="More">+</button></div>
+<div class="row"><label class="lbl" for="c3p">Price</label><button class="b pm" aria-label="Lower">−</button><input id="c3p" class="b in" value="4.20" readonly><button class="b pm" aria-label="Higher">+</button><button class="b" style="width: 74px; border-color: #3b82f6; color: #7db0ff">↑ Ask ▾</button></div>
+<div class="row"><span class="lbl">Type</span><button class="b seg on">Limit</button><button class="b seg">Market</button></div>
+<div class="row"><span style="color: #9aa0ad; width: 56px; flex: none">TP / SL</span><button class="sw" aria-pressed="true" aria-label="TP and SL"><span></span></button><div style="position: relative"><button class="b dd" aria-label="TP and SL levels are in" aria-expanded="true" style="border-color: #6366f1">Option price<span style="color: #9aa0ad">▴</span></button><div class="menu"><button class="mi"><span style="width: 12px; color: #19b5ad">✓</span>Option price</button><button class="mi" disabled style="color: #8a909c"><span style="width: 12px"></span>Stock price<span style="margin-left: auto; font-size: 11px">IB only</span></button></div></div></div>
+<div class="row"><label class="lbl" for="c3t" style="color: #19b5ad; font-weight: 700">TP</label><button class="b pm" aria-label="Lower">−</button><input id="c3t" class="b in" value="6.30" readonly><button class="b pm" aria-label="Higher">+</button><span style="color: #19b5ad">+50%</span></div>
+<div class="row"><label class="lbl" for="c3s" style="color: #f0554e; font-weight: 700">SL</label><button class="b pm" aria-label="Lower">−</button><input id="c3s" class="b in" value="3.15" readonly><button class="b pm" aria-label="Higher">+</button><span style="color: #f0554e">−25%</span></div>
+<div class="row"><span style="color: #9aa0ad; width: 72px">Est. cost</span>$420.00</div>
+<div class="row"><span style="color: #9aa0ad; width: 72px">Held</span>0 contracts</div>
+<div class="btns"><button class="btn">BUY + TP/SL</button><button class="btn off">SELL</button></div>
+<div class="st">Risk $105 · Reward $210</div>
+</section>
+<div class="capt"><b style="display: block; color: #d7dae1; margin-bottom: 2px">The dropdown, on Alpaca</b>Only IB can wait on the stock's price, so on Alpaca Stock price is greyed. The panel remembers your last choice.</div>
+</div>
+
+</div>
+</div>
+</body>
+</html>

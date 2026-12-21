@@ -1,7 +1,8 @@
 # 0019: Alpaca brackets, stocks finished and options added
 
 Status: proposed (2026-12-21). The owner answered the scoping questions on 2026-12-21. The plan and its open questions A1
-to A5 await review. The plan and its phases AB0 to AB7 are in
+to A5 await review. [0020](0020-quick-trade-tp-sl.md) proposes `BrokerCapabilities::option_bracket_modes`, a set, in place
+of the plan's single `option_bracket_mode`, since IB offers two modes. The plan and its phases AB0 to AB7 are in
 [`docs/alpaca-bracket-orders-plan.md`](../alpaca-bracket-orders-plan.md). It amends the scope of
 [0018](0018-bracket-orders.md), which ruled out option brackets on Alpaca.
 

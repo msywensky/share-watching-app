@@ -307,7 +307,8 @@ Needs AB1's D8 answer.
 
 Demo broker, no UI.
 
-- `market::ExitPlan` and `BrokerCapabilities::option_bracket_mode` / `app_exit_stop_modes` in `src/market/broker.hpp`.
+- `market::ExitPlan` and `BrokerCapabilities::option_bracket_mode` (a set, `option_bracket_modes`, if 0020 is accepted) /
+  `app_exit_stop_modes` in `src/market/broker.hpp`.
 - `BracketDraft` gains the plan.
 - `validate_bracket` lifts `bracket.options` for `AppTarget` routers, with the option rules: long only, whole
   contracts, premium ticks, price order, quote, 0DTE, warnings.
