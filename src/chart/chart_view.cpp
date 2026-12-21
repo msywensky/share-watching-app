@@ -1815,8 +1815,10 @@ ChartView::OrderHit ChartView::order_at(const QPoint& pt) const {
 }
 
 void ChartView::render_order_lines(QPainter& p, const Pane& pane) {
-    // Each line across the plot to its tag at the right: [grip] text  P&L  state [×], and its flag under it. Draft lines are
-    // dashed (B6), an outside order's dimmed, with no grip and no ×. A line off the visible range isn't drawn.
+    // Each line across the plot to its tag at the right: [grip] text  P&L  state [×], and its flag under it. An outside
+    // order's is dimmed, with no grip and no ×. A draft line (B6) is a dashed line alone, across the whole plot, with its
+    // price on the axis: the ticket beside it shows its order, P&L and estimates, and a tag hid the bars under it. A line
+    // off the visible range isn't drawn.
     const QRect plot = pane.plot;
     const QFontMetricsF fm(font());
     QFont small = font();
@@ -1843,18 +1845,21 @@ void ChartView::render_order_lines(QPainter& p, const Pane& pane) {
         const QString body = parts.join("  ");
         const double gw = l.grip ? 12 : 0, cw = l.cancellable ? 16 : 0;
         const double w = gw + fm.horizontalAdvance(body) + cw + 12;
+        const bool tagged = !l.draft;
         OrderGeo g;
         g.line = i;
         g.order_ref = l.order_ref;
         g.y = y;
-        g.tag = QRectF(plot.right() - 6 - w, y - h / 2, w, h);
-        if (l.grip) g.grip = QRectF(g.tag.left(), g.tag.top(), gw + 4, h);
-        if (l.cancellable) g.close = QRectF(g.tag.right() - cw - 2, g.tag.top(), cw + 2, h);
-        // What is hit is what shows: a tag near the plot's edge is clipped there.
-        g.tag &= QRectF(plot);
-        g.grip &= QRectF(plot);
-        g.close &= QRectF(plot);
-        g.seg = QLineF(QPointF(plot.left(), y), QPointF(g.tag.left(), y));
+        if (tagged) {
+            g.tag = QRectF(plot.right() - 6 - w, y - h / 2, w, h);
+            if (l.grip) g.grip = QRectF(g.tag.left(), g.tag.top(), gw + 4, h);
+            if (l.cancellable) g.close = QRectF(g.tag.right() - cw - 2, g.tag.top(), cw + 2, h);
+            // What is hit is what shows: a tag near the plot's edge is clipped there.
+            g.tag &= QRectF(plot);
+            g.grip &= QRectF(plot);
+            g.close &= QRectF(plot);
+        }
+        g.seg = QLineF(QPointF(plot.left(), y), QPointF(tagged ? g.tag.left() : double(plot.right()), y));
         QPen pen(c, 1.5, l.draft || l.role == OrderLineRole::Position ? Qt::DashLine : Qt::SolidLine);
         p.setPen(pen);
         p.drawLine(g.seg);
@@ -1880,6 +1885,18 @@ void ChartView::render_order_lines(QPainter& p, const Pane& pane) {
                 push_log(QString("order ghost %1 %2").arg(l.order_ref.left(8), format_price(l.was, decimals_)));
             }
         }
+        order_axis_tags_.push_back({y, i});
+        order_axis_prices_.push_back(v);
+        push_log(QString("order line %1 role %2 %3 %4%5%6%7")
+                     .arg(l.order_ref.left(8))
+                     .arg(int(l.role))
+                     .arg(format_price(l.price, decimals_))
+                     .arg(l.outside ? "outside" : "app")
+                     .arg(l.draft ? " draft" : "")
+                     .arg(l.grip ? " grip" : "")
+                     .arg(l.cancellable ? " close" : ""));
+        order_geo_.push_back(g);
+        if (!tagged) continue;
         // The tag: filled in the line's colour (an outside order's outlined), text in the theme's background.
         QPainterPath path;
         path.addRoundedRect(g.tag, 3, 3);
@@ -1919,17 +1936,6 @@ void ChartView::render_order_lines(QPainter& p, const Pane& pane) {
             p.drawText(fr, Qt::AlignCenter, l.flag);
             p.setFont(font());
         }
-        order_axis_tags_.push_back({y, i});
-        order_axis_prices_.push_back(v);
-        push_log(QString("order line %1 role %2 %3 %4%5%6%7")
-                     .arg(l.order_ref.left(8))
-                     .arg(int(l.role))
-                     .arg(format_price(l.price, decimals_))
-                     .arg(l.outside ? "outside" : "app")
-                     .arg(l.draft ? " draft" : "")
-                     .arg(l.grip ? " grip" : "")
-                     .arg(l.cancellable ? " close" : ""));
-        order_geo_.push_back(g);
     }
 }
 
@@ -3094,7 +3100,7 @@ void ChartView::mousePressEvent(QMouseEvent* e) {
         const OrderLine* line = hit.line >= 0 && hit.line < orders_.lines.size() && orders_.lines[hit.line].order_ref == hit.order_ref
                                     ? &orders_.lines[hit.line]
                                     : nullptr;
-        // A draft line (B6) is dragged by the line, its tag or its grip, at once.
+        // A draft line (B6), which has no tag, is dragged by the line, at once.
         if (line && line->draft && hit.part != OrderPart::None && hit.part != OrderPart::Close) {
             drag_ = Drag::OrderLine;
             drag_ref_ = hit.order_ref;

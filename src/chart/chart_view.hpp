@@ -197,8 +197,8 @@ public:
     QRectF order_grip_rect(int line) const;
     QRectF order_close_rect(int line) const;
     // Placing a bracket (B6). The Bracket tool: while it is on, a ghost line follows the pointer over the main pane and a
-    // left click there emits bracket_tool_clicked with its price. Draft lines (OrderLine::draft) can be dragged by the line,
-    // its tag or its grip: order_drag_moved while the pointer moves, order_drag_finished on release.
+    // left click there emits bracket_tool_clicked with its price. Draft lines (OrderLine::draft) are drawn with no tag and
+    // are dragged by the line: order_drag_moved while the pointer moves, order_drag_finished on release.
     // Working lines (B7): a line with a grip is dragged by its tag or its grip (never the line itself, which a pan crosses),
     // once the pointer has moved kOrderDragStart px; a release before that is a click (order_clicked). A click on the tag of
     // any other line of the app's (an open position, a held exit) is order_clicked too. A drag ends, with no

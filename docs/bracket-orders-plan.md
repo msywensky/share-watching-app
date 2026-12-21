@@ -172,8 +172,9 @@ an orphan.
 **Order lines** are a new overlay on the main pane: `chart::OrderOverlay` (prices, roles, states and labels, plain data).
 `swa_ui` builds it from `OrderService` for the chart's symbol and the chart's trading account. Draft lines are dashed;
 lines at the broker are solid. Colours follow 0016's O6: the entry in the side colour (buy blue, sell magenta), the target
-in the win colour, the stop in the loss colour, and an open position in amber. Each line has a tag at the right with a drag
-grip, the price, and the P&L at that level (and R, the distance in units of the stop's risk). Each line also has a tag on
+in the win colour, the stop in the loss colour, and an open position in amber. Each line at the broker has a tag at the
+right with a drag grip, the price, and the P&L at that level (and R, the distance in units of the stop's risk). A draft's
+line has no tag: the ticket beside it shows the same (changed 2026-12-21, see B6's As built). Each line also has a tag on
 the price axis. Lines never change the price scale.
 
 **Placing.** The right-click menu gets "Buy bracket at 583.50", "Sell bracket at 583.50", "Buy bracket at market" and
@@ -197,8 +198,8 @@ stays open." Nothing is sent automatically.
 
 The exits are option orders with an IB **price condition** on the underlying: the target sells when SPY ≥ 585.50, the
 stop when SPY ≤ 582.50. Both are attached to the entry and in one OCA group, so IB holds them and they work with the app
-closed. On the underlying's chart, the target and stop are SPY prices. The tags add the **estimated** option price at that
-level (Black-Scholes at the implied volatility of the option's current mid, at today's time to expiry), marked "≈". The
+closed. On the underlying's chart, the target and stop are SPY prices. The ticket (while a draft) and the held exits'
+tags add the **estimated** option price at that level (Black-Scholes at the implied volatility of the option's current mid, at today's time to expiry), marked "≈". The
 entry is the option's own limit price, shown at the current underlying price. The ticket picks the contract: expiry and
 strike from the option chain service, starting at the nearest strike and the side that matches the direction (a call for a
 buy bracket, a put for a sell bracket).
@@ -645,8 +646,10 @@ frozen order (the dialog sends what was confirmed, as in Quick Trade); a demo br
   - Settings → Trading has the multiples and a stop-limit's ticks: keys `bracket_stop_atr`, `bracket_target_atr` and
     `bracket_stop_limit_ticks` (defaults 1, 2 and 10; ticks 0 to 100, 0 puts the limit at the stop).
   - The quantity starts on the order ticket's first share button.
-- **Draft lines** are dashed, with their P&L and R. They are dragged by the line, its tag or its grip (by ref, as B5's
-  hits). The ticket and the lines agree both ways:
+- **Draft lines** are dashed lines alone, with their price on the axis. They are dragged by the line (by ref, as B5's
+  hits). Until 2026-12-21 each had a tag with its order, P&L and R; the owner had them taken off, since the tags (long
+  ones for an option bracket) covered the bars and the ticket beside them shows the same. The ticket and the lines agree
+  both ways:
   - moving the entry moves the exits with it, so the risk stays;
   - Buy/Sell puts the exits on the other side at the same distances;
   - prices snap to the contract's ladder, or to 0.01 (0.0001 under 1) until it is found.
@@ -910,13 +913,16 @@ test "a real paper TWS takes an option bracket whose exits wait for the underlyi
 
 **As built (2026-12-21).** The code is described in 0018 "B10 as built". In short:
 - **The ticket.** The chart's bracket ticket has a Shares/Options toggle, and the menu has "Buy option bracket · call" and
-  "Sell option bracket · put". Both are offered where the account's broker holds conditions (`conditional_exits`, IB
+  "Buy option bracket · put". Both are offered where the account's broker holds conditions (`conditional_exits`, IB
   only) and an option chain is there. The contract comes from the ticket's own `OptionChainService`: the first expiry
-  after today, and the strike nearest the underlying. A buy bracket takes the call, a sell bracket the put. The option
-  is bought to open at a limit that starts at its mid, on its own tick ladder.
+  after today, and the strike nearest the underlying. In Options mode the side buttons read Call and Put: the call for
+  a rise, the put for a fall, and either is bought. (Until 2026-12-21 they, and the put's menu item, said Buy and Sell,
+  which the owner found read as selling the put.) The option is bought to open at a limit that starts at its mid, on its
+  own tick ladder.
 - **The lines.** They are the underlying's prices. The entry sits at the underlying now with no grip, since its price is
-  the option's. The target and the stop are levels on the stock tick grid, each with its "≈" option price and P&L:
-  Black-Scholes at the option's implied volatility now, at today's time to expiry.
+  the option's. The target and the stop are levels on the stock tick grid. The ticket shows each one's "≈" option price,
+  and its P&L in the summary: Black-Scholes at the option's implied volatility now, at today's time to expiry. (The draft
+  lines' tags showed them too until 2026-12-21; a held exit's tag still does.)
 - **The exits.** Each is a market order, or a limit that starts at its estimate, once the underlying reaches its level.
   The watched price (last trade or midpoint) and regular hours only come from two new Settings → Trading fields, and
   each bracket can change them. The "Held by IB" note says the exits work with the app closed. The confirmation names

@@ -636,7 +636,7 @@ void BracketTicket::build_ui() {
     status_->setWordWrap(true);
     status_->setMaximumWidth(320);
     v->addWidget(status_);
-    auto* hint = new QLabel("Drag a line or its tag to move a price. Esc discards the draft.", this);
+    auto* hint = new QLabel("Drag a line to move a price. Esc discards the draft.", this);
     hint->setStyleSheet(QString("color: %1;").arg(muted.name()));
     hint->setWordWrap(true);
     hint->setMaximumWidth(320);
@@ -903,6 +903,13 @@ void BracketTicket::show_mode() {
     for (QWidget* w : std::initializer_list<QWidget*>{target_exit_label_, target_exit_limit_, stop_exit_label_, stop_exit_limit_})
         w->setVisible(exit_limits);
     qty_->setSuffix(opt ? " contracts" : " shares");
+    // The side is the underlying's direction. With options both buy, so the buttons name the contract, not Buy/Sell (a
+    // "Sell" with options reads as writing one).
+    buy_->setText(opt ? "Call" : "Buy");
+    sell_->setText(opt ? "Put" : "Sell");
+    const QString sym = in_.symbol().toHtmlEscaped();
+    buy_->setToolTip(opt ? QString("Buy a call: it gains as %1 rises.").arg(sym) : QString());
+    sell_->setToolTip(opt ? QString("Buy a put: it gains as %1 falls.").arg(sym) : QString());
     if (opt)
         held_note_->setText(QString("<b>Held by %1.</b> Conditional sell orders, linked so one cancels the other. They work with this "
                                     "app closed.").arg(broker_name.toHtmlEscaped()));

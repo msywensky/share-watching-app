@@ -143,7 +143,8 @@ orders::BracketDraft bracket_draft(const BracketPlan& p, const QString& broker, 
                                    const std::optional<market::BrokerContract>& contract,
                                    const std::optional<market::BrokerContract>& option_contract = std::nullopt);
 
-// The draft's three dashed lines, with their P&L and R (refs kDraftEntryRef, kDraftTargetRef, kDraftStopRef).
+// The draft's three dashed lines (refs kDraftEntryRef, kDraftTargetRef, kDraftStopRef). Each names its order and its P&L
+// and R; the chart draws a draft as its line alone, with its price on the axis, and the ticket shows the rest.
 inline constexpr const char* kDraftEntryRef = "draft:entry";
 inline constexpr const char* kDraftTargetRef = "draft:tp";
 inline constexpr const char* kDraftStopRef = "draft:sl";
@@ -202,6 +203,7 @@ public:
     QSpinBox* quantity_box() const { return qty_; }
     QComboBox* entry_type_box() const { return entry_type_; }
     QComboBox* stop_type_box() const { return stop_type_; }
+    // The plan's side. In option mode they read Call and Put: either buys its option, a call for a rise, a put for a fall.
     QPushButton* sell_button() const { return sell_; }
     QPushButton* buy_button() const { return buy_; }
     const QVector<orders::Issue>& issues() const { return issues_; }

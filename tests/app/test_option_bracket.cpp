@@ -779,7 +779,8 @@ TEST_CASE("the ticket's option mode: the contract from the chain, the levels on 
     CHECK_FALSE(entry->grip);
     CHECK(entry->price == Approx(580.02));
 
-    SECTION("a sell bracket buys the put at the same strike, the levels on the other side") {
+    SECTION("Put buys the put at the same strike, the levels on the other side") {
+        CHECK(t->sell_button()->text() == "Put");
         t->sell_button()->click();
         REQUIRE(wait_until([&] { return t->plan().contract.right == QChar('P'); }, 3000));
         CHECK(t->plan().target < t->plan().reference);
@@ -891,22 +892,68 @@ TEST_CASE("the ticket's chain follows the app's when Settings changes its provid
     c.fake = std::move(next);
 }
 
+TEST_CASE("the put bracket buys a put, and its exits sell it", "[ui][bracket][option]") {
+    OptionUi c;
+    c.option_ticket(Side::Sell);
+    auto* t = c.ticket();
+    REQUIRE(t->review_button()->isEnabled());
+    CHECK(t->plan().contract.right == QChar('P'));
+    QStringList rows;
+    t->on_confirm_dialog = [&](ui::BracketConfirmDialog* d) {
+        rows = d->rows();
+        QTimer::singleShot(0, d, [d] { d->place_button()->click(); });
+    };
+    const double target = t->plan().target, stop = t->plan().stop;
+    CHECK(target < t->plan().reference);  // a put gains as the underlying falls
+    CHECK(stop > t->plan().reference);
+    t->review_button()->click();
+    INFO(rows.join("\n").toStdString());
+    REQUIRE(rows.size() == 3);
+    CHECK(rows[0].startsWith("1 | Entry | BUY | 1 | Limit"));
+    CHECK(rows[1].startsWith("2 | Take profit | SELL | 1 |"));
+    CHECK(rows[1].contains(QString::fromUtf8("When TESTU ≤ %1").arg(QString::number(target, 'f', 2))));
+    CHECK(rows[2].startsWith("3 | Stop loss | SELL | 1 |"));
+    CHECK(rows[2].contains(QString::fromUtf8("When TESTU ≥ %1").arg(QString::number(stop, 'f', 2))));
+    REQUIRE(c.o.rig.svc->orders().size() == 3);
+    for (const auto& ord : c.o.rig.svc->orders()) {
+        CHECK(ord.request.instrument.is_option());
+        CHECK(ord.request.instrument.right == QChar('P'));
+        CHECK(ord.request.side == (ord.request.trigger ? Side::Sell : Side::Buy));
+    }
+}
+
 TEST_CASE("option brackets are offered only where the broker holds their exits", "[ui][bracket][option]") {
     SECTION("the demo with conditions: the menu items and the ticket's toggle") {
         OptionUi c;
         QMenu m;
         c.w->fill_bracket_menu(&m, std::nullopt);
-        CHECK(action(m, "bracket_buy_option"));
-        CHECK(action(m, "bracket_sell_option"));
+        // Both items buy their option: neither says "Sell".
+        REQUIRE(action(m, "bracket_call_option"));
+        REQUIRE(action(m, "bracket_put_option"));
+        CHECK(action(m, "bracket_call_option")->text() == QString::fromUtf8("Buy option bracket · call"));
+        CHECK(action(m, "bracket_put_option")->text() == QString::fromUtf8("Buy option bracket · put"));
         c.w->start_bracket(Side::Buy, std::nullopt);
         REQUIRE(c.ticket());
         CHECK(c.ticket()->options_offered());
+        // The side buttons read Buy and Sell for shares, Call and Put for options, and back.
+        auto* t = c.ticket();
+        CHECK(t->buy_button()->text() == "Buy");
+        CHECK(t->sell_button()->text() == "Sell");
+        t->set_option_mode(true);
+        CHECK(t->buy_button()->text() == "Call");
+        CHECK(t->sell_button()->text() == "Put");
+        CHECK(t->sell_button()->toolTip() == "Buy a put: it gains as TESTU falls.");
+        t->set_option_mode(false);
+        CHECK(t->buy_button()->text() == "Buy");
+        CHECK(t->sell_button()->text() == "Sell");
+        CHECK(t->sell_button()->toolTip().isEmpty());
     }
     SECTION("without conditions: neither") {
         OptionUi c(false);
         QMenu m;
         c.w->fill_bracket_menu(&m, std::nullopt);
-        CHECK_FALSE(action(m, "bracket_buy_option"));
+        CHECK_FALSE(action(m, "bracket_call_option"));
+        CHECK_FALSE(action(m, "bracket_put_option"));
         c.w->start_bracket(Side::Buy, std::nullopt);
         REQUIRE(c.ticket());
         QString why;
@@ -1044,14 +1091,15 @@ TEST_CASE("an order whose condition the app can't name is drawn at its own price
 }
 
 TEST_CASE("an option bracket draft on the underlying's chart, as a picture", "[.screenshot][ui][bracket][option]") {
-    // SWA_OPTION_BRACKET_SHOT=<png>: the option ticket and its lines over the underlying's chart.
+    // SWA_OPTION_BRACKET_SHOT=<png>: the option ticket and its lines over the underlying's chart (a call; the put with
+    // SWA_OPTION_BRACKET_SIDE=put).
     const QString path = qEnvironmentVariable("SWA_OPTION_BRACKET_SHOT");
     if (path.isEmpty()) return;
     OptionUi c;
     c.s.user->set_setting(ui::kBracketStopAtrKey, 0.3);
     c.s.user->set_setting(ui::kBracketTargetAtrKey, 0.5);
     c.w->resize(1100, 760);
-    c.option_ticket();
+    c.option_ticket(qEnvironmentVariable("SWA_OPTION_BRACKET_SIDE") == "put" ? Side::Sell : Side::Buy);
     REQUIRE(wait_until([&] { return c.ticket()->review_button()->isEnabled(); }, 3000));
     c.w->show();
     spin(80);

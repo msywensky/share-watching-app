@@ -262,7 +262,8 @@ B3's paper test now prints which name TWS reports.
 ## B10 as built (2026-12-21)
 
 - **What an option bracket is.** A buy-to-open of one option at a limit, with two exits on the same contract. The chart's
-  direction picks the right: a buy bracket buys a call (it gains as the underlying rises), a sell bracket buys a put. A
+  direction picks the right: a buy bracket buys a call (it gains as the underlying rises), a sell bracket buys a put. The
+  menu and the ticket say Call and Put for that, never Sell, which with options reads as writing one (since 2026-12-21). A
   short option bracket isn't offered (`bracket.option.side`), and the entry is always a limit (`bracket.option.entry`).
   So the exits sell what the entry bought, and are pinned Close.
 - **The exits.** `orders::OptionExits` on `BracketDraft` holds:
@@ -297,8 +298,9 @@ B3's paper test now prints which name TWS reports.
   - Exits judged outside regular hours are a notice (`bracket.option.hours`).
   - A market exit's risk (it sells at the bid, whatever it is) is a caution in the confirmation.
 - **The "≈" prices** are display only. Black-Scholes is run at the option's implied volatility from its mid now, with
-  the underlying at each level and at today's time to expiry (`ui::option_iv`, `option_estimate`). They feed the lines,
-  the ticket's summary and the confirmation's loss and gain, marked "≈" and "estimated". Nothing on the order path reads
+  the underlying at each level and at today's time to expiry (`ui::option_iv`, `option_estimate`). They feed the ticket
+  (beside each level, and its summary), a held exit's tag and the confirmation's loss and gain, marked "≈" and
+  "estimated". A draft's lines have no tags since 2026-12-21 (the plan's B6 As built). Nothing on the order path reads
   them. A limit exit's limit starts at its estimate in the ticket; the owner sees it, can type another, and confirms it.
 - **Market exits with a trigger** skip the market-order session and quote checks, at validation and at the write
   (`transmit_check`): they become market orders only when the level is reached, at a time the app doesn't know.
