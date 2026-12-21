@@ -1793,10 +1793,21 @@ void OrderService::option_bracket_issues(QVector<Issue>& out, const OptionExits&
     const auto& e = legs[0];
     const int before = int(out.size());
     auto refuse = [&](const QString& code, const QString& text) { out.push_back(Issue{Issue::Refusal, code, text, {}, false}); };
-    // Bought to open, at a limit: the exits are pinned Close and sell what the entry bought.
+    // Bought to open, at a limit or at the market: the exits are pinned Close and sell what the entry bought. A market entry
+    // has the market order's own checks (the regular session; on a live account, a fresh real-time quote).
     if (e.side != Side::Buy)
         refuse("bracket.option.side", tr("An option bracket buys its option to open: a call to gain from a rise, a put to gain from a fall."));
-    if (e.type != market::OrderType::Limit) refuse("bracket.option.entry", tr("An option bracket's entry is a limit order on the option."));
+    if (e.type != market::OrderType::Limit && e.type != market::OrderType::Market)
+        refuse("bracket.option.entry", tr("An option bracket's entry is a limit or market order on the option."));
+    // A market entry with no offer to buy from (no ask, or none above zero): said, never silent. A live account is refused
+    // by the market order's own strict quote check; on paper the estimate falls back to the mid or the last.
+    if (e.type == market::OrderType::Market) {
+        const auto q = quote(e.instrument);
+        if (!q || !market::valid_price(q->ask))
+            out.push_back(Issue{Issue::Notice, "bracket.option.ask",
+                                tr("The option has no ask now: a market entry buys at whatever it is offered at when the order "
+                                   "arrives."), {}, true});
+    }
     if (o.exit_type != market::OrderType::Market && o.exit_type != market::OrderType::Limit)
         refuse("bracket.option.exit_type", tr("An option bracket's exits are market or limit orders."));
     // The exits watch the option's own underlying, never another stock.

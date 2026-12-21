@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Option brackets on the chart, B10 (docs/bracket-orders-plan.md, decision 0018): the trigger grid, the "≈" option prices,
-// the order service's option-bracket rules (bought to open at a limit, exits that wait for the underlying, live data from
-// the broker that watches it), the demo broker's held conditions end to end, a moved level, the store-version guard, the
+// the order service's option-bracket rules (bought to open at a limit or at the market, exits that wait for the underlying,
+// live data from the broker that watches it), the demo broker's held conditions end to end, a moved level, the store-version guard, the
 // ticket's option mode, Settings → Trading's two fields and the working exits on the underlying's chart. Offscreen;
 // synthetic instruments, quotes and chains, and the demo broker with its test-only conditions switch.
 #include <catch_amalgamated.hpp>
@@ -89,6 +89,7 @@ struct OptionRig {
     bool und_delayed{false}, und_stream{true}, have_und{true};
     Millis und_age{0};
     double opt_bid{9.80}, opt_ask{10.00};
+    Millis opt_age{0};  // how old the option's quote is when it is read
 
     explicit OptionRig(bool with_conditions = true) : rig(conditions(with_conditions)) { quotes(); }
     void quotes() {
@@ -112,7 +113,7 @@ struct OptionRig {
             q.bid = opt_bid;
             q.ask = opt_ask;
             q.last = (opt_bid + opt_ask) / 2;
-            q.bid_time = q.ask_time = q.last_time = rig.clock;
+            q.bid_time = q.ask_time = q.last_time = rig.clock - opt_age;
             q.stream = true;
             q.provider = "demo";
             return q;
@@ -415,6 +416,76 @@ TEST_CASE("an option bracket's market exits aren't market orders now: the sessio
     const auto list = o.issues(o.draft());
     INFO(codes(list).toStdString());
     for (const auto& i : list) CHECK_FALSE((i.level == Issue::Refusal && i.code.endsWith("market.session")));
+}
+
+TEST_CASE("an option bracket's entry may be a market order, with a market order's own checks", "[trading][bracket][option]") {
+    OptionRig o;
+    auto d = o.draft();
+    d.entry.type = OrderType::Market;
+    d.entry.limit_price = kNaN;
+    SECTION("in the regular session: taken; it fills at the ask and its exits stay held, each with its condition") {
+        const auto list = o.issues(d);
+        INFO(codes(list).toStdString());
+        CHECK_FALSE(refused(list));
+        const auto r = o.send(d);
+        INFO(r.message.toStdString());
+        REQUIRE(r.sent);
+        REQUIRE(r.order_refs.size() == 3);
+        CHECK(o.rig.order(r.order_refs[0]).request.type == OrderType::Market);
+        CHECK(o.rig.order(r.order_refs[0]).request.side == Side::Buy);
+        REQUIRE(o.rig.spin_until([&] { return o.rig.order(r.order_refs[0]).state == OrderState::Filled; }));
+        CHECK(o.rig.order(r.order_refs[0]).avg_fill() == Approx(10.00));
+        for (int k = 1; k < 3; ++k) {
+            REQUIRE(o.rig.order(r.order_refs[k]).request.trigger);
+            CHECK(o.rig.order(r.order_refs[k]).request.side == Side::Sell);
+            CHECK(o.rig.order(r.order_refs[k]).filled() == 0);
+        }
+    }
+    SECTION("outside the regular session: refused, as any market order") {
+        o.rig.session = false;
+        const auto list = o.issues(d);
+        INFO(codes(list).toStdString());
+        CHECK(has(list, "market.session", Issue::Refusal));
+    }
+    SECTION("a stop entry is still refused") {
+        d.entry.type = OrderType::Stop;
+        d.entry.stop_price = 10.50;
+        CHECK(has(o.issues(d), "bracket.option.entry", Issue::Refusal));
+    }
+    SECTION("no ask: said, as a notice") {
+        o.opt_ask = kNaN;
+        const auto list = o.issues(d);
+        INFO(codes(list).toStdString());
+        CHECK(has(list, "bracket.option.ask", Issue::Notice));
+        o.opt_ask = 10.00;
+        CHECK_FALSE(has(o.issues(d), "bracket.option.ask", Issue::Notice));
+    }
+    SECTION("live: the option's quote must be fresh and real-time, when confirmed and when written") {
+        o.rig.go_live();
+        o.opt_age = 60'000;  // a minute old; the live market order's limit is seconds
+        auto list = o.issues(d);
+        INFO(codes(list).toStdString());
+        CHECK(has(list, "market.quote", Issue::Refusal));
+        o.opt_age = 0;
+        list = o.issues(d);
+        CHECK_FALSE(has(list, "market.quote", Issue::Refusal));
+        // Confirmed on a fresh quote; stale by the time the router writes it: nothing goes out.
+        demo::DemoBroker::Faults slow;
+        slow.delay_dispatch_ms = 300;
+        o.rig.broker->set_faults(slow);
+        o.rig.svc->set_ack_timeout_ms(5000);  // the rig's 200 ms would end the wait before the router writes
+        QSet<QString> acks;
+        for (const auto& i : list)
+            if (i.level == Issue::Warning) acks.insert(i.code);
+        const auto r = o.send(d, acks);
+        INFO(r.message.toStdString());
+        REQUIRE(r.sent);
+        o.rig.clock += 60'000;  // the quote confirmed on is a minute old when the router writes
+        REQUIRE(o.rig.spin_until([&] { return o.rig.order(r.order_refs[0]).state != OrderState::Submitting; }, 2500));
+        for (const auto& ref : r.order_refs) CHECK(o.rig.order(ref).state == OrderState::Rejected);
+        CHECK(o.rig.order(r.order_refs[0]).message.contains("quote went stale"));
+        CHECK(o.rig.broker->dispatched() == 0);
+    }
 }
 
 TEST_CASE("limit exits warn, and exits outside regular hours are a notice", "[trading][bracket][option]") {
@@ -892,6 +963,113 @@ TEST_CASE("the ticket's chain follows the app's when Settings changes its provid
     c.fake = std::move(next);
 }
 
+TEST_CASE("the ticket's option entry can be Market: it pays ≈ the ask, and goes out as a market buy", "[ui][bracket][option]") {
+    OptionUi c;
+    c.option_ticket();
+    auto* t = c.ticket();
+    REQUIRE(t->review_button()->isEnabled());
+    auto* type = t->option_entry_type_box();
+    REQUIRE(type);
+    CHECK(type->isVisibleTo(t));
+    CHECK(type->currentText() == "Limit");
+    CHECK(t->option_limit_box()->isEnabled());
+    CHECK(t->plan().option_limit == Approx(9.90));  // the mid
+    type->setCurrentIndex(type->findData(int(OrderType::Market)));
+    CHECK(t->plan().option_entry_type == OrderType::Market);
+    // The box can't be typed in, and shows the ask the entry is reckoned to pay; the cost is "≈" at the ask.
+    CHECK_FALSE(t->option_limit_box()->isEnabled());
+    CHECK(t->option_limit_box()->value() == Approx(10.00));
+    CHECK(t->plan().option_entry_price() == Approx(10.00));
+    CHECK(t->summary()->text().startsWith(QString::fromUtf8("≈ Cost $1,000.00")));
+    CHECK(t->draft().entry.type == OrderType::Market);
+    CHECK(std::isnan(t->draft().entry.limit_price));
+    CHECK(c.line(ui::kDraftEntryRef)->text.endsWith(QString::fromUtf8("· MKT")));
+    INFO(codes(t->issues()).toStdString());
+    REQUIRE(t->review_button()->isEnabled());
+    SECTION("back to Limit: the limit kept, the box open again") {
+        type->setCurrentIndex(type->findData(int(OrderType::Limit)));
+        CHECK(t->option_limit_box()->isEnabled());
+        CHECK(t->option_limit_box()->value() == Approx(9.90));
+        CHECK(t->draft().entry.type == OrderType::Limit);
+        CHECK(t->draft().entry.limit_price == Approx(9.90));
+    }
+    SECTION("a typed limit is kept through ticks while Market, and back") {
+        type->setCurrentIndex(type->findData(int(OrderType::Limit)));
+        t->option_limit_box()->setValue(9.85);
+        REQUIRE(t->plan().option_limit == Approx(9.85));
+        type->setCurrentIndex(type->findData(int(OrderType::Market)));
+        c.o.opt_bid = 10.20;
+        c.o.opt_ask = 10.40;
+        t->option_quote_moved();
+        CHECK(t->option_limit_box()->value() == Approx(10.40));  // the box follows the ask
+        CHECK(t->plan().option_limit == Approx(9.85));           // the typed limit doesn't move
+        type->setCurrentIndex(type->findData(int(OrderType::Limit)));
+        CHECK(t->option_limit_box()->value() == Approx(9.85));
+        CHECK(t->draft().entry.limit_price == Approx(9.85));
+    }
+    SECTION("no ask: a dash, not a price, and the ticket says so") {
+        c.o.opt_ask = kNaN;
+        t->option_quote_moved();
+        CHECK(std::isnan(t->plan().option_ask));
+        CHECK(t->option_limit_box()->text() == QString::fromUtf8("—"));
+        CHECK_FALSE(t->summary()->text().contains("Cost"));
+        CHECK(has(t->issues(), "bracket.option.ask", Issue::Notice));
+    }
+    SECTION("another strike keeps Market, at the new contract's ask") {
+        REQUIRE(t->strike_box()->count() > 1);
+        const int now = t->strike_box()->currentIndex();
+        c.o.opt_ask = 11.00;
+        c.o.opt_bid = 10.80;
+        t->strike_box()->setCurrentIndex(now == 0 ? 1 : now - 1);
+        REQUIRE(wait_until([&] { return std::isfinite(t->plan().option_ask); }, 3000));
+        CHECK(t->plan().option_entry_type == OrderType::Market);
+        CHECK(type->currentText() == "Market");
+        CHECK(t->plan().option_ask == Approx(11.00));
+    }
+    SECTION("Back from the confirmation: the ask now, not the one frozen while it was open") {
+        t->on_confirm_dialog = [&](ui::BracketConfirmDialog* d) {
+            c.o.opt_bid = 10.30;  // the option moves while the dialog is open
+            c.o.opt_ask = 10.50;
+            QTimer::singleShot(0, d, [d] { d->reject(); });
+        };
+        t->review_button()->click();
+        CHECK(t->plan().option_ask == Approx(10.50));
+        CHECK(t->option_limit_box()->value() == Approx(10.50));
+        CHECK(t->summary()->text().startsWith(QString::fromUtf8("≈ Cost $1,050.00")));
+    }
+    SECTION("Shares and back to Options: a fresh option draft, at a limit") {
+        t->shares_button()->click();
+        t->options_button()->click();
+        REQUIRE(wait_until([&] { return t->plan().contract.valid(); }, 3000));
+        CHECK(t->plan().option_entry_type == OrderType::Limit);
+        CHECK(type->currentText() == "Limit");
+        CHECK(t->option_limit_box()->isEnabled());
+    }
+    SECTION("the confirmation names it, with its caution, and the market buy goes out") {
+        QStringList rows, texts;
+        t->on_confirm_dialog = [&](ui::BracketConfirmDialog* d) {
+            rows = d->rows();
+            for (auto* l : d->findChildren<QLabel*>()) texts << l->text();
+            QTimer::singleShot(0, d, [d] { d->place_button()->click(); });
+        };
+        t->review_button()->click();
+        REQUIRE(rows.size() == 3);
+        CHECK(rows[0].startsWith("1 | Entry | BUY | 1 | Market |"));
+        const QString all = texts.join("\n");
+        CHECK(all.contains("A market entry buys at the option's ask"));
+        CHECK(all.contains(QString::fromUtf8("≈ $1,000.00")));
+        REQUIRE(wait_until([&] { return c.o.rig.svc->orders().size() == 3; }, 3000));
+        int markets = 0;
+        for (const auto& ord : c.o.rig.svc->orders())
+            if (!ord.request.trigger) {
+                CHECK(ord.request.type == OrderType::Market);
+                CHECK(ord.request.side == Side::Buy);
+                ++markets;
+            }
+        CHECK(markets == 1);
+    }
+}
+
 TEST_CASE("the put bracket buys a put, and its exits sell it", "[ui][bracket][option]") {
     OptionUi c;
     c.option_ticket(Side::Sell);
@@ -1092,7 +1270,7 @@ TEST_CASE("an order whose condition the app can't name is drawn at its own price
 
 TEST_CASE("an option bracket draft on the underlying's chart, as a picture", "[.screenshot][ui][bracket][option]") {
     // SWA_OPTION_BRACKET_SHOT=<png>: the option ticket and its lines over the underlying's chart (a call; the put with
-    // SWA_OPTION_BRACKET_SIDE=put).
+    // SWA_OPTION_BRACKET_SIDE=put; a market entry with SWA_OPTION_BRACKET_ENTRY=market).
     const QString path = qEnvironmentVariable("SWA_OPTION_BRACKET_SHOT");
     if (path.isEmpty()) return;
     OptionUi c;
@@ -1101,6 +1279,10 @@ TEST_CASE("an option bracket draft on the underlying's chart, as a picture", "[.
     c.w->resize(1100, 760);
     c.option_ticket(qEnvironmentVariable("SWA_OPTION_BRACKET_SIDE") == "put" ? Side::Sell : Side::Buy);
     REQUIRE(wait_until([&] { return c.ticket()->review_button()->isEnabled(); }, 3000));
+    if (qEnvironmentVariable("SWA_OPTION_BRACKET_ENTRY") == "market") {
+        auto* type = c.ticket()->option_entry_type_box();
+        type->setCurrentIndex(type->findData(int(OrderType::Market)));
+    }
     c.w->show();
     spin(80);
     c.bars();

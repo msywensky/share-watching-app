@@ -918,7 +918,8 @@ test "a real paper TWS takes an option bracket whose exits wait for the underlyi
   after today, and the strike nearest the underlying. In Options mode the side buttons read Call and Put: the call for
   a rise, the put for a fall, and either is bought. (Until 2026-12-21 they, and the put's menu item, said Buy and Sell,
   which the owner found read as selling the put.) The option is bought to open at a limit that starts at its mid, on its
-  own tick ladder.
+  own tick ladder, or (since 2026-12-21) at the market: the entry's Limit/Market box. A market entry's box shows the ask,
+  greyed, and the cost is "≈" at it.
 - **The lines.** They are the underlying's prices. The entry sits at the underlying now with no grip, since its price is
   the option's. The target and the stop are levels on the stock tick grid. The ticket shows each one's "≈" option price,
   and its P&L in the summary: Black-Scholes at the option's implied volatility now, at today's time to expiry. (The draft
@@ -928,7 +929,8 @@ test "a real paper TWS takes an option bracket whose exits wait for the underlyi
   each bracket can change them. The "Held by IB" note says the exits work with the app closed. The confirmation names
   each exit's level, and how they work.
 - **The rules** (the order service, `bracket.option.*`):
-  - bought to open at a limit, so the exits are pinned Close;
+  - bought to open at a limit, or at the market (since 2026-12-21: the ticket's entry has a Limit/Market box, and a
+    market entry is reckoned at the ask and has a market order's checks), so the exits are pinned Close;
   - whole contracts, and the contract limits, as for any option order;
   - the exits wait for the option's own underlying, at levels on the grid, in order and not already reached;
   - the app sees that underlying live from the broker that watches it: its bid and ask (and last trade, for the last-trade

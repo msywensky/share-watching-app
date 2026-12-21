@@ -261,11 +261,22 @@ B3's paper test now prints which name TWS reports.
 
 ## B10 as built (2026-12-21)
 
-- **What an option bracket is.** A buy-to-open of one option at a limit, with two exits on the same contract. The chart's
-  direction picks the right: a buy bracket buys a call (it gains as the underlying rises), a sell bracket buys a put. The
-  menu and the ticket say Call and Put for that, never Sell, which with options reads as writing one (since 2026-12-21). A
-  short option bracket isn't offered (`bracket.option.side`), and the entry is always a limit (`bracket.option.entry`).
-  So the exits sell what the entry bought, and are pinned Close.
+- **What an option bracket is.** A buy-to-open of one option at a limit or at the market, with two exits on the same
+  contract. The chart's direction picks the right: a buy bracket buys a call (it gains as the underlying rises), a sell
+  bracket buys a put. The menu and the ticket say Call and Put for that, never Sell, which with options reads as writing
+  one (since 2026-12-21). A short option bracket isn't offered (`bracket.option.side`), and the entry is a limit or a
+  market order (`bracket.option.entry`; a stop entry is refused). So the exits sell what the entry bought, and are
+  pinned Close.
+- **A market entry** (since 2026-12-21; until then the entry was always a limit, and the owner asked for Market too):
+  - it has a market order's own checks: `market.session` (the regular session only), and on a live account
+    `market.quote` and the transmit check (a fresh real-time quote on the option, at confirmation and again when the
+    router writes it);
+  - an option with no ask is a highlighted notice (`bracket.option.ask`): on paper the estimate falls back to the mid or
+    the last, so nothing else would say it;
+  - the ticket reckons it at the option's ask now ("≈ Cost"; the entry's box, greyed, shows the ask, or "—" with none),
+    and the confirmation cautions that it buys at the ask when it arrives, whatever it is then;
+  - IB's report of a working MKT order reads no limit from its `lmtPrice` (TWS can send 0 there), so a card or an
+    exit's P&L never starts from 0.
 - **The exits.** `orders::OptionExits` on `BracketDraft` holds:
   - the underlying and its broker identity (IB's conId);
   - the method (`Last`, the default, or `Midpoint`) and regular hours only (default on);
@@ -349,3 +360,7 @@ In regular hours, on IB paper (the assistant asks before placing anything):
 4. Drag a level on the chart while the entry is held, and after it fills; the modify lands on the level sent.
 5. If some underlying lacks a real-time subscription: what IB does with a condition on it (B9's open question,
    `SWA_IB_SPIKE_NODATA`).
+6. A bracket with a **market** entry (added 2026-12-21): does IB take the market parent with its two conditional
+   children, fill the entry, and hold the exits as with a limit entry? B9's spike used a limit parent that never filled,
+   so neither a MKT parent nor children activating on the parent's fill has been seen on IB. Note what TWS reports as the
+   MKT parent's `lmtPrice`.
