@@ -63,6 +63,16 @@ struct PriceTrigger {
 bool same_trigger_shape(const std::optional<PriceTrigger>& a, const std::optional<PriceTrigger>& b);
 // The same condition at the broker: the same shape and price (within kEps). Two empty ones are the same.
 bool same_trigger(const std::optional<PriceTrigger>& a, const std::optional<PriceTrigger>& b);
+// B10: the grid a trigger's level is set on: a US stock's tick, whole cents from $1 and 0.0001 below it. The B9 spike sent
+// whole cents, and a level IB rounded would never read back as the level the app sent (an amend would never land).
+double trigger_increment(double level);
+bool on_trigger_grid(double level);  // a valid price, a whole number of increments (within a millionth of one)
+double snap_trigger(double level);   // the nearest level on the grid; NaN stays NaN
+// "SPY ≥ 585.50" (the watched symbol, the side and the level). At least `decimals` places, and as many as the grid has (4
+// below $1), so the text never rounds the level that is sent.
+QString trigger_text(const PriceTrigger& t, int decimals = 2);
+// "last trade" or "midpoint", for the confirmation and Settings.
+QString trigger_method_name(TriggerMethod m);
 
 // Whether an order opens or closes a position (Alpaca's position_intent, with the side). Decided by OrderService at the
 // confirmation from the complete positions, net of the open closing orders, and pinned by the confirmation's hash. Unset
@@ -331,7 +341,9 @@ struct MarketQuote {
     Millis bid_time{0}, ask_time{0}, last_time{0};
     bool stream{false};       // the bid/ask came from a real-time stream (not a snapshot)
     bool delayed{false};      // the provider says the data is delayed
-    QString provider;
+    QString provider;         // of the last trade
+    QString quote_provider;   // of bid/ask
+    QString feed;             // the instrument's feed status ("live", "offline", ...); empty when none was published
 };
 enum class Strictness : std::uint8_t {
     Strict,    // live market orders: the executable side only, real-time stream, fresh, finite, positive, not crossed

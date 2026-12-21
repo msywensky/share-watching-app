@@ -349,11 +349,23 @@ void IbOrderRouter::resolve(const Instrument& in, std::function<void(market::Bro
             if (!bc.standard) bc.message = tr("An adjusted or non-standard option (deliverable not 100 shares of %1).").arg(c.symbol);
         }
         self->contracts_by_ref_.insert(bc.ref, c);
+        if (in.is_option()) self->under_by_ref_.insert(bc.ref, rc->under_con_id);
         self->ladder_for(rc->market_rule_for("SMART"), rc->min_tick, [bc, done](market::TickLadder l) mutable {
             bc.ladder = l;
             done(bc);
         });
     });
+}
+
+QString IbOrderRouter::wrong_underlying(const market::OrderRequest& r) const {
+    if (!r.trigger || !r.instrument.is_option()) return {};
+    const qint64 under = under_by_ref_.value(r.contract.ref);
+    if (under <= 0)
+        return tr("Interactive Brokers didn't say which stock this option is on, so its exits' condition can't be checked: not sent.");
+    if (r.trigger->contract_ref != QString::number(under))
+        return tr("This option's exits watch %1, which isn't the stock Interactive Brokers says the option is on: not sent.")
+            .arg(r.trigger->symbol.isEmpty() ? tr("another contract") : r.trigger->symbol);
+    return {};
 }
 
 void IbOrderRouter::with_contract(const market::OrderRequest& r, std::function<void(std::optional<ibproto::Contract>)> fn) {
@@ -588,6 +600,10 @@ void IbOrderRouter::dispatch(const market::OrderOp& op, std::function<void(marke
             refuse(too_late);
             return;
         }
+        if (const QString why = self->wrong_underlying(op.request); !why.isEmpty()) {
+            refuse(why);
+            return;
+        }
         const auto params = self->params_for(op.request);
         if (!params) {
             refuse(unsendable_trigger(op));
@@ -651,17 +667,22 @@ void IbOrderRouter::dispatch_bracket(const market::OrderOp& entry, const market:
         done(all(why));
         return;
     }
+    // A stock's or an ETF's bracket has no conditions. An option bracket's (B10) exits each wait for the underlying's price,
+    // and its entry never does: an option exit without its condition would sell as soon as the entry fills.
+    const bool option = entry.request.instrument.is_option();
+    const auto kind = entry.request.instrument.kind;
     bool shape = entry.request.bracket_role == market::BracketRole::Entry && take_profit.request.bracket_role == market::BracketRole::TakeProfit &&
                  stop_loss.request.bracket_role == market::BracketRole::StopLoss && !entry.request.bracket_id.isEmpty() &&
-                 entry.request.instrument.kind == InstrumentKind::Stock;
+                 (option || kind == InstrumentKind::Stock || kind == InstrumentKind::Etf) && !entry.request.trigger;
     for (const auto& op : ops) {
         shape = shape && op.kind == market::OrderOp::Place && op.request.contract.ref == entry.request.contract.ref &&
                 op.request.bracket_id == entry.request.bracket_id && op.request.account == entry.request.account &&
                 std::abs(op.request.quantity - entry.request.quantity) < 1e-9;
-        if (&op != &ops[0]) shape = shape && op.request.side != entry.request.side;
+        if (&op != &ops[0]) shape = shape && op.request.side != entry.request.side && option == op.request.trigger.has_value();
     }
     if (!shape) {
-        done(all(tr("Not a bracket this router can send: a stock entry and its two exits, for one contract and quantity.")));
+        done(all(tr("Not a bracket this router can send: an entry and its two exits for one contract and quantity, an option's "
+                    "exits each waiting for the underlying's price.")));
         return;
     }
     for (const auto& op : ops)
@@ -680,16 +701,24 @@ void IbOrderRouter::dispatch_bracket(const market::OrderOp& entry, const market:
     QTimer::singleShot(std::max<Millis>(0, deadline - start), this, [gate, done, too_late, all] {
         if (gate->claim_refuse() && gate->first_answer()) done(all(too_late));
     });
-    with_contract(entry.request, [self, ops, refuse, answer, gate, problem, deadline, too_late](std::optional<ibproto::Contract> c) {
+    with_contract(entry.request, [self, ops, refuse, answer, gate, problem, deadline, too_late, option](std::optional<ibproto::Contract> c) {
         if (!self) return;
         if (!c) {
             refuse(tr("The contract couldn't be identified."));
             return;
         }
-        if (c->sec_type != QStringLiteral("STK")) {  // option brackets need price conditions (B9, B10)
-            refuse(tr("Brackets on IB are for stocks."));
+        // The contract TWS knows is the kind the request names: a stock's (an ETF's too) or an option's (B10).
+        if (c->sec_type != (option ? QStringLiteral("OPT") : QStringLiteral("STK"))) {
+            refuse(tr("Brackets on IB are for stocks, ETFs and options, and this contract isn't the kind the order names."));
             return;
         }
+        // Each exit's condition watches the stock IB says the option is on (B10): another conId would sell on another
+        // stock's price. The three are refused together.
+        for (const auto& op : ops)
+            if (const QString why = self->wrong_underlying(op.request); !why.isEmpty()) {
+                refuse(why);
+                return;
+            }
         if (now_ms() > deadline) {
             refuse(too_late);
             return;

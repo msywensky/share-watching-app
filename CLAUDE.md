@@ -72,7 +72,7 @@ build\bin\swa_tests.exe --list-tests
 
 - App tests are split by area: `tests/app/test_<area>.cpp` (`base`, `market`, `history`, `live`,
   `portfolio`, `scripting`, `ui`, `alpaca`, `options`, `ibproto`, `ib`, `ib_data`, `ib_options`, `ib_account`, `ib_orders`, `ib_measure`,
-  `trading`, `trading_ui`, `broker_conformance`, `trades`, `trades_engine`, `trades_service`, `trades_ui`, `chart_trades`, `chart_orders`, `chart_bracket`, `chart_working`, `perf`), with `test_main.cpp` (entry point, offscreen `QApplication`). The broker
+  `trading`, `trading_ui`, `broker_conformance`, `trades`, `trades_engine`, `trades_service`, `trades_ui`, `chart_trades`, `chart_orders`, `chart_bracket`, `chart_working`, `option_bracket`, `perf`), with `test_main.cpp` (entry point, offscreen `QApplication`). The broker
   conformance suite is `tests/app/broker_conformance.hpp`: a new order router passes it over its own fake.
   Sentence-style names and `[tag]`s. Shared fixtures are in `tests/app/test_support.hpp` (namespace
   `swa_test`, inline): `TempStores` (temp SQLite stores), `spin(ms)` (pump the Qt event loop), scripted

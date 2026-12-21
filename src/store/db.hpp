@@ -78,6 +78,7 @@ private:
 };
 
 // Applies forward-only numbered migrations; copies the file to <path>.bak-v<from> first (P19).
-bool migrate(Db& db, const std::vector<QString>& migrations, QString* error = nullptr);
+// `from`, when given, receives the version the file had before any migration ran (the one read here, once).
+bool migrate(Db& db, const std::vector<QString>& migrations, QString* error = nullptr, int* from = nullptr);
 
 }  // namespace swa::store

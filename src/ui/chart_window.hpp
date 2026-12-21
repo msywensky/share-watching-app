@@ -192,6 +192,8 @@ public:
     void fill_bracket_menu(QMenu* m, std::optional<double> price);
     // A new draft: at `price` (its type from where the market is), or at the market. Replaces a draft not being sent.
     void start_bracket(market::Side side, std::optional<double> price, std::optional<market::OrderType> type_shown = std::nullopt);
+    // B10: a bracket draft in its option mode (a call for a buy, a put for a sell).
+    void start_option_bracket(market::Side side);
     // The time-zone database the chart's ATR runs with (tests point it at theirs).
     QString tzdata_dir;
     void discard_bracket();

@@ -1,4 +1,4 @@
-# Handoff: bracket orders (2026-12-19, after B9)
+# Handoff: bracket orders (2026-12-21, after B10)
 
 Where the bracket work stands, for whoever picks it up next. The plan is `docs/bracket-orders-plan.md` (phases B0 to
 B10), and its decisions are in `docs/decisions/0018-*`. Each phase has an "As built" note in the plan. `docs/STATUS.md`
@@ -11,10 +11,11 @@ has one row per phase.
 | B0 plan, B1 stop orders, B2 service and journal, B3 IB, B4 Alpaca, B5 order lines | Merged into `main` | #82, #83, #85, #87, #88, #90 |
 | B6 placing a bracket on the chart, B7 working brackets | Merged into `main` | #92 (with #93) |
 | B8 hardening and the owner's paper check | Merged into `main` | #94 |
-| B9 IB order conditions (the paper spike, then the groundwork) | Built, to review | `feat/bracket-b9` |
-| B10 option brackets on the chart (IB) | Not started: next | |
+| B9 IB order conditions (the paper spike, then the groundwork) | Merged into `main` | #96 |
+| B10 option brackets on the chart (IB) | Built and reviewed (code and trading safety; findings fixed) | `feat/bracket-b10` |
 
-On B9 (Windows MSVC): the full `swa_tests` (one known skip) and `ntf_tests` pass.
+On B10 (Windows MSVC): the full `swa_tests` and `ntf_tests` pass. Every phase of the plan is built; what is left is the
+owner's paper checks.
 
 ## Waiting on the owner
 
@@ -38,11 +39,15 @@ On B9 (Windows MSVC): the full `swa_tests` (one known skip) and `ntf_tests` pass
   filling, cancel, Flatten, a partial sale with the warning and then the flag, an exit cancelled outside the app, and D8.
   It also asks for the gallery's screenshots (`SWA_BRACKET_GALLERY=<dir>`).
 - **Older builds.** Don't run a build from before B9 on a data folder with option brackets open: it would amend an exit
-  without its condition (0018, "Older builds").
+  without its condition (0018, "Older builds"). From B10 on, a build refuses placing and changing orders on a store newer
+  than it knows (`store.newer`).
+- **B10 paper check**, in regular hours: the checklist is in 0018, "B10 paper check". It places orders that fill, so the
+  assistant asks before running anything. The questions: does IB send an exit when SPY crosses its level, which price
+  fires it, and does IB still report the condition after it fired.
 - **B9: conditions without market data.** The spike couldn't answer what IB does with a price condition on a stock the
   account has no real-time data for: SPY and NSRGY both had it. If some underlying lacks a subscription, run the spike
-  with `SWA_IB_SPIKE_NODATA=<symbol>` (0018, "B9 paper spike"). Until then B10 refuses an option bracket whose
-  underlying the app can't see live from IB.
+  with `SWA_IB_SPIKE_NODATA=<symbol>` (0018, "B9 paper spike"). Until then an option bracket is refused unless the app
+  sees its underlying live from IB (`bracket.option.data`).
 - **The netting.** It is not relaxed: B8 waits for the B3 and B4 partial-fill checks. If both brokers shrink the exits to
   a partial fill, `bracket_exit_hold` could count the filled part only, with tests.
 
@@ -60,41 +65,38 @@ On B9 (Windows MSVC): the full `swa_tests` (one known skip) and `ntf_tests` pass
 - **A leg the broker never had** (an Unknown leg no reconcile names) keeps Flatten refused until the owner closes the
   position from the order ticket after checking at the broker. Nothing moves such a leg out of Unknown once the entry
   has filled.
+- **A fired option exit's condition.** Whether IB still reports a condition after the exit fired is B10's paper
+  question. If IB drops it, the order service reads the exit as "conditions changed outside" (it is Filled by then, so
+  nothing is refused that matters, but the Orders panel says so).
+- **A report that changes the type and the conditions together** takes only the type (B9's review). Amends are refused
+  either way.
+- **The "≈" prices** use today's time to expiry and the IV now: decay and a changed IV aren't modelled. They are
+  display only.
+- **The option position line.** A working option bracket draws no open-position line on the underlying's chart (its
+  price is the option's). The card shows what it bought.
+- **The Orders panel doesn't show a condition** in its rows; its Modify confirmation does ("When SPY ≥ 585.50 · last
+  trade · regular hours only").
+- **A live option exit's modify at the write** now skips the option-quote check, as validation does (`transmit_check`).
+  No test covers it: live accounts need the owner's sign-off, and the rigs run paper.
+- **Exits whose conditions were changed in TWS** to another contract leave the underlying's chart (the app can't say what
+  they watch); the card stays there by the option's root and says "a condition set in TWS".
 
-## B10: what to do next
+## After B10
 
-B9 left these in place (0018, "B9 as built"):
-- `market::PriceTrigger` on `OrderRequest`;
-- IB's encoding and read-back, re-sent with every modify;
-- `conditional_exits`, true on IB only;
-- `op_problem`'s refusal by every other router;
-- the order service's `trigger.*` and `amend.trigger` checks;
-- the "conditions changed outside" rule.
+B10 is the plan's last phase. What it left (0018, "B10 as built"):
+- `OptionExits` on `BracketDraft`, the `bracket.option.*` rules and `watched_price` (the live-data rule);
+- the ticket's option mode (`BracketTicket::set_option_mode`, its own `OptionChainService` and a second `OrderFormCore`);
+- `ui::option_iv` and `option_estimate` for the "≈" prices, and `ChartOrdersEnv::option_estimate` for working lines;
+- `LineMove::trigger` and `line_symbol`: a working exit's line is its level, on the chart of the stock it watches;
+- `UserStore::opened_version()` and the `store.newer` refusal; the user store at version 4;
+- `OrderService::place_refusal`, which Flatten asks before cancelling; `IbOrderRouter::wrong_underlying` (an option's
+  `underConId` against its exits' conditions);
+- `QuoteSnapshot::quote_provider` and `MarketQuote::feed`, which the live-data rule reads;
+- `DemoBroker::Options::conditional_exits`, for tests only.
 
-B10 builds on them:
-- `validate_bracket`: lift `bracket.options` for IB, and give the exits their triggers. The ticket fills in their method
-  and regular hours, from two new Settings → Trading fields (proposed defaults: the last price, regular hours only).
-- Refuse an option bracket whose underlying the app can't see live from IB, a real-time stream (the spike's caveat).
-- A dragged exit line moves its trigger's level: an amend of `request.trigger->price` (an amend may change nothing else
-  of it).
-- The ticket's contract picker, the underlying-price lines with "≈" option prices, and the "Held by IB" note.
-- The paper check, in regular hours:
-  - SPY crosses a level, IB sends the exit, and which price triggers it;
-  - whether IB still reports the condition on an exit after it fired. If it drops it, every fired exit reads as
-    "conditions changed outside", and that needs a rule.
-
-From B9's reviews, for B10:
-- `BracketDraft::legs()` copies the entry's request, a trigger included, into both exits. B10 must clear it and set
-  each exit's trigger itself.
-- Round a trigger's level to the watched contract's tick before the confirmation. `amend_landed` compares levels
-  within 1e-9, and the spike only sent whole cents: if IB rounds a level, the amend never lands, and the order stays
-  `order.amend.pending`.
-- `current_request` doesn't remap `trigger.instrument` (an id local to one store file). Nothing reads it yet.
-- A report that changes the type and the conditions together takes only the type. Amends are refused either way.
-- Make a build refuse trading on an orders store newer than it knows (0018, "Older builds"), and bump the store's
-  version when option brackets go live.
-- B10's ticket and confirmation must show the trigger's level: an amend carries the order's trigger, the broker's
-  level included.
+If the paper check finds IB drops a fired exit's condition, the "conditions changed outside" rule needs a carve-out for
+a Filled exit. If it finds IB fires on another price than the method sent, the confirmation's text and the decision need
+updating.
 
 ## Conventions that bit us
 
@@ -113,7 +115,8 @@ From B9's reviews, for B10:
   - Quote Catch2 test names that contain an apostrophe carefully in the shell.
 - Chart order-line tests need prices inside the bars' range (9.5 to 10.5 in the rigs): the lines never change the price
   scale, so a line outside the range has no tag to hit.
-- The demo broker's test switches are in `DemoBroker::Options` (not `Faults`); B6 added `no_stop_bracket_entry`.
+- The demo broker's test switches are in `DemoBroker::Options` (not `Faults`); B6 added `no_stop_bracket_entry`, B10
+  `conditional_exits` (the demo then holds an order's condition on another contract, judged on its mid).
   `Faults` has the per-call ones: `bracket_lose_leg` makes a persistent Unknown leg, `delay_dispatch_ms` past the ops'
   deadline makes a later refusal, `cancel_outside` a cancel in TWS.
 - The chart ticket's quantity starts at 1: a test that wants 10 sets `quantity_box()`.
@@ -124,3 +127,6 @@ From B9's reviews, for B10:
   `legs_`; a hand-written live test must do it too.
 - The B9 spike needs regular hours only for what fires. On a weekend IB holds every order with warning 399, which is
   enough for acceptance, the OCA group, the read-back and a modify.
+- The offscreen platform has no fonts: render a picture test with `QT_QPA_FONTDIR=C:\Windows\Fonts` to read it.
+- A ticket row shown or hidden needs the layout activated before `adjustSize()`, or the grid is squeezed into the old
+  height (`BracketTicket::show_mode`).

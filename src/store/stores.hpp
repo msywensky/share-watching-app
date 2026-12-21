@@ -247,6 +247,12 @@ public:
     static std::unique_ptr<UserStore> open(const QString& path, QString* error = nullptr);
     ~UserStore();
     StoreWriter& writer() { return *writer_; }
+    // The schema version the file had when it was opened (before any migration), and the newest this build knows. A file
+    // a newer build has opened is newer than this build: its order journal may hold what this build can't read in full
+    // (decision 0018, "Older builds"), so the order service refuses trading on it.
+    int opened_version() const { return opened_version_; }
+    static int known_version();
+    bool newer_than_build() const { return opened_version_ > known_version(); }
 
     QVariant setting(const QString& key, const QVariant& fallback = {});
     void set_setting(const QString& key, const QVariant& value);
@@ -290,6 +296,7 @@ private:
     std::unique_ptr<Db> db_;
     std::recursive_mutex m_;
     std::unique_ptr<StoreWriter> writer_;
+    int opened_version_{0};
 };
 
 QString iso_day(Millis utc_ms);  // YYYY-MM-DD (UTC)

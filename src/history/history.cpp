@@ -1422,6 +1422,7 @@ void QuoteService::watch(const Instrument& in) {
         s.quote_time = q.time;
         s.quote_origin = q.origin;
         s.quote_delayed = q.delayed;
+        s.quote_provider = q.provider;
         publish(id);
     }, hub::Throttle::latest(100));
     w.session = hub_.subscribe(hub::SessionTopic{id}, this, [this, id](const hub::SessionStats& st) {

@@ -5,6 +5,7 @@
 // confirmation for the three legs; the ticket never writes order state.
 #pragma once
 
+#include <QDate>
 #include <QFrame>
 #include <QHash>
 #include <QPointer>
@@ -13,6 +14,7 @@
 #include <QVector>
 
 #include <functional>
+#include <memory>
 #include <optional>
 
 #include "base/types.hpp"
@@ -31,6 +33,9 @@ class QVBoxLayout;
 namespace swa::store {
 class UserStore;
 }
+namespace swa::options {
+class OptionChainService;
+}
 
 namespace swa::ui {
 
@@ -44,10 +49,16 @@ class BracketConfirmDialog;
 inline constexpr const char* kBracketStopAtrKey = "bracket_stop_atr";
 inline constexpr const char* kBracketTargetAtrKey = "bracket_target_atr";
 inline constexpr const char* kBracketStopLimitTicksKey = "bracket_stop_limit_ticks";
+// B10: what an option bracket's exits watch (the last trade or the midpoint) and whether only in regular hours. The ticket
+// starts each bracket from these; the bracket's own choice is bound by its confirmation.
+inline constexpr const char* kBracketTriggerMethodKey = "bracket_trigger_method";  // "last" or "mid"
+inline constexpr const char* kBracketTriggerRthKey = "bracket_trigger_rth";        // true: regular hours only
 struct BracketDefaults {
     double stop_atr{1.0};
     double target_atr{2.0};
     int stop_limit_ticks{10};
+    market::TriggerMethod trigger_method{market::TriggerMethod::Last};
+    bool trigger_rth{true};
     static BracketDefaults load(store::UserStore* u);  // out-of-range values fall back to the defaults
 };
 inline constexpr int kBracketAtrLength = 14;
@@ -81,11 +92,38 @@ struct BracketPlan {
     double stop{kNaN};
     double stop_limit{kNaN};  // StopLimit only
 
-    double entry_level() const { return entry_type == market::OrderType::Market ? reference : entry; }
+    // B10: an option bracket (decision 0018). The lines are the underlying's prices: the entry is drawn at the underlying
+    // now (`reference`), the target and the stop are the levels the exits wait for, on the trigger grid. The side is the
+    // chart's direction: a buy bracket buys a call, a sell bracket a put; the option itself is always bought, at
+    // `option_limit`.
+    bool option{false};
+    Instrument contract;  // the option; invalid until one is chosen
+    double multiplier{100};
+    double option_limit{kNaN};
+    market::OrderType exit_type{market::OrderType::Market};  // Market or Limit
+    double target_exit_limit{kNaN}, stop_exit_limit{kNaN};   // Limit exits: their limits on the option
+    market::TriggerMethod method{market::TriggerMethod::Last};
+    bool regular_hours_only{true};
+    // ≈ the option's price with the underlying at each level (option_estimate); NaN when unknown.
+    double target_estimate{kNaN}, stop_estimate{kNaN};
+
+    double entry_level() const { return option || entry_type == market::OrderType::Market ? reference : entry; }
     // Per share, from the entry level: the loss at the stop and the gain at the target (positive when on the right side).
+    // An option bracket's are per contract unit, from the option's limit to the estimates.
     double risk() const;
     double reward() const;
 };
+
+// ---- B10: the "≈" option prices (the plan's "Option brackets on IB")
+// The implied volatility of an option's mid with the underlying at `underlying`, `years` to expiry; nothing outside the
+// no-arbitrage bounds or without the inputs.
+std::optional<double> option_iv(double underlying, double strike, double years, double rate, bool call, double mid);
+// Black-Scholes at `iv`, with the underlying at `level`, at the same time to expiry (today's: decay isn't modelled); NaN
+// without the inputs.
+double option_estimate(double level, double strike, double years, double rate, bool call, double iv);
+// The expiry an option bracket starts on: the first listed after `today` (a Day bracket on an option expiring today would
+// lose its exits at the close with the option itself); else the first listed; invalid when none.
+QDate default_bracket_expiry(const QVector<QDate>& expiries, const QDate& today);
 
 // The target and stop at the ATR multiples from the entry level, on the right sides for the plan's side, and the
 // stop-limit's limit; no ATR: 1 % of the price stands in for it.
@@ -93,15 +131,25 @@ void place_exits(BracketPlan& p, std::optional<double> atr, const BracketDefault
 // A stop-limit's limit `ticks` past its stop, in the exit's direction (a sell's below, a buy's above).
 double stop_limit_price(market::Side exit_side, double stop, int ticks, const market::TickLadder& ladder);
 
-// The service's draft for the plan: entry Day, the exits built from it by BracketDraft::legs().
+// B10: whether an option bracket on `in`'s chart can be offered for `broker`: its router holds conditions on another
+// contract's price (conditional_exits) and takes options, `in` is a stock or an ETF, and an option chain is there to pick
+// from. `why` says what is missing.
+bool option_brackets_offered(const AppContext& ctx, const QString& broker, const Instrument& in, QString* why = nullptr);
+
+// The service's draft for the plan: entry Day, the exits built from it by BracketDraft::legs(). `in` and `contract` are the
+// chart's instrument and its broker contract. An option plan (B10) buys `p.contract` (`option_contract`, its broker
+// contract) to open, and its exits watch `in` by `contract`'s broker identity.
 orders::BracketDraft bracket_draft(const BracketPlan& p, const QString& broker, const QString& account, const Instrument& in,
-                                   const std::optional<market::BrokerContract>& contract);
+                                   const std::optional<market::BrokerContract>& contract,
+                                   const std::optional<market::BrokerContract>& option_contract = std::nullopt);
 
 // The draft's three dashed lines, with their P&L and R (refs kDraftEntryRef, kDraftTargetRef, kDraftStopRef).
 inline constexpr const char* kDraftEntryRef = "draft:entry";
 inline constexpr const char* kDraftTargetRef = "draft:tp";
 inline constexpr const char* kDraftStopRef = "draft:sl";
-QVector<chart::OrderLine> bracket_draft_lines(const BracketPlan& p, int decimals, const QString& currency);
+// An option plan's lines (B10) are the underlying's (`symbol`): the entry at the underlying now, without a grip (its price is
+// the option's), and the exits at their levels, with the "≈" option price and P&L.
+QVector<chart::OrderLine> bracket_draft_lines(const BracketPlan& p, int decimals, const QString& currency, const QString& symbol = {});
 
 // The draft ticket (the plan's "The draft ticket"): account, Buy/Sell, quantity, entry type and price, target, stop
 // type and price (and a stop-limit's limit), TIF Day, and the risk, reward and ratio. Typing moves the lines; a dragged
@@ -117,6 +165,13 @@ public:
     void start(market::Side side, market::OrderType entry_type, double entry, double market, std::optional<double> atr,
                const BracketDefaults& d);
     const BracketPlan& plan() const { return plan_; }
+    // B10: an option bracket on this chart's stock. Offered where the account's broker holds conditions on another contract's
+    // price (BrokerCapabilities::conditional_exits) and takes options, and an option chain is there to pick from.
+    bool options_offered(QString* why = nullptr) const;
+    // Shares or options: the lines become the underlying's levels, and the ticket picks a contract (expiry and strike from
+    // the option chain, the nearest strike first; a call for a buy, a put for a sell).
+    void set_option_mode(bool on);
+    bool option_mode() const { return plan_.option; }
     QString account_key() const { return broker_ + "/" + account_; }
     const Instrument& instrument() const { return in_; }
     orders::BracketDraft draft() const;
@@ -150,6 +205,22 @@ public:
     QPushButton* sell_button() const { return sell_; }
     QPushButton* buy_button() const { return buy_; }
     const QVector<orders::Issue>& issues() const { return issues_; }
+    // B10's option mode.
+    QPushButton* shares_button() const { return shares_; }
+    QPushButton* options_button() const { return options_; }
+    QComboBox* expiry_box() const { return expiry_; }
+    QComboBox* strike_box() const { return strike_; }
+    QDoubleSpinBox* option_limit_box() const { return option_limit_; }
+    QComboBox* method_box() const { return method_; }
+    QCheckBox* rth_box() const { return rth_; }
+    QComboBox* exit_type_box() const { return exit_type_; }
+    QDoubleSpinBox* target_limit_box() const { return target_exit_limit_; }
+    QDoubleSpinBox* stop_exit_limit_box() const { return stop_exit_limit_; }
+    QLabel* held_note() const { return held_note_; }
+    QLabel* estimate_note() const { return estimate_note_; }
+    // Re-reads the option's quote and the estimates (tests; quotes call it too).
+    void option_quote_moved();
+    double implied_vol() const { return iv_; }
 
 Q_SIGNALS:
     void changed();                   // the plan changed: the window draws the lines again
@@ -171,9 +242,28 @@ private:
     void snap_all();
     void quote_moved();
     const market::TickLadder& ladder() const;
+    // B10's option mode.
+    const market::TickLadder& option_ladder() const;
+    double underlying_now() const;          // the stock's price the levels are judged against: the last, else the mid
+    void load_expiries();                   // the chain's expiries into the box, the default chosen
+    void load_strikes();                    // the chain's strikes for the expiry, the nearest chosen
+    void choose_contract();                 // the call or put at the chosen strike and expiry, for the plan's side
+    void refresh_estimates();               // the "≈" prices, the exits' limits that follow them, the note
+    void place_option_exits();              // the levels from the ATR around the underlying now
+    void show_mode();                       // shares' or options' rows
+    // A tick (the underlying's or the option's): the estimates' labels, and only the boxes whose price follows the quote (the
+    // option's limit at the mid, a limit exit at its estimate), never one being typed in (load_boxes would reset its text).
+    void load_quote_boxes();
     AppContext& ctx_;
     orders::OrderService* svc_;
     OrderFormCore* core_;
+    OrderFormCore* option_core_;  // the option's contract and quote (B10)
+    std::unique_ptr<options::OptionChainService> chain_;
+    double iv_{kNaN};
+    bool option_limit_chosen_{false};  // typed by hand: the mid no longer moves it
+    bool target_limit_chosen_{false};  // typed by hand: the target's estimate no longer moves its limit
+    bool stop_limit_chosen_{false};    // the same for the stop's
+    bool chain_stale_{false};          // the chain changed while the confirmation was open: loaded again after it
     QString broker_, account_;
     Instrument in_;
     BracketPlan plan_;
@@ -204,6 +294,36 @@ private:
     QPushButton* review_{nullptr};
     QPointer<BracketConfirmDialog> dialog_;
     QString abandoned_;
+    // B10's option mode: the rows that change with it.
+    QWidget* mode_row_{nullptr};
+    QPushButton* shares_{nullptr};
+    QPushButton* options_{nullptr};
+    QLabel* contract_label_{nullptr};
+    QWidget* contract_row_{nullptr};
+    QComboBox* expiry_{nullptr};
+    QComboBox* strike_{nullptr};
+    QLabel* right_{nullptr};
+    QLabel* entry_label_{nullptr};
+    QLabel* option_entry_label_{nullptr};
+    QDoubleSpinBox* option_limit_{nullptr};
+    QLabel* option_quote_{nullptr};
+    QLabel* target_label_{nullptr};
+    QLabel* stop_label_{nullptr};
+    QLabel* stop_type_label_{nullptr};
+    QLabel* method_label_{nullptr};
+    QWidget* watch_row_{nullptr};
+    QComboBox* method_{nullptr};
+    QCheckBox* rth_{nullptr};
+    QLabel* exit_type_label_{nullptr};
+    QComboBox* exit_type_{nullptr};
+    QLabel* target_exit_label_{nullptr};
+    QDoubleSpinBox* target_exit_limit_{nullptr};
+    QLabel* stop_exit_label_{nullptr};
+    QDoubleSpinBox* stop_exit_limit_{nullptr};
+    QLabel* tif_label_{nullptr};
+    QLabel* tif_value_{nullptr};
+    QLabel* held_note_{nullptr};
+    QLabel* estimate_note_{nullptr};
 };
 
 }  // namespace swa::ui

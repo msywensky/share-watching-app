@@ -41,18 +41,24 @@ bool drag_confirm(store::UserStore* u);
 // ---------------------------------------------------------------- a dragged line
 // The prices an order has with its line at `line_price`, on its contract's tick ladder: a limit's limit, a stop's stop, a
 // stop-limit's stop with its limit moved the same distance (the gap between them stays). NaN where the type has none.
+// An order that waits for another contract's price (an option bracket's exit, B10) is drawn at that level: its line moves the
+// level, on the trigger grid (market::snap_trigger), and keeps the order's own prices.
 struct LineMove {
     double stop{kNaN};
     double limit{kNaN};
-    double line{kNaN};  // where the line is: the stop for a stop type, else the limit
+    double line{kNaN};     // where the line is: the trigger's level, else the stop for a stop type, else the limit
+    double trigger{kNaN};  // the trigger's new level (B10)
 };
 LineMove line_move(const market::OrderRequest& r, double line_price);
-// The order's line price now: a stop's stop, else its limit.
+// The order's line price now: the level its trigger waits for (B10), else a stop's stop, else its limit.
 double line_price(const market::OrderRequest& r);
+// The chart an order's line is drawn on: the symbol its trigger watches (B10), else its own.
+QString line_symbol(const market::OrderRequest& r);
 // How long a move may wait in the prompt, like any order's confirmation (Phase 8: 30 s, and bound to the connection).
 inline constexpr Millis kMovePromptMs = 30000;
 // What the prompt asks: "Move the stop to 583.00?", "Move the target to 585.50?", "Move the entry to 583.20?", "Move the buy
-// limit to 9.80?"; a stop-limit adds its limit ("Move the stop to 582.50 (limit 582.40)?").
+// limit to 9.80?"; a stop-limit adds its limit ("Move the stop to 582.50 (limit 582.40)?"); an option's exit its level ("Move
+// the target to SPY ≥ 586.00?", B10).
 QString move_question(const market::OrderRequest& r, const LineMove& m, int decimals);
 
 // ---------------------------------------------------------------- the close warning (D6)
@@ -88,8 +94,14 @@ struct BracketPosition {
     double entry_cost{0};   // filled × average fill
     double exits_filled{0};
     Millis last_fill{0};    // the entry's newest fill
-    QString symbol;
+    QString symbol;         // the entry's: an option's display name ("SPY 19 Dec 26 585 C", B10)
+    bool option{false};     // an option bracket (B10): its quantities are contracts
     double held() const { return std::max(0.0, entry_filled - exits_filled); }
+    // "100 shares", "1 share", "2 contracts" (B10).
+    QString held_text() const {
+        const double h = held();
+        return QString::number(h) + (option ? (h == 1 ? " contract" : " contracts") : (h == 1 ? " share" : " shares"));
+    }
     double average() const { return entry_filled > 1e-9 ? entry_cost / entry_filled : kNaN; }
 };
 BracketPosition bracket_position(const orders::OrderService& svc, const QString& bracket_id);

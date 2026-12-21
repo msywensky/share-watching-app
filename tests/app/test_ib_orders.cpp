@@ -862,13 +862,13 @@ struct SvcRig : OrderRig {
     }
 };
 
-QList<QByteArray> option_details_frame(int req_id, const QByteArray& local, qint64 con_id) {
+QList<QByteArray> option_details_frame(int req_id, const QByteArray& local, qint64 con_id, qint64 under_con_id = 1000) {
     const auto occ = market::symbology::parse_occ(QString::fromLatin1(local));
     if (!occ) return {};  // the test then fails on the contract it expected
     const QByteArray root = occ->root.toLatin1();
     return {"10", num(req_id), root, "OPT", occ->expiry.toString("yyyyMMdd").toLatin1(), QByteArray::number(occ->strike, 'g', 12),
             QByteArray(1, occ->right.toLatin1()), "SMART", "USD", local, root, root, num(con_id), "0.01", "100", "LMT,MKT",
-            "SMART,CBOE", "1", "1000", "Synthetic Inc", "", occ->expiry.toString("yyyyMM").toLatin1(), "", "", "", "US/Eastern",
+            "SMART,CBOE", "1", num(under_con_id), "Synthetic Inc", "", occ->expiry.toString("yyyyMM").toLatin1(), "", "", "", "US/Eastern",
             "tradinghours", "liquid", "", "0", "0", "0", root, "STK", "32,32", "", "", "1", "1", "1"};
 }
 
@@ -1506,10 +1506,10 @@ TEST_CASE("a bracket whose stop TWS never reported, on a lost connection, has it
     }
 }
 
-TEST_CASE("the IB router sends no option bracket and no bracket that isn't one", "[ib][orders][bracket]") {
+TEST_CASE("the IB router sends no bracket that isn't one", "[ib][orders][bracket]") {
     OrderRig rig;
     const auto bc = rig.resolve("TESTA");
-    SECTION("an option") {
+    SECTION("an option whose exits don't wait for a price (they would sell as soon as the entry fills)") {
         auto ops = bracket_ops(rig, bc);
         for (auto& op : ops) op.request.instrument.kind = InstrumentKind::Option;
         for (const auto& r : dispatch_bracket(rig, ops)) CHECK_FALSE(r.sent);
@@ -1556,6 +1556,107 @@ QList<QByteArray> with_conditions(QList<QByteArray> f, const QList<QByteArray>& 
 }
 
 }  // namespace
+
+// ---------------------------------------------------------------- B10: option brackets
+
+TEST_CASE("the IB router sends an option bracket: the option's contract, a condition on each exit, none on the entry", "[ib][orders][bracket][trigger]") {
+    OrderRig rig;
+    rig.contract_script = [&](const QList<QByteArray>& f) {
+        if (f.value(5) != "OPT") return false;
+        const int req = f.value(2).toInt();
+        rig.server.send_frame(option_details_frame(req, f.value(13), 111, 900001));  // on TESTU, the conId the exits watch
+        rig.server.send_frame({"52", "1", num(req)});
+        return true;
+    };
+    const QDate expiry(2026, 12, 28);
+    Instrument option;
+    option.id = 2;
+    option.code = market::symbology::occ_compact({"TESTU", expiry, 'C', 500.0});
+    option.kind = InstrumentKind::Option;
+    option.exchange = "USOPT";
+    option.expiry = expiry;
+    option.strike = 500;
+    option.right = QChar('C');
+    option.multiplier = 100;
+    option.option_root = "TESTU";
+    std::optional<market::BrokerContract> oc;
+    rig.router->resolve(option, [&](market::BrokerContract c) { oc = c; });
+    REQUIRE(wait_for([&] { return oc.has_value(); }));
+    REQUIRE(oc->ref == "111");
+    auto ops = bracket_ops(rig, *oc);
+    for (auto& op : ops) {
+        op.request.instrument = option;
+        op.request.contract = *oc;
+        op.request.quantity = 2;
+    }
+    // Market exits, each waiting for the underlying: the target at or above 600, the stop at or below 582.50.
+    for (int k = 1; k < 3; ++k) {
+        ops[k].request.type = market::OrderType::Market;
+        ops[k].request.limit_price = ops[k].request.stop_price = kNaN;
+    }
+    auto up = test_trigger();
+    up.at_or_above = true;
+    up.price = 600;
+    ops[1].request.trigger = up;
+    ops[2].request.trigger = test_trigger();
+
+    SECTION("sent as one group") {
+        const auto rs = dispatch_bracket(rig, ops);
+        for (const auto& r : rs) CHECK(r.sent);
+        REQUIRE(wait_for([&] { return rig.sent("3").size() == 3; }));
+        const auto place = rig.sent("3");
+        for (const auto& f : place) CHECK(f.value(2) == "111");  // the option's conId on every leg
+        CHECK(place[0].value(kPlaceConditions) == "0");           // the entry buys at once: no condition
+        CHECK(place[1].mid(kPlaceConditions, 10) == QList<QByteArray>{"1", "1", "a", "1", "600.0", "900001", "SMART", "8", "0", "0"});
+        CHECK(place[2].mid(kPlaceConditions, 10) == QList<QByteArray>{"1", "1", "a", "0", "582.5", "900001", "SMART", "8", "0", "0"});
+        CHECK(place[1].value(kPlaceParent) == place[0].value(1));
+        CHECK(place[2].value(kPlaceParent) == place[0].value(1));
+        CHECK(place[1].value(kPlaceOca) == place[2].value(kPlaceOca));
+        CHECK(place[2].value(kPlaceTransmit) == "1");
+    }
+    SECTION("an exit without its condition is refused, all three unsent") {
+        ops[2].request.trigger.reset();
+        for (const auto& r : dispatch_bracket(rig, ops)) CHECK_FALSE(r.sent);
+    }
+    SECTION("an entry that waits for a price is refused") {
+        ops[0].request.trigger = up;
+        for (const auto& r : dispatch_bracket(rig, ops)) CHECK_FALSE(r.sent);
+    }
+    SECTION("exits that watch another stock than the option's underlying are refused, all three unsent") {
+        for (int k = 1; k < 3; ++k) ops[k].request.trigger->contract_ref = "900002";
+        const auto rs = dispatch_bracket(rig, ops);
+        for (const auto& r : rs) CHECK_FALSE(r.sent);
+        CHECK(rs[0].message.contains("isn't the stock"));
+    }
+    SECTION("a modify of an exit that watches another stock is refused too") {
+        auto op = ops[1];
+        op.kind = market::OrderOp::Amend;
+        op.broker_order_id = "4242";
+        op.request.trigger->contract_ref = "900002";
+        const auto r = rig.dispatch(op);
+        CHECK_FALSE(r.sent);
+        CHECK(r.message.contains("isn't the stock"));
+    }
+    SECTION("an option bracket on a stock's contract is refused at the contract") {
+        const auto stock = rig.resolve("TESTA");
+        for (auto& op : ops) op.request.contract = stock;
+        const auto rs = dispatch_bracket(rig, ops);
+        for (const auto& r : rs) CHECK_FALSE(r.sent);
+        CHECK(rs[0].message.contains("isn't the kind"));
+    }
+    swa_test::spin(50);
+    if (rig.sent("3").size() != 3) CHECK(rig.sent("3").isEmpty());
+}
+
+TEST_CASE("the IB router sends an ETF's bracket as a stock's", "[ib][orders][bracket]") {
+    OrderRig rig;
+    const auto bc = rig.resolve("TESTA");
+    auto ops = bracket_ops(rig, bc);
+    for (auto& op : ops) op.request.instrument.kind = InstrumentKind::Etf;
+    for (const auto& r : dispatch_bracket(rig, ops)) CHECK(r.sent);
+    REQUIRE(wait_for([&] { return rig.sent("3").size() == 3; }));
+    for (const auto& f : rig.sent("3")) CHECK(f.value(kPlaceConditions) == "0");
+}
 
 TEST_CASE("an IB order's trigger goes out as a price condition and is re-sent with every modify", "[ib][orders][trigger]") {
     OrderRig rig;
@@ -2020,7 +2121,7 @@ TEST_CASE("an amend of a trigger's level lands only when the broker reports that
     rig.contract_script = [&](const QList<QByteArray>& f) {
         if (f.value(5) != "OPT") return false;
         const int req = f.value(2).toInt();
-        rig.server.send_frame(option_details_frame(req, f.value(13), 111));
+        rig.server.send_frame(option_details_frame(req, f.value(13), 111, 900001));  // on TESTU, the conId the exits watch
         rig.server.send_frame({"52", "1", num(req)});
         return true;
     };
@@ -2038,6 +2139,18 @@ TEST_CASE("an amend of a trigger's level lands only when the broker reports that
     rig.router->resolve(option, [&](market::BrokerContract bc) { known = bc; });
     REQUIRE(wait_for([&] { return known.has_value(); }));
     REQUIRE(known->ref == "111");
+    // B10: a level moves only while the app sees the underlying live from the broker that watches it.
+    hub::QuoteSnapshot und;
+    und.instrument = 42;
+    und.bid = 583.00;
+    und.ask = 583.04;
+    und.last = 583.02;
+    und.quote_time = und.time = QDateTime::currentMSecsSinceEpoch();
+    und.quote_origin = und.last_origin = hub::FieldOrigin::Stream;
+    und.live = true;
+    und.provider = "ib";
+    und.quote_provider = "ib";
+    rig.hub.publish(hub::SnapshotTopic{42}, und);
 
     auto amend = rig.svc->amend_draft("o-stop", 10, kNaN, 1.2);
     REQUIRE(amend);

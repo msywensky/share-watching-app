@@ -300,6 +300,12 @@ OrderConfirmDialog::OrderConfirmDialog(const orders::Confirmation& c, const Conf
     case OrderType::StopLimit: what = "Stop " + price_text(r.stop_price) + ", limit " + price_text(r.limit_price); break;
     }
     add_row("Order", QString("%1 · %2").arg(what, tif_text(r.tif)));
+    // B10: an order that waits for another contract's price says so, at the level that is sent (the broker's, when it moved
+    // one), with what it watches and when: an option exit modified from the Orders panel keeps its condition.
+    if (r.trigger)
+        add_row("When", QString("%1 · %2%3")
+                            .arg(market::trigger_text(*r.trigger), market::trigger_method_name(r.trigger->method),
+                                 r.trigger->regular_hours_only ? QString(" · regular hours only") : QString(" · outside regular hours too")));
     add_row("Est. notional", details.notional);
     add_row("Quote now", details.quote_now);
     rows->setColumnStretch(1, 1);
@@ -388,7 +394,11 @@ BracketConfirmDialog::BracketConfirmDialog(const orders::BracketConfirmation& c,
     auto* bv = new QVBoxLayout(body);
     bv->setContentsMargins(20, 16, 20, 16);
     bv->setSpacing(10);
-    auto* head = new QLabel(QString("<b>Place a bracket order on %1</b>").arg(e.instrument.display_name().toHtmlEscaped()), body);
+    // B10: an option bracket's exits wait for the underlying's price (each carries its trigger).
+    const auto& trig = c.legs[1].trigger;
+    const bool option = e.instrument.is_option() && trig.has_value();
+    auto* head = new QLabel(QString("<b>Place %1 on %2</b>").arg(option ? "an option bracket" : "a bracket order", e.instrument.display_name().toHtmlEscaped()),
+                            body);
     head->setObjectName("confirm_summary");
     head->setFont(scaled(font(), 1.4, false));
     head->setTextFormat(Qt::RichText);
@@ -417,8 +427,11 @@ BracketConfirmDialog::BracketConfirmDialog(const orders::BracketConfirmation& c,
     for (int i = 0; i < 3; ++i) {
         const auto& r = c.legs[i];
         const bool sell = r.side == Side::Sell;
+        // An exit with a trigger: "When SPY ≥ 585.50 · after 1 · OCO with 3".
+        const QString w = r.trigger ? QString::fromUtf8("When %1 · after 1 · OCO with %2").arg(market::trigger_text(*r.trigger), i == 1 ? "3" : "2")
+                                    : QString(when[i]);
         const QStringList cells{QString::number(i + 1), names[i], sell ? "SELL" : "BUY", QLocale().toString(r.quantity, 'g', 10), what(r),
-                                tif_text(r.tif), when[i]};
+                                tif_text(r.tif), w};
         rows_ << cells.join(" | ");
         for (int k = 0; k < cells.size(); ++k) {
             auto* l = new QLabel(cells[k], body);
@@ -428,9 +441,17 @@ BracketConfirmDialog::BracketConfirmDialog(const orders::BracketConfirmation& c,
         }
     }
     bv->addLayout(grid);
-    auto* how = new QLabel("Orders 2 and 3 go to the broker with order 1 and stay inactive until it fills. When one of them "
-                           "fills, the broker cancels the other. After a partial fill of 1, orders 2 and 3 follow the broker.",
-                           body);
+    const QString how_text =
+        option ? QString("Orders 2 and 3 go to %1 with order 1 and stay inactive until it fills. Then each waits at %1 for %2's %3%4 to "
+                         "reach its level, and becomes a %5 order on the option. When one of them fills, %1 cancels the other. They work "
+                         "with this app closed.")
+                     .arg(at, trig->symbol, market::trigger_method_name(trig->method),
+                          trig->regular_hours_only ? QString(" (regular hours only)") : QString(" (outside regular hours too)"),
+                          c.legs[1].type == OrderType::Limit ? "limit" : "market")
+               : QString("Orders 2 and 3 go to the broker with order 1 and stay inactive until it fills. When one of them fills, the "
+                         "broker cancels the other. After a partial fill of 1, orders 2 and 3 follow the broker.");
+    auto* how = new QLabel(how_text, body);
+    how->setObjectName("bracket_confirm_how");
     how->setWordWrap(true);
     how->setStyleSheet(QString("color: %1;").arg(muted.name()));
     bv->addWidget(how);
@@ -448,6 +469,9 @@ BracketConfirmDialog::BracketConfirmDialog(const orders::BracketConfirmation& c,
         rows->addWidget(val, row, 1);
         ++row;
     };
+    if (option)
+        add_row("Exits watch", QString("%1 %2 · %3").arg(trig->symbol, market::trigger_method_name(trig->method),
+                                                          trig->regular_hours_only ? "regular hours only" : "outside regular hours too"));
     add_row("Cost at entry", details.cost);
     add_row("Max loss at stop", details.max_loss);
     add_row("Gain at target", details.gain);
