@@ -118,6 +118,59 @@ QString bracket_role_key(BracketRole r) {
     return {};
 }
 
+QString exit_basis_key(ExitBasis b) {
+    switch (b) {
+    case ExitBasis::Underlying: return QStringLiteral("underlying");
+    case ExitBasis::Premium: return QStringLiteral("premium");
+    case ExitBasis::Unknown: return QStringLiteral("unknown");
+    case ExitBasis::Own: break;
+    }
+    return {};
+}
+
+ExitBasis exit_basis_from_key(const QString& key) {
+    if (key.isEmpty()) return ExitBasis::Own;
+    if (key == QLatin1String("underlying")) return ExitBasis::Underlying;
+    if (key == QLatin1String("premium")) return ExitBasis::Premium;
+    return ExitBasis::Unknown;
+}
+
+QString bracket_shape_problem(const OrderRequest& e, const OrderRequest& tp, const OrderRequest& sl) {
+    if (e.bracket_role != BracketRole::Entry || tp.bracket_role != BracketRole::TakeProfit || sl.bracket_role != BracketRole::StopLoss)
+        return QObject::tr("its orders aren't an entry, a take profit and a stop loss");
+    if (tp.exit_basis != e.exit_basis || sl.exit_basis != e.exit_basis)
+        return QObject::tr("its orders disagree on what the exits' prices are in");
+    if (e.trigger) return QObject::tr("its entry waits for another price");
+    if (tp.side == e.side || sl.side == e.side) return QObject::tr("an exit is on the entry's side");
+    const bool option = e.instrument.is_option();
+    const bool stock = e.instrument.kind == InstrumentKind::Stock || e.instrument.kind == InstrumentKind::Etf;
+    if (!option && !stock) return QObject::tr("brackets are for stocks, ETFs and options");
+    if (stock) {
+        if (e.exit_basis != ExitBasis::Own) return QObject::tr("a stock's exits are its own prices");
+        if (tp.trigger || sl.trigger) return QObject::tr("a stock's exit waits for another price");
+        if (tp.type != OrderType::Limit || !has_stop(sl.type)) return QObject::tr("a stock's exits are a limit and a stop");
+        return {};
+    }
+    if (e.side != Side::Buy) return QObject::tr("an option bracket buys its option");
+    if (e.type != OrderType::Limit && e.type != OrderType::Market) return QObject::tr("an option bracket's entry is a limit or market order");
+    switch (e.exit_basis) {
+    case ExitBasis::Underlying:
+        if (!tp.trigger || !sl.trigger) return QObject::tr("an exit is missing the underlying's price it waits for");
+        for (const auto* x : {&tp, &sl})
+            if (x->type != OrderType::Market && x->type != OrderType::Limit)
+                return QObject::tr("an exit that waits for the underlying is a market or limit order");
+        return {};
+    case ExitBasis::Premium:
+        if (tp.trigger || sl.trigger) return QObject::tr("an exit on the option's own price waits for another price");
+        if (tp.type != OrderType::Limit) return QObject::tr("the take profit on the option's own price is a limit order");
+        if (!has_stop(sl.type)) return QObject::tr("the stop loss on the option's own price is a stop or stop-limit order");
+        return {};
+    case ExitBasis::Own: return QObject::tr("an option bracket's exits don't say what their prices are in");
+    case ExitBasis::Unknown: break;
+    }
+    return QObject::tr("its exits are of a kind this version doesn't know");
+}
+
 QString trigger_method_key(TriggerMethod m) {
     return m == TriggerMethod::Midpoint ? QStringLiteral("mid") : QStringLiteral("last");
 }

@@ -38,6 +38,17 @@ enum class BracketRole : std::uint8_t { None, Entry, TakeProfit, StopLoss };
 inline bool is_exit(BracketRole r) { return r == BracketRole::TakeProfit || r == BracketRole::StopLoss; }
 QString bracket_role_key(BracketRole r);                          // "entry", "take_profit", "stop_loss"; "" for None
 BracketRole bracket_role_from_key(const QString& key);            // None for anything else
+// What a bracket's exit prices are in (decision 0020). Own: a stock's or an ETF's exits, their own limit and stop (B2).
+// Underlying: an option bracket's exits each wait for the underlying's price (B10). Premium: an option bracket's exits on
+// the option's own price, a limit take profit and a stop or stop-limit stop loss. Unknown: a journal row names one this
+// build doesn't know. Carried on all three legs of an option bracket (OrderRequest::exit_basis), bound by the hash.
+enum class ExitBasis : std::uint8_t { Own, Underlying, Premium, Unknown };
+QString exit_basis_key(ExitBasis b);              // "" for Own, "underlying", "premium", "unknown"
+ExitBasis exit_basis_from_key(const QString& key);  // "" -> Own; anything this build doesn't know -> Unknown
+// How a router can hold an option bracket's exits (decision 0020): waiting for the underlying's price (IB's conditions,
+// B10); on the option's own price, both held by the broker (IB's attached children, once the QB1 spike confirms them);
+// or the stop at the broker and the target watched by the app (Alpaca, AB).
+enum class OptionBracketMode : std::uint8_t { Underlying, Premium, PremiumAppTarget };
 enum class Tif : std::uint8_t { Day };
 
 // The price an order waits for at the broker before the broker sends it (decision 0018, B9): IB's price condition on
@@ -82,6 +93,7 @@ using PaperFlag = hub::BrokerPaper;  // Paper, Live, Unknown; Unknown always ref
 
 inline size_t qHash(OrderType t, size_t seed = 0) { return ::qHash(int(t), seed); }
 inline size_t qHash(Tif t, size_t seed = 0) { return ::qHash(int(t), seed); }
+inline size_t qHash(OptionBracketMode m, size_t seed = 0) { return ::qHash(int(m), seed); }
 
 // Minimum price increments by price tier. tiers: (from price, increment), ascending by price.
 struct TickLadder {
@@ -124,6 +136,9 @@ struct BrokerCapabilities {
     // The broker holds an order until another contract's price meets a trigger (OrderRequest::trigger; B9: IB's price
     // conditions). A router without it refuses an op that carries a trigger (op_problem).
     bool conditional_exits{false};
+    // Decision 0020: the ways this router holds an option bracket's exits. Empty: no option brackets. Underlying needs
+    // conditional_exits too.
+    QSet<OptionBracketMode> option_bracket_modes;
     // The broker takes an open-or-close intent with each option order (Alpaca's position_intent). The order service then
     // never guesses one: an option order is refused while the positions aren't loaded, or are older than a fill on that
     // contract (Alpaca plan, decision 7).
@@ -273,7 +288,17 @@ struct OrderRequest {
     // B9: the order waits at the broker for this price on another contract (an option bracket's exit, B10). Bound by the
     // confirmation's hash and journaled. A router without BrokerCapabilities::conditional_exits refuses it.
     std::optional<PriceTrigger> trigger;
+    // Decision 0020: what an option bracket's exit prices are in, on all three of its legs (Own on everything else). Bound
+    // by the confirmation's hash and journaled, so a restart and an amend know the bracket's kind without guessing it from
+    // the triggers.
+    ExitBasis exit_basis{ExitBasis::Own};
 };
+
+// What is wrong with three requests as one bracket's entry, take profit and stop loss, or "" (decision 0020, "Allowed
+// shapes"): the roles; one basis on all three that fits the instrument (Own for a stock or an ETF, Underlying or Premium
+// for an option); no trigger on the entry; the exits on the other side; and the exits' types and triggers the basis calls
+// for. An option bracket buys to open at a limit or at the market. The contract, quantity and ids are the router's checks.
+QString bracket_shape_problem(const OrderRequest& entry, const OrderRequest& take_profit, const OrderRequest& stop_loss);
 
 struct OrderPreview {
     bool ok{false};

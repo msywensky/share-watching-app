@@ -121,6 +121,12 @@ ALTER TABLE order_op DROP COLUMN perm_id;
     // (UserStore::newer_than_build). The migration also leaves user2.db.bak-v3 next to the file, as every migration does.
     R"SQL(
 SELECT 1;
+)SQL",
+    // v5 (decision 0020, QB2): no schema change. order_op.payload_json may now hold option brackets whose exits are on the
+    // option's own price (`exit_basis` "premium", no triggers). A build from before reads such an exit as a B10 exit that
+    // lost its condition; this one refuses trading on a file newer than it knows. AB3's app-target brackets bump it again.
+    R"SQL(
+SELECT 1;
 )SQL"};
 
 

@@ -354,6 +354,102 @@ inline void broker_conformance(BrokerTarget& t) {
         }
     }
 
+    if (caps.brackets && caps.options && !caps.option_bracket_modes.contains(OptionBracketMode::Premium)) {
+        SECTION("an option bracket on the option's own price is refused whole where the router doesn't offer it") {
+            const auto obc = cf::resolve(t, t.option);
+            const double entry = t.option_working_price;
+            auto ops = cf::bracket_ops(t, obc, entry, obc.ladder.step(entry, 20), obc.ladder.step(entry, -5));
+            for (auto& op : ops) {
+                op.request.instrument = t.option;
+                op.request.exit_basis = ExitBasis::Premium;
+            }
+            ops[0].request.effect = PositionEffect::Open;
+            const auto rs = cf::dispatch_bracket(t, ops);
+            for (const auto& r : rs) CHECK_FALSE(r.sent);
+            spin(100);
+            for (const auto& op : ops) CHECK_FALSE(rec.state(op.request.order_ref).has_value());
+        }
+    }
+
+    if (caps.brackets && caps.options && caps.option_bracket_modes.contains(OptionBracketMode::Premium)) {
+        // Decision 0020: an option bracket whose exits are on the option's own price, a limit and a stop with no condition,
+        // held under the entry. Far from the market, so nothing fills unless the test fills it.
+        SECTION("option brackets on the option's own price: sent as a unit, exits held with no condition, OCO") {
+            REQUIRE_FALSE(t.option.code.isEmpty());
+            const auto obc = cf::resolve(t, t.option);
+            const double entry = t.option_working_price, target = obc.ladder.step(entry, 20), stop = obc.ladder.step(entry, -5);
+            auto ops = cf::bracket_ops(t, obc, entry, target, stop);
+            for (auto& op : ops) {
+                op.request.instrument = t.option;
+                op.request.exit_basis = ExitBasis::Premium;
+            }
+            ops[0].request.effect = PositionEffect::Open;  // as OrderService decides it at the confirmation
+            REQUIRE(bracket_shape_problem(ops[0].request, ops[1].request, ops[2].request).isEmpty());
+            std::array<QString, 3> refs{ops[0].request.order_ref, ops[1].request.order_ref, ops[2].request.order_ref};
+            auto ids_of = [&](const QVector<DispatchResult>& rs) {
+                std::array<QString, 3> ids;
+                for (int k = 0; k < 3; ++k) {
+                    ids[k] = rs[k].broker_order_id;
+                    if (ids[k].isEmpty()) {
+                        REQUIRE(cf::wait([&] { return !rec.broker_id_of(refs[k]).isEmpty(); }));
+                        ids[k] = rec.broker_id_of(refs[k]);
+                    }
+                }
+                return ids;
+            };
+            auto nothing_written = [&](const QVector<DispatchResult>& rs) {
+                for (const auto& r : rs) CHECK_FALSE(r.sent);
+                spin(100);
+                for (const auto& ref : refs) CHECK_FALSE(rec.state(ref).has_value());
+            };
+
+            SECTION("an exit that waits for another price is refused with the other two, and nothing is written") {
+                PriceTrigger trig;
+                trig.instrument = 7;
+                trig.symbol = "OTHER";
+                trig.contract_ref = "999";
+                trig.price = 1;
+                ops[2].request.trigger = trig;
+                nothing_written(cf::dispatch_bracket(t, ops));
+            }
+            SECTION("legs that disagree on what the exits are on are refused, and nothing is written") {
+                ops[2].request.exit_basis = ExitBasis::Underlying;
+                nothing_written(cf::dispatch_bracket(t, ops));
+            }
+            SECTION("a take profit that isn't a limit order is refused, and nothing is written") {
+                ops[1].request.type = OrderType::Market;
+                ops[1].request.limit_price = kNaN;
+                nothing_written(cf::dispatch_bracket(t, ops));
+            }
+            SECTION("the entry's cancel cancels the held exits") {
+                const auto rs = cf::dispatch_bracket(t, ops);
+                for (const auto& r : rs) REQUIRE(r.sent);
+                const auto ids = ids_of(rs);
+                for (const auto& ref : refs) REQUIRE(cf::wait([&] { return rec.state(ref) == OrderState::Working; }));
+                OrderOp cancel = ops[0];
+                cancel.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                cancel.kind = OrderOp::Cancel;
+                cancel.broker_order_id = ids[0];
+                REQUIRE(cf::dispatch(t, cancel).sent);
+                for (const auto& ref : refs) REQUIRE(cf::wait([&] { return rec.state(ref) == OrderState::Cancelled; }));
+                CHECK(rec.execs.empty());
+            }
+            SECTION("the entry's fill releases the exits, and the stop's fill cancels the take profit") {
+                REQUIRE(t.fill);
+                const auto rs = cf::dispatch_bracket(t, ops);
+                for (const auto& r : rs) REQUIRE(r.sent);
+                const auto ids = ids_of(rs);
+                for (const auto& ref : refs) REQUIRE(cf::wait([&] { return rec.state(ref) == OrderState::Working; }));
+                t.fill(ids[0], refs[0], 1, entry);
+                REQUIRE(cf::wait([&] { return rec.state(refs[0]) == OrderState::Filled; }));
+                t.fill(ids[2], refs[2], 1, stop);
+                REQUIRE(cf::wait([&] { return rec.state(refs[2]) == OrderState::Filled; }));
+                REQUIRE(cf::wait([&] { return rec.state(refs[1]) == OrderState::Cancelled; }));
+                CHECK_FALSE(cf::exec_for_ref(rec, refs[1]));
+            }
+        }
+    }
+
     SECTION("an op the order service no longer holds valid is refused untransmitted") {
         auto op = cf::place_op(t, cf::resolve(t), 1, t.working_price);
         op.still_valid = [] { return QString("changed while it waited (test)"); };

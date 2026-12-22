@@ -1609,6 +1609,7 @@ TEST_CASE("the IB router sends an option bracket: the option's contract, a condi
     up.price = 600;
     ops[1].request.trigger = up;
     ops[2].request.trigger = test_trigger();
+    for (auto& op : ops) op.request.exit_basis = market::ExitBasis::Underlying;
 
     SECTION("sent as one group") {
         const auto rs = dispatch_bracket(rig, ops);
@@ -1653,6 +1654,112 @@ TEST_CASE("the IB router sends an option bracket: the option's contract, a condi
         const auto rs = dispatch_bracket(rig, ops);
         for (const auto& r : rs) CHECK_FALSE(r.sent);
         CHECK(rs[0].message.contains("isn't the kind"));
+    }
+    swa_test::spin(50);
+    if (rig.sent("3").size() != 3) CHECK(rig.sent("3").isEmpty());
+}
+
+// ---------------------------------------------------------------- QB2: option brackets on the option's own price
+
+TEST_CASE("the IB router sends an option bracket on the option's own price only with its switch on", "[ib][orders][bracket][option]") {
+    OrderRig rig;
+    rig.contract_script = [&](const QList<QByteArray>& f) {
+        if (f.value(5) != "OPT") return false;
+        const int req = f.value(2).toInt();
+        rig.server.send_frame(option_details_frame(req, f.value(13), 111, 900001));
+        rig.server.send_frame({"52", "1", num(req)});
+        return true;
+    };
+    const QDate expiry(2026, 12, 28);
+    Instrument option;
+    option.id = 2;
+    option.code = market::symbology::occ_compact({"TESTU", expiry, 'C', 500.0});
+    option.kind = InstrumentKind::Option;
+    option.exchange = "USOPT";
+    option.expiry = expiry;
+    option.strike = 500;
+    option.right = QChar('C');
+    option.multiplier = 100;
+    option.option_root = "TESTU";
+    std::optional<market::BrokerContract> oc;
+    rig.router->resolve(option, [&](market::BrokerContract c) { oc = c; });
+    REQUIRE(wait_for([&] { return oc.has_value(); }));
+    // Bought at 1.50; a limit take profit at 2.00 and a stop at 1.20, both on the option's own price, no condition.
+    auto ops = bracket_ops(rig, *oc);
+    for (auto& op : ops) {
+        op.request.instrument = option;
+        op.request.contract = *oc;
+        op.request.quantity = 2;
+        op.request.exit_basis = market::ExitBasis::Premium;
+    }
+    REQUIRE(market::bracket_shape_problem(ops[0].request, ops[1].request, ops[2].request).isEmpty());
+
+    SECTION("off, as it ships until QB1: not offered, and refused unsent") {
+        const auto caps = rig.router->capabilities();
+        CHECK(caps.option_bracket_modes.contains(market::OptionBracketMode::Underlying));
+        CHECK_FALSE(caps.option_bracket_modes.contains(market::OptionBracketMode::Premium));
+        const auto rs = dispatch_bracket(rig, ops);
+        for (const auto& r : rs) CHECK_FALSE(r.sent);
+        CHECK(rs[0].message.contains("own price"));
+    }
+    SECTION("on: offered, and written as a parent and two children, the stop a plain stop on the option") {
+        rig.router->set_premium_option_brackets(true);
+        CHECK(rig.router->capabilities().option_bracket_modes.contains(market::OptionBracketMode::Premium));
+        const auto rs = dispatch_bracket(rig, ops);
+        for (const auto& r : rs) CHECK(r.sent);
+        REQUIRE(wait_for([&] { return rig.sent("3").size() == 3; }));
+        const auto place = rig.sent("3");
+        for (const auto& f : place) {
+            CHECK(f.value(2) == "111");                // the option's conId on every leg
+            CHECK(f.value(kPlaceConditions) == "0");   // no leg waits for another price
+        }
+        CHECK(place[1].value(18) == "LMT");
+        CHECK(place[1].value(19).toDouble() == Catch::Approx(2.0));
+        CHECK(place[2].value(18) == "STP");
+        CHECK(place[2].value(20) == "1.2");
+        CHECK(place[1].value(kPlaceParent) == place[0].value(1));
+        CHECK(place[2].value(kPlaceParent) == place[0].value(1));
+        CHECK(place[1].value(kPlaceOca) == place[2].value(kPlaceOca));
+        CHECK(place[0].value(kPlaceTransmit) == "0");
+        CHECK(place[2].value(kPlaceTransmit) == "1");
+    }
+    SECTION("on: a stop-limit stop is written as one") {
+        rig.router->set_premium_option_brackets(true);
+        ops[2].request.type = market::OrderType::StopLimit;
+        ops[2].request.limit_price = 1.15;
+        for (const auto& r : dispatch_bracket(rig, ops)) CHECK(r.sent);
+        REQUIRE(wait_for([&] { return rig.sent("3").size() == 3; }));
+        CHECK(rig.sent("3")[2].value(18) == "STP LMT");
+        CHECK(rig.sent("3")[2].value(19) == "1.15");
+        CHECK(rig.sent("3")[2].value(20) == "1.2");
+    }
+    SECTION("on: an exit that waits for the underlying is refused, all three unsent") {
+        rig.router->set_premium_option_brackets(true);
+        ops[2].request.trigger = test_trigger();
+        for (const auto& r : dispatch_bracket(rig, ops)) CHECK_FALSE(r.sent);
+    }
+    SECTION("on: legs that disagree on what the exits are on are refused, all three unsent") {
+        rig.router->set_premium_option_brackets(true);
+        ops[1].request.exit_basis = market::ExitBasis::Underlying;
+        for (const auto& r : dispatch_bracket(rig, ops)) CHECK_FALSE(r.sent);
+    }
+    SECTION("on: a basis this build doesn't know is refused, all three unsent") {
+        rig.router->set_premium_option_brackets(true);
+        for (auto& op : ops) op.request.exit_basis = market::ExitBasis::Unknown;
+        for (const auto& r : dispatch_bracket(rig, ops)) CHECK_FALSE(r.sent);
+    }
+    SECTION("on: the entry's check refuses at the write (the group guard), and nothing is written") {
+        rig.router->set_premium_option_brackets(true);
+        ops[0].still_valid = [] { return QString("the option's quote went stale (test)"); };
+        const auto rs = dispatch_bracket(rig, ops);
+        for (const auto& r : rs) CHECK_FALSE(r.sent);
+        CHECK(rs[0].message.contains("went stale"));
+    }
+    SECTION("on: a market take profit is refused, all three unsent") {
+        rig.router->set_premium_option_brackets(true);
+        ops[1].request.type = market::OrderType::Market;
+        ops[1].request.limit_price = kNaN;
+        for (const auto& r : dispatch_bracket(rig, ops)) CHECK_FALSE(r.sent);
     }
     swa_test::spin(50);
     if (rig.sent("3").size() != 3) CHECK(rig.sent("3").isEmpty());
@@ -2047,7 +2154,8 @@ namespace {
 // An option bracket of the app's from an earlier run, as B10 will place it: an entry (a limit buy of 10 at 1.5, "700"),
 // a take profit (a sell limit at 2.0, "701") and a stop (a sell stop at 1.2, "702"), each exit waiting for `stop_trigger`'s
 // contract (the target above 600, the stop at `stop_trigger`). Prices as child_open_frame's.
-void seed_option_bracket(swa::orders::OrderJournal& j, const market::PriceTrigger& stop_trigger) {
+// `exits_with_trigger`: how many exits carry their condition (2 both; 1 the target only; 0 neither), as B10 wrote them.
+void seed_option_bracket(swa::orders::OrderJournal& j, const market::PriceTrigger& stop_trigger, int exits_with_trigger = 2) {
     auto target_trigger = stop_trigger;
     target_trigger.at_or_above = true;
     target_trigger.price = 600;
@@ -2074,13 +2182,73 @@ void seed_option_bracket(swa::orders::OrderJournal& j, const market::PriceTrigge
         op.request.bracket_id = "ob-1";
         op.request.bracket_role = k == 0 ? market::BracketRole::Entry : k == 1 ? market::BracketRole::TakeProfit : market::BracketRole::StopLoss;
         op.request.side = k == 0 ? market::Side::Buy : market::Side::Sell;
+        op.request.type = k == 2 ? market::OrderType::Market : market::OrderType::Limit;  // B10's shape: a market stop loss
+        op.request.limit_price = k == 0 ? 1.5 : k == 1 ? 2.0 : kNaN;
+        op.request.stop_price = kNaN;
+        if (k > 0) {
+            op.request.parent_ref = refs[0];
+            if (k <= exits_with_trigger) op.request.trigger = k == 1 ? target_trigger : stop_trigger;
+        }
+        REQUIRE(j.record_op(op, QDateTime::currentMSecsSinceEpoch()));
+        j.mark_dispatched(op.op_id, QDateTime::currentMSecsSinceEpoch(), ids[k]);
+    }
+}
+
+// The router knows the option's contract, as in the app (it resolved it again for the order ticket or the chart).
+void resolve_test_option(SvcRig& rig) {
+    rig.contract_script = [&rig](const QList<QByteArray>& f) {
+        if (f.value(5) != "OPT") return false;
+        const int req = f.value(2).toInt();
+        rig.server.send_frame(option_details_frame(req, f.value(13), 111, 900001));
+        rig.server.send_frame({"52", "1", num(req)});
+        return true;
+    };
+    const QDate expiry(2026, 12, 28);
+    Instrument option;
+    option.id = 2;
+    option.code = market::symbology::occ_compact({"TESTU", expiry, 'C', 500.0});
+    option.kind = InstrumentKind::Option;
+    option.expiry = expiry;
+    option.strike = 500;
+    option.right = QChar('C');
+    option.multiplier = 100;
+    option.option_root = "TESTU";
+    std::optional<market::BrokerContract> known;
+    rig.router->resolve(option, [&](market::BrokerContract bc) { known = bc; });
+    REQUIRE(wait_for([&] { return known.has_value(); }));
+    REQUIRE(known->ref == "111");
+}
+
+// QB2: the same bracket with its exits on the option's own price: a limit take profit at 2.0, a stop at 1.2, no condition.
+void seed_premium_bracket(swa::orders::OrderJournal& j) {
+    const QString refs[3] = {"o-entry", "o-target", "o-stop"};
+    const QString ids[3] = {"700", "701", "702"};
+    for (int k = 0; k < 3; ++k) {
+        market::OrderOp op;
+        op.op_id = "op-" + refs[k];
+        op.kind = market::OrderOp::Place;
+        op.profile = "ib";
+        op.account = "DU0000001";
+        op.paper = market::PaperFlag::Paper;
+        op.request.broker = "ib";
+        op.request.account = "DU0000001";
+        op.request.instrument.id = 2;
+        op.request.instrument.code = "TESTU 28 Dec 26 500 C";
+        op.request.instrument.kind = InstrumentKind::Option;
+        op.request.contract.ref = "111";
+        op.request.contract.tradable = true;
+        op.request.contract.standard = true;
+        op.request.contract.multiplier = 100;
+        op.request.quantity = 10;
+        op.request.order_ref = refs[k];
+        op.request.bracket_id = "ob-1";
+        op.request.bracket_role = k == 0 ? market::BracketRole::Entry : k == 1 ? market::BracketRole::TakeProfit : market::BracketRole::StopLoss;
+        op.request.exit_basis = market::ExitBasis::Premium;
+        op.request.side = k == 0 ? market::Side::Buy : market::Side::Sell;
         op.request.type = k == 2 ? market::OrderType::Stop : market::OrderType::Limit;
         op.request.limit_price = k == 0 ? 1.5 : k == 1 ? 2.0 : kNaN;
         op.request.stop_price = k == 2 ? 1.2 : kNaN;
-        if (k > 0) {
-            op.request.parent_ref = refs[0];
-            op.request.trigger = k == 1 ? target_trigger : stop_trigger;
-        }
+        if (k > 0) op.request.parent_ref = refs[0];
         REQUIRE(j.record_op(op, QDateTime::currentMSecsSinceEpoch()));
         j.mark_dispatched(op.op_id, QDateTime::currentMSecsSinceEpoch(), ids[k]);
     }
@@ -2090,9 +2258,9 @@ void seed_option_bracket(swa::orders::OrderJournal& j, const market::PriceTrigge
 market::OrderUpdate stop_report(std::optional<market::PriceTrigger> trigger, bool unread = false) {
     auto u = report_of("o-stop", "702", trigger, unread);
     u.details->side = market::Side::Sell;
-    u.details->type = market::OrderType::Stop;
+    u.details->type = market::OrderType::Market;
     u.details->limit_price = kNaN;
-    u.details->stop_price = 1.2;
+    u.details->stop_price = kNaN;
     u.details->parent_broker_id = "700";
     u.perm_ref = "5551702";
     return u;
@@ -2111,6 +2279,8 @@ TEST_CASE("an amend of a trigger's level lands only when the broker reports that
     target_frame[kOpenAux] = "";
     target_frame[kOpenPerm] = "5551701";
     auto stop_frame = child_open_frame(702, kClient, "o-stop", 700, "77");
+    stop_frame[kOpenType] = "MKT";  // B10's shape: a market exit that waits for the underlying
+    stop_frame[kOpenAux] = "";
     stop_frame[kOpenPerm] = "5551702";
     const QList<QList<QByteArray>> open{
         open_order_frame(700, kClient, "o-entry", "Submitted", false, 5551700),
@@ -2162,7 +2332,7 @@ TEST_CASE("an amend of a trigger's level lands only when the broker reports that
     und.quote_provider = "ib";
     rig.hub.publish(hub::SnapshotTopic{42}, und);
 
-    auto amend = rig.svc->amend_draft("o-stop", 10, kNaN, 1.2);
+    auto amend = rig.svc->amend_draft("o-stop", 10, kNaN, kNaN);
     REQUIRE(amend);
     REQUIRE(amend->request.trigger);
     amend->request.trigger->price = 581;
@@ -2297,6 +2467,120 @@ TEST_CASE("a trigger is journaled with its order, bound by the confirmation's ha
         op.request = b;
         CHECK(market::op_problem(op, 0, {}, 0, 0, {}, true).contains("incomplete"));
     }
+}
+
+TEST_CASE("an IB option bracket on the option's own price is read back as TWS holds it, and its stop modified as one", "[trading][bracket][option][ib]") {
+    constexpr int kClient = 17;
+    constexpr int kOpenPerm = 25;
+    auto target_frame = child_open_frame(701, kClient, "o-target", 700, "77");
+    target_frame[kOpenType] = "LMT";
+    target_frame[kOpenLmt] = "2.0";
+    target_frame[kOpenAux] = "";
+    target_frame[kOpenPerm] = "5551701";
+    auto stop_frame = child_open_frame(702, kClient, "o-stop", 700, "77");  // a plain STP at 1.2, no condition
+    stop_frame[kOpenPerm] = "5551702";
+    const QList<QList<QByteArray>> open{open_order_frame(700, kClient, "o-entry", "Submitted", false, 5551700), target_frame, stop_frame};
+    SvcRig rig({}, [](swa::orders::OrderJournal& j) { seed_premium_bracket(j); }, open);
+    REQUIRE(rig.client_id == kClient);
+    const bool all_working = wait_for([&] {
+        for (const char* ref : {"o-entry", "o-target", "o-stop"}) {
+            const auto* o = rig.svc->order(ref);
+            if (!o || o->state != market::OrderState::Working) return false;
+        }
+        return true;
+    });
+    REQUIRE(all_working);
+    for (const char* ref : {"o-entry", "o-target", "o-stop"}) {
+        const auto* o = rig.svc->order(ref);
+        CHECK(o->request.exit_basis == market::ExitBasis::Premium);
+        CHECK_FALSE(o->request.trigger);
+        CHECK_FALSE(o->changed_outside);
+    }
+    CHECK(rig.svc->bracket_problem("ob-1").isEmpty());
+    resolve_test_option(rig);
+    auto amend = rig.svc->amend_draft("o-stop", 10, kNaN, 1.25);
+    REQUIRE(amend);
+    amend->request.contract.ladder.tiers = {{0, 0.01}};  // the journal doesn't keep the contract's tick rule
+    QSet<QString> acks;
+    for (const auto& i : rig.svc->validate(*amend)) {
+        UNSCOPED_INFO(i.code.toStdString() << ": " << i.text.toStdString());
+        if (i.level == swa::orders::Issue::Warning) acks.insert(i.code);
+    }
+    QVector<swa::orders::Issue> why_not;
+    const auto c = rig.svc->confirm(*amend, acks, &why_not);
+    for (const auto& i : why_not) UNSCOPED_INFO("confirm: " << int(i.level) << " " << i.code.toStdString() << ": " << i.text.toStdString());
+    REQUIRE(c);
+    REQUIRE(rig.svc->submit(*c).sent);
+    const bool written = wait_for([&] { return !rig.sent("3").isEmpty(); });
+    UNSCOPED_INFO("stop: " << int(rig.svc->order("o-stop")->state) << " " << rig.svc->order("o-stop")->message.toStdString());
+    REQUIRE(written);
+    const auto modify = rig.sent("3").back();
+    CHECK(modify.value(1) == "702");
+    CHECK(modify.value(18) == "STP");
+    CHECK(modify.value(20) == "1.25");
+    CHECK(modify.value(kPlaceParent) == "700");
+    CHECK(modify.value(kPlaceConditions) == "0");  // still no condition
+    // TWS reports the stop at its new price: the amend landed.
+    auto u = report_of("o-stop", "702", std::nullopt);
+    u.details->side = market::Side::Sell;
+    u.details->type = market::OrderType::Stop;
+    u.details->limit_price = kNaN;
+    u.details->stop_price = 1.25;
+    u.details->parent_broker_id = "700";
+    u.perm_ref = "5551702";
+    rig.hub.publish(market::OrdersTopic{"ib"}, u);
+    REQUIRE(wait_for([&] {
+        const auto* o = rig.svc->order("o-stop");
+        return o->state == market::OrderState::Working && !o->pending_amend && o->request.stop_price == Catch::Approx(1.25);
+    }));
+}
+
+TEST_CASE("an IB option bracket whose exit TWS holds without its condition is never changed, and can still be cancelled", "[trading][bracket][option][ib]") {
+    constexpr int kClient = 17;
+    constexpr int kOpenPerm = 25;
+    auto target_frame = child_open_frame(701, kClient, "o-target", 700, "77");
+    target_frame[kOpenType] = "LMT";
+    target_frame[kOpenLmt] = "2.0";
+    target_frame[kOpenAux] = "";
+    target_frame[kOpenPerm] = "5551701";
+    auto stop_frame = child_open_frame(702, kClient, "o-stop", 700, "77");
+    stop_frame[kOpenType] = "MKT";
+    stop_frame[kOpenAux] = "";
+    stop_frame[kOpenPerm] = "5551702";
+    int with_trigger = 2;
+    SECTION("its stop alone") { with_trigger = 1; }
+    SECTION("both exits") { with_trigger = 0; }
+    if (with_trigger == 1) target_frame = with_conditions(target_frame, {"1", "1", "a", "1", "600.0", "900001", "SMART", "8", "0", "0"});
+    const QList<QList<QByteArray>> open{open_order_frame(700, kClient, "o-entry", "Submitted", false, 5551700), target_frame, stop_frame};
+    SvcRig rig({}, [with_trigger](swa::orders::OrderJournal& j) { seed_option_bracket(j, test_trigger(), with_trigger); }, open);
+    REQUIRE(rig.client_id == kClient);
+    const bool all_working = wait_for([&] {
+        for (const char* ref : {"o-entry", "o-target", "o-stop"}) {
+            const auto* o = rig.svc->order(ref);
+            if (!o || o->state != market::OrderState::Working) return false;
+        }
+        return true;
+    });
+    REQUIRE(all_working);
+    // TWS holds what the journal says: nothing changed outside the app, but the group isn't one the app places.
+    CHECK_FALSE(rig.svc->order("o-stop")->changed_outside);
+    CHECK_FALSE(rig.svc->order("o-stop")->request.trigger);
+    CHECK(rig.svc->order("o-stop")->request.exit_basis == market::ExitBasis::Underlying);  // written before the key
+    CHECK_FALSE(rig.svc->bracket_problem("ob-1").isEmpty());
+    resolve_test_option(rig);
+    const auto entry = rig.svc->amend_draft("o-entry", 10, 1.45);
+    REQUIRE(entry);
+    const auto list = rig.svc->validate(*entry);
+    CHECK(std::any_of(list.cbegin(), list.cend(), [](const swa::orders::Issue& i) {
+        return i.code == "bracket.amend.shape" && i.level == swa::orders::Issue::Refusal;
+    }));
+    swa::orders::Draft cancel;
+    cancel.kind = market::OrderOp::Cancel;
+    cancel.target_ref = "o-entry";
+    for (const auto& i : rig.svc->validate(cancel)) CHECK(i.level != swa::orders::Issue::Refusal);
+    REQUIRE(rig.svc->cancel("o-entry").sent);
+    REQUIRE(wait_for([&] { return !rig.sent("4").isEmpty(); }));
+    CHECK(rig.sent("4").back().value(2) == "700");
 }
 
 TEST_CASE("an IB reconcile asked for while one runs gets its own, not the earlier answer", "[ib][orders][bracket]") {

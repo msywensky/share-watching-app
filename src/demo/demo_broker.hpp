@@ -40,6 +40,9 @@ public:
         // Such an order waits until the watched contract's price meets it (the mid stands in for the last trade), then works
         // as its own type. Off, as in the demo itself: the decision keeps option brackets on IB.
         bool conditional_exits{false};
+        // Decision 0020: an option bracket's exits on the option's own price, held by the broker, its stop triggered from
+        // the option's quotes. On, so --demo shows TP / SL on Quick Trade; a test turns it off to show the refusal.
+        bool premium_option_brackets{true};
     };
     struct Faults {
         bool drop_acks{false};       // no status after a place, amend or cancel (the order stays unacknowledged)

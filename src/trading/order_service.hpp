@@ -90,14 +90,19 @@ struct OptionExits {
 // A bracket being prepared (decision 0018, B2): the entry as a complete request (account, contract, side, quantity, type
 // and prices), the take profit's limit, and the stop loss as a stop or a stop-limit. The exits are built from the entry:
 // the other side, the same quantity, contract and account, Day. An option bracket (B10) has `option` instead of the stock
-// exits' prices: the exits then carry the underlying's price as their trigger.
+// exits' prices: the exits then carry the underlying's price as their trigger. An option bracket on the option's own price
+// (decision 0020) has the stock exits' prices, on the option's ladder, and no `option`.
 struct BracketDraft {
     market::OrderRequest entry;
     double target_price{kNaN};
     market::OrderType stop_type{market::OrderType::Stop};  // Stop or StopLimit
     double stop_price{kNaN};
     double stop_limit_price{kNaN};  // StopLimit only
-    std::optional<OptionExits> option;  // set exactly for an option entry
+    std::optional<OptionExits> option;  // set exactly for an option bracket whose exits wait for the underlying
+    // What the exits' prices are in (decision 0020): Own for a stock or an ETF; for an option, Underlying (with `option`)
+    // or Premium (without). Said by the caller, never inferred: a draft whose basis and exits disagree is refused, so an
+    // option bracket that lost its conditions can never pass as one on the option's own price.
+    market::ExitBasis exit_basis{market::ExitBasis::Own};
     // The three requests (entry, take profit, stop loss) with their roles; no ids or refs yet. The entry never carries a
     // trigger; an option bracket's exits carry their own, and a stock bracket's none.
     std::array<market::OrderRequest, 3> legs() const;
@@ -293,6 +298,11 @@ public:
     double available_without_exits(const QString& bracket_id) const;
     // A bracket's order in a role; null when it has none (read-only, for the chart's order lines too).
     const TrackedOrder* bracket_leg(const QString& bracket_id, market::BracketRole role) const;
+    // Why a bracket's orders, as the app holds them now (after a restart too), aren't one the app places (decision 0020,
+    // "Allowed shapes"): a leg missing, legs that disagree on their basis, an exit without the trigger its basis needs, a
+    // basis this build doesn't know. Empty when they are. An option bracket with a problem is never amended; it can always
+    // be cancelled.
+    QString bracket_problem(const QString& bracket_id) const;
 
     // ---- orders
     const std::deque<TrackedOrder>& orders() const { return orders_; }
@@ -487,6 +497,21 @@ private:
     // underlying, the
     // levels on the trigger grid, in order, and not yet reached by the underlying seen live from the broker.
     void option_bracket_issues(QVector<Issue>& out, const OptionExits& o, const std::array<market::OrderRequest, 3>& legs) const;
+    // An option bracket on the option's own price (decision 0020): bought to open at a limit or at the market; stop < entry
+    // < target in premium; the stop below the bid whatever the entry; on a live account the option's quote from this
+    // broker, streaming and strict; the warnings for a stop on an option's quote and for a stop-limit.
+    void premium_bracket_issues(QVector<Issue>& out, const std::array<market::OrderRequest, 3>& legs) const;
+    // Why the option's quote can't check a live premium bracket's stop (empty on paper, or when it can): it must be this
+    // broker's own, streaming now, and two-sided and fresh by the strict rule (decision 0020, part 3).
+    QString premium_quote_problem(const market::OrderRequest& entry) const;
+    // A premium stop at or above the option's bid now (stop_loss.stop.side), whatever the entry: an entry resting inside
+    // the spread fills when the ask comes down to it, and the stop would then trigger at once. Live on the strict bid,
+    // paper on the estimate; no bid, no check (premium_quote_problem refuses a live bracket without one).
+    void premium_stop_bid_issues(QVector<Issue>& out, const market::OrderRequest& entry, const market::OrderRequest& stop_loss) const;
+    // The group guard of a live premium bracket (decision 0020): the option's quote as it is now, copied, must still be
+    // fresh (its bid, and its ask for a market entry) when the router writes the entry; otherwise none of the three is
+    // written. Runs on the router's thread: it reads only the copy and the clock.
+    std::function<QString()> premium_write_check(const market::OrderRequest& entry) const;
     // A trigger against the underlying now: refused (code.data, code.side) without live data from the broker or when its level
     // is already reached. `name` prefixes the text ("Take profit"). True when it passes.
     bool trigger_now_issues(QVector<Issue>& out, const market::PriceTrigger& t, const QString& broker_id, const QString& code,

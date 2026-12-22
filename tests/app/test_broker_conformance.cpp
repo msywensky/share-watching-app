@@ -17,10 +17,11 @@ using namespace swa;
 
 namespace {
 
-void run_demo(bool replace_mode) {
+void run_demo(bool replace_mode, bool premium_option_brackets = true) {
     hub::DataHub hub;
     demo::DemoBroker::Options o;
     o.replace_mode = replace_mode;
+    o.premium_option_brackets = premium_option_brackets;
     o.fill_interval_ms = 0;
     demo::DemoBroker broker(hub, o);
     broker.set_quote_fn([](const Instrument&) -> std::optional<std::pair<double, double>> { return std::pair{10.00, 10.05}; });
@@ -177,8 +178,13 @@ TEST_CASE("the demo broker conforms (amend keeps the id)", "[trading][conformanc
 
 TEST_CASE("the demo broker conforms (amend replaces the order)", "[trading][conformance]") { run_demo(true); }
 
-TEST_CASE("the IB router conforms over a scripted TWS", "[trading][conformance][ib]") {
+TEST_CASE("the demo broker conforms without option brackets on the option's own price", "[trading][conformance]") { run_demo(false, false); }
+
+namespace {
+
+void run_ib(bool premium_option_brackets) {
     IbTarget ib;
+    ib.router->set_premium_option_brackets(premium_option_brackets);
     swa_test::BrokerTarget t;
     t.hub = &ib.hub;
     t.router = ib.router.get();
@@ -217,4 +223,14 @@ TEST_CASE("the IB router conforms over a scripted TWS", "[trading][conformance][
         ib.server.send_frame(exec_frame(oid, ib.client_id, ib.refs.value(oid), next, qty, 1.5));
     };
     swa_test::broker_conformance(t);
+}
+
+}  // namespace
+
+TEST_CASE("the IB router conforms over a scripted TWS", "[trading][conformance][ib]") { run_ib(false); }
+
+// Decision 0020: option brackets on the option's own price are off on IB until the QB1 paper spike confirms them; with the
+// switch on, the router passes the same suite, the premium section included.
+TEST_CASE("the IB router conforms over a scripted TWS with option brackets on the option's own price", "[trading][conformance][ib]") {
+    run_ib(true);
 }

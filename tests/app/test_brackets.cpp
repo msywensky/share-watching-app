@@ -653,11 +653,20 @@ TEST_CASE("a stop loss answered sent that the broker never got is absent too, on
     }
 }
 
-TEST_CASE("a bracket is for stocks until the option phases", "[trading][bracket][validate]") {
+TEST_CASE("an option bracket says what its exits are on, and the broker must hold that kind", "[trading][bracket][validate]") {
     TradeRig rig;
     auto d = bracket(rig, Side::Buy, 1, 0.90, 1.40, 0.60);
     d.entry.instrument = TradeRig::option();
+    // Nothing said (decision 0020): never taken as either kind.
+    CHECK(has(rig.svc->validate_bracket(d), "bracket.option.exits", Issue::Refusal));
+    // Waiting for the underlying: this demo broker doesn't hold conditions, and none are set.
+    d.exit_basis = market::ExitBasis::Underlying;
     CHECK(has(rig.svc->validate_bracket(d), "bracket.options", Issue::Refusal));
+    CHECK(has(rig.svc->validate_bracket(d), "bracket.option.exits", Issue::Refusal));
+    // A stock's exits can't say they are on an option's price.
+    auto s = bracket(rig, Side::Buy, 1, 0.90, 1.40, 0.60);
+    s.exit_basis = market::ExitBasis::Premium;
+    CHECK(has(rig.svc->validate_bracket(s), "bracket.option.exits", Issue::Refusal));
 }
 
 // ---------------------------------------------------------------- B4: an exit named only by its entry and role

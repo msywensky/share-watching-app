@@ -269,6 +269,7 @@ orders::BracketDraft bracket_draft(const BracketPlan& p, const QString& broker, 
         x.target_limit = p.exit_type == OrderType::Limit ? p.target_exit_limit : kNaN;
         x.stop_limit = p.exit_type == OrderType::Limit ? p.stop_exit_limit : kNaN;
         d.option = x;
+        d.exit_basis = market::ExitBasis::Underlying;  // decision 0020: said, never inferred
         return d;
     }
     r.instrument = in;

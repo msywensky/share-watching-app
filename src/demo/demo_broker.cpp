@@ -70,6 +70,8 @@ market::BrokerCapabilities DemoBroker::capabilities() const {
     c.bracket_leg_modify = !opts_.replace_mode;  // a replacing broker may not replace a bracket's legs (D8)
     c.cancel_cancels_bracket = opts_.replace_mode;  // the Alpaca-like demo says so (the demo itself cancels only the one order)
     c.conditional_exits = opts_.conditional_exits;  // tests only (B10)
+    if (opts_.conditional_exits) c.option_bracket_modes.insert(market::OptionBracketMode::Underlying);
+    if (opts_.premium_option_brackets) c.option_bracket_modes.insert(market::OptionBracketMode::Premium);
     return c;
 }
 
@@ -364,6 +366,19 @@ void DemoBroker::dispatch_bracket_now(QVector<market::OrderOp> ops, std::functio
     };
     if (!running_) {
         done(all("not connected"));
+        return;
+    }
+    // Decision 0020: only the shapes the app places, and an option's exits only in a mode this broker offers.
+    QString shape = market::bracket_shape_problem(ops[0].request, ops[1].request, ops[2].request);
+    if (shape.isEmpty() && ops[0].request.instrument.is_option()) {
+        const auto modes = capabilities().option_bracket_modes;
+        const auto basis = ops[0].request.exit_basis;
+        if ((basis == market::ExitBasis::Underlying && !modes.contains(market::OptionBracketMode::Underlying)) ||
+            (basis == market::ExitBasis::Premium && !modes.contains(market::OptionBracketMode::Premium)))
+            shape = QStringLiteral("the demo broker doesn't hold this kind of option exit");
+    }
+    if (!shape.isEmpty()) {
+        done(all("not a bracket the demo broker takes: " + shape));
         return;
     }
     // All three or none: the first leg that can't be written refuses the three, with its reason.

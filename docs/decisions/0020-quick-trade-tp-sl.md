@@ -82,6 +82,22 @@ unchanged except where this says so; the plan's "Changed after review" lists eve
 - **QB1 must answer quantities**, not only acceptance, and brings back a fail-closed rule if IB leaves children larger
   than the fill.
 
+## QB2 as built (2026-12-21)
+
+The order path takes premium option brackets (the plan's QB2 "As built"). Built before QB1 ran, so IB's premium mode is
+off (`IbOrderRouter::set_premium_option_brackets`) until QB1's answers are recorded below and the owner accepts them.
+The demo broker offers it. The user store is at version 5.
+
+Changed by QB2's code and trading-safety reviews:
+- **A premium stop is kept below the option's bid whatever the entry**, refused otherwise, on paper as on live. B2's
+  rule (carried by part 3) asked it only of an entry that trades at once, but an option's spread is wide: a buy limit
+  resting inside it fills when the ask comes down, with the bid no higher than now, and a stop between the bid and the
+  entry would then sell at once. The owner may relax it to a warning on paper.
+- The live strict quote check (part 3) is two-sided and runs at confirmation, at submit and on a change of the entry or
+  the stop; a live change of the entry or the held stop carries the group guard to the write, as the placement does.
+- `bracket.option.short` also refuses while a sell of the option that could open a short is working, and a fill the
+  broker's positions don't show yet refuses as `bracket.option.fill`.
+
 ## QB1 paper spike (to fill in)
 
 The questions are in the plan, QB1. Record the answers here, with no prices, contracts or ids (THIRD_PARTY_NOTICES,
