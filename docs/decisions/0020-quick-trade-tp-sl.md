@@ -114,6 +114,11 @@ following rows then have no level); Settings → Trading's stop type and trigger
 failed lookup of the underlying is asked again on the owner's next choice or a new connection; BUY sends only what it
 said.
 
+IB's Option price is on in the app from 2026-12-22, at the owner's request, before QB1's answers: the owner runs QB1's
+spike and checks Quick Trade's two bases in the same paper session. If QB1 finds IB doesn't take or hold a stop child on
+an option, or leaves the children larger than the parent filled, the switch goes off again (or the fail-closed rule is
+added) before anything else.
+
 ## QB1 paper spike (to fill in)
 
 The questions are in the plan, QB1. Record the answers here, with no prices, contracts or ids (THIRD_PARTY_NOTICES,

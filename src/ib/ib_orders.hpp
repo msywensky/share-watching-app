@@ -65,8 +65,9 @@ public:
     // answered after this long, without margins (tests set it short).
     void set_margin_wait_ms(int ms) { preview_margin_wait_ms_ = ms; }
     // Decision 0020: option brackets on the option's own price (OptionBracketMode::Premium: a limit and a stop or stop-limit
-    // child attached to the parent). Off until the QB1 paper spike confirms IB takes and holds a stop child on an option;
-    // tests turn it on. Off, the router refuses such a bracket as well as not offering it.
+    // child attached to the parent). Off by default (the tests check both); the app turns it on (ib_entry.cpp), at the
+    // owner's request, for the paper session that runs QB1's spike. Off, the router refuses such a bracket as well as not
+    // offering it.
     void set_premium_option_brackets(bool on) { premium_brackets_ = on; }
 
 private:

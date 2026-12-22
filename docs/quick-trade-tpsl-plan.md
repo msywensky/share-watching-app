@@ -441,8 +441,10 @@ As built (2026-12-21, `feat/quick-trade-tpsl-qb2`):
 As built (2026-12-22, `feat/quick-trade-tpsl-qb3`):
 
 - **What each broker offers today.** The demo broker offers Option price (and Stock price only under its B10 test
-  switch). IB offers Stock price; Option price is greyed with "not on this broker" until QB1's answers turn
-  `set_premium_option_brackets` on. Alpaca offers neither until QB5: the switch is greyed and says why.
+  switch). IB offers both: the owner turned `set_premium_option_brackets` on in the app (`src/ib/ib_entry.cpp`,
+  2026-12-22) before QB1's answers, to run QB1's spike and check Quick Trade's two bases in one paper session. The class
+  default stays off, so the tests still check both states. Live accounts stay behind `live_signed_off`. Alpaca offers
+  neither until QB5: the switch is greyed and says why.
 - **The panel's state** (`src/ui/quick_trade.{hpp,cpp}`): what the owner chose (`tpsl_wanted_`, `basis_wanted_`, saved
   with the chain window as `tpsl: {on, basis}`) and what is on show (`basis_`, falling back to the other basis where the
   account's broker doesn't offer the chosen one). Each row is a value and whether it was typed; a row not typed follows
@@ -476,9 +478,8 @@ As built (2026-12-22, `feat/quick-trade-tpsl-qb3`):
 - **Settings → Trading:** "Quick Trade TP starts at" (+1 to +500 %), "Quick Trade SL starts at" (−1 to −95 %) and
   "Quick Trade SL type" (Stop, Stop limit). A stored value out of range reads as the default.
 - **`watched_price`'s refusal** now says to choose the broker for "Live stocks" in Settings → Brokers ("Use for").
-- **Stop limit is offered before QB1 confirms it** (part 5 asks for only the types QB1 verifies). Harmless while IB's
-  Option price is off; when QB1 turns `set_premium_option_brackets` on, `QuickTradeTpslDefaults::stop_types` keeps only
-  the types it verified.
+- **Stop limit is offered before QB1 confirms it** (part 5 asks for only the types QB1 verifies). If QB1 finds IB
+  doesn't hold a STP LMT child on an option, `QuickTradeTpslDefaults::stop_types` drops it.
 - Changed by QB3's code and trading-safety reviews:
   - **Settings are read at a new contract and again at each press**, never on a refresh (each read is a query on the
     user store, behind the journal's writes). A stop type or trigger setting changed with a contract loaded is what the
