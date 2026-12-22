@@ -200,6 +200,7 @@ public:
     QDoubleSpinBox* target_box() const { return target_; }
     QDoubleSpinBox* stop_box() const { return stop_; }
     QSpinBox* quantity_box() const { return qty_; }
+    QLabel* quantity_unit() const { return qty_unit_; }  // "shares" or "contracts", beside the box
     QComboBox* entry_type_box() const { return entry_type_; }
     QComboBox* stop_type_box() const { return stop_type_; }
     // The plan's side. In option mode they read Call and Put: either buys its option, a call for a rise, a put for a fall.
@@ -280,6 +281,7 @@ private:
     QPushButton* buy_{nullptr};
     QPushButton* sell_{nullptr};
     QSpinBox* qty_{nullptr};
+    QLabel* qty_unit_{nullptr};
     QComboBox* entry_type_{nullptr};
     QDoubleSpinBox* entry_{nullptr};
     QDoubleSpinBox* target_{nullptr};

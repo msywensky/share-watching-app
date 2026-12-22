@@ -495,10 +495,13 @@ void BracketTicket::build_ui() {
     qty_ = new QSpinBox(this);
     qty_->setObjectName("bracket_quantity");
     qty_->setRange(0, 1000000);
-    qty_->setSuffix(" shares");
     qty_->setKeyboardTracking(false);
+    // The unit beside the box, not in it: a suffix in the box was in the way of typing the number.
+    qty_unit_ = key("shares");
+    qty_unit_->setObjectName("bracket_quantity_unit");
     g->addWidget(key("Quantity"), row, 0);
-    g->addWidget(qty_, row++, 1, 1, 2);
+    g->addWidget(qty_, row, 1, 1, 2);
+    g->addWidget(qty_unit_, row++, 3);
     entry_type_ = new QComboBox(this);
     entry_type_->setObjectName("bracket_entry_type");
     entry_type_->addItem("Limit", int(OrderType::Limit));
@@ -890,7 +893,7 @@ void BracketTicket::show_mode() {
     const bool exit_limits = opt && plan_.exit_type == OrderType::Limit;
     for (QWidget* w : std::initializer_list<QWidget*>{target_exit_label_, target_exit_limit_, stop_exit_label_, stop_exit_limit_})
         w->setVisible(exit_limits);
-    qty_->setSuffix(opt ? " contracts" : " shares");
+    qty_unit_->setText(opt ? "contracts" : "shares");
     // The side is the underlying's direction. With options both buy, so the buttons name the contract, not Buy/Sell (a
     // "Sell" with options reads as writing one).
     buy_->setText(opt ? "Call" : "Buy");
