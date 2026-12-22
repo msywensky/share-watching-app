@@ -6,10 +6,13 @@
 #include <QSet>
 #include <QTcpServer>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <optional>
+#include <vector>
 
 #include "ibproto/ib_connection.hpp"
 #include "ibproto/ib_errors.hpp"
@@ -994,6 +997,519 @@ TEST_CASE("a real paper TWS takes an option bracket whose exits wait for the und
     conn.close();
 }
 
+// Hidden: the Quick Trade TP / SL plan's QB1 spike (decision 0020), on a paper account. Run with SWA_IB_LIVE_PORT=<port>
+// and this name only (never the whole hidden tag), in regular hours. DU accounts only; no account id is printed. It answers:
+//   1. Does IB take a STP child and a STP LMT child on an option, attached to a limit parent in one OCA group, read back
+//      as sent; and can the held stop be modified? Each on a deep in-the-money call (as B9's spike) bought at $0.05, so
+//      the parent rests and the children stay held. What IB reports for the stop's trigger method and the OCA type.
+//   2. A reconnect while they are held: does the same client read all three back, with the parent and the group?
+//   3. A sell with no position, far above the market (an exit that would open a short): accepted or refused?
+//   4. A market parent on a cheap call, once with each stop type: do the children activate on the fill; is the stop held
+//      at IB or simulated by it (its status and why-held); can the active stop be modified? Then, with the STP: the target
+//      cancelled (does the stop stay?), then the stop moved above the market so it triggers and fills; with the STP LMT:
+//      the target moved through the bid so it fills (does the group cancel the stop?).
+//   5. The quantities IB reports at each step. Quantity 1, so partial fills can't happen here: they stay open in 0020.
+// It ends by cancelling every order it placed and selling any position it bought, then checks that neither is left; if
+// it can't, it says what is left. SWA_IB_SPIKE_UNDERLYING picks the underlying (default SPY).
+TEST_CASE("a real paper TWS takes an option bracket with exits on its own price", "[.ib-live]") {
+    const int port = qEnvironmentVariableIntValue("SWA_IB_LIVE_PORT");
+    if (port <= 0) SKIP("SWA_IB_LIVE_PORT is not set");
+    const QString und_symbol = qEnvironmentVariable("SWA_IB_SPIKE_UNDERLYING", "SPY");
+    constexpr int kClient = 94;
+    Connection conn;
+    bool is_ready = false;
+    QString why;
+    QObject::connect(&conn, &Connection::ready, &conn, [&] { is_ready = true; });
+    QObject::connect(&conn, &Connection::closed, &conn, [&](const QString& r, bool) { why = r; });
+    QString account;
+    QHash<int, QList<ContractDetails>> details;
+    QSet<int> details_end, opt_end;
+    QHash<int, QList<OptionParams>> opt_params;
+    QHash<int, double> last_close, bid, ask;
+    QHash<int, int> md_type;
+    QHash<int, QList<ErrorMsg>> errors;  // by id, warnings included
+    QHash<int, QString> status;
+    QHash<int, OrderStatus> order_status;
+    QHash<int, OrderInfo> open;
+    QHash<qint64, double> positions;  // con id -> quantity, this account, from the last reqPositions
+    bool positions_end = false, open_end = false;
+    std::vector<int> placed;            // every order id sent
+    QHash<qint64, Contract> traded;     // every contract a market parent bought, by con id
+    QHash<qint64, double> baseline;     // what the account held of it before
+    QObject::connect(&conn, &Connection::error_received, &conn, [&](const ErrorMsg& e) {
+        if (e.id > 0) errors[e.id].push_back(e);
+    });
+    conn.on(msg_in::ContractData, [&](FieldReader& r) {
+        ContractDetails d;
+        if (decode_contract_data(r, d)) details[d.req_id].push_back(d);
+    });
+    conn.on(msg_in::ContractDataEnd, [&](FieldReader& r) {
+        int id = 0;
+        if (decode_contract_data_end(r, id)) details_end.insert(id);
+    });
+    conn.on(msg_in::SecDefOptParam, [&](FieldReader& r) {
+        OptionParams p;
+        if (decode_sec_def_opt_param(r, p)) opt_params[p.req_id].push_back(p);
+    });
+    conn.on(msg_in::SecDefOptParamEnd, [&](FieldReader& r) {
+        int id = 0;
+        if (decode_sec_def_opt_param_end(r, id)) opt_end.insert(id);
+    });
+    conn.on(msg_in::HistoricalData, [&](FieldReader& r) {
+        HistoricalData h;
+        if (decode_historical_data(r, h) && !h.bars.isEmpty()) last_close[h.req_id] = h.bars.back().close;
+    });
+    conn.on(msg_in::TickPrice, [&](FieldReader& r) {
+        TickPrice t;
+        if (!decode_tick_price(r, t) || !(t.price > 0)) return;
+        if (t.tick_type == 1 || t.tick_type == 66) bid[t.req_id] = t.price;  // bid, delayed bid
+        if (t.tick_type == 2 || t.tick_type == 67) ask[t.req_id] = t.price;  // ask, delayed ask
+    });
+    conn.on(msg_in::MarketDataType, [&](FieldReader& r) {
+        MarketDataType m;
+        if (decode_market_data_type(r, m)) md_type[m.req_id] = m.type;
+    });
+    conn.on(msg_in::OrderStatus, [&](FieldReader& r) {
+        OrderStatus st;
+        if (decode_order_status(r, st)) {
+            status[st.order_id] = st.status;
+            order_status[st.order_id] = st;
+        }
+    });
+    conn.on(msg_in::OpenOrder, [&](FieldReader& r) {
+        OpenOrder oo;
+        if (decode_open_order(r, oo)) {
+            status[oo.order.order_id] = oo.state.status;
+            open[oo.order.order_id] = oo.order;
+        }
+    });
+    conn.on(msg_in::OpenOrderEnd, [&](FieldReader& r) { open_end = decode_open_order_end(r); });
+    conn.on(msg_in::Position, [&](FieldReader& r) {
+        Position p;
+        if (decode_position(r, p) && p.account == account) positions[p.contract.con_id] = p.quantity;
+    });
+    conn.on(msg_in::PositionEnd, [&](FieldReader& r) { positions_end = decode_position_end(r); });
+
+    auto connect_once = [&] {
+        is_ready = false;
+        why.clear();
+        Connection::Options o;
+        o.client_id = kClient;
+        conn.open("127.0.0.1", quint16(port), o);
+        for (int i = 0; i < 100 && !is_ready && why.isEmpty(); ++i) swa_test::spin(100);
+        return is_ready;
+    };
+    const bool connected = connect_once();
+    INFO("closed: " << why.toStdString());
+    REQUIRE(connected);
+    account = conn.accounts().value(0);
+    REQUIRE(account.startsWith("DU"));  // paper only
+
+    // The cleanup: every order still open is cancelled and every position a market parent bought is sold, on a connection
+    // opened again if it closed. It uses only what is declared above, so it can run from the destructor below.
+    auto ended_status = [](const QString& st) {
+        return st == "Cancelled" || st == "ApiCancelled" || st == "Filled" || st == "Inactive";
+    };
+    std::function<bool(bool)> clean_up = [&](bool report) -> bool {
+        if (conn.state() != Connection::State::Ready) {
+            is_ready = false;
+            Connection::Options o;
+            o.client_id = kClient;
+            conn.open("127.0.0.1", quint16(port), o);
+            for (int i = 0; i < 100 && !is_ready; ++i) swa_test::spin(100);
+            if (!is_ready) {
+                std::printf("[qb1] couldn't reconnect: check TWS (client %d) for open orders and option positions\n", kClient);
+                return false;
+            }
+        }
+        QStringList cancelled;
+        for (int id : placed)
+            if (!ended_status(status.value(id))) {
+                conn.send(encode_cancel_order(id));
+                cancelled << QString::number(id);
+            }
+        if (!cancelled.isEmpty()) swa_test::spin(3000);
+        auto read_positions = [&] {
+            positions.clear();
+            positions_end = false;
+            conn.send(encode_req_positions());
+            for (int i = 0; i < 100 && !positions_end; ++i) swa_test::spin(100);
+            conn.send(encode_cancel_positions());
+            return positions_end;
+        };
+        QStringList sold;
+        if (!traded.isEmpty() && read_positions()) {
+            for (auto it = traded.cbegin(); it != traded.cend(); ++it) {
+                const double extra = positions.value(it.key()) - baseline.value(it.key());
+                if (std::abs(extra) < 1e-9) continue;
+                OrderParams p;
+                p.action = extra > 0 ? "SELL" : "BUY";
+                p.quantity = std::abs(extra);
+                p.order_type = "MKT";
+                p.tif = "DAY";
+                p.account = account;
+                p.order_ref = "swa-qb1-cleanup";
+                const int id = conn.next_request_id();
+                placed.push_back(id);
+                conn.send(*encode_place_order(id, it.value(), p, false));
+                sold << QString("%1 %2 of con %3").arg(p.action).arg(p.quantity).arg(it.key());
+                for (int i = 0; i < 200 && status.value(id) != "Filled" && !errors.contains(id); ++i) swa_test::spin(100);
+            }
+        }
+        bool clean = true;
+        QStringList left;
+        for (int id : placed)
+            if (!ended_status(status.value(id))) left << QString("order %1 '%2'").arg(id).arg(status.value(id));
+        if (!traded.isEmpty()) {
+            if (!read_positions()) left << "positions not read";
+            else
+                for (auto it = traded.cbegin(); it != traded.cend(); ++it)
+                    if (std::abs(positions.value(it.key()) - baseline.value(it.key())) > 1e-9)
+                        left << QString("con %1 position %2").arg(it.key()).arg(positions.value(it.key()));
+        }
+        clean = left.isEmpty();
+        if (report || !clean)
+            std::printf("[qb1] cleanup: cancelled %s; closed %s; %s\n", cancelled.isEmpty() ? "none" : qPrintable(cancelled.join(", ")),
+                        sold.isEmpty() ? "none" : qPrintable(sold.join(", ")),
+                        clean ? "nothing left" : qPrintable("LEFT, close it in TWS: " + left.join("; ")));
+        return clean;
+    };
+    bool cleaned = false;
+    struct Finally {  // declared after everything clean_up uses: runs first
+        std::function<bool(bool)>& f;
+        bool& done;
+        ~Finally() {
+            if (!done) f(true);
+        }
+    } finally{clean_up, cleaned};
+
+    auto wait_for = [&](const std::function<bool()>& done, int ms) {
+        for (int i = 0; i < ms / 100 && !done() && why.isEmpty(); ++i) swa_test::spin(100);
+    };
+    auto codes = [&](int id) {
+        QStringList out;
+        for (const ErrorMsg& e : errors.value(id)) out << QString("%1 %2").arg(e.code).arg(e.text);
+        return out.isEmpty() ? QString("none") : out.join(" | ");
+    };
+    auto quantities = [&](int id) {
+        const OrderStatus st = order_status.value(id);
+        return QString("filled %1, remaining %2").arg(st.filled).arg(st.remaining);
+    };
+    auto resolve = [&](const Contract& c) {
+        const int id = conn.next_request_id();
+        conn.send(encode_req_contract_data(id, c));
+        wait_for([&] { return details_end.contains(id) || errors.contains(id); }, 15000);
+        return details.value(id);
+    };
+    auto round5 = [](double x) { return std::max(0.05, std::round(x * 20) / 20); };  // a multiple of $0.05 is on every option ladder
+    auto floor5 = [](double x) { return std::max(0.05, std::floor(x * 20 + 1e-9) / 20); };
+    auto params = [&](const char* action, const char* type, std::optional<double> lmt, std::optional<double> aux) {
+        OrderParams p;
+        p.action = action;
+        p.quantity = 1;
+        p.order_type = type;
+        p.lmt_price = lmt;
+        p.aux_price = aux;
+        p.tif = "DAY";
+        p.account = account;
+        return p;
+    };
+    auto settled = [&](int id) {
+        const QString st = status.value(id);
+        return (!st.isEmpty() && st != "PendingSubmit" && st != "ApiPending") || errors.contains(id);
+    };
+    auto cancelled_st = [&](int id) {
+        const QString st = status.value(id);
+        return st == "Cancelled" || st == "ApiCancelled";
+    };
+    auto describe = [&](int id) {
+        const OrderInfo oi = open.value(id);
+        return QString("status '%1', %2, type %3, lmt %4, aux %5, trigger method %6, oca type %7, parent %8, outsideRth %9")
+            .arg(status.value(id), quantities(id), oi.order_type)
+            .arg(oi.lmt_price ? QString::number(*oi.lmt_price) : QString("-"))
+            .arg(oi.aux_price ? QString::number(*oi.aux_price) : QString("-"))
+            .arg(oi.trigger_method)
+            .arg(oi.oca_type)
+            .arg(oi.parent_id)
+            .arg(int(oi.outside_rth));
+    };
+    auto send_bracket = [&](const Contract& c, std::array<int, 3>& ids, OrderParams& entry, OrderParams& target, OrderParams& stop,
+                            const QString& oca) {
+        for (auto& id : ids) {
+            id = conn.next_request_id();
+            placed.push_back(id);
+        }
+        entry.transmit = false;
+        for (auto* p : {&target, &stop}) {
+            p->parent_id = ids[0];
+            p->oca_group = oca;
+            p->oca_type = 2;
+        }
+        target.transmit = false;
+        stop.transmit = true;
+        REQUIRE(conn.send(*encode_place_order(ids[0], c, entry, false)));
+        REQUIRE(conn.send(*encode_place_order(ids[1], c, target, false)));
+        REQUIRE(conn.send(*encode_place_order(ids[2], c, stop, false)));
+        wait_for([&] { return settled(ids[0]) && settled(ids[1]) && settled(ids[2]) && open.contains(ids[2]); }, 15000);
+        swa_test::spin(1500);
+    };
+    // A modify, as the router sends one: the order again, with its id, its parent and the OCA group TWS reports for it.
+    auto modify = [&](const Contract& c, int id, OrderParams& p) {
+        p.oca_group = open.value(id).oca_group;
+        p.transmit = true;
+        REQUIRE(conn.send(*encode_place_order(id, c, p, false)));
+    };
+    const char* leg[] = {"entry", "target", "stop"};
+
+    // ---- the underlying, the chain, a deep in-the-money call (it rests) and a cheap call (it fills)
+    Contract want_und;
+    want_und.symbol = und_symbol;
+    want_und.sec_type = "STK";
+    want_und.exchange = "SMART";
+    want_und.currency = "USD";
+    const auto und_list = resolve(want_und);
+    REQUIRE_FALSE(und_list.isEmpty());
+    Contract und = und_list[0].contract;
+    und.exchange = "SMART";
+    const int hist = conn.next_request_id();
+    conn.send(encode_req_historical_data(hist, und, "", "5 D", "1 day", "TRADES", true, 2, false));
+    wait_for([&] { return last_close.contains(hist) || errors.contains(hist); }, 20000);
+    const double close = last_close.value(hist);
+    REQUIRE(close > 0);
+    const int pid = conn.next_request_id();
+    conn.send(encode_req_sec_def_opt_params(pid, und.symbol, "", "STK", und.con_id));
+    wait_for([&] { return opt_end.contains(pid); }, 15000);
+    OptionParams chain;
+    for (const OptionParams& p : opt_params.value(pid))
+        if (p.exchange == "SMART" && p.trading_class == und.symbol) chain = p;
+    REQUIRE_FALSE(chain.expirations.isEmpty());
+    QStringList exps = chain.expirations;
+    exps.sort();
+    const QString week_out = QDate::currentDate().addDays(7).toString("yyyyMMdd");
+    QString expiry;
+    for (const QString& e : exps)
+        if (e >= week_out) {
+            expiry = e;
+            break;
+        }
+    REQUIRE_FALSE(expiry.isEmpty());
+    Contract want;
+    want.symbol = und.symbol;
+    want.sec_type = "OPT";
+    want.last_trade_or_month = expiry;
+    want.right = "C";
+    want.exchange = "SMART";
+    want.currency = "USD";
+    want.trading_class = chain.trading_class;
+    auto calls = resolve(want);
+    REQUIRE_FALSE(calls.isEmpty());
+    std::sort(calls.begin(), calls.end(), [](const ContractDetails& a, const ContractDetails& b) { return a.contract.strike < b.contract.strike; });
+    Contract deep;
+    for (const ContractDetails& d : calls)
+        if (d.contract.strike <= close * 0.9) deep = d.contract;
+    REQUIRE(deep.strike > 0);
+    deep.exchange = "SMART";
+    const double intrinsic = close - deep.strike;
+    std::printf("[qb1] %s %s: resting runs on the %.2f call (con %lld)\n", qPrintable(und.symbol), qPrintable(expiry), deep.strike,
+                (long long)deep.con_id);
+
+    // ---- 1 and 2: held children of each stop type on a parent that rests
+    auto resting = [&](const char* name, const char* stop_type, bool reconnect) {
+        std::array<int, 3> ids{};
+        const QString oca = QString("swa-qb1-%1-%2").arg(name).arg(QDateTime::currentMSecsSinceEpoch());
+        auto entry = params("BUY", "LMT", 0.05, std::nullopt);
+        entry.order_ref = "swa-qb1-entry";
+        auto target = params("SELL", "LMT", round5(intrinsic * 1.5), std::nullopt);
+        target.order_ref = "swa-qb1-target";
+        const double stop_at = round5(intrinsic * 0.5);
+        const bool stop_limit = QByteArray(stop_type) == "STP LMT";
+        auto stop = params("SELL", stop_type, stop_limit ? std::optional<double>(round5(stop_at - 0.10)) : std::nullopt, stop_at);
+        stop.order_ref = "swa-qb1-stop";
+        send_bracket(deep, ids, entry, target, stop, oca);
+        INFO("closed: " << why.toStdString());
+        REQUIRE(why.isEmpty());
+        for (int k = 0; k < 3; ++k)
+            std::printf("[qb1] %s, %s: %s, oca %s; errors: %s\n", name, leg[k], qPrintable(describe(ids[k])),
+                        k == 0 ? "-" : (open.value(ids[k]).oca_group == oca ? "ours" : "IB's own"), qPrintable(codes(ids[k])));
+        CHECK((status.value(ids[0]) == "Submitted" || status.value(ids[0]) == "PreSubmitted"));
+        for (int k = 1; k < 3; ++k) {
+            CHECK(status.value(ids[k]) == "PreSubmitted");  // held until the entry fills
+            CHECK(open.value(ids[k]).parent_id == ids[0]);
+            CHECK_FALSE(open.value(ids[k]).oca_group.isEmpty());
+        }
+        CHECK(open.value(ids[1]).oca_group == open.value(ids[2]).oca_group);
+        CHECK(open.value(ids[2]).order_type == stop_type);
+        CHECK(open.value(ids[2]).aux_price.value_or(0) == Catch::Approx(stop_at));
+        if (stop_limit) CHECK(open.value(ids[2]).lmt_price.value_or(0) == Catch::Approx(*stop.lmt_price));
+
+        // Modify the held stop.
+        stop.aux_price = round5(stop_at - 0.05);
+        if (stop_limit) stop.lmt_price = round5(*stop.aux_price - 0.10);
+        modify(deep, ids[2], stop);
+        wait_for([&] { return std::abs(open.value(ids[2]).aux_price.value_or(0) - *stop.aux_price) < 1e-6; }, 10000);
+        swa_test::spin(1000);
+        std::printf("[qb1] %s, the held stop modified: %s; errors: %s\n", name, qPrintable(describe(ids[2])), qPrintable(codes(ids[2])));
+        CHECK(open.value(ids[2]).aux_price.value_or(0) == Catch::Approx(*stop.aux_price));
+        CHECK(open.value(ids[2]).parent_id == ids[0]);
+        CHECK(status.value(ids[2]) == "PreSubmitted");
+
+        if (reconnect) {
+            conn.close();
+            swa_test::spin(1000);
+            open.clear();
+            REQUIRE(connect_once());
+            open_end = false;
+            conn.send(encode_req_all_open_orders());
+            wait_for([&] { return open_end; }, 10000);
+            swa_test::spin(500);
+            for (int k = 0; k < 3; ++k)
+                std::printf("[qb1] %s, after a reconnect, %s: %s\n", name, leg[k],
+                            open.contains(ids[k]) ? qPrintable(describe(ids[k])) : "NOT listed");
+            for (int k = 0; k < 3; ++k) CHECK(open.contains(ids[k]));
+            CHECK(open.value(ids[1]).parent_id == ids[0]);
+            CHECK(open.value(ids[2]).parent_id == ids[0]);
+            CHECK(open.value(ids[1]).oca_group == open.value(ids[2]).oca_group);
+        }
+
+        REQUIRE(conn.send(encode_cancel_order(ids[0])));
+        wait_for([&] { return cancelled_st(ids[0]) && cancelled_st(ids[1]) && cancelled_st(ids[2]); }, 10000);
+        for (int k = 0; k < 3; ++k) std::printf("[qb1] %s, after the entry's cancel, %s: '%s'\n", name, leg[k], qPrintable(status.value(ids[k])));
+        for (int k = 0; k < 3; ++k) CHECK(cancelled_st(ids[k]));
+    };
+    resting("held-stp", "STP", true);
+    resting("held-stp-lmt", "STP LMT", false);
+
+    // ---- 3: a sell with no position, far above the market: accepted (it would open a short) or refused?
+    {
+        const int id = conn.next_request_id();
+        placed.push_back(id);
+        auto p = params("SELL", "LMT", round5(intrinsic * 3), std::nullopt);
+        p.order_ref = "swa-qb1-short";
+        REQUIRE(conn.send(*encode_place_order(id, deep, p, false)));
+        wait_for([&] { return settled(id); }, 10000);
+        swa_test::spin(1000);
+        std::printf("[qb1] a sell with no position (openClose '%s' as sent): status '%s', openClose read back '%s'; errors: %s\n",
+                    "O", qPrintable(status.value(id)), qPrintable(open.value(id).open_close), qPrintable(codes(id)));
+        if (!cancelled_st(id) && status.value(id) != "Inactive") {
+            conn.send(encode_cancel_order(id));
+            wait_for([&] { return cancelled_st(id); }, 10000);
+        }
+        CHECK((cancelled_st(id) || status.value(id) == "Inactive"));
+    }
+
+    // ---- 4: a market parent on a cheap call, once per stop type
+    // The cheap call: the first strike above the close whose bid is 0.20 or more and whose ask is 2.00 or less, the spread
+    // 0.15 or less. Delayed data is enough to choose it (type 3 gives real-time where the account has it).
+    conn.send(encode_req_market_data_type(3));
+    Contract cheap;
+    double cheap_bid = 0, cheap_ask = 0;
+    int scanned = 0;
+    for (const ContractDetails& d : calls) {
+        if (d.contract.strike <= close || scanned >= 40) continue;
+        ++scanned;
+        Contract c = d.contract;
+        c.exchange = "SMART";
+        const int id = conn.next_request_id();
+        conn.send(encode_req_mkt_data(id, c, "", false));
+        wait_for([&] { return bid.contains(id) && ask.contains(id); }, 4000);
+        conn.send(encode_cancel_mkt_data(id));
+        const double b = bid.value(id), a = ask.value(id);
+        if (b >= 0.20 && a <= 2.00 && a - b <= 0.15) {
+            cheap = c;
+            cheap_bid = b;
+            cheap_ask = a;
+            std::printf("[qb1] market runs on the %.2f call (con %lld), market data type %d, spread %.2f\n", c.strike, (long long)c.con_id,
+                        md_type.value(id), a - b);
+            break;
+        }
+    }
+    if (cheap.con_id == 0) {
+        std::printf("[qb1] no call fit for the market runs (%d scanned): 4 is unanswered\n", scanned);
+    } else {
+        // What the account held of it before, so the cleanup sells only what this run bought.
+        positions.clear();
+        positions_end = false;
+        conn.send(encode_req_positions());
+        wait_for([&] { return positions_end; }, 10000);
+        conn.send(encode_cancel_positions());
+        REQUIRE(positions_end);
+        baseline[cheap.con_id] = positions.value(cheap.con_id);
+        traded[cheap.con_id] = cheap;
+
+        auto market_run = [&](const char* name, const char* stop_type) -> bool {
+            std::array<int, 3> ids{};
+            const QString oca = QString("swa-qb1-%1-%2").arg(name).arg(QDateTime::currentMSecsSinceEpoch());
+            auto entry = params("BUY", "MKT", std::nullopt, std::nullopt);
+            entry.order_ref = "swa-qb1-entry";
+            auto target = params("SELL", "LMT", round5(cheap_ask * 4), std::nullopt);
+            target.order_ref = "swa-qb1-target";
+            const double stop_at = floor5(cheap_bid * 0.5);
+            const bool stop_limit = QByteArray(stop_type) == "STP LMT";
+            auto stop = params("SELL", stop_type, stop_limit ? std::optional<double>(0.05) : std::nullopt, stop_at);
+            stop.order_ref = "swa-qb1-stop";
+            send_bracket(cheap, ids, entry, target, stop, oca);
+            wait_for([&] { return status.value(ids[0]) == "Filled"; }, 30000);
+            swa_test::spin(2000);  // the children's own status after the fill
+            for (int k = 0; k < 3; ++k)
+                std::printf("[qb1] %s, after the market parent, %s: %s, why held '%s'; errors: %s\n", name, leg[k], qPrintable(describe(ids[k])),
+                            qPrintable(order_status.value(ids[k]).why_held), qPrintable(codes(ids[k])));
+            if (status.value(ids[0]) != "Filled") {
+                std::printf("[qb1] %s: the market parent didn't fill in 30 s (outside regular hours?): the rest of 4 is unanswered\n", name);
+                return false;
+            }
+            // Active now: the target works at the exchange; the stop is held by IB ("PreSubmitted": simulated) or by the
+            // exchange ("Submitted").
+            CHECK(status.value(ids[1]) == "Submitted");
+            CHECK((status.value(ids[2]) == "Submitted" || status.value(ids[2]) == "PreSubmitted"));
+
+            // Modify the active stop.
+            if (stop_at >= 0.10) {
+                stop.aux_price = stop_at - 0.05;
+                modify(cheap, ids[2], stop);
+                wait_for([&] { return std::abs(open.value(ids[2]).aux_price.value_or(0) - *stop.aux_price) < 1e-6; }, 10000);
+                swa_test::spin(1000);
+                std::printf("[qb1] %s, the active stop modified: %s; errors: %s\n", name, qPrintable(describe(ids[2])), qPrintable(codes(ids[2])));
+                CHECK(open.value(ids[2]).aux_price.value_or(0) == Catch::Approx(*stop.aux_price));
+            }
+
+            if (!stop_limit) {
+                // Cancel the target: does the stop stay?
+                REQUIRE(conn.send(encode_cancel_order(ids[1])));
+                wait_for([&] { return cancelled_st(ids[1]); }, 10000);
+                swa_test::spin(2000);
+                std::printf("[qb1] %s, the target cancelled: target '%s', stop %s\n", name, qPrintable(status.value(ids[1])),
+                            qPrintable(describe(ids[2])));
+                CHECK(cancelled_st(ids[1]));
+                CHECK_FALSE(ended_status(status.value(ids[2])));
+                // Move the stop above the market: it triggers and sells.
+                stop.aux_price = round5(cheap_ask + 0.50);
+                modify(cheap, ids[2], stop);
+                wait_for([&] { return ended_status(status.value(ids[2])) || errors.contains(ids[2]); }, 20000);
+                swa_test::spin(1000);
+                std::printf("[qb1] %s, the stop moved above the market: %s; errors: %s\n", name, qPrintable(describe(ids[2])),
+                            qPrintable(codes(ids[2])));
+            } else {
+                // Move the target through the bid: it fills, and the group should cancel the stop.
+                target.lmt_price = 0.05;
+                modify(cheap, ids[1], target);
+                wait_for([&] { return status.value(ids[1]) == "Filled" && ended_status(status.value(ids[2])); }, 20000);
+                swa_test::spin(1000);
+                std::printf("[qb1] %s, the target moved through the bid: target %s; stop %s; errors: %s / %s\n", name,
+                            qPrintable(describe(ids[1])), qPrintable(describe(ids[2])), qPrintable(codes(ids[1])), qPrintable(codes(ids[2])));
+                CHECK(status.value(ids[1]) == "Filled");
+                CHECK(cancelled_st(ids[2]));
+            }
+            return true;
+        };
+        if (market_run("market-stp", "STP")) market_run("market-stp-lmt", "STP LMT");
+    }
+
+    // ---- the cleanup, checked
+    cleaned = true;
+    CHECK(clean_up(true));
+    conn.close();
+}
+
 // ---------------------------------------------------------------- reference data and history
 
 namespace {
@@ -1762,6 +2278,19 @@ TEST_CASE("an open order frame decodes in full, including the margin preview", "
         OpenOrder o;
         REQUIRE(decode_open_order(r, o));
         CHECK_FALSE(o.order.what_if);
+    }
+    SECTION("the OCA type and the trigger method are read (QB1 records what IB holds for an option's stop)") {
+        auto f = open_order_fields(false);
+        REQUIRE(f.value(52) == "3");  // ocaType
+        REQUIRE(f.value(57) == "0");  // triggerMethod, after parentId
+        f[57] = "4";
+        FieldReader r = reader_of(f);
+        OpenOrder o;
+        REQUIRE(decode_open_order(r, o));
+        CHECK(r.at_end());
+        CHECK(o.order.oca_type == 3);
+        CHECK(o.order.trigger_method == 4);
+        CHECK(o.order.parent_id == 0);
     }
     SECTION("an empty delta-neutral type carries no extra fields") {
         FieldReader r = reader_of([] {

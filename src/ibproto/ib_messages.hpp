@@ -465,6 +465,8 @@ struct OrderInfo {
     bool outside_rth{false}, hidden{false}, all_or_none{false};
     QString good_after_time, good_till_date;
     int parent_id{0};
+    int oca_type{0};        // as IB holds it: 1 cancel, 2 reduce with overfill protection, 3 reduce without
+    int trigger_method{0};  // what a stop triggers on, as IB holds it: 0 IB's default (QB1 records what that is for options)
     bool what_if{false};
     double filled_quantity{0};  // completed orders only
     // Conditions. Price conditions are read in full. A condition of any other kind (time, margin, ...: set in TWS) sets
