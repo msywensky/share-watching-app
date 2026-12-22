@@ -98,6 +98,38 @@ Changed by QB2's code and trading-safety reviews:
 - `bracket.option.short` also refuses while a sell of the option that could open a short is working, and a fill the
   broker's positions don't show yet refuses as `bracket.option.fill`.
 
+## QB3 as built (2026-12-22)
+
+Quick Trade places a bracket (the plan's QB3 "As built"). What it offers follows the account's broker: today the demo
+broker offers Option price, IB offers Stock price (Option price waits on QB1), and Alpaca offers neither until QB5.
+- T1: the levels start at Settings → Trading's percentages of the entry (the limit, or the ask for a market entry); for
+  Stock price, at the underlying's levels whose estimated option price is those premiums.
+- T2: the conversion reads one snapshot; when it can't convert, nothing changes and the line says why; back again with
+  the same snapshot and nothing typed gives the levels exactly.
+- T3: the switch and the basis are saved with the chain window; the levels are not.
+- T6: the confirmation names the session's actual close and says when the option expires that day.
+
+Changed by QB3's reviews: the estimate reads only live quotes (a stale or delayed one gives none, and Stock price's
+following rows then have no level); Settings → Trading's stop type and trigger settings are read again at each press; a
+failed lookup of the underlying is asked again on the owner's next choice or a new connection; BUY sends only what it
+said.
+
+IB's Option price is on in the app from 2026-12-22, at the owner's request, before QB1's answers: the owner runs QB1's
+spike and checks Quick Trade's two bases in the same paper session. If QB1 finds IB doesn't take or hold a stop child on
+an option, or leaves the children larger than the parent filled, the switch goes off again (or the fail-closed rule is
+added) before anything else. Until then it is for paper accounts only (`BrokerCapabilities::premium_option_brackets_paper_only`,
+from the trading-safety review): the order path refuses an Option price bracket on a live account (`bracket.options.paper`)
+and Quick Trade shows "Option price · paper only for now". A live sign-off doesn't cover this unverified shape.
+
+Seen in that session (decision 0018 has the details): on IB, cancelling a bracket's take profit after the entry filled
+cancelled the stop too. QB1's question 4 ("the target cancelled: does the stop stay?") is answered no; the app now says
+so before the cancel.
+
+Also seen in that session, in Quick Trade with Stock price: the levels couldn't be typed, and BUY was off with "The bid
+is older than 5 s". The level boxes showed a dash while they had no level, and a digit typed beside it was refused; they
+are blank now. And Quick Trade asked IB for the option's bid and ask but never the underlying's, so the stock's quote went
+stale while its bars moved; the panel now asks for both while TP / SL is on.
+
 ## QB1 paper spike (to fill in)
 
 The questions are in the plan, QB1. Record the answers here, with no prices, contracts or ids (THIRD_PARTY_NOTICES,

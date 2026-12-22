@@ -80,6 +80,16 @@ in the plan's B3 by hand. Record here:
 - **The app's cancel of orphan exits racing TWS's own** (error 161 or 10147). It should show only as a notice.
 - **The stop loss's trigger method** as TWS shows it on the attached stop (B3 keeps IB's default; see the plan's B3 note).
 
+**Seen on IB paper, 2026-12-22 (the owner's QB3 session):** cancelling one exit cancels the other. An option bracket
+(market entry of 10, filled; a limit take profit and a stop on the option's own price) had its take profit cancelled
+from the Orders dock: the app sent one cancel, and TWS reported the stop Cancelled 0.06 s later, then the take profit.
+The exits are one OCA group and the entry isn't in it, so B8's assumption that one cancel takes one order on IB was
+wrong. The IB router now says `exit_cancel_cancels_other`: the dock's and the chart's notice says both exits go and the
+entry stays. Flatten needed no change: TWS's answer to a cancel of an order it already cancelled (161 or 10148) comes
+back as a refused change (`on_warning`), not a refused send, and Flatten already waits through that for each leg to end;
+a cancel that really doesn't go out still stops it. Whether TWS also cancels the other exit while the entry is still
+working is for QB1's spike and the B3 checklist; the notice says it is expected, and the conformance fake doesn't assume it.
+
 ## B4 paper check (owner, to fill in)
 
 On an Alpaca paper account, in regular hours, through the app once B6 or B7 can place a bracket, or with a test like
@@ -350,6 +360,14 @@ B3's paper test now prints which name TWS reports.
   - The store's opened version is the one `migrate()` read, so the guard and the migrations can't see different values.
 
 ## B10 paper check (owner, to fill in)
+
+**Seen on IB paper, 2026-12-22 (the owner's QB3 session, option brackets on SPCX placed from Quick Trade on Stock
+price):** item 1 holds: one bracket's take profit fired when SPCX reached its level and TWS cancelled the stop; another's
+stop fired and TWS cancelled the take profit. Item 4 found a bug: a drag of the stop was refused ("older than 5 s")
+while the chart's bars moved. The chart's live demand asked for trades only, so once Quick Trade moved on nothing asked
+IB for SPCX's bid and ask, and the order service's strict quote went stale. The chart now asks for them while it draws
+the app's orders or a bracket draft (`ChartWindow::orders_need_quotes_`). The option chain's demand for the underlying is
+trades only too; Quick Trade asks for the underlying's quotes itself while it shows a contract.
 
 In regular hours, on IB paper (the assistant asks before placing anything):
 1. An option bracket on SPY from its chart (IB live data for SPY), with the levels a few cents either side of SPY. Does IB

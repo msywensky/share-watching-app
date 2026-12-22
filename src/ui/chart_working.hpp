@@ -71,6 +71,9 @@ using SessionClose = std::function<std::optional<SessionEnd>(const Instrument&, 
 // From the calendar (its early closes included): the regular session containing `now`; none outside one, for a synthetic
 // instrument, or where the hours aren't known. A stock with no exchange is read as "US".
 SessionClose calendar_close(const market::MarketCalendar* cal);
+// The date at `now` as the instrument's exchange reads it (an option's "USOPT": New York), from the calendar's zone; the
+// PC's own date without a calendar. QB3: whether an option expires today.
+QDate exchange_date(const market::MarketCalendar* cal, const Instrument& in, Millis now);
 // A time as the exchange's clock reads it ("15:41 ET"), from the calendar's zone for `exchange` (a stock's: "US"); the PC's
 // own clock, unlabelled, without a calendar.
 using TimeText = std::function<QString(Millis)>;

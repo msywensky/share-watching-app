@@ -795,6 +795,9 @@ be relaxed here, with tests. Stock brackets are done here.
     held) and what the entry may still buy would have no stop…"). The Orders dock asks with the same notice, while the
     entry works too, and asks again if the text changed while it asked. It stays the deliberate way to cancel one
     exit. Where one cancel takes the group (Alpaca), `bracket.cancel_all` is asked, as before.
+    **Corrected 2026-12-22:** IB isn't "one cancel takes one order": TWS cancels the other exit with one (the exits are
+    one OCA group; the entry isn't in it), seen on paper. The IB router says `exit_cancel_cancels_other`, and
+    `bracket.exit_alone` then says both exits go and the entry stays (decision 0018, "Seen on IB paper").
   - **An exit gone while the entry works.** `bracket_flag` also says "Stop loss cancelled: the entry would fill with no
     stop" (or "refused", or the take profit's "no target", or "Both exits cancelled…"; with a partly filled entry, "the
     50 held and the rest of the entry have no stop") when an exit ended with nothing filled while the entry may still

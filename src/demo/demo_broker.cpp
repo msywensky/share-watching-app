@@ -69,6 +69,7 @@ market::BrokerCapabilities DemoBroker::capabilities() const {
     if (opts_.no_stop_bracket_entry) c.bracket_entry_types = {market::OrderType::Limit, market::OrderType::Market};
     c.bracket_leg_modify = !opts_.replace_mode;  // a replacing broker may not replace a bracket's legs (D8)
     c.cancel_cancels_bracket = opts_.replace_mode;  // the Alpaca-like demo says so (the demo itself cancels only the one order)
+    c.exit_cancel_cancels_other = opts_.exit_cancel_cancels_other;  // tests: the IB-like demo says so, and does it
     c.conditional_exits = opts_.conditional_exits;  // tests only (B10)
     if (opts_.conditional_exits) c.option_bracket_modes.insert(market::OptionBracketMode::Underlying);
     if (opts_.premium_option_brackets) c.option_bracket_modes.insert(market::OptionBracketMode::Premium);
@@ -224,6 +225,14 @@ void DemoBroker::dispatch_now(const market::OrderOp& op, std::function<void(mark
         const bool live = it->second.state == OrderState::Working || it->second.state == OrderState::PartiallyFilled;
         if (live) it->second.state = OrderState::Cancelled;
         if (live) parent_ended(it->second);
+        // IB-like (tests): an exit's cancel takes the other exit of its OCA group, reported before the one cancelled.
+        if (live && opts_.exit_cancel_cancels_other && !it->second.oca.isEmpty())
+            for (auto& [sid, y] : orders_)
+                if (sid != it->first && y.oca == it->second.oca && (y.state == OrderState::Working || y.state == OrderState::PartiallyFilled)) {
+                    y.state = OrderState::Cancelled;
+                    const Order snapshot = y;
+                    later([this, snapshot] { publish_order(snapshot); });
+                }
         if (ack) {
             const QString id = it->first;
             later([this, id, live] {

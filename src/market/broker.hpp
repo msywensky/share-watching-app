@@ -130,9 +130,15 @@ struct BrokerCapabilities {
     bool brackets{false};
     // The entry types a bracket can have here; empty: every type in order_types (Alpaca: limit and market only).
     QSet<OrderType> bracket_entry_types;
-    bool bracket_leg_modify{false};
+    bool bracket_leg_modify{false};  // a working leg can be amended (IB re-sends it; Alpaca may not: D8)
     // Cancelling one order of a bracket cancels the rest of its group (Alpaca): the entry and the other exit with it.
-    bool cancel_cancels_bracket{false};  // a working leg can be amended (IB re-sends it; Alpaca may not: D8)
+    bool cancel_cancels_bracket{false};
+    // Cancelling one exit cancels the other exit, and the entry stays (IB: the two exits are one OCA group; seen on IB
+    // paper on 2026-12-22, an option bracket's take profit cancelled after the entry filled).
+    bool exit_cancel_cancels_other{false};
+    // Decision 0020: option brackets on the option's own price only on paper accounts, while the broker's handling of them
+    // is still being checked there (IB until QB1's answers are recorded).
+    bool premium_option_brackets_paper_only{false};
     // The broker holds an order until another contract's price meets a trigger (OrderRequest::trigger; B9: IB's price
     // conditions). A router without it refuses an op that carries a trigger (op_problem).
     bool conditional_exits{false};

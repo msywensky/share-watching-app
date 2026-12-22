@@ -351,6 +351,35 @@ inline void broker_conformance(BrokerTarget& t) {
                 REQUIRE(cf::wait([&] { return rec.state(refs[2]) == OrderState::Cancelled; }));
                 CHECK_FALSE(cf::exec_for_ref(rec, refs[2]));
             }
+            if (caps.exit_cancel_cancels_other) {
+                // A router that says one exit's cancel takes the other (IB's OCA group): after the fill, cancelling the take
+                // profit cancels the stop loss too, and nothing else is sent for it.
+                SECTION("one exit's cancel takes the other exit, as the router says") {
+                    REQUIRE(t.fill);
+                    const auto rs = cf::dispatch_bracket(t, ops);
+                    for (const auto& r : rs) REQUIRE(r.sent);
+                    const auto ids = ids_of(rs);
+                    for (const auto& ref : refs) REQUIRE(cf::wait([&] { return rec.state(ref) == OrderState::Working; }));
+                    t.fill(ids[0], refs[0], 1, entry);
+                    REQUIRE(cf::wait([&] { return rec.state(refs[0]) == OrderState::Filled; }));
+                    OrderOp cancel = ops[1];
+                    cancel.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                    cancel.kind = OrderOp::Cancel;
+                    cancel.broker_order_id = ids[1];
+                    REQUIRE(cf::dispatch(t, cancel).sent);
+                    REQUIRE(cf::wait([&] { return rec.state(refs[1]) == OrderState::Cancelled; }));
+                    REQUIRE(cf::wait([&] { return rec.state(refs[2]) == OrderState::Cancelled; }));
+                    CHECK(rec.state(refs[0]) == OrderState::Filled);
+                    // A cancel of the other exit sent anyway (Cancel exits sends both): its refusal changes nothing.
+                    OrderOp again = ops[2];
+                    again.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                    again.kind = OrderOp::Cancel;
+                    again.broker_order_id = ids[2];
+                    cf::dispatch(t, again);
+                    spin(150);
+                    CHECK(rec.state(refs[2]) == OrderState::Cancelled);
+                }
+            }
         }
     }
 

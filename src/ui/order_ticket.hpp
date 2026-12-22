@@ -79,6 +79,9 @@ public:
     // The box keeps decimals() at 4 for a sub-cent tier so any tick can be typed, but shows the precision of the tier at
     // this price, adding digits only when the value needs them (10.035 shows "10.035"): the text never hides the value.
     QString textFromValue(double v) const override;
+    // No value yet (the minimum) shows nothing: not 0.00, and not a special text such as a dash, beside which nothing
+    // typed is a number, so a click into the box couldn't type a level (Quick Trade's TP and SL rows).
+    void set_blank_at_minimum(bool on);
     Q_SIGNAL void user_edited();  // typed into or stepped (arrows, keys, wheel), even if the value didn't change
     bool can_step(int dir) const { return stepEnabled() & (dir > 0 ? StepUpEnabled : StepDownEnabled); }  // for the ticket's arrows
     // The box's width to show `text` whole, without scrolling it, in its font and style (frame and any arrows included).
@@ -89,6 +92,7 @@ protected:
 
 private:
     market::TickLadder ladder_;
+    bool blank_at_minimum_{false};
 };
 
 // What the confirmation shows beyond the order itself (the ticket fills it in).
@@ -130,11 +134,18 @@ struct BracketConfirmDetails {
     QString gain;       // at the target: "+$50.00"
     QString quote_now;  // as a single order's
     QStringList cautions;
+    // An option bracket's (QB3, decision 0020 T6): today's regular close as the exchange reads it ("13:00 ET", an early close
+    // included), empty when the calendar can't say; and whether the option expires today. The close caution is made from
+    // them, never from a fixed 16:00.
+    QString session_close;
+    bool expires_today{false};
 };
 
 // A bracket's confirmation (B6): the header strip, one row per leg (# · Leg · Side · Qty · Type and price · TIF · When),
 // what the legs do together, the cost, the loss at the stop and the gain at the target, the cautions, the countdown,
-// Back (the default) and Place 3 orders. One decision for the three; accepted only before it expires.
+// Back (the default) and Place 3 orders. One decision for the three; accepted only before it expires. An option bracket's
+// (B10's exits on the underlying, QB2's on the option's own price) says "Loss if filled at stop", since its stop can fill
+// worse or not at all, and when its exits end.
 class BracketConfirmDialog : public QDialog {
     Q_OBJECT
 public:

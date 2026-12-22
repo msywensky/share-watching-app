@@ -438,6 +438,77 @@ As built (2026-12-21, `feat/quick-trade-tpsl-qb2`):
 - Dark and light screenshots from a hidden `[.screenshot]` case, as B10's: a demo contract loaded, TP / SL on, Option
   price, then Stock price with the demo broker's `Underlying` test switch on.
 
+As built (2026-12-22, `feat/quick-trade-tpsl-qb3`):
+
+- **What each broker offers today.** The demo broker offers Option price (and Stock price only under its B10 test
+  switch). IB offers both: the owner turned `set_premium_option_brackets` on in the app (`src/ib/ib_entry.cpp`,
+  2026-12-22) before QB1's answers, to run QB1's spike and check Quick Trade's two bases in one paper session. The class
+  default stays off, so the tests still check both states. Paper accounts only until QB1's answers are accepted
+  (`set_premium_option_brackets_paper_only`; `bracket.options.paper` refuses it on a live account). Alpaca offers
+  neither until QB5: the switch is greyed and says why.
+- **The panel's state** (`src/ui/quick_trade.{hpp,cpp}`): what the owner chose (`tpsl_wanted_`, `basis_wanted_`, saved
+  with the chain window as `tpsl: {on, basis}`) and what is on show (`basis_`, falling back to the other basis where the
+  account's broker doesn't offer the chosen one). Each row is a value and whether it was typed; a row not typed follows
+  the entry. The round trip keeps the last conversion (`kept_`: the levels before and after and the snapshot's two
+  mids), and goes back to the levels as they were only when nothing was typed since and the mids are the same.
+- **The conversion** reads one snapshot: the underlying's and the option's mids from the order service's quotes, the
+  years to expiry from the calendar, the risk-free rate, and the IV from the option's mid. A row converted to Stock
+  price is snapped to the trigger grid; to Option price, to the option's ladder and at least one tick. When it can't
+  convert (a quote missing, no time to expiry, no IV, a premium no level gives), the basis and both levels stay and the
+  status line says why. With nothing typed there is nothing to convert: the basis changes whatever the quotes, and
+  following Stock price rows have no level (BUY off, the line saying why) until the quotes are live.
+- **Stock price** uses B10's draft (`ui::option_bracket_draft` with `UnderlyingExits`), Market exits, and Settings →
+  Trading's trigger method and regular-hours choice. The underlying's contract comes from a second `OrderFormCore`
+  (`und_form_`), looked up once per broker and underlying; until it answers, BUY is off and the line says "Looking up
+  AAA at …".
+- **Option price** uses `PremiumExits`: a Limit take profit and a stop of Settings → Trading's type
+  (`quick_trade_stop_type`); a stop-limit's limit is `bracket_stop_limit_ticks` below the stop.
+- **The status line:** a ticked bracket warning gives way to "Risk · Reward" (its box stays, to be unticked); an
+  outcome ("Bracket sent", "Bracket not sent: …") shows above it until a field changes. When the order service refuses
+  at submit, the line names the rule that refused (a quote that moved through a level, positions not loaded on a new
+  connection), not only "a check failed".
+- **Acknowledgements** for the bracket are a set of their own (`acks_bracket_`), cleared when the switch, the basis,
+  the contract or the account changes.
+- **The held line** reads "N contracts · M in TP/SL · K in other sells" through `OrderService::bracket_exits_holding`,
+  and SELL's "available" falls by the exits' hold.
+- **The Orders dock:** a working leg of a group whose orders don't fit together (`bracket_problem`) reads "… · cancel
+  only", with why in its tooltip, and Modify is off for it.
+- **The confirmation** (`BracketConfirmDialog`): the premium how-text, "Loss if filled at stop" for every option
+  bracket, and a close caution: for an option expiring that day, that it and its exits end at the close; otherwise that
+  the three are Day orders ending at today's close; both with the session's actual close ("13:00 ET" on an early close)
+  from `calendar_close`. The chart ticket's option brackets show the same.
+- **Settings → Trading:** "Quick Trade TP starts at" (+1 to +500 %), "Quick Trade SL starts at" (−1 to −95 %) and
+  "Quick Trade SL type" (Stop, Stop limit). A stored value out of range reads as the default.
+- **`watched_price`'s refusal** now says to choose the broker for "Live stocks" in Settings → Brokers ("Use for").
+- **Stop limit is offered before QB1 confirms it** (part 5 asks for only the types QB1 verifies). If QB1 finds IB
+  doesn't hold a STP LMT child on an option, `QuickTradeTpslDefaults::stop_types` drops it.
+- Changed by QB3's code and trading-safety reviews:
+  - **Settings are read at a new contract and again at each press**, never on a refresh (each read is a query on the
+    user store, behind the journal's writes). A stop type or trigger setting changed with a contract loaded is what the
+    press uses, and a new warning it brings is acknowledged before anything is confirmed; the starting percentages wait
+    for the next contract. The SL row's tooltip names the stop's type.
+  - **The estimate reads live quotes only**, by the price-following rule (two-sided, streaming, not delayed, fresh). A
+    stale or delayed quote gives no estimate: a conversion stays with the reason, Stock price's following rows have no
+    level (BUY off), and the "≈" figures show "—".
+  - **A failed lookup of the underlying is asked again** on the owner's next choice (a contract loaded, the switch
+    turned on, the basis chosen) or on a new connection, never on a refresh.
+  - **The status line:** a basis change that couldn't convert says why at once, below a refusal, until its cause clears
+    (the quotes live again) or a field changes. The bracket's warning boxes show whenever there are warnings, under any
+    message.
+  - **BUY sends what it said:** a click when TP / SL's availability changed since the button was drawn sends nothing.
+  - Turning TP / SL on or off clears the plain buy's and sell's acknowledgements too.
+  - The dialog's countdown ends with the service's confirmation, on its clock (the chart ticket and the order ticket
+    still count 30 s from the dialog, and the service refuses an expired one).
+  - The Day-order caution outside a session says the exits end at the close of the session they work in.
+  - In Stock price the "≈" notes are muted, as design C shows them.
+- Changed after the owner's paper session (2026-12-22):
+  - **The panel asks for the underlying's bid and ask** (`sync_underlying_quote`: `und_form_` holds the stock's
+    `SnapshotTopic` with trades and quotes, as the option's own) while it is shown with a contract and TP / SL on. Nothing
+    else on the chain asked for them (its underlying row takes trades only), so on IB the stock's bid went stale within
+    seconds, and Stock price's check (`watched_price`, strict and fresh) turned BUY off with "The bid is older than 5 s".
+  - **A row with no level is blank**, not a dash (`LadderSpinBox::set_blank_at_minimum`). Typed beside the dash, no
+    digit made a number, so a click into the box couldn't type a level at all.
+
 ### QB4. IB polish and the owner's paper check
 
 - Narrow window and font scaling with the two extra rows. Decision 0020 "as built", RUNTIME_MODEL (the panel's new

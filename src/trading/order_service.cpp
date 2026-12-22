@@ -791,14 +791,15 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
         // no acknowledgement and is never blocked (it only reduces risk); the Orders panel asks with this text first.
         const auto* e = bracket_leg(target->request.bracket_id, market::BracketRole::Entry);
         const bool bought = e && e->filled() > kEps;
+        const bool option = target->request.instrument.is_option();
         QString text;
         if (market::is_exit(target->request.bracket_role))
             text = bought ? tr("This broker cancels the whole bracket with this order: the other exit is cancelled too, and the position is "
                                "left with no exit. Cancel both?")
                           : tr("This broker cancels the whole bracket with this order: the entry and the other exit are cancelled too.");
         else
-            text = bought ? tr("This broker cancels the whole bracket with its entry: the exits of the shares already filled are cancelled "
-                               "too, and those shares are left with no exit. Cancel all three?")
+            text = bought ? tr("This broker cancels the whole bracket with its entry: the exits of the %1 already filled are cancelled "
+                               "too, and those %1 are left with no exit. Cancel all three?").arg(option ? tr("contracts") : tr("shares"))
                           : tr("This broker cancels the whole bracket with its entry: both exits are cancelled too.");
         add(Issue::Notice, "bracket.cancel_all", text);
     } else if (cancel && target && market::is_exit(target->request.bracket_role) && live_order(*target)) {
@@ -812,9 +813,26 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
                             role_filled(id, market::BracketRole::StopLoss);
         const QString what = stop ? tr("stop loss") : tr("take profit");
         const QString none = stop ? tr("no stop") : tr("no target");
-        const QString n = qty_text(held) + (held == 1 ? tr(" share") : tr(" shares"));
+        const bool option = target->request.instrument.is_option();
+        const QString n = qty_text(held) + (option ? (held == 1 ? tr(" contract") : tr(" contracts")) : (held == 1 ? tr(" share") : tr(" shares")));
+        // IB: the two exits are one group, so this cancel takes the other exit too (the entry stays).
+        const bool takes_other = b && b->router && b->router->capabilities().exit_cancel_cancels_other && other && live_order(*other);
         QString text;
-        if (e && entry_may_fill(*e))
+        if (takes_other) {
+            const QString other_what = stop ? tr("take profit") : tr("stop loss");
+            // Seen on IB paper with the entry filled; with the entry still open, IB is expected to do the same (QB1, B3).
+            if (e && entry_may_fill(*e))
+                text = held > kEps ? tr("This broker is expected to cancel the %1 with the %2, but not the entry, which may still fill: "
+                                        "the position (%3 held) and what the entry may still buy would have no exit. Cancel both "
+                                        "exits anyway?")
+                                         .arg(other_what, what, n)
+                                   : tr("This broker is expected to cancel the %1 with the %2, but not the entry, which may still fill: "
+                                        "what it buys would have no exit. Cancel both exits anyway?")
+                                         .arg(other_what, what);
+            else if (held > kEps)
+                text = tr("This broker cancels the %1 with the %2: the position (%3 held) would stay open with no exit. Cancel both "
+                          "exits?").arg(other_what, what, n);
+        } else if (e && entry_may_fill(*e))
             text = held > kEps ? tr("The position (%1 held) and what the entry may still buy would have %2. Cancel the %3 anyway?")
                                      .arg(n, none, what)
                                : tr("The entry may still fill: what it buys would have %1. Cancel the %2 anyway?").arg(none, what);
@@ -1700,6 +1718,10 @@ QVector<Issue> OrderService::validate_bracket(const BracketDraft& d, const QSet<
         if (premium && !caps.option_bracket_modes.contains(market::OptionBracketMode::Premium))
             out.push_back(Issue{Issue::Refusal, "bracket.options",
                                 tr("This broker can't hold an option bracket's exits on the option's own price here."), {}, false});
+        else if (premium && caps.premium_option_brackets_paper_only && paper_of(legs[0].broker, legs[0].account) != market::PaperFlag::Paper)
+            out.push_back(Issue{Issue::Refusal, "bracket.options.paper",
+                                tr("Exits on the option's own price are still being checked on paper with this broker, so they "
+                                   "aren't offered on a live account yet."), {}, false});
     } else if (legs[0].instrument.kind != InstrumentKind::Stock && legs[0].instrument.kind != InstrumentKind::Etf) {
         out.push_back(Issue{Issue::Refusal, "bracket.kind", tr("Brackets are for stocks, ETFs and options."), {}, false});
     }
@@ -1793,13 +1815,19 @@ std::optional<double> OrderService::watched_price(const Instrument& in, const QS
     };
     if (!in.valid()) return no(tr("this symbol isn't in the current symbol list."));
     const auto q = quote(in);
-    if (!q) return no(tr("there is no %1 quote. Open %1's chart with live data from this broker, then try again.").arg(sym));
+    // The bid and ask stream while a window asks for them: the ticket, Quick Trade (the option and its underlying), and a
+    // chart while it draws the app's orders or a bracket being drawn. What the owner can change is where live data comes
+    // from (Settings → Brokers, "Use for"), not which window is open.
+    if (!q)
+        return no(tr("there is no %1 quote yet. It must come from this broker: choose it for \"Live stocks\" in Settings → "
+                     "Brokers (\"Use for\"), then try again.").arg(sym));
     // The bid and ask from the broker, and for the last-trade method the last trade too: each has its own source.
     const QString& other = q->quote_provider != broker_id ? q->quote_provider
                            : method == market::TriggerMethod::Last && q->provider != broker_id ? q->provider
                                                                                                : broker_id;
     if (other != broker_id)
-        return no(tr("its live data comes from %1, not from this broker. Use this broker for live data, then try again.")
+        return no(tr("its live data comes from %1, not from this broker. Choose this broker for \"Live stocks\" in Settings → "
+                     "Brokers (\"Use for\"), then try again.")
                       .arg(other.isEmpty() ? tr("another source") : other));
     if (q->delayed) return no(tr("this broker's data for it is delayed, so the exits could fire late, or never."));
     // The feed's own word for the symbol: anything but streaming (offline after a lost connection, off, a snapshot) means the

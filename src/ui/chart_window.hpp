@@ -315,6 +315,11 @@ private:
     QLabel* status_;
     hub::Subscription live_demand_;
     QPair<InstrumentId, int> demand_key_{0, 0};  // what live_demand_ asks for: kept while unchanged
+    // The chart draws one of the app's orders, or a bracket being drawn: its live demand asks for the bid and ask too. A
+    // drag is checked against them (an option exit's level against the underlying's quote from its broker, a live stop
+    // against the market), and a chart's own demand is trades only.
+    bool orders_need_quotes_{false};
+    void set_orders_need_quotes(bool on);
     QPointer<QWidget> workspace_;
     hub::Subscription feed_sub_;
     // The legend's day's change and the Pre/Post price tag: the quote's previous close and latest price (QuoteService's

@@ -1577,7 +1577,8 @@ TEST_CASE("the ticket's option mode: the contract from the chain, the levels on 
     CHECK_FALSE(t->held_note()->isHidden());
     CHECK(t->held_note()->text().contains("Held by"));
     CHECK(t->estimate_note()->text().contains("IV"));
-    CHECK(t->quantity_box()->suffix() == " contracts");
+    CHECK(t->quantity_box()->suffix().isEmpty());  // the unit is beside the box, out of the way of typing
+    CHECK(t->quantity_unit()->text() == "contracts");
     // Ready: the service passes the bracket.
     INFO(codes(t->issues()).toStdString());
     CHECK(t->review_button()->isEnabled());
@@ -1643,7 +1644,8 @@ TEST_CASE("the ticket's option mode: the contract from the chain, the levels on 
     SECTION("back to shares: a stock draft again") {
         t->shares_button()->click();
         CHECK_FALSE(t->plan().option);
-        CHECK(t->quantity_box()->suffix() == " shares");
+        CHECK(t->quantity_box()->suffix().isEmpty());
+        CHECK(t->quantity_unit()->text() == "shares");
         CHECK(t->held_note()->isHidden());
     }
 }
