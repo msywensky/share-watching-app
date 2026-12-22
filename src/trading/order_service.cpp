@@ -1815,8 +1815,9 @@ std::optional<double> OrderService::watched_price(const Instrument& in, const QS
     };
     if (!in.valid()) return no(tr("this symbol isn't in the current symbol list."));
     const auto q = quote(in);
-    // QB3: the chart and Quick Trade both hold the quote while they show it; what the owner can change is where live data
-    // comes from (Settings → Brokers, "Use for"), not which window is open.
+    // The bid and ask stream while a window asks for them: the ticket, Quick Trade (the option and its underlying), and a
+    // chart while it draws the app's orders or a bracket being drawn. What the owner can change is where live data comes
+    // from (Settings → Brokers, "Use for"), not which window is open.
     if (!q)
         return no(tr("there is no %1 quote yet. It must come from this broker: choose it for \"Live stocks\" in Settings → "
                      "Brokers (\"Use for\"), then try again.").arg(sym));

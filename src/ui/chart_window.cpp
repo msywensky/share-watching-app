@@ -1069,7 +1069,8 @@ void ChartWindow::update_live_demand() {
         return;
     }
     // Chart windows have priority Chart (design §5.3); intraday charts also want finished minute bars.
-    const int channels = hub::TradesChannel | hub::SessionBarChannel | (interval_intraday(iv_) ? hub::FinalBarsChannel : 0);
+    const int channels = hub::TradesChannel | hub::SessionBarChannel | (interval_intraday(iv_) ? hub::FinalBarsChannel : 0) |
+                         (orders_need_quotes_ ? hub::QuotesChannel : 0);
     // An unchanged demand keeps its subscription, so showing and hiding the Trade history view doesn't drop and re-add it.
     if (live_demand_.active() && demand_key_ == qMakePair(in_.id, channels)) return;
     live_demand_ = ctx_.hub->subscribe(hub::TradeTopic{in_.id}, this, [](const hub::TradeEvent&) {}, hub::Throttle::latest(1000),
@@ -2288,6 +2289,7 @@ void ChartWindow::rebuild_orders() {
     const QString key = orders_account();
     if (!ctx_.orders || key.isEmpty() || !in_.valid()) {
         view_->set_order_overlay({});
+        set_orders_need_quotes(false);
         refresh_card();
         return;
     }
@@ -2331,8 +2333,20 @@ void ChartWindow::rebuild_orders() {
     auto overlay = chart_orders(svc->orders(), in_.symbol(), broker, account, env);
     // The draft's dashed lines on top (B6).
     if (bracket_ticket_) overlay.lines += bracket_draft_lines(bracket_ticket_->plan(), env.decimals, in_.currency, in_.symbol());
+    // The app's order lines and a draft's need the bid and ask live (a drag is checked against them); a position label and
+    // an outside order don't.
+    set_orders_need_quotes(!bracket_ticket_.isNull() ||
+                           std::any_of(overlay.lines.cbegin(), overlay.lines.cend(), [](const chart::OrderLine& l) {
+                               return l.draft || (!l.outside && l.role != chart::OrderLineRole::Position);
+                           }));
     view_->set_order_overlay(std::move(overlay));
     refresh_card();
+}
+
+void ChartWindow::set_orders_need_quotes(bool on) {
+    if (on == orders_need_quotes_) return;
+    orders_need_quotes_ = on;
+    update_live_demand();
 }
 
 QString ChartWindow::chart_status() const { return status_->text(); }

@@ -1087,6 +1087,29 @@ TEST_CASE("Flatten on a broker whose one cancel takes the group waits for the br
     CHECK(c.w->chart_status().endsWith(")"));  // the refusal, named
 }
 
+TEST_CASE("a chart drawing the app's orders asks for the bid and ask live, and stops once they're gone", "[chart][working][live]") {
+    // A drag is checked against the bid and ask (an option exit's level against the underlying's quote, a live stop against
+    // the market). A chart's own demand is trades only, so with no ticket open the quote went stale while the bars moved
+    // (seen on IB paper, 2026-12-22: "older than 5 s" on an option exit's drag).
+    WorkRig c;
+    c.paint();
+    const QString key = QString::number(c.demo1.id);
+    REQUIRE(wait_until([&] { return c.w->holds_live_demand(); }, 2000));
+    CHECK((c.rig.hub.demand_channels("trade", key) & hub::TradesChannel) != 0);
+    CHECK((c.rig.hub.demand_channels("trade", key) & hub::QuotesChannel) == 0);
+    const auto r = c.working_bracket();
+    REQUIRE(wait_until([&] { return (c.rig.hub.demand_channels("trade", key) & hub::QuotesChannel) != 0; }, 2000));
+    CHECK((c.rig.hub.demand_channels("trade", key) & hub::TradesChannel) != 0);
+    for (const auto& ref : r.order_refs) (void)c.rig.svc->cancel(ref);
+    REQUIRE(c.rig.spin_until([&] {
+        for (const auto& ref : r.order_refs)
+            if (c.rig.order(ref).state != OrderState::Cancelled) return false;
+        return true;
+    }));
+    REQUIRE(wait_until([&] { return (c.rig.hub.demand_channels("trade", key) & hub::QuotesChannel) == 0; }, 2000));
+    CHECK(c.w->holds_live_demand());  // the chart still streams its trades
+}
+
 TEST_CASE("a single order on a broker that replaces is drawn as its new order, the old price as a ghost", "[chart][working]") {
     demo::DemoBroker::Options o;
     o.replace_mode = true;

@@ -361,6 +361,14 @@ B3's paper test now prints which name TWS reports.
 
 ## B10 paper check (owner, to fill in)
 
+**Seen on IB paper, 2026-12-22 (the owner's QB3 session, option brackets on SPCX placed from Quick Trade on Stock
+price):** item 1 holds: one bracket's take profit fired when SPCX reached its level and TWS cancelled the stop; another's
+stop fired and TWS cancelled the take profit. Item 4 found a bug: a drag of the stop was refused ("older than 5 s")
+while the chart's bars moved. The chart's live demand asked for trades only, so once Quick Trade moved on nothing asked
+IB for SPCX's bid and ask, and the order service's strict quote went stale. The chart now asks for them while it draws
+the app's orders or a bracket draft (`ChartWindow::orders_need_quotes_`). The option chain's demand for the underlying is
+trades only too; Quick Trade asks for the underlying's quotes itself while it shows a contract.
+
 In regular hours, on IB paper (the assistant asks before placing anything):
 1. An option bracket on SPY from its chart (IB live data for SPY), with the levels a few cents either side of SPY. Does IB
    send an exit when SPY crosses its level, and does the other exit cancel?
