@@ -277,10 +277,11 @@ bool decode_open_order(FieldReader& r, OpenOrder& out) {
     r.raw();     // sweepToFill
     o.all_or_none = r.boolean();
     skip(r, 1);  // minQty
-    skip(r, 3);  // ocaType, eTradeOnly, firmQuoteOnly
+    o.oca_type = r.i32();
+    skip(r, 2);  // eTradeOnly, firmQuoteOnly
     skip(r, 1);  // nbboPriceCap
     o.parent_id = r.i32();
-    skip(r, 1);  // triggerMethod
+    o.trigger_method = r.i32();
     skip(r, 2);  // volatility, volatilityType
     const QString dn_type = r.text();
     r.raw();  // deltaNeutralAuxPrice
@@ -347,8 +348,8 @@ bool decode_completed_order(FieldReader& r, OpenOrder& out) {
     r.raw();     // sweepToFill
     o.all_or_none = r.boolean();
     skip(r, 1);  // minQty
-    skip(r, 1);  // ocaType
-    skip(r, 1);  // triggerMethod
+    o.oca_type = r.i32();
+    o.trigger_method = r.i32();
     skip(r, 2);  // volatility, volatilityType
     const QString dn_type = r.text();
     r.raw();  // deltaNeutralAuxPrice
