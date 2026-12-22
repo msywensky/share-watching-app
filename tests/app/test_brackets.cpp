@@ -459,6 +459,41 @@ TEST_CASE("an exit cancelled alone says what the position, or what the entry may
     CHECK(notice(r.order_refs[1]) == "The position (10 shares held) would stay open with no exit. Cancel the take profit?");
 }
 
+TEST_CASE("where one exit's cancel takes the other (IB) the notice says both go and the entry stays", "[trading][bracket][cancel]") {
+    demo::DemoBroker::Options o;
+    o.exit_cancel_cancels_other = true;  // IB-like: the exits are one OCA group, the entry isn't in it
+    TradeRig rig(o);
+    const auto r = send_bracket(rig, bracket(rig, Side::Buy, 10, 9.90, 10.40, 9.60));
+    REQUIRE(r.sent);
+    REQUIRE(rig.spin_until([&] { return all_working(rig, r); }));
+    auto notice = [&](const QString& ref) -> QString {
+        const auto list = rig.svc->validate({market::OrderOp::Cancel, {}, ref});
+        CHECK_FALSE(swa::orders::blocks(list, {}));  // a cancel is never blocked
+        for (const auto& i : list) {
+            CHECK(i.code != "bracket.cancel_all");  // the entry is never cancelled with an exit here
+            if (i.code == "bracket.exit_alone") return i.text;
+        }
+        return {};
+    };
+    CHECK(notice(r.order_refs[1]) ==
+          "This broker cancels the stop loss with the take profit, and the entry stays working: what it buys would have no exit. "
+          "Cancel both exits anyway?");
+    rig.broker->fill(leg(rig, r, 0).broker_order_id, 4, 9.90);
+    REQUIRE(rig.spin_until([&] { return leg(rig, r, 0).filled() == Catch::Approx(4); }));
+    CHECK(notice(r.order_refs[2]) ==
+          "This broker cancels the take profit with the stop loss, and the entry stays working: the position (4 shares held) and "
+          "what the entry may still buy would have no exit. Cancel both exits anyway?");
+    rig.broker->fill(leg(rig, r, 0).broker_order_id, 6, 9.90);
+    REQUIRE(rig.spin_until([&] { return leg(rig, r, 0).state == OrderState::Filled; }));
+    CHECK(notice(r.order_refs[1]) ==
+          "This broker cancels the stop loss with the take profit: the position (10 shares held) would stay open with no exit. "
+          "Cancel both exits?");
+    // And it does: one cancel, both exits gone, the position kept.
+    REQUIRE(rig.svc->cancel(r.order_refs[1]).sent);
+    REQUIRE(rig.spin_until([&] { return leg(rig, r, 1).state == OrderState::Cancelled && leg(rig, r, 2).state == OrderState::Cancelled; }));
+    CHECK(leg(rig, r, 0).state == OrderState::Filled);
+}
+
 TEST_CASE("a bracket's leg can't be placed alone", "[trading][bracket][validate]") {
     TradeRig rig;
     auto d = rig.place(TradeRig::stock(), Side::Sell, 10, 10.40);

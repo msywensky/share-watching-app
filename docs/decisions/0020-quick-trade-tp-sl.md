@@ -119,6 +119,10 @@ spike and checks Quick Trade's two bases in the same paper session. If QB1 finds
 an option, or leaves the children larger than the parent filled, the switch goes off again (or the fail-closed rule is
 added) before anything else.
 
+Seen in that session (decision 0018 has the details): on IB, cancelling a bracket's take profit after the entry filled
+cancelled the stop too. QB1's question 4 ("the target cancelled: does the stop stay?") is answered no; the app now says
+so before the cancel.
+
 ## QB1 paper spike (to fill in)
 
 The questions are in the plan, QB1. Record the answers here, with no prices, contracts or ids (THIRD_PARTY_NOTICES,

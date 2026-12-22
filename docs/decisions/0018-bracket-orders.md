@@ -80,6 +80,14 @@ in the plan's B3 by hand. Record here:
 - **The app's cancel of orphan exits racing TWS's own** (error 161 or 10147). It should show only as a notice.
 - **The stop loss's trigger method** as TWS shows it on the attached stop (B3 keeps IB's default; see the plan's B3 note).
 
+**Seen on IB paper, 2026-12-22 (the owner's QB3 session):** cancelling one exit cancels the other. An option bracket
+(market entry of 10, filled; a limit take profit and a stop on the option's own price) had its take profit cancelled
+from the Orders dock: the app sent one cancel, and TWS reported the stop Cancelled 0.06 s later, then the take profit.
+The exits are one OCA group and the entry isn't in it, so B8's assumption that one cancel takes one order on IB was
+wrong. The IB router now says `exit_cancel_cancels_other`: the dock's notice says both exits go and the entry stays,
+and Flatten waits for TWS's word when its second cancel is refused as already done. Whether the same holds while the
+entry is still working is for QB1's spike and the B3 checklist.
+
 ## B4 paper check (owner, to fill in)
 
 On an Alpaca paper account, in regular hours, through the app once B6 or B7 can place a bracket, or with a test like

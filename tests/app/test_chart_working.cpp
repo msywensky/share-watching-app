@@ -1069,7 +1069,8 @@ TEST_CASE("Flatten sizes the close only from positions that include the bracket'
 
 TEST_CASE("Flatten on a broker whose one cancel takes the group waits for the broker's word", "[chart][working][flatten]") {
     demo::DemoBroker::Options o;
-    o.replace_mode = true;  // cancel_cancels_bracket, as Alpaca
+    SECTION("the whole group, as Alpaca") { o.replace_mode = true; }
+    SECTION("the other exit, as IB (its second cancel may be refused as already done)") { o.exit_cancel_cancels_other = true; }
     WorkRig c(o);
     const auto r = c.working_bracket();
     c.fill_entry(r);

@@ -791,14 +791,15 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
         // no acknowledgement and is never blocked (it only reduces risk); the Orders panel asks with this text first.
         const auto* e = bracket_leg(target->request.bracket_id, market::BracketRole::Entry);
         const bool bought = e && e->filled() > kEps;
+        const bool option = target->request.instrument.is_option();
         QString text;
         if (market::is_exit(target->request.bracket_role))
             text = bought ? tr("This broker cancels the whole bracket with this order: the other exit is cancelled too, and the position is "
                                "left with no exit. Cancel both?")
                           : tr("This broker cancels the whole bracket with this order: the entry and the other exit are cancelled too.");
         else
-            text = bought ? tr("This broker cancels the whole bracket with its entry: the exits of the shares already filled are cancelled "
-                               "too, and those shares are left with no exit. Cancel all three?")
+            text = bought ? tr("This broker cancels the whole bracket with its entry: the exits of the %1 already filled are cancelled "
+                               "too, and those %1 are left with no exit. Cancel all three?").arg(option ? tr("contracts") : tr("shares"))
                           : tr("This broker cancels the whole bracket with its entry: both exits are cancelled too.");
         add(Issue::Notice, "bracket.cancel_all", text);
     } else if (cancel && target && market::is_exit(target->request.bracket_role) && live_order(*target)) {
@@ -812,9 +813,24 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
                             role_filled(id, market::BracketRole::StopLoss);
         const QString what = stop ? tr("stop loss") : tr("take profit");
         const QString none = stop ? tr("no stop") : tr("no target");
-        const QString n = qty_text(held) + (held == 1 ? tr(" share") : tr(" shares"));
+        const bool option = target->request.instrument.is_option();
+        const QString n = qty_text(held) + (option ? (held == 1 ? tr(" contract") : tr(" contracts")) : (held == 1 ? tr(" share") : tr(" shares")));
+        // IB: the two exits are one group, so this cancel takes the other exit too (the entry stays).
+        const bool takes_other = b && b->router && b->router->capabilities().exit_cancel_cancels_other && other && live_order(*other);
         QString text;
-        if (e && entry_may_fill(*e))
+        if (takes_other) {
+            const QString other_what = stop ? tr("take profit") : tr("stop loss");
+            if (e && entry_may_fill(*e))
+                text = held > kEps ? tr("This broker cancels the %1 with the %2, and the entry stays working: the position (%3 held) and "
+                                        "what the entry may still buy would have no exit. Cancel both exits anyway?")
+                                         .arg(other_what, what, n)
+                                   : tr("This broker cancels the %1 with the %2, and the entry stays working: what it buys would have "
+                                        "no exit. Cancel both exits anyway?")
+                                         .arg(other_what, what);
+            else if (held > kEps)
+                text = tr("This broker cancels the %1 with the %2: the position (%3 held) would stay open with no exit. Cancel both "
+                          "exits?").arg(other_what, what, n);
+        } else if (e && entry_may_fill(*e))
             text = held > kEps ? tr("The position (%1 held) and what the entry may still buy would have %2. Cancel the %3 anyway?")
                                      .arg(n, none, what)
                                : tr("The entry may still fill: what it buys would have %1. Cancel the %2 anyway?").arg(none, what);

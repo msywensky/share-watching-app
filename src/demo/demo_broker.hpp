@@ -43,6 +43,9 @@ public:
         // Decision 0020: an option bracket's exits on the option's own price, held by the broker, its stop triggered from
         // the option's quotes. On, so --demo shows TP / SL on Quick Trade; a test turns it off to show the refusal.
         bool premium_option_brackets{true};
+        // Tests: cancelling one exit cancels the other, the entry staying, as IB does with its OCA group
+        // (BrokerCapabilities::exit_cancel_cancels_other).
+        bool exit_cancel_cancels_other{false};
     };
     struct Faults {
         bool drop_acks{false};       // no status after a place, amend or cancel (the order stays unacknowledged)

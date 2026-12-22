@@ -213,6 +213,9 @@ market::BrokerCapabilities IbOrderRouter::capabilities() const {
     c.brackets = true;            // B3: a parent and two attached children, only the last write transmitting
     c.bracket_leg_modify = true;  // a child is modified by re-sending it with its id, parentId and OCA group
     c.conditional_exits = kConditionalExits;  // B9: price conditions, re-sent with every modify
+    // The exits are one OCA group (the entry isn't in it): TWS cancels the other exit when one is cancelled (IB paper,
+    // 2026-12-22). One cancel never takes the entry.
+    c.exit_cancel_cancels_other = true;
     // B10's exits on the underlying's price; decision 0020's on the option's own, once QB1 confirms them.
     c.option_bracket_modes = {market::OptionBracketMode::Underlying};
     if (premium_brackets_) c.option_bracket_modes.insert(market::OptionBracketMode::Premium);
