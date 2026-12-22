@@ -1590,8 +1590,11 @@ bool QuickTradePanel::choose_basis(TpslBasis to) {
         nsl = kept_.sl;
     } else if (loaded()) {
         // T2: one snapshot converts both rows. A following row keeps following (its level comes from the same estimate); a
-        // typed one is converted and snapped to the other grid. Either failing keeps the basis and both levels.
-        if (!s.ok()) return stay(snapshot_problem(s), true);
+        // typed one is converted and snapped to the other grid. Either failing keeps the basis and both levels. With
+        // nothing typed there is nothing to convert: the basis changes, and following Stock price rows have no level (BUY
+        // off, the line saying why) until the quotes are live.
+        const bool convert = (tp_.typed && std::isfinite(tp_.value)) || (sl_.typed && std::isfinite(sl_.value));
+        if (convert && !s.ok()) return stay(snapshot_problem(s), true);
         for (const bool tp : {true, false}) {
             const Row& from = tp ? tp_ : sl_;
             Row& out = tp ? ntp : nsl;

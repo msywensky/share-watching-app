@@ -454,7 +454,8 @@ As built (2026-12-22, `feat/quick-trade-tpsl-qb3`):
   years to expiry from the calendar, the risk-free rate, and the IV from the option's mid. A row converted to Stock
   price is snapped to the trigger grid; to Option price, to the option's ladder and at least one tick. When it can't
   convert (a quote missing, no time to expiry, no IV, a premium no level gives), the basis and both levels stay and the
-  status line says why.
+  status line says why. With nothing typed there is nothing to convert: the basis changes whatever the quotes, and
+  following Stock price rows have no level (BUY off, the line saying why) until the quotes are live.
 - **Stock price** uses B10's draft (`ui::option_bracket_draft` with `UnderlyingExits`), Market exits, and Settings →
   Trading's trigger method and regular-hours choice. The underlying's contract comes from a second `OrderFormCore`
   (`und_form_`), looked up once per broker and underlying; until it answers, BUY is off and the line says "Looking up

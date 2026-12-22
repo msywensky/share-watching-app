@@ -844,10 +844,29 @@ TEST_CASE("switching the basis converts the levels through the estimate, and bac
         CHECK(u.qt->status_text() == "No estimate for AAA: no option quote.");
         CHECK(u.qt->basis_box()->currentData().toInt() == int(TpslBasis::Premium));
     }
+    SECTION("nothing typed: the basis changes with no estimate, and the following rows say why they have no level") {
+        TpslUi u;
+        u.load(u.call);
+        u.on(TpslBasis::Premium);
+        u.have_opt = false;
+        REQUIRE(u.qt->choose_basis(TpslBasis::Stock));
+        REQUIRE(wait_for([&] { return u.qt->underlying_form()->contract().has_value(); }));
+        CHECK(u.qt->tpsl_basis() == TpslBasis::Stock);
+        CHECK_FALSE(std::isfinite(u.qt->tp_level()));
+        CHECK_FALSE(u.qt->buy_button()->isEnabled());
+        CHECK(u.qt->levels_problem().contains("No estimate for AAA"));
+        // A level typed in Stock price needs no estimate.
+        TpslUi::type(u.qt->tp_box(), 103.00);
+        CHECK(u.qt->tp_level() == 103.00);
+        u.have_opt = true;
+        u.qt->set_tpsl(true);
+        CHECK(std::isfinite(u.qt->sl_level()));
+    }
     SECTION("no underlying quote") {
         TpslUi u;
         u.load(u.call);
         u.on(TpslBasis::Premium);
+        TpslUi::type(u.qt->sl_box(), 3.40);
         u.have_und = false;
         CHECK_FALSE(u.qt->choose_basis(TpslBasis::Stock));
         CHECK(u.qt->status_text() == "No estimate for AAA: no AAA quote.");
