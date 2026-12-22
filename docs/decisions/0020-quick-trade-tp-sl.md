@@ -109,6 +109,11 @@ broker offers Option price, IB offers Stock price (Option price waits on QB1), a
 - T3: the switch and the basis are saved with the chain window; the levels are not.
 - T6: the confirmation names the session's actual close and says when the option expires that day.
 
+Changed by QB3's reviews: the estimate reads only live quotes (a stale or delayed one gives none, and Stock price's
+following rows then have no level); Settings → Trading's stop type and trigger settings are read again at each press; a
+failed lookup of the underlying is asked again on the owner's next choice or a new connection; BUY sends only what it
+said.
+
 ## QB1 paper spike (to fill in)
 
 The questions are in the plan, QB1. Record the answers here, with no prices, contracts or ids (THIRD_PARTY_NOTICES,

@@ -49,7 +49,14 @@ struct QuickTradeTpslDefaults {
     int tp_pct{50};
     int sl_pct{25};
     market::OrderType stop_type{market::OrderType::Stop};
+    // The chart ticket's saved bracket settings the panel's drafts use too (decision 0018): a stop-limit's ticks, and
+    // Stock price's trigger method and regular hours.
+    int stop_limit_ticks{10};
+    market::TriggerMethod trigger_method{market::TriggerMethod::Last};
+    bool trigger_rth{true};
+    // Read at a new contract and again at each press, never on a refresh (each read is a query on the user store).
     static QuickTradeTpslDefaults load(store::UserStore* u);
+    bool operator==(const QuickTradeTpslDefaults&) const = default;
     // The stop types offered: the ones QB1's paper spike is to confirm IB holds on an option (a saved type not among them falls
     // back to Stop).
     static QVector<market::OrderType> stop_types();
@@ -211,8 +218,11 @@ private:
         }
     };
     // What the conversion and the estimates are made from: the underlying's mid, the option's mid and the IV from them.
+    // The estimate's inputs, from live quotes only (the price-following rule): a stale, delayed or snapshot quote gives
+    // none, and says why in und_issue / mid_issue.
     struct Snapshot {
         double und{kNaN}, mid{kNaN}, iv{kNaN}, years{kNaN}, rate{0};
+        QString und_issue, mid_issue;
         bool ok() const { return std::isfinite(iv); }
     };
     Snapshot snapshot() const;
@@ -227,6 +237,7 @@ private:
     void refresh_tpsl();    // the switch, the dropdown, the rows, their boxes and notes
     void row_edited(bool take_profit);
     void start_underlying_lookup();
+    void retry_underlying_lookup();  // forgets a failed lookup, so the next refresh asks again
     void tpsl_fault_style();
     QString broker_name() const;  // the account's broker as Settings → Brokers names it
     // The bracket's confirmation shows beyond its legs: the cost, the loss at the stop, the gain at the target, the cautions.
@@ -331,6 +342,10 @@ private:
     QLabel* sl_note_{nullptr};
     QList<QWidget*> row_widgets_;  // the TP and SL rows' widgets, hidden while TP / SL is off
     QString und_lookup_key_;       // the broker and underlying the underlying's contract was asked for
+    quint64 und_lookup_gen_{0};    // the broker's connection when it was asked (a failed lookup is asked again on a new one)
+    QString convert_fail_;         // why the last basis change couldn't convert (the status line, until its cause clears)
+    bool convert_fail_quote_{false};  // ... and whether that cause was the estimate's quotes
+    bool buy_bracket_shown_{false};   // BUY read "BUY + TP/SL" (a click sends what the button said, or nothing)
 };
 
 }  // namespace swa::ui

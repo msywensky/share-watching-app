@@ -148,6 +148,10 @@ QuickTradeTpslDefaults QuickTradeTpslDefaults::load(store::UserStore* u) {
     const QString t = u->setting(kQuickTradeStopTypeKey, "stop").toString().trimmed().toLower();
     for (const auto type : stop_types())
         if (t == stop_type_key(type)) d.stop_type = type;  // anything else, or a type not offered: Stop
+    const auto bd = BracketDefaults::load(u);
+    d.stop_limit_ticks = bd.stop_limit_ticks;
+    d.trigger_method = bd.trigger_method;
+    d.trigger_rth = bd.trigger_rth;
     return d;
 }
 
@@ -225,7 +229,14 @@ QuickTradePanel::QuickTradePanel(AppContext& ctx, QWidget* parent)
     connect(und_form_, &OrderFormCore::contract_status_changed, this, [this] { refresh(); });
     connect(und_form_, &OrderFormCore::contract_resolved, this, [this] { refresh(); });
     connect(buy_, &QPushButton::clicked, this, [this] {
-        if (tpsl_on()) send_bracket();
+        // What the button said is what is sent: should TP / SL's availability have changed since it was drawn, nothing.
+        if (tpsl_on() != buy_bracket_shown_) {
+            transient_ = "TP / SL changed as you pressed BUY, so nothing was sent. Check the panel and press again.";
+            transient_kind_ = Kind::Err;
+            refresh();
+            return;
+        }
+        if (buy_bracket_shown_) send_bracket();
         else send(Side::Buy);
     });
     connect(sell_, &QPushButton::clicked, this, [this] { send(Side::Sell); });
@@ -542,6 +553,7 @@ QPushButton#qt_limit:disabled, QPushButton#qt_market:disabled { color: %4; backg
 QLabel#qt_tp_cap, QLabel#qt_tp_note { color: %6; }
 QLabel#qt_tp_cap, QLabel#qt_sl_cap { font-weight: bold; }
 QLabel#qt_sl_cap, QLabel#qt_sl_note { color: %7; }
+QLabel#qt_tp_note[estimate="true"], QLabel#qt_sl_note[estimate="true"] { color: %2; }
 QLabel#qt_tp_sym, QLabel#qt_sl_sym { color: %2; }
 )")
                             .arg(border.name(), muted.name(), dis_bg.name(), dis_fg.name(), QColor(kPaperColour).name(), t.buy.name(),
@@ -665,6 +677,7 @@ void QuickTradePanel::account_changed() {
     reset_rows();
     und_form_->reset_contract();
     und_lookup_key_.clear();
+    convert_fail_.clear();
     refresh();
 }
 
@@ -700,7 +713,10 @@ void QuickTradePanel::load(const Instrument& in, Follow mode) {
             underlying_ = und;
             und_form_->reset_contract();
             und_lookup_key_.clear();
+        } else {
+            retry_underlying_lookup();
         }
+        convert_fail_.clear();
         loading_ = false;
         const QString root = in.option_root.isEmpty() ? in.code : in.option_root;
         const bool call = in.right.toUpper() == QChar('C');
@@ -804,6 +820,7 @@ bool QuickTradePanel::price_live() const {
 void QuickTradePanel::field_changed() {
     transient_.clear();
     transient_kind_ = Kind::None;
+    convert_fail_.clear();
     refresh();
 }
 
@@ -1240,7 +1257,8 @@ void QuickTradePanel::refresh_cost() {
 void QuickTradePanel::update_buttons() {
     QString why;
     const bool buy = can_send(Side::Buy, &why);
-    buy_->setText(tpsl_on() ? "BUY + TP/SL" : "BUY");
+    buy_bracket_shown_ = tpsl_on();
+    buy_->setText(buy_bracket_shown_ ? "BUY + TP/SL" : "BUY");
     buy_->setEnabled(buy);
     buy_->setToolTip(buy ? QString() : why);
     why.clear();
@@ -1302,9 +1320,9 @@ void QuickTradePanel::update_status() {
     } else if (!have_account()) {
         text = account_lost_ ? QString("Choose an account: the one chosen is no longer available.") : QString("No trading account is connected.");
         kind = Kind::Warn;
-    } else if (!transient_.isEmpty() && transient_kind_ == Kind::Warn) {  // a conversion the panel couldn't make: said at once
-        text = transient_;
-        kind = transient_kind_;
+    } else if (tpsl && !convert_fail_.isEmpty() && refusal.isEmpty()) {  // a basis change the panel couldn't make: said at once
+        text = convert_fail_;
+        kind = Kind::Warn;
     } else if (!follow_issue.isEmpty()) {
         text = (follow_issue.endsWith("not live") ? follow_issue + "." : follow_issue + ": the price isn't live.") +
                " Type a price to use your own.";
@@ -1344,7 +1362,9 @@ void QuickTradePanel::update_status() {
         text = risk_reward_text();
         kind = Kind::None;
     }
-    if (tpsl && acked_all && !warnings.isEmpty()) show_acks = true;  // ticked: the boxes stay, to be unticked
+    // With TP / SL on, the bracket's warning boxes show whenever there are warnings, whatever the line says: ticked, to be
+    // unticked; not ticked, to be ticked under an outcome or a message that outranks them.
+    if (tpsl && !warnings.isEmpty()) show_acks = true;
     for (auto* box : ack_boxes_) box->setVisible(show_acks);
     status_plain_ = text;
     if (html.isEmpty()) html = text.toHtmlEscaped().replace("\n", "<br>");
@@ -1400,9 +1420,13 @@ void QuickTradePanel::set_tpsl(bool on) {
         return;
     }
     tpsl_wanted_ = on;
-    acks_bracket_.clear();  // a tick belongs to what it was given for
+    acks_bracket_.clear();  // a tick belongs to what it was given for: the bracket's, and the plain buy's and sell's
+    acks_buy_.clear();
+    acks_sell_.clear();
     transient_.clear();
     transient_kind_ = Kind::None;
+    convert_fail_.clear();
+    if (on) retry_underlying_lookup();
     Q_EMIT tpsl_changed();
     refresh();
 }
@@ -1437,6 +1461,7 @@ void QuickTradePanel::restore_tpsl(const QJsonObject& o) {
     basis_ = basis_wanted_;
     reset_rows();
     acks_bracket_.clear();
+    convert_fail_.clear();
     refresh();
 }
 
@@ -1462,17 +1487,19 @@ double QuickTradePanel::entry_ref() const {
 QuickTradePanel::Snapshot QuickTradePanel::snapshot() const {
     Snapshot s;
     if (!loaded()) return s;
-    auto mid_of = [](const std::optional<market::MarketQuote>& q) {
+    // Each mid only from a live two-sided quote, as a followed price (follow_problem): an estimate from a stale, delayed
+    // or snapshot quote would show levels and a loss the market no longer gives.
+    const Millis fresh = svc_ ? svc_->freshness_ms() : 15000;
+    auto mid_of = [fresh](const std::optional<market::MarketQuote>& q, QString* issue) {
         if (!q) return kNaN;
-        if (market::valid_price(q->bid) && market::valid_price(q->ask) && q->ask >= q->bid) return (q->bid + q->ask) / 2;
-        return kNaN;
+        if (const QString p = follow_problem(q, Follow::Mid, wall_now(), fresh); !p.isEmpty()) {
+            *issue = p.left(1).toLower() + p.mid(1);
+            return kNaN;
+        }
+        return (q->bid + q->ask) / 2;
     };
-    if (svc_ && underlying_.valid()) {
-        const auto uq = svc_->quote(underlying_);
-        s.und = mid_of(uq);
-        if (!std::isfinite(s.und) && uq && market::valid_price(uq->last)) s.und = uq->last;
-    }
-    s.mid = mid_of(form_->quote());
+    if (svc_ && underlying_.valid()) s.und = mid_of(svc_->quote(underlying_), &s.und_issue);
+    s.mid = mid_of(form_->quote(), &s.mid_issue);
     const Instrument& in = instrument();
     if (ctx_.calendar && in.expiry.isValid())
         s.years = std::max(ctx_.calendar->years_to_expiry(in.expiry, wall_now()), 1.0 / (365.0 * 24 * 60));
@@ -1483,7 +1510,9 @@ QuickTradePanel::Snapshot QuickTradePanel::snapshot() const {
 
 QString QuickTradePanel::snapshot_problem(const Snapshot& s) const {
     const QString sym = underlying_.code.isEmpty() ? QString("the underlying") : underlying_.code;
+    if (!s.mid_issue.isEmpty()) return QString("No estimate for %1 from the option's quote: %2.").arg(sym, s.mid_issue);
     if (!std::isfinite(s.mid)) return QString("No estimate for %1: no option quote.").arg(sym);
+    if (!s.und_issue.isEmpty()) return QString("No estimate for %1 from its quote: %2.").arg(sym, s.und_issue);
     if (!std::isfinite(s.und)) return QString("No estimate for %1: no %1 quote.").arg(sym);
     if (!std::isfinite(s.years)) return QString("No estimate for %1: no time to expiry.").arg(sym);
     if (!s.ok()) return QString("No estimate for %1: the option's price gives no volatility.").arg(sym);
@@ -1529,20 +1558,25 @@ void QuickTradePanel::row_edited(bool tp) {
     kept_ = Kept{};  // an edit: switching back converts again
     transient_.clear();
     transient_kind_ = Kind::None;
+    convert_fail_.clear();
     refresh();
 }
 
 bool QuickTradePanel::choose_basis(TpslBasis to) {
-    auto stay = [this](const QString& why) {
-        transient_ = why;
-        transient_kind_ = Kind::Warn;
+    auto stay = [this](const QString& why, bool quote = false) {
+        convert_fail_ = why;
+        convert_fail_quote_ = quote;
         refresh();  // the dropdown shows the basis kept
         return false;
     };
     QString why;
     if (!basis_offered(to, &why)) return stay(QString("%1 isn't offered here: %2.").arg(to == TpslBasis::Stock ? "Stock price" : "Option price", why));
+    convert_fail_.clear();
     if (to == basis_) {
+        const bool changed = basis_wanted_ != to;
         basis_wanted_ = to;
+        retry_underlying_lookup();
+        if (changed) Q_EMIT tpsl_changed();
         refresh();
         return true;
     }
@@ -1557,7 +1591,7 @@ bool QuickTradePanel::choose_basis(TpslBasis to) {
     } else if (loaded()) {
         // T2: one snapshot converts both rows. A following row keeps following (its level comes from the same estimate); a
         // typed one is converted and snapped to the other grid. Either failing keeps the basis and both levels.
-        if (!s.ok()) return stay(snapshot_problem(s));
+        if (!s.ok()) return stay(snapshot_problem(s), true);
         for (const bool tp : {true, false}) {
             const Row& from = tp ? tp_ : sl_;
             Row& out = tp ? ntp : nsl;
@@ -1571,7 +1605,9 @@ bool QuickTradePanel::choose_basis(TpslBasis to) {
                 out.value = market::snap_trigger(*level);
             } else {
                 const double p = option_estimate(from.value, in.strike, s.years, s.rate, call, s.iv);
-                if (!std::isfinite(p)) return stay(snapshot_problem(s));
+                if (!std::isfinite(p))
+                    return stay(QString("No option price at %1 %2: the levels stay as they are.")
+                                    .arg(underlying_.code, fmt::price_text(from.value)));
                 out.value = premium_on_ladder(p);
             }
         }
@@ -1592,9 +1628,16 @@ bool QuickTradePanel::choose_basis(TpslBasis to) {
     acks_bracket_.clear();  // a warning ticked for IB-held exits never passes others
     transient_.clear();
     transient_kind_ = Kind::None;
+    retry_underlying_lookup();
     Q_EMIT tpsl_changed();
     refresh();
     return true;
+}
+
+void QuickTradePanel::retry_underlying_lookup() {
+    // A lookup that failed (the broker briefly away, say) is asked again on the owner's next choice: a contract loaded, the
+    // switch turned on, the basis chosen. Never on a refresh: a broker that keeps refusing isn't asked every second.
+    if (!und_form_->finding() && !und_form_->contract_message().isEmpty()) und_lookup_key_.clear();
 }
 
 void QuickTradePanel::start_underlying_lookup() {
@@ -1602,8 +1645,12 @@ void QuickTradePanel::start_underlying_lookup() {
     // broker and underlying; an answer for an older pair is dropped (OrderFormCore::resolve_contract).
     if (!tpsl_on() || basis_ != TpslBasis::Stock || !underlying_.valid() || !have_account()) return;
     const QString key = selected_broker() + "|" + QString::number(underlying_.id);
-    if (key == und_lookup_key_) return;
+    const auto* r = svc_ ? svc_->router(selected_broker()) : nullptr;
+    const quint64 gen = r ? r->connection_generation() : 0;
+    // The same broker and underlying: asked again only after a failure on a new connection.
+    if (key == und_lookup_key_ && (gen == und_lookup_gen_ || und_form_->finding() || und_form_->contract_message().isEmpty())) return;
     und_lookup_key_ = key;
+    und_lookup_gen_ = gen;
     und_form_->set_instrument(underlying_);
     und_form_->reset_contract();
     und_form_->clear_contract_message();
@@ -1646,19 +1693,24 @@ void QuickTradePanel::refresh_tpsl() {
     }
     basis_box_->setVisible(on);
     basis_box_->setEnabled(have && !sending());
-    for (QWidget* w : row_widgets_) w->setVisible(on);
-    if (!on) return;
-    start_underlying_lookup();
     const bool stock = basis_ == TpslBasis::Stock;
+    // Each row widget shown or hidden once, to where it ends: Stock price has "AAA ≥" in place of the step buttons.
+    for (QWidget* w : row_widgets_) {
+        bool want = on;
+        if (w == tp_sym_ || w == sl_sym_) want = on && stock;
+        else if (w == tp_down_ || w == tp_up_ || w == sl_down_ || w == sl_up_) want = on && !stock;
+        if (w->isHidden() == want) w->setVisible(want);
+    }
+    if (!on) return;
+    // A basis change that failed for want of live quotes says so until they come back.
+    if (convert_fail_quote_ && !convert_fail_.isEmpty() && snapshot().ok()) convert_fail_.clear();
+    start_underlying_lookup();
     const Instrument& in = instrument();
     const bool call = !have || in.right.toUpper() == QChar('C');
     const QString sym = underlying_.code;
-    // Stock price: "AAA ≥" and "AAA ≤" (a put swaps them) in place of the step buttons, which only Option price shows.
-    tp_sym_->setVisible(stock);
-    sl_sym_->setVisible(stock);
+    // Stock price: "AAA ≥" and "AAA ≤" (a put swaps them).
     tp_sym_->setText(sym + (call ? QString::fromUtf8(" ≥") : QString::fromUtf8(" ≤")));
     sl_sym_->setText(sym + (call ? QString::fromUtf8(" ≤") : QString::fromUtf8(" ≥")));
-    for (auto* b : {tp_down_, tp_up_, sl_down_, sl_up_}) b->setVisible(!stock);
     const Snapshot s = snapshot();
     setting_levels_ = true;
     for (const bool tp : {true, false}) {
@@ -1682,7 +1734,21 @@ void QuickTradePanel::refresh_tpsl() {
             t = (pct < 0 ? QString::fromUtf8("−") : QString("+")) + QString::number(std::labs(pct)) + "%";
         }
         if (note->text() != t) note->setText(t);
+        if (note->property("estimate").toBool() != stock) {  // an estimate is muted, as design C shows it
+            note->setProperty("estimate", stock);
+            note->style()->unpolish(note);
+            note->style()->polish(note);
+        }
     }
+    // The stop's type, which the row doesn't show: where it comes from and what it does.
+    const QString stop_tip = stock ? QString("The stop loss sells the option at market once %1 reaches its level.").arg(sym)
+                             : tpsl_defaults_.stop_type == OrderType::StopLimit
+                                 ? QString("The stop loss is a stop-limit: once the option's price falls to it, it sells at a limit %1 "
+                                           "ticks below (Settings → Trading).").arg(tpsl_defaults_.stop_limit_ticks)
+                                 : QString("The stop loss is a stop: once the option's price falls to it, it sells at market "
+                                           "(Settings → Trading).");
+    for (QWidget* w : {static_cast<QWidget*>(sl_cap_), static_cast<QWidget*>(sl_box_)})
+        if (w->toolTip() != stop_tip) w->setToolTip(stop_tip);
     setting_levels_ = false;
     for (auto* b : {tp_down_, sl_down_}) b->setEnabled(have && !sending());
     for (auto* b : {tp_up_, sl_up_}) b->setEnabled(have && !sending());
@@ -1742,12 +1808,11 @@ orders::BracketDraft QuickTradePanel::bracket_draft() const {
     const auto s = snapshot();
     if (basis_ == TpslBasis::Stock) {
         // B10's exits: Market (T5), the trigger method and regular hours from the chart ticket's saved defaults.
-        const auto bd = BracketDefaults::load(ctx_.user);
         UnderlyingExits x;
         x.underlying = underlying_;
         x.underlying_contract = und_form_->contract();
-        x.method = bd.trigger_method;
-        x.regular_hours_only = bd.trigger_rth;
+        x.method = tpsl_defaults_.trigger_method;
+        x.regular_hours_only = tpsl_defaults_.trigger_rth;
         x.target_level = row_value(true, s);
         x.stop_level = row_value(false, s);
         x.exit_type = OrderType::Market;
@@ -1760,7 +1825,7 @@ orders::BracketDraft QuickTradePanel::bracket_draft() const {
     x.stop = row_value(false, s);
     x.stop_type = tpsl_defaults_.stop_type;
     if (x.stop_type == OrderType::StopLimit && std::isfinite(x.stop)) {
-        const double l = stop_limit_price(Side::Sell, x.stop, BracketDefaults::load(ctx_.user).stop_limit_ticks, option_ladder());
+        const double l = stop_limit_price(Side::Sell, x.stop, tpsl_defaults_.stop_limit_ticks, option_ladder());
         x.stop_limit = std::isfinite(l) ? premium_on_ladder(l) : kNaN;
     }
     return option_bracket_draft(e, x);
@@ -1781,6 +1846,13 @@ void QuickTradePanel::send_bracket() {
         return;
     }
     follow_price();  // the followed price at the press (see send())
+    // Settings → Trading as it is now: a stop type or a trigger setting changed since the contract was loaded is what the
+    // bracket uses (the starting percentages only move following rows, and stay until the next contract).
+    if (auto now_set = QuickTradeTpslDefaults::load(ctx_.user); !(now_set == tpsl_defaults_)) {
+        now_set.tp_pct = tpsl_defaults_.tp_pct;
+        now_set.sl_pct = tpsl_defaults_.sl_pct;
+        tpsl_defaults_ = now_set;
+    }
     refresh();
     if (!can_send(Side::Buy)) {
         refresh();
@@ -1797,7 +1869,8 @@ void QuickTradePanel::send_bracket() {
     }
     // What is confirmed is what is sent: `c` is kept as it is.
     orders::BracketConfirmation shown = *c;
-    shown.expires_at = wall_now() + kConfirmMs;
+    // The countdown ends when the service's confirmation does (on its clock), never after.
+    shown.expires_at = wall_now() + std::clamp<Millis>(c->expires_at - svc_->clock_now(), 0, kConfirmMs);
     BracketConfirmDetails details;
     details.broker_name = broker_name();
     const auto& legs = c->legs;

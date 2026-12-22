@@ -476,6 +476,28 @@ As built (2026-12-22, `feat/quick-trade-tpsl-qb3`):
 - **Settings → Trading:** "Quick Trade TP starts at" (+1 to +500 %), "Quick Trade SL starts at" (−1 to −95 %) and
   "Quick Trade SL type" (Stop, Stop limit). A stored value out of range reads as the default.
 - **`watched_price`'s refusal** now says to choose the broker for "Live stocks" in Settings → Brokers ("Use for").
+- **Stop limit is offered before QB1 confirms it** (part 5 asks for only the types QB1 verifies). Harmless while IB's
+  Option price is off; when QB1 turns `set_premium_option_brackets` on, `QuickTradeTpslDefaults::stop_types` keeps only
+  the types it verified.
+- Changed by QB3's code and trading-safety reviews:
+  - **Settings are read at a new contract and again at each press**, never on a refresh (each read is a query on the
+    user store, behind the journal's writes). A stop type or trigger setting changed with a contract loaded is what the
+    press uses, and a new warning it brings is acknowledged before anything is confirmed; the starting percentages wait
+    for the next contract. The SL row's tooltip names the stop's type.
+  - **The estimate reads live quotes only**, by the price-following rule (two-sided, streaming, not delayed, fresh). A
+    stale or delayed quote gives no estimate: a conversion stays with the reason, Stock price's following rows have no
+    level (BUY off), and the "≈" figures show "—".
+  - **A failed lookup of the underlying is asked again** on the owner's next choice (a contract loaded, the switch
+    turned on, the basis chosen) or on a new connection, never on a refresh.
+  - **The status line:** a basis change that couldn't convert says why at once, below a refusal, until its cause clears
+    (the quotes live again) or a field changes. The bracket's warning boxes show whenever there are warnings, under any
+    message.
+  - **BUY sends what it said:** a click when TP / SL's availability changed since the button was drawn sends nothing.
+  - Turning TP / SL on or off clears the plain buy's and sell's acknowledgements too.
+  - The dialog's countdown ends with the service's confirmation, on its clock (the chart ticket and the order ticket
+    still count 30 s from the dialog, and the service refuses an expired one).
+  - The Day-order caution outside a session says the exits end at the close of the session they work in.
+  - In Stock price the "≈" notes are muted, as design C shows them.
 
 ### QB4. IB polish and the owner's paper check
 

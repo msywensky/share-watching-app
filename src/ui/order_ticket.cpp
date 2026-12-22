@@ -495,8 +495,12 @@ BracketConfirmDialog::BracketConfirmDialog(const orders::BracketConfirmation& c,
         cautions << (details.expires_today
                          ? QString("The option expires today: it and its exits end at the close%1. A position still open then is "
                                    "exercised or expires.").arg(at_close)
-                         : QString("The three are Day orders: the exits end at today's close%1, and a filled position then stays "
-                                   "open with no exit.").arg(at_close));
+                         : details.session_close.isEmpty()
+                             // Outside a session (before the open, after the close) the orders work in the next one.
+                             ? QString("The three are Day orders: the exits end at the close of the session they work in, and a "
+                                       "filled position then stays open with no exit.")
+                             : QString("The three are Day orders: the exits end at today's close%1, and a filled position then "
+                                       "stays open with no exit.").arg(at_close));
     }
     for (const auto& caution : cautions) {
         auto* l = new QLabel("⚠ " + caution, body);

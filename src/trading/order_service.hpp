@@ -328,6 +328,8 @@ public:
     // How much of a symbol's position the working bracket exits on `side` hold back, each bracket counted once at the larger
     // remaining of its two exits (QB3: Quick Trade's held line). Never position − available_to_close, which also holds other
     // closing orders and fills the positions haven't caught up with.
+    // The service's clock (its Env's now): when a confirmation it gave expires is on this clock.
+    Millis clock_now() const { return now(); }
     double bracket_exits_holding(const QString& broker, const QString& account, const QString& symbol,
                                  market::Side side = market::Side::Sell) const {
         return bracket_exit_hold(broker, account, symbol, side);

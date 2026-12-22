@@ -17,6 +17,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QSpinBox>
 #include <QStandardItemModel>
 #include <QTimer>
@@ -72,12 +73,23 @@ struct RecRouter final : market::IOrderRouter {
     QString hold_code;  // a lookup of this symbol waits in `held` until the test answers it
     std::vector<std::pair<Instrument, std::function<void(market::BrokerContract)>>> held;
     quint64 bump{0};
+    QString fail_code;  // a lookup of this symbol fails, as with the broker briefly away
+    int lookups{0};     // lookups of anything but an option
+    std::optional<market::BrokerCapabilities> caps;  // in place of the demo broker's
     explicit RecRouter(demo::DemoBroker& b) : inner(b) {}
     QString broker_id() const override { return inner.broker_id(); }
-    market::BrokerCapabilities capabilities() const override { return inner.capabilities(); }
+    market::BrokerCapabilities capabilities() const override { return caps ? *caps : inner.capabilities(); }
     void resolve(const Instrument& in, std::function<void(market::BrokerContract)> done) override {
-        if (!hold_code.isEmpty() && in.code == hold_code) held.emplace_back(in, std::move(done));
-        else inner.resolve(in, std::move(done));
+        if (!in.is_option()) ++lookups;
+        if (!fail_code.isEmpty() && in.code == fail_code) {
+            market::BrokerContract c;
+            c.message = "The broker isn't answering.";
+            QTimer::singleShot(0, [done = std::move(done), c] { done(c); });
+        } else if (!hold_code.isEmpty() && in.code == hold_code) {
+            held.emplace_back(in, std::move(done));
+        } else {
+            inner.resolve(in, std::move(done));
+        }
     }
     void release() {
         auto list = std::move(held);
@@ -125,6 +137,7 @@ struct TpslUi {
     std::map<InstrumentId, std::pair<double, double>> own;  // a contract's own bid and ask
     Millis opt_age{0};
     bool have_opt{true};
+    Millis offset{0};  // the order service's clock, ahead of the wall clock by this much
     std::unique_ptr<ui::QuickTradePanel> qt;
     int dialogs{0}, in_exec{0};
 
@@ -146,7 +159,7 @@ struct TpslUi {
         journal = std::make_unique<orders::OrderJournal>(*s.user);
         svc = std::make_unique<orders::OrderService>(hub, *journal, s.user.get());
         orders::OrderService::Env env;
-        env.now = [] { return wall(); };
+        env.now = [this] { return wall() + offset; };
         env.quote = [this](const Instrument& in) { return quote(in); };
         env.regular_session = [](const Instrument&, Millis) { return std::optional<bool>(true); };
         svc->set_env(env);
@@ -227,6 +240,11 @@ struct TpslUi {
         if (qt->tpsl_basis() != b) REQUIRE(qt->choose_basis(b));
         if (b == TpslBasis::Stock) REQUIRE(wait_for([&] { return qt->underlying_form()->contract().has_value(); }));
         spin(20);
+    }
+    void on_stock_failed() {
+        qt->set_tpsl(true);
+        REQUIRE(qt->choose_basis(TpslBasis::Stock));
+        REQUIRE(wait_for([&] { return !qt->underlying_form()->contract_message().isEmpty(); }));
     }
     // Ticks every acknowledge box the bracket shows (the stop's quote warning, a stop-limit's).
     void ack_all() {
@@ -449,6 +467,13 @@ TEST_CASE("TP / SL builds the bracket its rows show, and the router gets exactly
         u.on(TpslBasis::Premium);
         CHECK(u.qt->tp_level() == Approx(6.30));
         CHECK(u.qt->sl_level() == Approx(3.15));
+        // The ask moves, the box's limit stays at 4.20: the levels follow the ask.
+        u.opt_bid = 4.25;
+        u.opt_ask = 4.40;
+        u.qt->set_tpsl(true);
+        CHECK(u.qt->price_box()->value() == Approx(4.20));
+        CHECK(u.qt->tp_level() == Approx(6.60));
+        CHECK(u.qt->sl_level() == Approx(3.30));
         const auto d = u.qt->bracket_draft();
         CHECK(d.entry.type == OrderType::Market);
         u.ack_all();
@@ -458,8 +483,8 @@ TEST_CASE("TP / SL builds the bracket its rows show, and the router gets exactly
         spin(50);
         REQUIRE(u.router->brackets.size() == 1);
         CHECK(u.router->brackets[0][0].request.type == OrderType::Market);
-        CHECK(u.router->brackets[0][1].request.limit_price == Approx(6.30));
-        CHECK(u.router->brackets[0][2].request.stop_price == Approx(3.15));
+        CHECK(u.router->brackets[0][1].request.limit_price == Approx(6.60));
+        CHECK(u.router->brackets[0][2].request.stop_price == Approx(3.30));
     }
     SECTION("stock price, a limit entry and a market entry") {
         for (const bool market_entry : {false, true}) {
@@ -512,6 +537,32 @@ TEST_CASE("TP / SL builds the bracket its rows show, and the router gets exactly
         CHECK(u.qt->sl_symbol()->text() == QString::fromUtf8("AAA ≥"));
         CHECK(u.qt->tp_level() < 100);
         CHECK(u.qt->sl_level() > 100);
+    }
+    SECTION("Settings → Trading changed with the contract loaded: the press sends the stop type saved now") {
+        TpslUi u;
+        u.load(u.call);
+        u.on(TpslBasis::Premium);
+        CHECK(u.qt->bracket_draft().stop_type == OrderType::Stop);
+        CHECK(u.qt->findChild<QLabel*>("qt_sl_cap")->toolTip().contains("a stop:"));
+        u.s.user->set_setting(ui::kQuickTradeStopTypeKey, "stop_limit");
+        u.s.user->set_setting(ui::kQuickTradeSlPctKey, 40);  // a starting level: kept until the next contract
+        u.ack_all();
+        u.answer(true);
+        u.qt->buy_button()->click();  // the new type brings its own warning: nothing is confirmed until it is read
+        spin(50);
+        CHECK(u.dialogs == 0);
+        CHECK(u.router->brackets.empty());
+        CHECK(u.qt->findChild<QLabel*>("qt_sl_cap")->toolTip().contains("stop-limit"));
+        CHECK(u.qt->sl_level() == Approx(3.15));  // the starting percentage waits for the next contract
+        INFO(u.codes().join(", ").toStdString());
+        CHECK_FALSE(u.qt->buy_button()->isEnabled());
+        u.ack_all();
+        REQUIRE(u.qt->buy_button()->isEnabled());
+        u.qt->buy_button()->click();
+        spin(50);
+        REQUIRE(u.router->brackets.size() == 1);
+        CHECK(u.router->brackets[0][2].request.type == OrderType::StopLimit);
+        CHECK(u.router->brackets[0][2].request.stop_price == Approx(3.15));
     }
     SECTION("a stop-limit from Settings → Trading, its limit the chart's saved ticks below the stop") {
         TpslUi u;
@@ -588,6 +639,48 @@ TEST_CASE("a quote move while the bracket's confirmation is open: the confirmed 
         spin(50);
         CHECK(u.router->brackets.empty());
         CHECK(u.qt->status_text() == "Not sent.");
+        // The service's confirmation runs out while the dialog is open: Place sends nothing.
+        u.ack_all();
+        u.answer(true, [&](ui::BracketConfirmDialog*) { u.offset += 31000; });
+        u.qt->buy_button()->click();
+        spin(50);
+        CHECK(u.router->brackets.empty());
+        INFO(u.qt->status_text().toStdString());
+        CHECK(u.qt->status_text().contains("expired"));
+    }
+    SECTION("the dialog's countdown never outlasts the service's confirmation") {
+        TpslUi u;
+        u.load(u.call);
+        u.on();
+        u.ack_all();
+        Millis left = -1;
+        u.answer(false, [&](ui::BracketConfirmDialog* d) {
+            QRegularExpression re("Expires in (\\d+) s");
+            for (auto* l : d->findChildren<QLabel*>())
+                if (const auto m = re.match(l->text()); m.hasMatch()) left = m.captured(1).toLongLong();
+        });
+        u.qt->buy_button()->click();
+        spin(50);
+        CHECK(left > 0);
+        CHECK(left <= 30);
+    }
+    SECTION("TP / SL's availability changes as BUY is pressed: nothing is sent, not even a plain buy") {
+        TpslUi u;
+        u.load(u.call);
+        u.on();
+        u.ack_all();
+        REQUIRE(u.qt->buy_button()->text() == "BUY + TP/SL");
+        auto caps = u.broker->capabilities();
+        caps.option_bracket_modes.clear();
+        u.router->caps = caps;  // no refresh between: the button still says BUY + TP/SL
+        u.answer(true);
+        u.qt->buy_button()->click();
+        spin(50);
+        CHECK(u.dialogs == 0);
+        CHECK(u.router->brackets.empty());
+        CHECK(u.broker->dispatched() == 0);
+        CHECK(u.qt->status_text().contains("nothing was sent"));
+        CHECK(u.qt->buy_button()->text() == "BUY");
     }
 }
 
@@ -759,6 +852,70 @@ TEST_CASE("switching the basis converts the levels through the estimate, and bac
         CHECK_FALSE(u.qt->choose_basis(TpslBasis::Stock));
         CHECK(u.qt->status_text() == "No estimate for AAA: no AAA quote.");
     }
+    SECTION("a stale or delayed option quote gives no estimate: Stock price's following rows have no level") {
+        TpslUi u;
+        u.load(u.call);
+        u.on(TpslBasis::Stock);
+        REQUIRE(std::isfinite(u.qt->tp_level()));
+        u.opt_age = 120000;
+        u.qt->set_tpsl(true);
+        CHECK_FALSE(std::isfinite(u.qt->tp_level()));
+        CHECK(u.qt->tp_note()->text() == QString::fromUtf8("≈ —"));
+        CHECK_FALSE(u.qt->buy_button()->isEnabled());
+        INFO(u.qt->status_text().toStdString());
+        CHECK(u.qt->levels_problem().contains("from the option's quote"));
+        u.opt_age = 0;
+        u.qt->set_tpsl(true);
+        CHECK(std::isfinite(u.qt->tp_level()));
+    }
+    SECTION("a conversion refused for a stale quote says so until the quote is live again, the warning's box still there") {
+        TpslUi u;
+        u.load(u.call);
+        u.on(TpslBasis::Premium);
+        TpslUi::type(u.qt->tp_box(), 6.50);
+        u.opt_age = 120000;
+        CHECK_FALSE(u.qt->choose_basis(TpslBasis::Stock));
+        CHECK(u.qt->status_text().startsWith("No estimate for AAA from the option's quote: quote "));
+        auto* box = u.qt->ack_box(Side::Buy, "bracket.option.stop_quote");
+        REQUIRE(box);
+        CHECK(box->isVisibleTo(u.qt.get()));
+        u.opt_age = 0;
+        u.qt->set_tpsl(true);
+        CHECK_FALSE(u.qt->status_text().startsWith("No estimate"));
+    }
+    SECTION("a typed stock level with no option price there: the basis stays, and the line says why") {
+        TpslUi u;
+        u.load(u.call);
+        u.on(TpslBasis::Stock);
+        TpslUi::type(u.qt->tp_box(), 0);
+        CHECK_FALSE(u.qt->choose_basis(TpslBasis::Premium));
+        CHECK(u.qt->tpsl_basis() == TpslBasis::Stock);
+        // The level's own refusal outranks it on the line (the box is red); without one, the conversion says why.
+        INFO(u.qt->status_text().toStdString());
+        CHECK((u.qt->status_text() == "No option price at AAA 0.00: the levels stay as they are." || u.qt->row_at_fault(true)));
+    }
+    SECTION("the trigger grid's tiers: a level under 1.00 on 0.0001s, over it on 0.01s") {
+        TpslUi u;
+        u.und_bid = 0.99;
+        u.und_ask = 1.01;
+        const Instrument small = u.option_on(u.und, 'C', 1.0);
+        u.own[small.id] = {0.05, 0.07};
+        u.load(small);
+        u.on(TpslBasis::Premium);
+        const Model m(u, small);
+        TpslUi::type(u.qt->tp_box(), 0.12);
+        TpslUi::type(u.qt->sl_box(), 0.04);
+        REQUIRE(u.qt->choose_basis(TpslBasis::Stock));
+        const double tp = u.qt->tp_level(), sl = u.qt->sl_level();
+        INFO(tp << " " << sl);
+        CHECK(tp > 1.0);
+        CHECK(sl < 1.0);
+        CHECK(tp == Approx(market::snap_trigger(m.level_for(0.12))));
+        CHECK(sl == Approx(market::snap_trigger(m.level_for(0.04))));
+        CHECK(std::fabs(tp * 100 - std::round(tp * 100)) < 1e-6);        // 0.01s above 1
+        CHECK(std::fabs(sl * 10000 - std::round(sl * 10000)) < 1e-6);    // 0.0001s below
+        CHECK(std::fabs(sl * 100 - std::round(sl * 100)) > 1e-6);        // ... and not only 0.01s
+    }
     SECTION("a put's premium no underlying level gives") {
         TpslUi u;
         u.load(u.put);
@@ -873,6 +1030,49 @@ TEST_CASE("Stock price with no chart open: the underlying is looked up at the br
         CHECK(u.refused("bracket.option.data"));
         CHECK_FALSE(u.qt->buy_button()->isEnabled());
     }
+    SECTION("the account changes while the lookup is out: the old answer is dropped, the new one asked") {
+        TpslUi u;
+        u.router->hold_code = "AAA";
+        u.load(u.call);
+        u.qt->set_tpsl(true);
+        REQUIRE(u.qt->choose_basis(TpslBasis::Stock));
+        REQUIRE(u.router->held.size() == 1);
+        u.qt->account_box()->setCurrentIndex(-1);
+        u.qt->account_box()->setCurrentIndex(0);
+        spin(20);
+        REQUIRE(u.router->held.size() >= 2);  // asked again at the account chosen
+        u.router->release();
+        REQUIRE(wait_for([&] { return u.qt->underlying_form()->contract().has_value(); }));
+        CHECK(u.qt->underlying_form()->contract()->ref == "demo:AAA");
+    }
+    SECTION("a failed lookup is asked again on the owner's next choice, or a new connection, never on its own") {
+        TpslUi u;
+        u.router->fail_code = "AAA";
+        u.load(u.call);
+        u.qt->set_tpsl(true);
+        REQUIRE(u.qt->choose_basis(TpslBasis::Stock));
+        REQUIRE(wait_for([&] { return !u.qt->underlying_form()->contract_message().isEmpty(); }));
+        const int asked = u.router->lookups;
+        for (int i = 0; i < 3; ++i) u.qt->set_tpsl(true);  // refreshes
+        spin(50);
+        CHECK(u.router->lookups == asked);
+        CHECK_FALSE(u.qt->buy_button()->isEnabled());
+        u.router->fail_code.clear();
+        REQUIRE(u.qt->choose_basis(TpslBasis::Stock));  // the basis chosen again
+        REQUIRE(wait_for([&] { return u.qt->underlying_form()->contract().has_value(); }));
+        CHECK(u.router->lookups == asked + 1);
+        // A new connection asks again after a failure too.
+        TpslUi v;
+        v.router->fail_code = "AAA";
+        v.load(v.call);
+        v.on_stock_failed();
+        const int before = v.router->lookups;
+        v.router->fail_code.clear();
+        v.router->bump = 1;
+        v.qt->set_tpsl(true);
+        REQUIRE(wait_for([&] { return v.qt->underlying_form()->contract().has_value(); }));
+        CHECK(v.router->lookups == before + 1);
+    }
     SECTION("the underlying changes while the lookup is out: the old answer is dropped") {
         TpslUi u;
         u.router->hold_code = "AAA";
@@ -912,6 +1112,14 @@ TEST_CASE("an acknowledgement belongs to the contract and the basis it was given
     }
     SECTION("another contract") {
         u.load(u.put);
+        auto* again = u.qt->ack_box(Side::Buy, "bracket.option.stop_quote");
+        REQUIRE(again);
+        CHECK_FALSE(again->isChecked());
+    }
+    SECTION("the account chosen again") {
+        u.qt->account_box()->setCurrentIndex(-1);
+        u.qt->account_box()->setCurrentIndex(0);
+        spin(20);
         auto* again = u.qt->ack_box(Side::Buy, "bracket.option.stop_quote");
         REQUIRE(again);
         CHECK_FALSE(again->isChecked());
@@ -973,6 +1181,55 @@ TEST_CASE("with TP / SL on SELL is off, and the held line says what the exits ho
     CHECK(u.qt->sell_problem(4).isEmpty());
 }
 
+TEST_CASE("the held line and SELL with free contracts, a bracket partly filled and another sell", "[quicktrade][tpsl][held]") {
+    TpslUi u;
+    u.load(u.call);
+    auto plain = [&](Side side, double qty, double limit) {
+        orders::Draft d = u.qt->draft(side);
+        d.request.quantity = qty;
+        d.request.limit_price = limit;
+        QSet<QString> acks;
+        for (const auto& i : u.svc->validate(d))
+            if (i.level == Issue::Warning) acks.insert(i.code);
+        QVector<Issue> list;
+        auto c = u.svc->confirm(d, acks, &list);
+        INFO(codes_of(list).toStdString());
+        REQUIRE(c);
+        REQUIRE(u.svc->submit(*c).sent);
+        spin(30);
+    };
+    plain(Side::Buy, 5, 4.20);
+    u.broker->tick();
+    REQUIRE(wait_for([&] { return u.svc->position(u.broker_id, u.account, u.call.code) == std::optional<double>(5); }));
+    // A bracket for 3, its entry resting inside the spread, then 1 of it filled.
+    u.on(TpslBasis::Premium);
+    u.qt->quantity_box()->setValue(3);
+    TpslUi::type(u.qt->price_box(), 4.10);
+    u.ack_all();
+    INFO(u.codes().join(", ").toStdString());
+    REQUIRE(u.qt->buy_button()->isEnabled());
+    u.answer(true);
+    u.qt->buy_button()->click();
+    spin(50);
+    REQUIRE(u.router->brackets.size() == 1);
+    const QString entry_ref = u.router->brackets[0][0].request.order_ref;
+    REQUIRE(wait_for([&] { return u.svc->order(entry_ref) && !u.svc->order(entry_ref)->broker_order_id.isEmpty(); }));
+    u.broker->fill(u.svc->order(entry_ref)->broker_order_id, 1, 4.10);
+    REQUIRE(wait_for([&] { return u.svc->position(u.broker_id, u.account, u.call.code) == std::optional<double>(6); }));
+    // The exits hold their full size whatever the entry has filled (B2): 3.
+    CHECK(u.svc->bracket_exits_holding(u.broker_id, u.account, u.call.code) == 3);
+    // And a sell of 1 working far above the market.
+    u.qt->set_tpsl(false);
+    plain(Side::Sell, 1, 9.00);
+    REQUIRE(wait_for([&] { return u.qt->held_label()->text() == "6 contracts · 3 in TP/SL · 1 in other sells"; }));
+    u.qt->quantity_box()->setValue(3);
+    QString why;
+    CHECK_FALSE(u.qt->can_send(Side::Sell, &why));
+    CHECK(why == "Sell is off: 2 available (6 held, 3 in TP/SL, 1 in other sells).");  // falls by the exits' hold, not to 0
+    u.qt->quantity_box()->setValue(2);
+    CHECK(u.qt->sell_problem(2).isEmpty());
+}
+
 TEST_CASE("TP / SL's risk and reward: the multiplier, a market entry at the ask, and a dash for what can't be computed",
           "[quicktrade][tpsl][risk]") {
     TpslUi u;
@@ -980,9 +1237,13 @@ TEST_CASE("TP / SL's risk and reward: the multiplier, a market entry at the ask,
     u.qt->quantity_box()->setValue(3);
     u.on(TpslBasis::Premium);
     CHECK(u.qt->risk_reward_text() == QString("Risk %1 · Reward %2").arg(ui::fmt::money(315), ui::fmt::money(630)));
+    TpslUi::type(u.qt->tp_box(), 6.30);
+    TpslUi::type(u.qt->sl_box(), 3.15);
     u.qt->market_button()->click();
-    spin(20);
-    CHECK(u.qt->risk_reward_text() == QString::fromUtf8("≈ Risk %1 · ≈ Reward %2").arg(ui::fmt::money(315), ui::fmt::money(630)));
+    u.opt_bid = 4.25;
+    u.opt_ask = 4.40;  // a market entry is reckoned at the ask now, not the box's 4.20
+    u.qt->set_tpsl(true);
+    CHECK(u.qt->risk_reward_text() == QString::fromUtf8("≈ Risk %1 · ≈ Reward %2").arg(ui::fmt::money(375), ui::fmt::money(570)));
     u.qt->limit_button()->click();
     REQUIRE(u.qt->choose_basis(TpslBasis::Stock));
     u.have_opt = false;  // no estimate for the levels' option prices
