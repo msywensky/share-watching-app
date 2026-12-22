@@ -79,6 +79,9 @@ public:
     // The box keeps decimals() at 4 for a sub-cent tier so any tick can be typed, but shows the precision of the tier at
     // this price, adding digits only when the value needs them (10.035 shows "10.035"): the text never hides the value.
     QString textFromValue(double v) const override;
+    // No value yet (the minimum) shows nothing: not 0.00, and not a special text such as a dash, beside which nothing
+    // typed is a number, so a click into the box couldn't type a level (Quick Trade's TP and SL rows).
+    void set_blank_at_minimum(bool on);
     Q_SIGNAL void user_edited();  // typed into or stepped (arrows, keys, wheel), even if the value didn't change
     bool can_step(int dir) const { return stepEnabled() & (dir > 0 ? StepUpEnabled : StepDownEnabled); }  // for the ticket's arrows
     // The box's width to show `text` whole, without scrolling it, in its font and style (frame and any arrows included).
@@ -89,6 +92,7 @@ protected:
 
 private:
     market::TickLadder ladder_;
+    bool blank_at_minimum_{false};
 };
 
 // What the confirmation shows beyond the order itself (the ticket fills it in).

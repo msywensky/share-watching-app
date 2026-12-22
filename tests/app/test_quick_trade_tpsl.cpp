@@ -1365,6 +1365,65 @@ TEST_CASE("Enter in a level box sends nothing, and the wheel without focus chang
     CHECK_FALSE(u.qt->buy_button()->autoDefault());
 }
 
+TEST_CASE("a level box with no level yet is blank and takes what is typed where it is clicked", "[quicktrade][tpsl][keyboard]") {
+    // No estimate: Stock price's following rows have no level. The box is blank: beside a dash nothing typed was a number, so
+    // a click into the box (the cursor there, nothing selected) couldn't type a level at all.
+    TpslUi u;
+    u.load(u.call);
+    u.on(TpslBasis::Premium);
+    u.have_opt = false;
+    REQUIRE(u.qt->choose_basis(TpslBasis::Stock));
+    REQUIRE(wait_for([&] { return u.qt->underlying_form()->contract().has_value(); }));
+    for (const bool tp : {true, false}) {
+        auto* box = tp ? u.qt->tp_box() : u.qt->sl_box();
+        auto* edit = box->findChild<QLineEdit*>();
+        REQUIRE(edit);
+        CHECK(edit->text().isEmpty());
+        box->setFocus(Qt::MouseFocusReason);
+        edit->deselect();
+        edit->end(false);
+        const QString typed = tp ? "103.5" : "97.25";
+        for (const QChar ch : typed) {
+            QKeyEvent press(QEvent::KeyPress, 0, Qt::NoModifier, QString(ch));
+            QApplication::sendEvent(edit, &press);
+        }
+        CHECK(edit->text() == typed);
+        QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+        QApplication::sendEvent(box, &enter);
+        spin(20);
+    }
+    CHECK(u.qt->tp_level() == 103.50);
+    CHECK(u.qt->sl_level() == 97.25);
+    CHECK_FALSE(u.qt->row_at_fault(true));
+    CHECK_FALSE(u.qt->row_at_fault(false));
+}
+
+TEST_CASE("with TP / SL on the panel asks for the underlying's bid and ask live until it no longer needs them",
+          "[quicktrade][tpsl][live]") {
+    // Stock price's check reads the stock's bid and ask, strict and fresh, and the estimates read them too; the chain's
+    // underlying row asks for its trades only. Seen on IB paper: without this the stock's bid went stale and BUY was off.
+    TpslUi u;
+    const QString key = QString::number(u.und.id);
+    auto quotes = [&] { return (u.hub.demand_channels("snapshot", key) & hub::QuotesChannel) != 0; };
+    auto none = [&] { return !quotes(); };
+    u.load(u.call);
+    CHECK(none());  // TP / SL off
+    u.on(TpslBasis::Stock);
+    REQUIRE(wait_for(quotes));
+    u.qt->hide();
+    REQUIRE(wait_for(none));
+    u.qt->show();
+    REQUIRE(wait_for(quotes));
+    u.qt->set_tpsl(false);
+    REQUIRE(wait_for(none));
+    u.qt->set_tpsl(true);
+    REQUIRE(wait_for(quotes));
+    u.qt->choose_basis(TpslBasis::Premium);  // the estimates and a basis change read them as well
+    CHECK(quotes());
+    u.qt->clear();
+    REQUIRE(wait_for(none));
+}
+
 TEST_CASE("the TP / SL fields come in reading order after Market, before BUY", "[quicktrade][tpsl][keyboard]") {
     TpslUi u;
     u.load(u.call);

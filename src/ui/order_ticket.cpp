@@ -150,7 +150,14 @@ void LadderSpinBox::stepBy(int steps) {
     if (std::isfinite(next) && next >= 0) setValue(next);
 }
 
+void LadderSpinBox::set_blank_at_minimum(bool on) {
+    if (on == blank_at_minimum_) return;
+    blank_at_minimum_ = on;
+    setSpecialValueText(specialValueText());  // the box's text again, through textFromValue (setValue only on a change)
+}
+
 QString LadderSpinBox::textFromValue(double v) const {
+    if (blank_at_minimum_ && v <= minimum()) return {};
     if (ladder_.tiers.isEmpty()) return QDoubleSpinBox::textFromValue(v);
     auto scaled_is_whole = [](double x, int d) {
         const double y = x * std::pow(10.0, d);

@@ -238,6 +238,7 @@ private:
     void row_edited(bool take_profit);
     void start_underlying_lookup();
     void retry_underlying_lookup();  // forgets a failed lookup, so the next refresh asks again
+    void sync_underlying_quote();    // the underlying's bid and ask asked for while TP / SL is on and the panel shown
     void tpsl_fault_style();
     QString broker_name() const;  // the account's broker as Settings → Brokers names it
     // The bracket's confirmation shows beyond its legs: the cost, the loss at the stop, the gain at the target, the cautions.
@@ -343,6 +344,7 @@ private:
     QList<QWidget*> row_widgets_;  // the TP and SL rows' widgets, hidden while TP / SL is off
     QString und_lookup_key_;       // the broker and underlying the underlying's contract was asked for
     quint64 und_lookup_gen_{0};    // the broker's connection when it was asked (a failed lookup is asked again on a new one)
+    InstrumentId und_quote_id_{0};  // the underlying whose bid and ask und_form_ asks for, or 0 (sync_underlying_quote)
     QString convert_fail_;         // why the last basis change couldn't convert (the status line, until its cause clears)
     bool convert_fail_quote_{false};  // ... and whether that cause was the estimate's quotes
     bool buy_bracket_shown_{false};   // BUY read "BUY + TP/SL" (a click sends what the button said, or nothing)

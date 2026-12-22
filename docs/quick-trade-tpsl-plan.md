@@ -501,6 +501,13 @@ As built (2026-12-22, `feat/quick-trade-tpsl-qb3`):
     still count 30 s from the dialog, and the service refuses an expired one).
   - The Day-order caution outside a session says the exits end at the close of the session they work in.
   - In Stock price the "≈" notes are muted, as design C shows them.
+- Changed after the owner's paper session (2026-12-22):
+  - **The panel asks for the underlying's bid and ask** (`sync_underlying_quote`: `und_form_` holds the stock's
+    `SnapshotTopic` with trades and quotes, as the option's own) while it is shown with a contract and TP / SL on. Nothing
+    else on the chain asked for them (its underlying row takes trades only), so on IB the stock's bid went stale within
+    seconds, and Stock price's check (`watched_price`, strict and fresh) turned BUY off with "The bid is older than 5 s".
+  - **A row with no level is blank**, not a dash (`LadderSpinBox::set_blank_at_minimum`). Typed beside the dash, no
+    digit made a number, so a click into the box couldn't type a level at all.
 
 ### QB4. IB polish and the owner's paper check
 

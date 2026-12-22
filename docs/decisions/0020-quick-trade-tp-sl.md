@@ -125,6 +125,11 @@ Seen in that session (decision 0018 has the details): on IB, cancelling a bracke
 cancelled the stop too. QB1's question 4 ("the target cancelled: does the stop stay?") is answered no; the app now says
 so before the cancel.
 
+Also seen in that session, in Quick Trade with Stock price: the levels couldn't be typed, and BUY was off with "The bid
+is older than 5 s". The level boxes showed a dash while they had no level, and a digit typed beside it was refused; they
+are blank now. And Quick Trade asked IB for the option's bid and ask but never the underlying's, so the stock's quote went
+stale while its bars moved; the panel now asks for both while TP / SL is on.
+
 ## QB1 paper spike (to fill in)
 
 The questions are in the plan, QB1. Record the answers here, with no prices, contracts or ids (THIRD_PARTY_NOTICES,

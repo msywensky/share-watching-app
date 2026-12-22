@@ -228,6 +228,7 @@ QuickTradePanel::QuickTradePanel(AppContext& ctx, QWidget* parent)
     }
     connect(und_form_, &OrderFormCore::contract_status_changed, this, [this] { refresh(); });
     connect(und_form_, &OrderFormCore::contract_resolved, this, [this] { refresh(); });
+    connect(und_form_, &OrderFormCore::quote_changed, this, [this] { refresh(); });  // the estimates, and Stock price's check
     connect(buy_, &QPushButton::clicked, this, [this] {
         // What the button said is what is sent: should TP / SL's availability have changed since it was drawn, nothing.
         if (tpsl_on() != buy_bracket_shown_) {
@@ -454,7 +455,7 @@ void QuickTradePanel::build_ui() {
         box->setObjectName(tp ? "qt_tp" : "qt_sl");
         box->setAlignment(Qt::AlignCenter);
         box->setButtonSymbols(QAbstractSpinBox::NoButtons);
-        box->setSpecialValueText(QString::fromUtf8("—"));  // no level yet: a dash, not 0.00
+        box->set_blank_at_minimum(true);  // no level yet: blank, not 0.00 (a dash refused what was typed beside it)
         box->setAccessibleName(tp ? "Take profit" : "Stop loss");
         auto* up = step_button("+", tp ? "qt_tp_up" : "qt_sl_up");
         auto* note = new QLabel(this);
@@ -627,6 +628,8 @@ void QuickTradePanel::showEvent(QShowEvent* e) {
 void QuickTradePanel::hideEvent(QHideEvent* e) {
     QFrame::hideEvent(e);
     form_->release_quote();  // a hidden panel holds no demand
+    und_form_->release_quote();
+    und_quote_id_ = 0;
     age_timer_.stop();
 }
 
@@ -873,6 +876,7 @@ void QuickTradePanel::refresh() {
         contract_->setToolTip({});
     }
     refresh_tpsl();
+    sync_underlying_quote();
     refresh_quote();
     refresh_expiry();
     refresh_badge();
@@ -1639,6 +1643,22 @@ bool QuickTradePanel::choose_basis(TpslBasis to) {
     Q_EMIT tpsl_changed();
     refresh();
     return true;
+}
+
+void QuickTradePanel::sync_underlying_quote() {
+    // TP / SL reads the underlying's bid and ask: the levels' estimates, a basis change, and Stock price's check that the
+    // broker streams the stock live (OrderService::watched_price, strict and fresh). They are asked for here while the panel
+    // shows a contract with TP / SL on, as the option's own are; nothing else on the chain asks for them (its underlying
+    // row takes trades only), so without this the stock's quote goes stale and BUY is off.
+    const InstrumentId want = isVisible() && loaded() && tpsl_on() && underlying_.valid() ? underlying_.id : 0;
+    if (want == und_quote_id_) return;
+    und_quote_id_ = want;
+    if (!want) {
+        und_form_->release_quote();
+        return;
+    }
+    if (und_form_->instrument().id != want) und_form_->set_instrument(underlying_);
+    und_form_->watch_quote();
 }
 
 void QuickTradePanel::retry_underlying_lookup() {
