@@ -213,6 +213,9 @@ market::BrokerCapabilities IbOrderRouter::capabilities() const {
     c.brackets = true;            // B3: a parent and two attached children, only the last write transmitting
     c.bracket_leg_modify = true;  // a child is modified by re-sending it with its id, parentId and OCA group
     c.conditional_exits = kConditionalExits;  // B9: price conditions, re-sent with every modify
+    // B10's exits on the underlying's price; decision 0020's on the option's own, once QB1 confirms them.
+    c.option_bracket_modes = {market::OptionBracketMode::Underlying};
+    if (premium_brackets_) c.option_bracket_modes.insert(market::OptionBracketMode::Premium);
     return c;
 }
 
@@ -667,22 +670,22 @@ void IbOrderRouter::dispatch_bracket(const market::OrderOp& entry, const market:
         done(all(why));
         return;
     }
-    // A stock's or an ETF's bracket has no conditions. An option bracket's (B10) exits each wait for the underlying's price,
-    // and its entry never does: an option exit without its condition would sell as soon as the entry fills.
+    // A stock's or an ETF's bracket has no conditions. An option bracket's exits either each wait for the underlying's price
+    // (B10) or are on the option's own price (decision 0020), as all three legs say; its entry never waits. An option exit
+    // that lost its condition would sell as soon as the entry fills: the shape rule refuses one whose basis says otherwise.
     const bool option = entry.request.instrument.is_option();
-    const auto kind = entry.request.instrument.kind;
-    bool shape = entry.request.bracket_role == market::BracketRole::Entry && take_profit.request.bracket_role == market::BracketRole::TakeProfit &&
-                 stop_loss.request.bracket_role == market::BracketRole::StopLoss && !entry.request.bracket_id.isEmpty() &&
-                 (option || kind == InstrumentKind::Stock || kind == InstrumentKind::Etf) && !entry.request.trigger;
-    for (const auto& op : ops) {
+    QString why_not = market::bracket_shape_problem(entry.request, take_profit.request, stop_loss.request);
+    bool shape = why_not.isEmpty() && !entry.request.bracket_id.isEmpty();
+    for (const auto& op : ops)
         shape = shape && op.kind == market::OrderOp::Place && op.request.contract.ref == entry.request.contract.ref &&
                 op.request.bracket_id == entry.request.bracket_id && op.request.account == entry.request.account &&
                 std::abs(op.request.quantity - entry.request.quantity) < 1e-9;
-        if (&op != &ops[0]) shape = shape && op.request.side != entry.request.side && option == op.request.trigger.has_value();
-    }
-    if (!shape) {
+    if (shape && option && entry.request.exit_basis == market::ExitBasis::Premium && !premium_brackets_)
+        why_not = tr("this router doesn't send an option's exits on its own price yet");
+    if (!shape || !why_not.isEmpty()) {
         done(all(tr("Not a bracket this router can send: an entry and its two exits for one contract and quantity, an option's "
-                    "exits each waiting for the underlying's price.")));
+                    "exits each waiting for the underlying's price or all on the option's own price%1.")
+                     .arg(why_not.isEmpty() ? QString() : " (" + why_not + ")")));
         return;
     }
     for (const auto& op : ops)

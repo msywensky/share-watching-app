@@ -359,6 +359,35 @@ No UI.
 - Mutation checks: the basis check, the price order, the router's shape rule, the group guard, the amend dispatch, the
   short entry rule.
 
+As built (2026-12-21, `feat/quick-trade-tpsl-qb2`):
+
+- Built before QB1 ran. IB's premium mode is behind `IbOrderRouter::set_premium_option_brackets`, off by default: until
+  QB1 confirms IB takes and holds a stop child on an option, IB offers only `Underlying` and its router refuses a
+  premium group. Tests turn it on. If QB1 finds oversized children, the fail-closed rule is added then.
+- The demo broker offers `Premium` by default (`DemoBroker::Options::premium_option_brackets`), so `--demo` can show
+  QB3's panel, and `Underlying` only under its B10 test switch.
+- One shape rule, `market::bracket_shape_problem(entry, take_profit, stop_loss)`, is used by `validate_bracket` (a
+  backstop, `bracket.shape`, said only when no other rule refused), by both routers' `dispatch_bracket`, by the amend
+  rule and by `OrderService::bracket_problem`.
+- The codes:
+  - `bracket.option.exits`: the basis and the exits disagree, or nothing was said;
+  - `bracket.options`: the broker doesn't offer that mode;
+  - `bracket.option.short`;
+  - `bracket.option.quote`: live, the option's quote isn't the broker's own and streaming;
+  - `bracket.option.stop_quote`: a warning on every premium bracket;
+  - `bracket.stop.type`, `bracket.amend.shape` and `amend.basis`.
+
+  The premium prices reuse the stock bracket's `bracket_price_issues` and `entry_fill_stop_issues`, and their codes.
+- The group guard is `OrderService::premium_write_check`, wrapped into the entry's `still_valid` on a live account. It
+  reads only a copy of the option's quote taken at the submit: the bid, and the ask too for a market entry.
+- `BracketDraft::exit_basis` is said by the caller. The chart ticket's option mode says `Underlying`
+  (`ui::bracket_draft`).
+- The journal writes `exit_basis` only when it isn't `Own`, so stock payloads and their hashes are unchanged. An option
+  bracket leg with no key reads as `Underlying`. A value this build doesn't know reads as `Unknown`, which is never
+  sent and never changed.
+- Left for QB3: the Orders dock's text for a group that doesn't fit together (`bracket_problem` is ready), the 0DTE
+  notice, and a public accessor for `bracket_exit_hold` (the held line).
+
 ### QB3. The panel on IB (and demo)
 
 - The switch, the basis dropdown, the two rows, the starting levels, following per row, the conversion, the status

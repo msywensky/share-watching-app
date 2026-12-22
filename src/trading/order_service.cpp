@@ -870,7 +870,20 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
             // quantity still to buy: that part must stay inside the exits.
             const bool entry_target = target->order_ref == e->order_ref;
             const bool filled = role_filled(target->request.bracket_id, market::BracketRole::Entry) > kEps;
-            if (e->request.instrument.is_option()) {
+            // Decision 0020: an option bracket is checked by the basis its legs carry, never by whether they have triggers.
+            // A group that isn't one the app places (as held, or as it would be after this change) is never changed.
+            QString shape = market::bracket_shape_problem(e->request, tp->request, sl->request);
+            if (shape.isEmpty()) shape = market::bracket_shape_problem(pick(e), pick(tp), pick(sl));
+            if (e->request.instrument.is_option() && !shape.isEmpty()) {
+                add(Issue::Refusal, "bracket.amend.shape",
+                    tr("This bracket's orders don't fit together as one the app places (%1), so none of them can be changed. "
+                       "Cancel it if it is still working.").arg(shape));
+            } else if (e->request.instrument.is_option() && e->request.exit_basis == market::ExitBasis::Premium) {
+                // On the option's own price, as a stock bracket's: the prices in order, and an entry changed while its exits
+                // are held must not leave the stop through the market when it fills.
+                bracket_price_issues(out, pick(e), pick(tp), pick(sl), filled && !entry_target);
+                if (entry_target && !filled) entry_fill_stop_issues(out, r, pick(sl));
+            } else if (e->request.instrument.is_option()) {
                 // B10: an option bracket's exits are ordered by their levels on the underlying; the entry's price is the
                 // option's and bounds nothing. A moved level is checked against the underlying by the trigger rule below.
                 const auto& tpr = pick(tp);
@@ -896,6 +909,9 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
                 // the stop isn't already through the market when the entry fills (B8).
                 if (entry_target && !filled) entry_fill_stop_issues(out, r, pick(sl));
             }
+        } else if (target->request.instrument.is_option()) {
+            add(Issue::Refusal, "bracket.amend.shape",
+                tr("An order of this bracket is missing, so none of them can be changed. Cancel it if it is still working."));
         }
     }
     if (target) {
@@ -913,6 +929,9 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
         // price kind or session, the exit would fire where the owner didn't confirm it (or, without one, at once).
         if (!market::same_trigger_shape(r.trigger, target->request.trigger))
             add(Issue::Refusal, "amend.trigger", tr("A change can move the price this order waits for, but not add, remove or redirect it."));
+        // Decision 0020: nor change what an option bracket's exit prices are in.
+        if (r.exit_basis != target->request.exit_basis)
+            add(Issue::Refusal, "amend.basis", tr("A change can't turn an exit on one price into an exit on another."));
     }
     if (!caps.order_types.contains(r.type)) add(Issue::Refusal, "type", tr("The broker doesn't take this order type here."));
     if (!caps.tifs.contains(r.tif)) add(Issue::Refusal, "tif", tr("The broker doesn't take this time in force here."));
@@ -1491,6 +1510,7 @@ std::array<market::OrderRequest, 3> BracketDraft::legs() const {
     base.parent_ref.clear();
     base.effect = market::PositionEffect::Unset;
     base.trigger.reset();  // the entry never waits for another price; each exit gets its own below (B9's review)
+    base.exit_basis = exit_basis;  // on all three legs, as said by the caller (decision 0020)
     l[0] = base;
     l[0].bracket_role = market::BracketRole::Entry;
     market::OrderRequest exit = base;
@@ -1640,22 +1660,34 @@ QVector<Issue> OrderService::validate_bracket(const BracketDraft& d, const QSet<
                             tr("This broker doesn't take a bracket with a %1 entry. Use a limit or market entry.")
                                 .arg(legs[0].type == market::OrderType::Stop ? tr("stop") : legs[0].type == market::OrderType::StopLimit ? tr("stop-limit")
                                      : legs[0].type == market::OrderType::Limit ? tr("limit") : tr("market")), {}, false});
-    // B10: an option bracket's exits wait at the broker for the underlying's price, so only a broker that holds such an order
-    // takes one (IB). A stock's or an ETF's exits are its own stop and limit.
+    // An option bracket's exits wait at the broker for the underlying's price (B10: IB's conditions), or are on the option's
+    // own price (decision 0020): the broker must hold that kind. A stock's or an ETF's exits are its own stop and limit.
     const bool option = legs[0].instrument.is_option();
+    const auto caps = b && b->router ? b->router->capabilities() : market::BrokerCapabilities{};
+    const auto basis = d.exit_basis;
+    const bool premium = option && basis == market::ExitBasis::Premium;
     if (option) {
-        if (!(b && b->router && b->router->capabilities().conditional_exits))
+        if (basis == market::ExitBasis::Underlying &&
+            !(caps.conditional_exits && caps.option_bracket_modes.contains(market::OptionBracketMode::Underlying)))
             out.push_back(Issue{Issue::Refusal, "bracket.options",
                                 tr("This broker can't hold an option bracket's exits: they wait at the broker for the underlying's "
                                    "price."), {}, false});
+        if (premium && !caps.option_bracket_modes.contains(market::OptionBracketMode::Premium))
+            out.push_back(Issue{Issue::Refusal, "bracket.options",
+                                tr("This broker can't hold an option bracket's exits on the option's own price here."), {}, false});
     } else if (legs[0].instrument.kind != InstrumentKind::Stock && legs[0].instrument.kind != InstrumentKind::Etf) {
         out.push_back(Issue{Issue::Refusal, "bracket.kind", tr("Brackets are for stocks, ETFs and options."), {}, false});
     }
-    if (option != d.option.has_value())
+    // The basis the caller said and the exits it gave agree (decision 0020): conditions exactly for Underlying, none for
+    // Premium, and a stock's are its own.
+    if (option ? !((basis == market::ExitBasis::Underlying && d.option) || (premium && !d.option)) : (basis != market::ExitBasis::Own || d.option))
         out.push_back(Issue{Issue::Refusal, "bracket.option.exits",
-                            option ? tr("An option bracket's exits wait for the underlying's price, and none is set.")
-                                   : tr("Only an option bracket's exits wait for the underlying's price."), {}, false});
-    if (!option && !market::has_stop(d.stop_type))
+                            !option                                 ? tr("Only an option bracket's exits wait for the underlying's price.")
+                            : basis == market::ExitBasis::Underlying ? tr("An option bracket's exits wait for the underlying's price, and none is set.")
+                            : premium ? tr("An option bracket with exits on the option's own price can't also wait for the underlying's.")
+                                      : tr("An option bracket must say whether its exits are on the option's price or the underlying's."),
+                            {}, false});
+    if ((!option || premium) && !market::has_stop(d.stop_type))
         out.push_back(Issue{Issue::Refusal, "bracket.stop.type", tr("The stop loss must be a stop or a stop-limit order."), {}, false});
     // The exits' own checks, named by their role. What the entry already said (the account, the broker) isn't said twice.
     // Only the codes about the account and the broker, which are the same for the three legs; a price or a ladder refusal of
@@ -1678,7 +1710,19 @@ QVector<Issue> OrderService::validate_bracket(const BracketDraft& d, const QSet<
         }
     }
     if (option) {
-        if (d.option) option_bracket_issues(out, *d.option, legs);
+        // Bought to open, whichever the basis: an entry against a short of this option would buy it back first, and its
+        // exits, pinned Close, would then sell into a new short (position_effect calls a buy larger than the short Open).
+        if (positions_complete(legs[0].broker))
+            if (const auto pos = position(legs[0].broker, legs[0].account, legs[0].instrument.code); pos && *pos < -kEps)
+                out.push_back(Issue{Issue::Refusal, "bracket.option.short",
+                                    tr("The account is short this option (%1). An option bracket buys to open: close the short "
+                                       "first, then place the bracket.").arg(qty_text(-*pos)), {}, false});
+        if (basis == market::ExitBasis::Underlying && d.option) option_bracket_issues(out, *d.option, legs);
+        else if (premium) premium_bracket_issues(out, legs);
+        // The shape the routers send (decision 0020), as a backstop under the rules above: said only when nothing else was.
+        const bool refused = std::any_of(out.cbegin(), out.cend(), [](const Issue& i) { return i.level == Issue::Refusal; });
+        if (const QString shape = market::bracket_shape_problem(legs[0], legs[1], legs[2]); !refused && !shape.isEmpty())
+            out.push_back(Issue{Issue::Refusal, "bracket.shape", tr("Not a bracket the app places: %1.").arg(shape), {}, false});
         return out;
     }
     bracket_price_issues(out, legs[0], legs[1], legs[2], false);
@@ -1864,6 +1908,73 @@ void OrderService::option_bracket_issues(QVector<Issue>& out, const OptionExits&
                                "the open."), {}, false});
 }
 
+void OrderService::premium_bracket_issues(QVector<Issue>& out, const std::array<market::OrderRequest, 3>& legs) const {
+    const auto& e = legs[0];
+    auto refuse = [&](const QString& code, const QString& text) { out.push_back(Issue{Issue::Refusal, code, text, {}, false}); };
+    // Bought to open, at a limit or at the market, as a B10 bracket is: the exits are pinned Close and sell what it bought.
+    if (e.side != Side::Buy)
+        refuse("bracket.option.side", tr("An option bracket buys its option to open: a call to gain from a rise, a put to gain from a fall."));
+    if (e.type != market::OrderType::Limit && e.type != market::OrderType::Market)
+        refuse("bracket.option.entry", tr("An option bracket's entry is a limit or market order on the option."));
+    if (e.type == market::OrderType::Market) {
+        const auto q = quote(e.instrument);
+        if (!q || !market::valid_price(q->ask))
+            out.push_back(Issue{Issue::Notice, "bracket.option.ask",
+                                tr("The option has no ask now: a market entry buys at whatever it is offered at when the order "
+                                   "arrives."), {}, true});
+    }
+    // In premium, as a stock bracket's: stop < entry < target, a market entry at the price it would buy at now. Each exit's
+    // own checks (above) keep its price on the option's ladder and above zero.
+    bracket_price_issues(out, legs[0], legs[1], legs[2], false);
+    // An entry that buys at once must not leave a stop already through the bid (B2, B8): strict on a live account.
+    entry_fill_stop_issues(out, legs[0], legs[2]);
+    // A live stop sells at the market once triggered, and the check above was made on the option's quote: that quote must
+    // be this broker's own, and streaming now, as B10's exits need the underlying's (an indicative quote from another
+    // provider never counts).
+    if (paper_of(e.broker, e.account) == market::PaperFlag::Live) {
+        const auto q = quote(e.instrument);
+        QString why;
+        if (!q) why = tr("there is no quote for it");
+        else if (q->quote_provider != e.broker)
+            why = tr("its quote comes from %1, not from this broker").arg(q->quote_provider.isEmpty() ? tr("another source") : q->quote_provider);
+        else if (!q->feed.isEmpty() && q->feed != "live" && q->feed != "demo")
+            why = tr("this broker's data for it isn't streaming now (%1)").arg(q->feed);
+        if (!why.isEmpty())
+            refuse("bracket.option.quote", tr("A live option bracket's stop is checked against this broker's live quote for the "
+                                              "option: %1.").arg(why));
+    }
+    out.push_back(Issue{Issue::Warning, "bracket.option.stop_quote",
+                        tr("A stop on an option triggers on its quote: on a wide or thin quote it can trigger early and sell well "
+                           "below the stop."), {}, false});
+    if (legs[2].type == market::OrderType::StopLimit)
+        out.push_back(Issue{Issue::Warning, "bracket.stoplimit",
+                            tr("A stop-limit may not fill if the price gaps through it. The position then has no stop."), {}, false});
+}
+
+std::function<QString()> OrderService::premium_write_check(const market::OrderRequest& e) const {
+    const auto q = quote(e.instrument);
+    const bool market_entry = e.type == market::OrderType::Market;
+    const Millis max_age = Millis(limits_.market_quote_max_age_s) * 1000;
+    auto clock = env_.now;
+    const QString stale = tr("The option's quote went stale while the bracket waited for the broker, so its stop's check no longer "
+                             "holds. Nothing was sent: confirm it again.");
+    return [q, market_entry, max_age, clock, stale]() -> QString {
+        if (!q) return stale;
+        const Millis t = clock ? clock() : QDateTime::currentMSecsSinceEpoch();
+        if (!market::price_for(*q, Side::Sell, market::Strictness::Strict, t, max_age).price) return stale;
+        if (market_entry && !market::price_for(*q, Side::Buy, market::Strictness::Strict, t, max_age).price) return stale;
+        return {};
+    };
+}
+
+QString OrderService::bracket_problem(const QString& bracket_id) const {
+    const auto* e = bracket_leg(bracket_id, market::BracketRole::Entry);
+    const auto* tp = bracket_leg(bracket_id, market::BracketRole::TakeProfit);
+    const auto* sl = bracket_leg(bracket_id, market::BracketRole::StopLoss);
+    if (!e || !tp || !sl) return tr("an order of it is missing");
+    return market::bracket_shape_problem(e->request, tp->request, sl->request);
+}
+
 void OrderService::entry_fill_stop_issues(QVector<Issue>& out, const market::OrderRequest& e, const market::OrderRequest& sl) const {
     // An entry that trades at once (a market order, or a limit through the market) fills now: its stop loss must already
     // be on the right side of the market, or it triggers as soon as the entry fills. A stop entry has its own side-of-market
@@ -2032,6 +2143,17 @@ BracketSubmitResult OrderService::send_bracket(std::array<market::OrderRequest, 
         op_ids[k] = ops[k].op_id;
         arm_ack_timer(refs[k]);
         ops[k].still_valid = transmit_check(Draft{market::OrderOp::Place, ops[k].request, {}}, paper);
+    }
+    // Decision 0020: a live premium bracket's held stop is exempt from its own leg's check, so the entry's carries the
+    // group's: the option's quote copied now must still be fresh when the entry is written, or none of the three is.
+    if (ops[0].request.exit_basis == market::ExitBasis::Premium && paper == market::PaperFlag::Live) {
+        auto own = ops[0].still_valid;
+        auto group = premium_write_check(ops[0].request);
+        ops[0].still_valid = [own, group]() -> QString {
+            if (own)
+                if (QString why = own(); !why.isEmpty()) return why;
+            return group();
+        };
     }
     QPointer<OrderService> self(this);
     auto in_call = std::make_shared<bool>(true);

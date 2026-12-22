@@ -82,6 +82,12 @@ unchanged except where this says so; the plan's "Changed after review" lists eve
 - **QB1 must answer quantities**, not only acceptance, and brings back a fail-closed rule if IB leaves children larger
   than the fill.
 
+## QB2 as built (2026-12-21)
+
+The order path takes premium option brackets (the plan's QB2 "As built"). Built before QB1 ran, so IB's premium mode is
+off (`IbOrderRouter::set_premium_option_brackets`) until QB1's answers are recorded below and the owner accepts them.
+The demo broker offers it. The user store is at version 5.
+
 ## QB1 paper spike (to fill in)
 
 The questions are in the plan, QB1. Record the answers here, with no prices, contracts or ids (THIRD_PARTY_NOTICES,

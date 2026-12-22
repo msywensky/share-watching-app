@@ -152,6 +152,9 @@ QJsonObject request_to_json(const market::OrderRequest& r) {
     if (!r.parent_ref.isEmpty()) o["parent_ref"] = r.parent_ref;
     // B9: written only on an order that has one, so every other payload, and its hash, is as before.
     if (r.trigger) o["trigger"] = trigger_to_json(*r.trigger);
+    // Decision 0020: an option bracket's legs say what their exits' prices are in. Written only there, so a stock's
+    // payload, and its hash, is as before.
+    if (r.exit_basis != market::ExitBasis::Own) o["exit_basis"] = market::exit_basis_key(r.exit_basis);
     return o;
 }
 
@@ -197,6 +200,11 @@ market::OrderRequest request_from_json(const QJsonObject& o) {
     r.bracket_id = o["bracket_id"].toString();
     r.parent_ref = o["parent_ref"].toString();
     if (o.contains("trigger")) r.trigger = trigger_from_json(o["trigger"].toObject());
+    // Decision 0020. An option bracket's leg without the key was written before premium exits existed, when only B10 could
+    // write one: its exits waited for the underlying. Whether its group really has that shape is checked where it is used
+    // (OrderService::bracket_problem), never guessed from a trigger here.
+    if (o.contains("exit_basis")) r.exit_basis = market::exit_basis_from_key(o["exit_basis"].toString());
+    else if (r.instrument.is_option() && r.bracket_role != market::BracketRole::None) r.exit_basis = market::ExitBasis::Underlying;
     return r;
 }
 

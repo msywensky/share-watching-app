@@ -177,8 +177,11 @@ TEST_CASE("the demo broker conforms (amend keeps the id)", "[trading][conformanc
 
 TEST_CASE("the demo broker conforms (amend replaces the order)", "[trading][conformance]") { run_demo(true); }
 
-TEST_CASE("the IB router conforms over a scripted TWS", "[trading][conformance][ib]") {
+namespace {
+
+void run_ib(bool premium_option_brackets) {
     IbTarget ib;
+    ib.router->set_premium_option_brackets(premium_option_brackets);
     swa_test::BrokerTarget t;
     t.hub = &ib.hub;
     t.router = ib.router.get();
@@ -217,4 +220,14 @@ TEST_CASE("the IB router conforms over a scripted TWS", "[trading][conformance][
         ib.server.send_frame(exec_frame(oid, ib.client_id, ib.refs.value(oid), next, qty, 1.5));
     };
     swa_test::broker_conformance(t);
+}
+
+}  // namespace
+
+TEST_CASE("the IB router conforms over a scripted TWS", "[trading][conformance][ib]") { run_ib(false); }
+
+// Decision 0020: option brackets on the option's own price are off on IB until the QB1 paper spike confirms them; with the
+// switch on, the router passes the same suite, the premium section included.
+TEST_CASE("the IB router conforms over a scripted TWS with option brackets on the option's own price", "[trading][conformance][ib]") {
+    run_ib(true);
 }
