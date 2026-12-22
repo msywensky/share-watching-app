@@ -21,6 +21,7 @@
 #include "chart/chart_types.hpp"
 #include "market/broker.hpp"
 #include "trading/order_service.hpp"
+#include "ui/option_bracket_draft.hpp"
 
 class QCheckBox;
 class QComboBox;
@@ -118,13 +119,7 @@ struct BracketPlan {
     double reward() const;
 };
 
-// ---- B10: the "≈" option prices (the plan's "Option brackets on IB")
-// The implied volatility of an option's mid with the underlying at `underlying`, `years` to expiry; nothing outside the
-// no-arbitrage bounds or without the inputs.
-std::optional<double> option_iv(double underlying, double strike, double years, double rate, bool call, double mid);
-// Black-Scholes at `iv`, with the underlying at `level`, at the same time to expiry (today's: decay isn't modelled); NaN
-// without the inputs.
-double option_estimate(double level, double strike, double years, double rate, bool call, double iv);
+// ---- B10: the "≈" option prices: option_iv and option_estimate (ui/option_bracket_draft.hpp, shared with Quick Trade).
 // The expiry an option bracket starts on: the first listed after `today` (a Day bracket on an option expiring today would
 // lose its exits at the close with the option itself); else the first listed; invalid when none.
 QDate default_bracket_expiry(const QVector<QDate>& expiries, const QDate& today);

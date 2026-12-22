@@ -28,6 +28,7 @@
 #include "options/options.hpp"
 #include "store/stores.hpp"
 #include "ui/app_context.hpp"
+#include "ui/chart_working.hpp"
 #include "ui/order_form.hpp"
 #include "ui/order_ticket.hpp"
 
@@ -195,16 +196,6 @@ double BracketPlan::reward() const {
     return side == Side::Buy ? target - e : e - target;
 }
 
-std::optional<double> option_iv(double underlying, double strike, double years, double rate, bool call, double mid) {
-    if (!(underlying > 0) || !(strike > 0) || !(years > 0) || !(mid > 0) || !std::isfinite(rate)) return std::nullopt;
-    return market::bs::implied_vol(market::bs::Inputs{underlying, strike, years, rate, 0, call}, mid);
-}
-
-double option_estimate(double level, double strike, double years, double rate, bool call, double iv) {
-    if (!(level > 0) || !(strike > 0) || !(years > 0) || !(iv > 0) || !std::isfinite(rate)) return kNaN;
-    return market::bs::price(market::bs::Inputs{level, strike, years, rate, iv, call});
-}
-
 QDate default_bracket_expiry(const QVector<QDate>& expiries, const QDate& today) {
     QDate first;
     for (const auto& e : expiries) {
@@ -250,27 +241,10 @@ orders::BracketDraft bracket_draft(const BracketPlan& p, const QString& broker, 
     r.account = account;
     if (p.option) {
         // B10: the option bought to open at its limit, or at the market; the exits watch the chart's stock by its broker
-        // identity.
-        r.instrument = p.contract;
-        if (option_contract) r.contract = *option_contract;
-        r.side = Side::Buy;
-        r.quantity = p.quantity;
-        r.type = p.option_entry_type == OrderType::Market ? OrderType::Market : OrderType::Limit;
-        r.tif = market::Tif::Day;
-        r.limit_price = r.type == OrderType::Limit ? p.option_limit : kNaN;
-        orders::OptionExits x;
-        x.underlying = in;
-        if (contract) x.underlying_ref = contract->ref;
-        x.method = p.method;
-        x.regular_hours_only = p.regular_hours_only;
-        x.target_level = p.target;
-        x.stop_level = p.stop;
-        x.exit_type = p.exit_type;
-        x.target_limit = p.exit_type == OrderType::Limit ? p.target_exit_limit : kNaN;
-        x.stop_limit = p.exit_type == OrderType::Limit ? p.stop_exit_limit : kNaN;
-        d.option = x;
-        d.exit_basis = market::ExitBasis::Underlying;  // decision 0020: said, never inferred
-        return d;
+        // identity. The draft is the one Quick Trade builds (option_bracket_draft).
+        OptionBracketEntry e{broker, account, p.contract, option_contract, p.quantity, p.option_entry_type, p.option_limit};
+        UnderlyingExits x{in, contract, p.method, p.regular_hours_only, p.target, p.stop, p.exit_type, p.target_exit_limit, p.stop_exit_limit};
+        return option_bracket_draft(e, x);
     }
     r.instrument = in;
     if (contract) r.contract = *contract;
@@ -1482,6 +1456,9 @@ void BracketTicket::review() {
         if (std::isfinite(iv_))
             details.cautions << QString::fromUtf8("The ≈ prices are Black-Scholes estimates at IV %1%: real fills move with volatility and decay.")
                                     .arg(QString::number(iv_ * 100, 'f', 1));
+        // QB3 (T6): when the exits end, from the calendar's close for the option today.
+        if (const auto end = calendar_close(ctx_.calendar)(plan_.contract, wall_now())) details.session_close = end->text;
+        details.expires_today = plan_.contract.expiry.isValid() && plan_.contract.expiry == exchange_date(ctx_.calendar, plan_.contract, wall_now());
     } else {
         double entry = legs[0].type == OrderType::Market ? plan_.reference : legs[0].type == OrderType::Stop ? legs[0].stop_price : legs[0].limit_price;
         if (legs[0].type == OrderType::Market)

@@ -46,6 +46,7 @@
 #include "ui/chart_bracket.hpp"
 #include "ui/chart_working.hpp"
 #include "ui/order_ticket.hpp"
+#include "ui/quick_trade.hpp"
 #include "ui/ui_font.hpp"
 #include "ui/chart_prefs.hpp"
 
@@ -1610,6 +1611,33 @@ TradingPage::TradingPage(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
         order_drag_confirm_->setToolTip("On: a working order's line dragged on the chart asks \"Send modify / Undo\" before anything "
                                         "is sent. Off: letting go of the line sends the modify (a warning still asks first).");
         lf->addRow(order_drag_confirm_);
+        // Quick Trade TP / SL (QB3, decision 0020): where a new bracket's levels start, in whole percent of the entry price,
+        // and its stop's type. The stop-limit's ticks, the trigger method and regular hours are the chart's, above.
+        const auto q = QuickTradeTpslDefaults::load(ctx_.user);
+        qt_tp_pct_ = new QSpinBox(lim);
+        qt_tp_pct_->setObjectName(kQuickTradeTpPctKey);
+        qt_tp_pct_->setRange(1, 500);
+        qt_tp_pct_->setPrefix("+");
+        qt_tp_pct_->setSuffix(" %");
+        qt_tp_pct_->setValue(q.tp_pct);
+        qt_tp_pct_->setToolTip("A new Quick Trade bracket's take profit starts this far above the entry price.");
+        qt_sl_pct_ = new QSpinBox(lim);
+        qt_sl_pct_->setObjectName(kQuickTradeSlPctKey);
+        qt_sl_pct_->setRange(1, 95);
+        qt_sl_pct_->setPrefix(QString::fromUtf8("−"));
+        qt_sl_pct_->setSuffix(" %");
+        qt_sl_pct_->setValue(q.sl_pct);
+        qt_sl_pct_->setToolTip("A new Quick Trade bracket's stop loss starts this far below the entry price.");
+        qt_stop_type_ = new QComboBox(lim);
+        qt_stop_type_->setObjectName(kQuickTradeStopTypeKey);
+        for (const auto t : QuickTradeTpslDefaults::stop_types())
+            qt_stop_type_->addItem(t == market::OrderType::StopLimit ? "Stop limit" : "Stop", int(t));
+        qt_stop_type_->setCurrentIndex(qt_stop_type_->findData(int(q.stop_type)));
+        qt_stop_type_->setToolTip("The stop loss of a Quick Trade bracket on the option's own price. A stop-limit's limit is the "
+                                  "bracket stop-limit's ticks below its stop.");
+        lf->addRow("Quick Trade TP starts at", qt_tp_pct_);
+        lf->addRow("Quick Trade SL starts at", qt_sl_pct_);
+        lf->addRow("Quick Trade SL type", qt_stop_type_);
     }
     lf->addRow(new QLabel("Closing an existing position, up to its size, is never blocked by these limits.", lim));
     v->addWidget(lim);
@@ -1695,6 +1723,9 @@ void TradingPage::save() {
     u->set_setting(kBracketTriggerMethodKey, market::trigger_method_key(market::TriggerMethod(bracket_trigger_method_->currentData().toInt())));
     u->set_setting(kBracketTriggerRthKey, bracket_trigger_rth_->isChecked());
     u->set_setting(kChartOrderDragConfirmKey, order_drag_confirm_->isChecked());
+    u->set_setting(kQuickTradeTpPctKey, qt_tp_pct_->value());
+    u->set_setting(kQuickTradeSlPctKey, qt_sl_pct_->value());
+    u->set_setting(kQuickTradeStopTypeKey, QuickTradeTpslDefaults::stop_type_key(market::OrderType(qt_stop_type_->currentData().toInt())));
     for (auto [edit, key, def] : {std::tuple{qty_shares_, "trading_qty_buttons_shares", kDefaultQtyButtonsShares},
                                   std::tuple{qty_options_, "trading_qty_buttons_options", kDefaultQtyButtonsOptions}}) {
         const auto parsed = parse_qty_buttons(edit->text());

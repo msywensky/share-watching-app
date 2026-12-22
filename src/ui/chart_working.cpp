@@ -133,6 +133,14 @@ SessionClose calendar_close(const market::MarketCalendar* cal) {
     };
 }
 
+QDate exchange_date(const market::MarketCalendar* cal, const Instrument& in, Millis now) {
+    if (cal) {
+        const auto c = cal->open_calendar(in.exchange.isEmpty() ? QString("US") : in.exchange, SessionMode::Regular);
+        if (c.valid() && c.zone()) return QDateTime::fromMSecsSinceEpoch(c.zone()->utc_to_local(now), QTimeZone::UTC).date();
+    }
+    return QDateTime::fromMSecsSinceEpoch(now).date();
+}
+
 QVector<ExpiringBracket> expiring_brackets(const std::deque<TrackedOrder>& all, Millis now, const SessionClose& close) {
     QVector<ExpiringBracket> out;
     if (!close) return out;

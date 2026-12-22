@@ -325,6 +325,13 @@ public:
     // and minus the closing fills newer than the position list (the broker's positions lag its executions).
     double available_to_close(const QString& broker, const QString& account, const QString& symbol,
                               const QString& exclude_ref = {}) const;
+    // How much of a symbol's position the working bracket exits on `side` hold back, each bracket counted once at the larger
+    // remaining of its two exits (QB3: Quick Trade's held line). Never position − available_to_close, which also holds other
+    // closing orders and fills the positions haven't caught up with.
+    double bracket_exits_holding(const QString& broker, const QString& account, const QString& symbol,
+                                 market::Side side = market::Side::Sell) const {
+        return bracket_exit_hold(broker, account, symbol, side);
+    }
     // Whether an order opens or closes a position (Alpaca plan A4, item 2), as confirm() pins it into the request: a close
     // is an order against a complete position on the other side that fits in what is free to close (the covered-close rule);
     // anything else opens. An amend keeps its order's.

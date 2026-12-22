@@ -2293,15 +2293,25 @@ TEST_CASE("the Trade button opens and closes Quick Trade, the choice is saved, a
         REQUIRE(c.p->trade_button());
         CHECK(c.p->trade_button()->isVisible());
         CHECK(c.p->trade_button()->isChecked());
+        // TP / SL's switch and basis are saved with the window too (QB3), and a change to them is a change of its state.
+        int changes = 0;
+        QObject::connect(c.p.get(), &ui::OptionChainPanel::state_changed, [&] { ++changes; });
+        c.qt()->restore_tpsl(QJsonObject{{"on", false}, {"basis", "stock"}});
+        c.qt()->set_tpsl(true);
+        CHECK(changes == 1);
         c.p->trade_button()->click();
         CHECK_FALSE(c.qt()->isVisible());
         const auto state = c.p->state();
         CHECK(state.value("quick_trade").toBool(true) == false);
+        CHECK(state.value("tpsl").toObject().value("on").toBool());
+        CHECK(state.value("tpsl").toObject().value("basis").toString() == "stock");
         ui::OptionChainPanel again(c.u.ctx);
         again.restore(state);
         again.show();
         CHECK_FALSE(again.quick_trade()->isVisible());
         CHECK_FALSE(again.trade_button()->isChecked());
+        CHECK(again.quick_trade()->tpsl_wanted());
+        CHECK(again.quick_trade()->tpsl_state().value("basis").toString() == "stock");
         // A click in the chain while it is closed loads nothing.
         c.click(2, true, ui::ChainField::Ask);
         CHECK_FALSE(c.qt()->loaded());
@@ -3387,7 +3397,8 @@ TEST_CASE("Quick Trade grows with the font and its text still fits", "[trading][
             INFO(b->text().toStdString());
             CHECK(b->minimumSizeHint().width() <= b->width());
         }
-        for (auto* box : qt->findChildren<QComboBox*>()) CHECK(box->minimumSizeHint().width() <= box->width());
+        for (auto* box : qt->findChildren<QComboBox*>())  // a hidden box (TP / SL's basis while it is off) isn't laid out
+            if (box->isVisibleTo(qt)) CHECK(box->minimumSizeHint().width() <= box->width());
     };
     int normal = 0;
     {

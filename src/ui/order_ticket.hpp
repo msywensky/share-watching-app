@@ -130,11 +130,18 @@ struct BracketConfirmDetails {
     QString gain;       // at the target: "+$50.00"
     QString quote_now;  // as a single order's
     QStringList cautions;
+    // An option bracket's (QB3, decision 0020 T6): today's regular close as the exchange reads it ("13:00 ET", an early close
+    // included), empty when the calendar can't say; and whether the option expires today. The close caution is made from
+    // them, never from a fixed 16:00.
+    QString session_close;
+    bool expires_today{false};
 };
 
 // A bracket's confirmation (B6): the header strip, one row per leg (# · Leg · Side · Qty · Type and price · TIF · When),
 // what the legs do together, the cost, the loss at the stop and the gain at the target, the cautions, the countdown,
-// Back (the default) and Place 3 orders. One decision for the three; accepted only before it expires.
+// Back (the default) and Place 3 orders. One decision for the three; accepted only before it expires. An option bracket's
+// (B10's exits on the underlying, QB2's on the option's own price) says "Loss if filled at stop", since its stop can fill
+// worse or not at all, and when its exits end.
 class BracketConfirmDialog : public QDialog {
     Q_OBJECT
 public:

@@ -157,6 +157,8 @@ QString OrdersModel::cell_text(int row, const QString& col) const {
         QString s = market::order_state_name(o->state);
         if (o->state == OrderState::Unknown && o->resolved) s += " (resolved)";
         if (o->pending_amend) s += " · amending";
+        // QB3: a bracket whose orders don't fit together (decision 0020, "Inconsistent groups") is never changed.
+        if (!r.bracket_id.isEmpty() && o->working() && svc_ && !svc_->bracket_problem(r.bracket_id).isEmpty()) s += " · cancel only";
         return s;
     }
     if (col == "Filled") return o->filled() > 0 ? num(o->filled()) : QString();
@@ -177,6 +179,10 @@ QString OrdersModel::tool_tip(int row, const QString& col) const {
         if (!o->broker_status.isEmpty()) lines << "Broker status: " + o->broker_status;
         if (!o->message.isEmpty()) lines << o->message;
         if (!o->warning.isEmpty()) lines << "Warning: " + o->warning;
+        if (!o->request.bracket_id.isEmpty() && svc_)
+            if (const QString p = svc_->bracket_problem(o->request.bracket_id); !p.isEmpty())
+                lines << QString("This bracket's orders don't fit together (%1), so the app never changes or re-sends them. Cancel "
+                                 "works on each.").arg(p);
         if (o->state == OrderState::Unknown) {
             lines << "The app can't prove whether this order was filled, cancelled or rejected.";
             lines << QString("Recorded in the journal; sent: %1").arg(o->dispatched ? "yes" : o->maybe_sent ? "maybe (the app stopped while sending)" : "no");
@@ -468,8 +474,11 @@ void OrdersPanel::update_actions() {
     const bool own_working = o && o->app_owned && o->working() && o->state != OrderState::Unknown;
     // The ticket edits limit and market orders only. A stop or stop-limit is changed from the chart (bracket plan B7)
     // and cancelled here; until then Modify is off for it, so the ticket never shows one as a limit order.
+    // QB3: nor a leg of a bracket whose orders don't fit together (OrderService::bracket_problem).
+    const bool odd_bracket = o && !o->request.bracket_id.isEmpty() && !svc_->bracket_problem(o->request.bracket_id).isEmpty();
     amend_->setEnabled(own_working && !o->pending_amend && ctx_.open_ticket && !market::has_stop(o->request.type) &&
-                        !o->changed_outside);  // changed in TWS: only cancelled from here
+                       !o->changed_outside && !odd_bracket);  // changed in TWS: only cancelled from here
+    amend_->setToolTip(odd_bracket ? QString("This bracket's orders don't fit together: they can only be cancelled.") : QString());
     cancel_->setEnabled(o && o->cancellable());
     const bool unknown_tab = tabs_->currentIndex() == OrdersModel::Unknown;
     check_->setVisible(unknown_tab);

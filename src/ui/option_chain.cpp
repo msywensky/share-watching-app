@@ -409,6 +409,8 @@ OptionChainPanel::OptionChainPanel(AppContext& ctx, QWidget* parent) : QWidget(p
             set_quick_trade_open(on);
             Q_EMIT state_changed();
         });
+        // TP / SL's switch and basis are saved with the window (QB3, T3); the levels are not.
+        connect(quick_, &QuickTradePanel::tpsl_changed, this, &OptionChainPanel::state_changed);
     }
     set_quick_trade_open(quick_open_);
     connect(table_->selectionModel(), &QItemSelectionModel::currentChanged, this, &OptionChainPanel::update_footer);
@@ -497,13 +499,17 @@ QJsonObject OptionChainPanel::state() const {
     QJsonObject o;
     o["link"] = link_group();
     if (svc_ && svc_->underlying().valid()) o["symbol"] = svc_->underlying().symbol();
-    if (quick_) o["quick_trade"] = quick_open_;
+    if (quick_) {
+        o["quick_trade"] = quick_open_;
+        o["tpsl"] = quick_->tpsl_state();
+    }
     return o;
 }
 
 void OptionChainPanel::restore(const QJsonObject& o) {
     set_link_group(o.value("link").toInt(0));
     if (o.contains("quick_trade")) set_quick_trade_open(o.value("quick_trade").toBool(true));
+    if (quick_ && o.contains("tpsl")) quick_->restore_tpsl(o.value("tpsl").toObject());
     const QString sym = o.value("symbol").toString();
     if (!sym.isEmpty())
         if (auto in = ctx_.master->resolve(sym)) follow(*in);

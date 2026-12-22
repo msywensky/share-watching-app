@@ -394,10 +394,13 @@ BracketConfirmDialog::BracketConfirmDialog(const orders::BracketConfirmation& c,
     auto* bv = new QVBoxLayout(body);
     bv->setContentsMargins(20, 16, 20, 16);
     bv->setSpacing(10);
-    // B10: an option bracket's exits wait for the underlying's price (each carries its trigger).
+    // B10: an option bracket's exits wait for the underlying's price (each carries its trigger). QB2: a premium bracket's
+    // exits are on the option's own price, with no trigger.
     const auto& trig = c.legs[1].trigger;
-    const bool option = e.instrument.is_option() && trig.has_value();
-    auto* head = new QLabel(QString("<b>Place %1 on %2</b>").arg(option ? "an option bracket" : "a bracket order", e.instrument.display_name().toHtmlEscaped()),
+    const bool any_option = e.instrument.is_option();
+    const bool option = any_option && trig.has_value();
+    const bool premium = any_option && !trig.has_value();
+    auto* head = new QLabel(QString("<b>Place %1 on %2</b>").arg(any_option ? "an option bracket" : "a bracket order", e.instrument.display_name().toHtmlEscaped()),
                             body);
     head->setObjectName("confirm_summary");
     head->setFont(scaled(font(), 1.4, false));
@@ -448,8 +451,13 @@ BracketConfirmDialog::BracketConfirmDialog(const orders::BracketConfirmation& c,
                      .arg(at, trig->symbol, market::trigger_method_name(trig->method),
                           trig->regular_hours_only ? QString(" (regular hours only)") : QString(" (outside regular hours too)"),
                           c.legs[1].type == OrderType::Limit ? "limit" : "market")
-               : QString("Orders 2 and 3 go to the broker with order 1 and stay inactive until it fills. When one of them fills, the "
-                         "broker cancels the other. After a partial fill of 1, orders 2 and 3 follow the broker.");
+        : premium
+            ? QString("Orders 2 and 3 go to %1 with order 1 and stay inactive until it fills. Then the take profit waits at %1 to sell "
+                      "the option at its limit, and the stop loss to sell it once the option's price falls to its stop. When one of "
+                      "them fills, %1 cancels the other. They work with this app closed.")
+                  .arg(at)
+            : QString("Orders 2 and 3 go to the broker with order 1 and stay inactive until it fills. When one of them fills, the "
+                      "broker cancels the other. After a partial fill of 1, orders 2 and 3 follow the broker.");
     auto* how = new QLabel(how_text, body);
     how->setObjectName("bracket_confirm_how");
     how->setWordWrap(true);
@@ -473,12 +481,24 @@ BracketConfirmDialog::BracketConfirmDialog(const orders::BracketConfirmation& c,
         add_row("Exits watch", QString("%1 %2 · %3").arg(trig->symbol, market::trigger_method_name(trig->method),
                                                           trig->regular_hours_only ? "regular hours only" : "outside regular hours too"));
     add_row("Cost at entry", details.cost);
-    add_row("Max loss at stop", details.max_loss);
+    // An option's stop can fill below its price, or not at all (a gap, a stop-limit): the figure is what it loses if it fills
+    // there, not a limit on the loss.
+    add_row(any_option ? "Loss if filled at stop" : "Max loss at stop", details.max_loss);
     add_row("Gain at target", details.gain);
     add_row("Quote now", details.quote_now);
     rows->setColumnStretch(1, 1);
     bv->addLayout(rows);
-    for (const auto& caution : details.cautions) {
+    QStringList cautions = details.cautions;
+    if (any_option) {
+        // T6: the exits are Day orders, and a 0DTE option ends with them. The session's own close, an early close included.
+        const QString at_close = details.session_close.isEmpty() ? QString() : QString(" (%1)").arg(details.session_close);
+        cautions << (details.expires_today
+                         ? QString("The option expires today: it and its exits end at the close%1. A position still open then is "
+                                   "exercised or expires.").arg(at_close)
+                         : QString("The three are Day orders: the exits end at today's close%1, and a filled position then stays "
+                                   "open with no exit.").arg(at_close));
+    }
+    for (const auto& caution : cautions) {
         auto* l = new QLabel("⚠ " + caution, body);
         l->setObjectName("confirm_caution");
         l->setWordWrap(true);

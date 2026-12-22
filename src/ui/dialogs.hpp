@@ -286,6 +286,10 @@ public:
     QCheckBox* bracket_trigger_rth() const { return bracket_trigger_rth_; }
     // Dragging a working order's line on the chart (B7): ask before the modify is sent (default on).
     QCheckBox* order_drag_confirm() const { return order_drag_confirm_; }
+    // Quick Trade TP / SL (QB3): where a new bracket's levels start, in percent of the entry, and the stop's type.
+    QSpinBox* quick_trade_tp_pct() const { return qt_tp_pct_; }
+    QSpinBox* quick_trade_sl_pct() const { return qt_sl_pct_; }
+    QComboBox* quick_trade_stop_type() const { return qt_stop_type_; }
     // Fee estimates for the trade history (D6): a rate per contract and per share for each broker that doesn't report
     // commissions. Stored as Setting trade_history_fee_per_contract.<broker> and trade_history_fee_per_share.<broker>;
     // empty means no rate. Orders never read them.
@@ -308,6 +312,9 @@ private:
     QComboBox* bracket_trigger_method_{nullptr};  // B10
     QCheckBox* bracket_trigger_rth_{nullptr};
     QCheckBox* order_drag_confirm_{nullptr};
+    QSpinBox* qt_tp_pct_{nullptr};  // QB3
+    QSpinBox* qt_sl_pct_{nullptr};
+    QComboBox* qt_stop_type_{nullptr};
 };
 
 class SettingsDialog : public QDialog {

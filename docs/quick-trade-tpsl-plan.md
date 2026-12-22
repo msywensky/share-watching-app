@@ -438,6 +438,45 @@ As built (2026-12-21, `feat/quick-trade-tpsl-qb2`):
 - Dark and light screenshots from a hidden `[.screenshot]` case, as B10's: a demo contract loaded, TP / SL on, Option
   price, then Stock price with the demo broker's `Underlying` test switch on.
 
+As built (2026-12-22, `feat/quick-trade-tpsl-qb3`):
+
+- **What each broker offers today.** The demo broker offers Option price (and Stock price only under its B10 test
+  switch). IB offers Stock price; Option price is greyed with "not on this broker" until QB1's answers turn
+  `set_premium_option_brackets` on. Alpaca offers neither until QB5: the switch is greyed and says why.
+- **The panel's state** (`src/ui/quick_trade.{hpp,cpp}`): what the owner chose (`tpsl_wanted_`, `basis_wanted_`, saved
+  with the chain window as `tpsl: {on, basis}`) and what is on show (`basis_`, falling back to the other basis where the
+  account's broker doesn't offer the chosen one). Each row is a value and whether it was typed; a row not typed follows
+  the entry. The round trip keeps the last conversion (`kept_`: the levels before and after and the snapshot's two
+  mids), and goes back to the levels as they were only when nothing was typed since and the mids are the same.
+- **The conversion** reads one snapshot: the underlying's and the option's mids from the order service's quotes, the
+  years to expiry from the calendar, the risk-free rate, and the IV from the option's mid. A row converted to Stock
+  price is snapped to the trigger grid; to Option price, to the option's ladder and at least one tick. When it can't
+  convert (a quote missing, no time to expiry, no IV, a premium no level gives), the basis and both levels stay and the
+  status line says why.
+- **Stock price** uses B10's draft (`ui::option_bracket_draft` with `UnderlyingExits`), Market exits, and Settings →
+  Trading's trigger method and regular-hours choice. The underlying's contract comes from a second `OrderFormCore`
+  (`und_form_`), looked up once per broker and underlying; until it answers, BUY is off and the line says "Looking up
+  AAA at …".
+- **Option price** uses `PremiumExits`: a Limit take profit and a stop of Settings → Trading's type
+  (`quick_trade_stop_type`); a stop-limit's limit is `bracket_stop_limit_ticks` below the stop.
+- **The status line:** a ticked bracket warning gives way to "Risk · Reward" (its box stays, to be unticked); an
+  outcome ("Bracket sent", "Bracket not sent: …") shows above it until a field changes. When the order service refuses
+  at submit, the line names the rule that refused (a quote that moved through a level, positions not loaded on a new
+  connection), not only "a check failed".
+- **Acknowledgements** for the bracket are a set of their own (`acks_bracket_`), cleared when the switch, the basis,
+  the contract or the account changes.
+- **The held line** reads "N contracts · M in TP/SL · K in other sells" through `OrderService::bracket_exits_holding`,
+  and SELL's "available" falls by the exits' hold.
+- **The Orders dock:** a working leg of a group whose orders don't fit together (`bracket_problem`) reads "… · cancel
+  only", with why in its tooltip, and Modify is off for it.
+- **The confirmation** (`BracketConfirmDialog`): the premium how-text, "Loss if filled at stop" for every option
+  bracket, and a close caution: for an option expiring that day, that it and its exits end at the close; otherwise that
+  the three are Day orders ending at today's close; both with the session's actual close ("13:00 ET" on an early close)
+  from `calendar_close`. The chart ticket's option brackets show the same.
+- **Settings → Trading:** "Quick Trade TP starts at" (+1 to +500 %), "Quick Trade SL starts at" (−1 to −95 %) and
+  "Quick Trade SL type" (Stop, Stop limit). A stored value out of range reads as the default.
+- **`watched_price`'s refusal** now says to choose the broker for "Live stocks" in Settings → Brokers ("Use for").
+
 ### QB4. IB polish and the owner's paper check
 
 - Narrow window and font scaling with the two extra rows. Decision 0020 "as built", RUNTIME_MODEL (the panel's new

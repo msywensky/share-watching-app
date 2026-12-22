@@ -89,4 +89,29 @@ std::optional<double> implied_vol(const Inputs& in, double option_price) {
     return std::abs(hi - lo) < 1e-6 ? std::optional<double>(0.5 * (lo + hi)) : std::nullopt;
 }
 
+std::optional<double> underlying_for_price(const Inputs& in, double option_price) {
+    if (!(in.strike > 0 && in.years > 0 && in.vol > 0) || !std::isfinite(in.strike) || !std::isfinite(in.years) ||
+        !std::isfinite(in.vol) || !std::isfinite(in.rate) || !std::isfinite(option_price) || !(option_price > 0))
+        return std::nullopt;
+    Inputs x = in;
+    // Bisection on the log of the spot: the price is monotonic in it (rising for a call, falling for a put).
+    double lo = std::log(in.strike / 100.0), hi = std::log(in.strike * 100.0);
+    auto at = [&](double log_spot) {
+        x.spot = std::exp(log_spot);
+        return price(x);
+    };
+    const double p_lo = at(lo), p_hi = at(hi);
+    if (!std::isfinite(p_lo) || !std::isfinite(p_hi)) return std::nullopt;
+    const double small = std::min(p_lo, p_hi), large = std::max(p_lo, p_hi);
+    if (option_price < small || option_price > large) return std::nullopt;  // outside what the range reaches
+    const bool rising = in.call;
+    for (int i = 0; i < 200 && hi - lo > 1e-13; ++i) {
+        const double mid = 0.5 * (lo + hi);
+        const double p = at(mid);
+        if ((p < option_price) == rising) lo = mid;
+        else hi = mid;
+    }
+    return std::exp(0.5 * (lo + hi));
+}
+
 }  // namespace swa::market::bs

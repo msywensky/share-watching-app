@@ -1793,13 +1793,18 @@ std::optional<double> OrderService::watched_price(const Instrument& in, const QS
     };
     if (!in.valid()) return no(tr("this symbol isn't in the current symbol list."));
     const auto q = quote(in);
-    if (!q) return no(tr("there is no %1 quote. Open %1's chart with live data from this broker, then try again.").arg(sym));
+    // QB3: the chart and Quick Trade both hold the quote while they show it; what the owner can change is where live data
+    // comes from (Settings → Brokers, "Use for"), not which window is open.
+    if (!q)
+        return no(tr("there is no %1 quote yet. It must come from this broker: choose it for \"Live stocks\" in Settings → "
+                     "Brokers (\"Use for\"), then try again.").arg(sym));
     // The bid and ask from the broker, and for the last-trade method the last trade too: each has its own source.
     const QString& other = q->quote_provider != broker_id ? q->quote_provider
                            : method == market::TriggerMethod::Last && q->provider != broker_id ? q->provider
                                                                                                : broker_id;
     if (other != broker_id)
-        return no(tr("its live data comes from %1, not from this broker. Use this broker for live data, then try again.")
+        return no(tr("its live data comes from %1, not from this broker. Choose this broker for \"Live stocks\" in Settings → "
+                     "Brokers (\"Use for\"), then try again.")
                       .arg(other.isEmpty() ? tr("another source") : other));
     if (q->delayed) return no(tr("this broker's data for it is delayed, so the exits could fire late, or never."));
     // The feed's own word for the symbol: anything but streaming (offline after a lost connection, off, a snapshot) means the

@@ -34,5 +34,11 @@ std::optional<Greeks> greeks(const Inputs& in);
 // Implied volatility for `option_price` (in.vol is ignored). nullopt when the price is outside the
 // no-arbitrage bounds or the solver doesn't converge. Result within [0.0001, 5.0].
 std::optional<double> implied_vol(const Inputs& in, double option_price);
+// The underlying's price at which the option is worth `option_price` at in.vol (in.spot is ignored): the inverse of price()
+// in the spot, which a call's price rises with and a put's falls with. Searched between strike / 100 and strike × 100;
+// nullopt when no spot in that range gives the price (a put's premium at or above what it is worth with the underlying
+// near zero, a premium of zero or less) or without the inputs (non-positive strike, years or vol). Never an answer
+// outside the range.
+std::optional<double> underlying_for_price(const Inputs& in, double option_price);
 
 }  // namespace swa::market::bs
