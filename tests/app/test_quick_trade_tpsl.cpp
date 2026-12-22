@@ -803,6 +803,34 @@ TEST_CASE("TP / SL offers only what the account's broker holds", "[quicktrade][t
     }
 }
 
+TEST_CASE("a broker whose option-price exits are still being checked offers them on paper only", "[quicktrade][tpsl][modes]") {
+    TpslUi u;
+    auto caps = u.broker->capabilities();
+    caps.premium_option_brackets_paper_only = true;  // as IB until QB1's answers are recorded
+    u.router->caps = caps;
+    u.load(u.call);
+    u.qt->set_tpsl(true);
+    CHECK(u.qt->tpsl_on());  // paper: offered
+    CHECK(u.qt->tpsl_basis() == TpslBasis::Premium);
+    const auto paper_draft = u.qt->bracket_draft();
+    CHECK_FALSE(u.refused("bracket.options.paper"));
+    // The same account read as live, signed off: not offered, and the order path refuses it whatever asks.
+    u.broker->set_paper_flag(market::PaperFlag::Live);
+    REQUIRE(wait_for([&] { return u.svc->paper_of(u.broker_id, u.account) == market::PaperFlag::Live; }));
+    u.svc->set_live_signed_off(true);
+    u.qt->set_tpsl(true);
+    QString why;
+    CHECK_FALSE(u.qt->basis_offered(TpslBasis::Premium, &why));
+    CHECK(why == "paper only for now");
+    auto* m = qobject_cast<QStandardItemModel*>(u.qt->basis_box()->model());
+    REQUIRE(m);
+    CHECK(m->item(0)->text() == QString::fromUtf8("Option price · paper only for now"));
+    bool refused = false;
+    for (const auto& i : u.svc->validate_bracket(paper_draft, {}))
+        if (i.level == Issue::Refusal && i.code == "bracket.options.paper") refused = true;
+    CHECK(refused);
+}
+
 TEST_CASE("switching the basis converts the levels through the estimate, and back exactly", "[quicktrade][tpsl][convert]") {
     for (const bool is_call : {true, false}) {
         DYNAMIC_SECTION((is_call ? "a call" : "a put")) {

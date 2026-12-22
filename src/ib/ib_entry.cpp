@@ -53,9 +53,10 @@ public:
         chain_ = std::make_unique<IbOptionChainProvider>(client_, *contracts_, *cache_, *ctx.calendar);
         router_ = std::make_unique<IbOrderRouter>(client_, *contracts_, *ctx.hub);
         // Decision 0020: option brackets on the option's own price, on at the owner's request (2026-12-22) for one paper
-        // session that runs QB1's spike and checks Quick Trade's Option price and Stock price together. QB1's answers are
-        // still to be recorded in 0020; live accounts stay behind live_signed_off as every order does.
+        // session that runs QB1's spike and checks Quick Trade's Option price and Stock price together. Paper accounts only
+        // until QB1's answers are recorded in 0020 and accepted (a live sign-off doesn't cover this unverified shape).
         router_->set_premium_option_brackets(true);
+        router_->set_premium_option_brackets_paper_only(true);
         // A calendar asked for before the connection is ready is fetched once it is.
         client_.on_ready([this](ibproto::Connection&) {
             QMetaObject::invokeMethod(history_.get(), [this] {

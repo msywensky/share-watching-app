@@ -518,7 +518,9 @@ void OrdersPanel::cancel_selected() {
         for (const auto& q : asked) {
             const QString code = q.section('\n', 0, 0), text = q.section('\n', 1);
             // A broker that cancels the whole bracket (B4); one exit alone (B8): what the position, or the entry, keeps.
-            if (!ask(code == "bracket.cancel_all" ? "Cancel the whole bracket" : "Cancel exit", text)) return;
+            if (!ask(code == "bracket.cancel_all" ? "Cancel the whole bracket" : text.contains("both exits") ? "Cancel both exits" : "Cancel exit",
+                     text))
+                return;
         }
         now = questions();
         if (now == asked) break;

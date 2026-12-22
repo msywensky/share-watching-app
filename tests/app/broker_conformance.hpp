@@ -370,6 +370,14 @@ inline void broker_conformance(BrokerTarget& t) {
                     REQUIRE(cf::wait([&] { return rec.state(refs[1]) == OrderState::Cancelled; }));
                     REQUIRE(cf::wait([&] { return rec.state(refs[2]) == OrderState::Cancelled; }));
                     CHECK(rec.state(refs[0]) == OrderState::Filled);
+                    // A cancel of the other exit sent anyway (Cancel exits sends both): its refusal changes nothing.
+                    OrderOp again = ops[2];
+                    again.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                    again.kind = OrderOp::Cancel;
+                    again.broker_order_id = ids[2];
+                    cf::dispatch(t, again);
+                    spin(150);
+                    CHECK(rec.state(refs[2]) == OrderState::Cancelled);
                 }
             }
         }

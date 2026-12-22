@@ -476,13 +476,13 @@ TEST_CASE("where one exit's cancel takes the other (IB) the notice says both go 
         return {};
     };
     CHECK(notice(r.order_refs[1]) ==
-          "This broker cancels the stop loss with the take profit, and the entry stays working: what it buys would have no exit. "
-          "Cancel both exits anyway?");
+          "This broker is expected to cancel the stop loss with the take profit, but not the entry, which may still fill: what it "
+          "buys would have no exit. Cancel both exits anyway?");
     rig.broker->fill(leg(rig, r, 0).broker_order_id, 4, 9.90);
     REQUIRE(rig.spin_until([&] { return leg(rig, r, 0).filled() == Catch::Approx(4); }));
     CHECK(notice(r.order_refs[2]) ==
-          "This broker cancels the take profit with the stop loss, and the entry stays working: the position (4 shares held) and "
-          "what the entry may still buy would have no exit. Cancel both exits anyway?");
+          "This broker is expected to cancel the take profit with the stop loss, but not the entry, which may still fill: the "
+          "position (4 shares held) and what the entry may still buy would have no exit. Cancel both exits anyway?");
     rig.broker->fill(leg(rig, r, 0).broker_order_id, 6, 9.90);
     REQUIRE(rig.spin_until([&] { return leg(rig, r, 0).state == OrderState::Filled; }));
     CHECK(notice(r.order_refs[1]) ==

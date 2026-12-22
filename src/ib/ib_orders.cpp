@@ -219,6 +219,7 @@ market::BrokerCapabilities IbOrderRouter::capabilities() const {
     // B10's exits on the underlying's price; decision 0020's on the option's own, once QB1 confirms them.
     c.option_bracket_modes = {market::OptionBracketMode::Underlying};
     if (premium_brackets_) c.option_bracket_modes.insert(market::OptionBracketMode::Premium);
+    c.premium_option_brackets_paper_only = premium_paper_only_;
     return c;
 }
 

@@ -69,6 +69,8 @@ public:
     // owner's request, for the paper session that runs QB1's spike. Off, the router refuses such a bracket as well as not
     // offering it.
     void set_premium_option_brackets(bool on) { premium_brackets_ = on; }
+    // While QB1's answers aren't recorded: only on paper accounts (BrokerCapabilities::premium_option_brackets_paper_only).
+    void set_premium_option_brackets_paper_only(bool on) { premium_paper_only_ = on; }
 
 private:
     struct Rec {  // one reconciliation
@@ -123,6 +125,7 @@ private:
     int preview_timeout_ms_{10000}, reconcile_timeout_ms_{15000}, preview_margin_wait_ms_{1500};
     int dispatch_max_age_ms_{30000};
     bool premium_brackets_{false};
+    bool premium_paper_only_{false};
     std::atomic<bool> read_only_{false}, link_down_{false};
 
     mutable std::mutex m_;

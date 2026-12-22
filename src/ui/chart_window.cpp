@@ -599,8 +599,7 @@ ChartWindow::ChartWindow(AppContext& ctx, const QString& id, QWidget* parent) : 
             if (!flatten_id_.isEmpty() && flatten_sent_.contains(ref)) {
                 const auto* o = ctx_.orders->order(ref);
                 const auto* r = o ? ctx_.orders->router(o->broker) : nullptr;
-                // IB cancels the other exit with one (its OCA group): the second cancel may be refused as already done.
-                if (r && (r->capabilities().cancel_cancels_bracket || r->capabilities().exit_cancel_cancels_other)) flatten_refused_ = message;
+                if (r && r->capabilities().cancel_cancels_bracket) flatten_refused_ = message;
                 else stop_flatten(QString("Flatten stopped: a cancel was refused (%1). Nothing was sold.").arg(message) + flatten_exits_note());
             }
         });
@@ -2773,7 +2772,7 @@ void ChartWindow::flatten_step() {
             const auto res = svc->cancel(ref);
             if (!res.sent) {
                 const auto* r = svc->router(o->broker);
-                if (r && (r->capabilities().cancel_cancels_bracket || r->capabilities().exit_cancel_cancels_other)) flatten_refused_ = res.message;
+                if (r && r->capabilities().cancel_cancels_bracket) flatten_refused_ = res.message;
                 else {
                     stop_flatten(QString("Flatten stopped: a cancel was refused (%1). Nothing was sold.").arg(res.message) + flatten_exits_note());
                     return;
@@ -3089,7 +3088,7 @@ void ChartWindow::cancel_from_chart(const QString& order_ref) {
         return;
     } else if (const QString q = notice("bracket.exit_alone"); !q.isEmpty()) {
         // An exit cancelled alone after its entry is done: one click no longer takes a position's stop away (B8).
-        if (!ask || !ask("Cancel exit", q)) return;
+        if (!ask || !ask(q.contains("both exits") ? "Cancel both exits" : "Cancel exit", q)) return;
         if (const QString now = exit_cancel_refusal(order_ref); !now.isEmpty()) {
             status_->setText(now);
             return;

@@ -143,8 +143,14 @@ struct IbTarget {
                 }
             } else if (id == "4") {
                 const int oid = f.value(2).toInt();
-                // A child's cancel takes its siblings first (the exits are one OCA group), as TWS did on paper.
-                if (const int p = parent.value(oid); p > 0)
+                if (done.contains(oid)) {  // already cancelled or filled: TWS says it can't be cancelled
+                    server.send_frame({"4", "2", num(oid), "10148",
+                                       "OrderId " + num(oid) + " that needs to be cancelled cannot be cancelled, state: Cancelled.", ""});
+                    return;
+                }
+                // A child's cancel takes its siblings first (the exits are one OCA group), as TWS did on paper with the
+                // parent filled. With the parent unfilled it is expected, not yet seen: the fake doesn't assume it.
+                if (const int p = parent.value(oid); p > 0 && filled.value(p) > 0)
                     for (auto it = parent.cbegin(); it != parent.cend(); ++it)
                         if (it.value() == p && it.key() != oid) cancelled(it.key());
                 cancelled(oid);

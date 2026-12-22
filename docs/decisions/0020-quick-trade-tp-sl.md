@@ -117,7 +117,9 @@ said.
 IB's Option price is on in the app from 2026-12-22, at the owner's request, before QB1's answers: the owner runs QB1's
 spike and checks Quick Trade's two bases in the same paper session. If QB1 finds IB doesn't take or hold a stop child on
 an option, or leaves the children larger than the parent filled, the switch goes off again (or the fail-closed rule is
-added) before anything else.
+added) before anything else. Until then it is for paper accounts only (`BrokerCapabilities::premium_option_brackets_paper_only`,
+from the trading-safety review): the order path refuses an Option price bracket on a live account (`bracket.options.paper`)
+and Quick Trade shows "Option price · paper only for now". A live sign-off doesn't cover this unverified shape.
 
 Seen in that session (decision 0018 has the details): on IB, cancelling a bracket's take profit after the entry filled
 cancelled the stop too. QB1's question 4 ("the target cancelled: does the stop stay?") is answered no; the app now says

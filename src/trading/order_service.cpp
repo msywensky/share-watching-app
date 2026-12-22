@@ -820,12 +820,14 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
         QString text;
         if (takes_other) {
             const QString other_what = stop ? tr("take profit") : tr("stop loss");
+            // Seen on IB paper with the entry filled; with the entry still open, IB is expected to do the same (QB1, B3).
             if (e && entry_may_fill(*e))
-                text = held > kEps ? tr("This broker cancels the %1 with the %2, and the entry stays working: the position (%3 held) and "
-                                        "what the entry may still buy would have no exit. Cancel both exits anyway?")
+                text = held > kEps ? tr("This broker is expected to cancel the %1 with the %2, but not the entry, which may still fill: "
+                                        "the position (%3 held) and what the entry may still buy would have no exit. Cancel both "
+                                        "exits anyway?")
                                          .arg(other_what, what, n)
-                                   : tr("This broker cancels the %1 with the %2, and the entry stays working: what it buys would have "
-                                        "no exit. Cancel both exits anyway?")
+                                   : tr("This broker is expected to cancel the %1 with the %2, but not the entry, which may still fill: "
+                                        "what it buys would have no exit. Cancel both exits anyway?")
                                          .arg(other_what, what);
             else if (held > kEps)
                 text = tr("This broker cancels the %1 with the %2: the position (%3 held) would stay open with no exit. Cancel both "
@@ -1716,6 +1718,10 @@ QVector<Issue> OrderService::validate_bracket(const BracketDraft& d, const QSet<
         if (premium && !caps.option_bracket_modes.contains(market::OptionBracketMode::Premium))
             out.push_back(Issue{Issue::Refusal, "bracket.options",
                                 tr("This broker can't hold an option bracket's exits on the option's own price here."), {}, false});
+        else if (premium && caps.premium_option_brackets_paper_only && paper_of(legs[0].broker, legs[0].account) != market::PaperFlag::Paper)
+            out.push_back(Issue{Issue::Refusal, "bracket.options.paper",
+                                tr("Exits on the option's own price are still being checked on paper with this broker, so they "
+                                   "aren't offered on a live account yet."), {}, false});
     } else if (legs[0].instrument.kind != InstrumentKind::Stock && legs[0].instrument.kind != InstrumentKind::Etf) {
         out.push_back(Issue{Issue::Refusal, "bracket.kind", tr("Brackets are for stocks, ETFs and options."), {}, false});
     }

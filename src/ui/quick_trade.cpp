@@ -1404,8 +1404,12 @@ bool QuickTradePanel::basis_offered(TpslBasis b, QString* why) const {
     if (!r) return no("no broker");
     const auto caps = r->capabilities();
     if (!caps.options) return no("not on this broker");
-    if (b == TpslBasis::Premium)
-        return caps.option_bracket_modes.contains(market::OptionBracketMode::Premium) ? true : no("not on this broker");
+    if (b == TpslBasis::Premium) {
+        if (!caps.option_bracket_modes.contains(market::OptionBracketMode::Premium)) return no("not on this broker");
+        if (caps.premium_option_brackets_paper_only && svc_->paper_of(selected_broker(), selected_account()) != market::PaperFlag::Paper)
+            return no("paper only for now");
+        return true;
+    }
     // Stock price: B10's exits, held by the broker as conditions on the underlying's price.
     if (!caps.conditional_exits || !caps.option_bracket_modes.contains(market::OptionBracketMode::Underlying)) return no("IB only");
     if (loaded() && !underlying_.valid()) return no("no underlying");

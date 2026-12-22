@@ -443,7 +443,8 @@ As built (2026-12-22, `feat/quick-trade-tpsl-qb3`):
 - **What each broker offers today.** The demo broker offers Option price (and Stock price only under its B10 test
   switch). IB offers both: the owner turned `set_premium_option_brackets` on in the app (`src/ib/ib_entry.cpp`,
   2026-12-22) before QB1's answers, to run QB1's spike and check Quick Trade's two bases in one paper session. The class
-  default stays off, so the tests still check both states. Live accounts stay behind `live_signed_off`. Alpaca offers
+  default stays off, so the tests still check both states. Paper accounts only until QB1's answers are accepted
+  (`set_premium_option_brackets_paper_only`; `bracket.options.paper` refuses it on a live account). Alpaca offers
   neither until QB5: the switch is greyed and says why.
 - **The panel's state** (`src/ui/quick_trade.{hpp,cpp}`): what the owner chose (`tpsl_wanted_`, `basis_wanted_`, saved
   with the chain window as `tpsl: {on, basis}`) and what is on show (`basis_`, falling back to the other basis where the
