@@ -37,7 +37,7 @@ changes in the same change.
 | Stop setting | Alpaca broker field `option_bracket_stop`, stored as `broker_alpaca_option_bracket_stop`. Choices: `alpaca` (default; held by Alpaca, works with the app closed) or `app` (watched by the app like the target; nothing protects the position with the app closed, and the confirmation says so). It is read at confirmation and bound into the bracket, so a later change never alters a working bracket. |
 | Time in force | Day for every order. At the close the stop expires at Alpaca and the app stops watching the target. The next session, the card and the Orders dock offer **Send exits again**, which opens a new confirmation. Nothing is re-sent without it. |
 | Stock OCO | Not in this plan (moved to "Later"). |
-| Unchanged from 0018 | Chart-only entry point; ATR-based starting exits; drag asks first (Settings switch); stop or stop-limit stop leg, no trailing stop; live accounts use the same gate as any order. |
+| Unchanged from 0018 | Chart-only entry point (0020 adds Quick Trade for option brackets: QB5 in `quick-trade-tpsl-plan.md`); ATR-based starting exits; drag asks first (Settings switch); stop or stop-limit stop leg, no trailing stop; live accounts use the same gate as any order. |
 
 ## What Alpaca documents (checked 2026-12-21)
 
@@ -244,8 +244,8 @@ holds, until it is done or hands off. This is the same conservative rule as B2.
   - Setting `broker_alpaca_option_bracket_stop`;
   - re-check the observations and note the commit.
 - **Downgrade guard** (0018, "Older builds"; the B9 handoff): the first app-target bracket bumps the user store's
-  `user_version`, through a no-schema migration in `src/store/stores.cpp`. From AB3 on, a build refuses trading on a
-  store newer than it knows.
+  `user_version`, through a no-schema migration in `src/store/stores.cpp`, its own bump even if QB2's (0020) came
+  first. From AB3 on, a build refuses trading on a store newer than it knows.
 - `RUNTIME_MODEL.md` rows:
   - `ExitPlanEngine` (plans, derived stages, watch subscriptions, timers);
   - the new demand priority;
@@ -307,7 +307,8 @@ Needs AB1's D8 answer.
 
 Demo broker, no UI.
 
-- `market::ExitPlan` and `BrokerCapabilities::option_bracket_mode` / `app_exit_stop_modes` in `src/market/broker.hpp`.
+- `market::ExitPlan` and `BrokerCapabilities::option_bracket_mode` (a set, `option_bracket_modes`, per 0020) /
+  `app_exit_stop_modes` in `src/market/broker.hpp`.
 - `BracketDraft` gains the plan.
 - `validate_bracket` lifts `bracket.options` for `AppTarget` routers, with the option rules: long only, whole
   contracts, premium ticks, price order, quote, 0DTE, warnings.

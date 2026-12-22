@@ -1,7 +1,8 @@
 # 0019: Alpaca brackets, stocks finished and options added
 
 Status: proposed (2026-12-21). The owner answered the scoping questions on 2026-12-21. The plan and its open questions A1
-to A5 await review. The plan and its phases AB0 to AB7 are in
+to A5 await review. [0020](0020-quick-trade-tp-sl.md) (accepted) puts `BrokerCapabilities::option_bracket_modes`, a set, in place
+of the plan's single `option_bracket_mode`, since IB offers two modes. The plan and its phases AB0 to AB7 are in
 [`docs/alpaca-bracket-orders-plan.md`](../alpaca-bracket-orders-plan.md). It amends the scope of
 [0018](0018-bracket-orders.md), which ruled out option brackets on Alpaca.
 
@@ -41,7 +42,8 @@ What Alpaca documents (checked 2026-12-21; the Create Order reference is dated 2
   app offers Send exits again, which opens a new confirmation. It never re-sends on its own.
 - **No OCO "Add exits"** for held stock in this plan.
 - **Unchanged from 0018:**
-  - the chart is the only entry point;
+  - the chart is the only entry point (for option brackets, [0020](0020-quick-trade-tp-sl.md) adds Quick Trade, with no
+    chart open: the confirmation, the Orders dock and Send exits again must work without one);
   - the starting exits come from the ATR;
   - a drag asks first;
   - the stop leg is a stop or stop-limit, with no trailing stop;
