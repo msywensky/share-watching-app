@@ -354,6 +354,23 @@ inline void broker_conformance(BrokerTarget& t) {
         }
     }
 
+    if (caps.brackets && caps.options && !caps.option_bracket_modes.contains(OptionBracketMode::Premium)) {
+        SECTION("an option bracket on the option's own price is refused whole where the router doesn't offer it") {
+            const auto obc = cf::resolve(t, t.option);
+            const double entry = t.option_working_price;
+            auto ops = cf::bracket_ops(t, obc, entry, obc.ladder.step(entry, 20), obc.ladder.step(entry, -5));
+            for (auto& op : ops) {
+                op.request.instrument = t.option;
+                op.request.exit_basis = ExitBasis::Premium;
+            }
+            ops[0].request.effect = PositionEffect::Open;
+            const auto rs = cf::dispatch_bracket(t, ops);
+            for (const auto& r : rs) CHECK_FALSE(r.sent);
+            spin(100);
+            for (const auto& op : ops) CHECK_FALSE(rec.state(op.request.order_ref).has_value());
+        }
+    }
+
     if (caps.brackets && caps.options && caps.option_bracket_modes.contains(OptionBracketMode::Premium)) {
         // Decision 0020: an option bracket whose exits are on the option's own price, a limit and a stop with no condition,
         // held under the entry. Far from the market, so nothing fills unless the test fills it.

@@ -17,10 +17,11 @@ using namespace swa;
 
 namespace {
 
-void run_demo(bool replace_mode) {
+void run_demo(bool replace_mode, bool premium_option_brackets = true) {
     hub::DataHub hub;
     demo::DemoBroker::Options o;
     o.replace_mode = replace_mode;
+    o.premium_option_brackets = premium_option_brackets;
     o.fill_interval_ms = 0;
     demo::DemoBroker broker(hub, o);
     broker.set_quote_fn([](const Instrument&) -> std::optional<std::pair<double, double>> { return std::pair{10.00, 10.05}; });
@@ -176,6 +177,8 @@ struct IbTarget {
 TEST_CASE("the demo broker conforms (amend keeps the id)", "[trading][conformance]") { run_demo(false); }
 
 TEST_CASE("the demo broker conforms (amend replaces the order)", "[trading][conformance]") { run_demo(true); }
+
+TEST_CASE("the demo broker conforms without option brackets on the option's own price", "[trading][conformance]") { run_demo(false, false); }
 
 namespace {
 

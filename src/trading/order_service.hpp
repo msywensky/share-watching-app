@@ -498,9 +498,16 @@ private:
     // levels on the trigger grid, in order, and not yet reached by the underlying seen live from the broker.
     void option_bracket_issues(QVector<Issue>& out, const OptionExits& o, const std::array<market::OrderRequest, 3>& legs) const;
     // An option bracket on the option's own price (decision 0020): bought to open at a limit or at the market; stop < entry
-    // < target in premium; the stop not already through the bid when the entry trades at once; on a live account the
-    // option's quote from this broker, streaming; the warnings for a stop on an option's quote and for a stop-limit.
+    // < target in premium; the stop below the bid whatever the entry; on a live account the option's quote from this
+    // broker, streaming and strict; the warnings for a stop on an option's quote and for a stop-limit.
     void premium_bracket_issues(QVector<Issue>& out, const std::array<market::OrderRequest, 3>& legs) const;
+    // Why the option's quote can't check a live premium bracket's stop (empty on paper, or when it can): it must be this
+    // broker's own, streaming now, and two-sided and fresh by the strict rule (decision 0020, part 3).
+    QString premium_quote_problem(const market::OrderRequest& entry) const;
+    // A premium stop at or above the option's bid now (stop_loss.stop.side), whatever the entry: an entry resting inside
+    // the spread fills when the ask comes down to it, and the stop would then trigger at once. Live on the strict bid,
+    // paper on the estimate; no bid, no check (premium_quote_problem refuses a live bracket without one).
+    void premium_stop_bid_issues(QVector<Issue>& out, const market::OrderRequest& entry, const market::OrderRequest& stop_loss) const;
     // The group guard of a live premium bracket (decision 0020): the option's quote as it is now, copied, must still be
     // fresh (its bid, and its ask for a market entry) when the router writes the entry; otherwise none of the three is
     // written. Runs on the router's thread: it reads only the copy and the clock.

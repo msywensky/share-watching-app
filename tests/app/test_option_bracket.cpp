@@ -886,6 +886,130 @@ TEST_CASE("an option bracket on its own price goes out held, and its stop sells 
     REQUIRE(o.rig.spin_until([&] { return o.rig.order(r.order_refs[1]).state == OrderState::Cancelled; }));
 }
 
+TEST_CASE("an option bracket on its own price keeps its stop below the bid, even with its entry resting in the spread", "[trading][bracket][option]") {
+    // 9.80 × 10.00, a buy at 9.90: it fills when the ask comes down to 9.90, and the bid is then no higher than 9.80 unless
+    // the spread narrows. A stop at 9.85 would trigger as soon as it fills.
+    OptionRig o;
+    auto d = o.premium_draft();
+    d.stop_price = 9.85;
+    SECTION("paper") { CHECK(has(o.issues(d), "stop_loss.stop.side", Issue::Refusal)); }
+    SECTION("live") {
+        o.rig.go_live();
+        CHECK(has(o.issues(d), "stop_loss.stop.side", Issue::Refusal));
+    }
+    SECTION("at the bid") {
+        d.stop_price = 9.80;
+        CHECK(has(o.issues(d), "stop_loss.stop.side", Issue::Refusal));
+    }
+    SECTION("a tick below the bid: taken") {
+        d.stop_price = 9.75;
+        const auto list = o.issues(d);
+        INFO(codes(list).toStdString());
+        CHECK_FALSE(refused(list));
+    }
+}
+
+TEST_CASE("a change to an option bracket on its own price keeps its stop below the bid", "[trading][bracket][option]") {
+    OptionRig o;
+    const auto r = o.send_acked(o.premium_draft());
+    REQUIRE(r.sent);
+    REQUIRE(o.rig.spin_until([&] { return o.working(r); }));
+    SECTION("its held stop moved up into the spread") {
+        const auto a = o.rig.svc->amend_draft(r.order_refs[2], 2, kNaN, 9.85);
+        REQUIRE(a);
+        const auto list = o.rig.svc->validate(*a);
+        INFO(codes(list).toStdString());
+        CHECK(has(list, "stop_loss.stop.side", Issue::Refusal));
+    }
+    SECTION("its entry changed after the option fell to the stop") {
+        o.opt_bid = 7.95;  // the entry still rests (the demo fills on its tick only)
+        o.opt_ask = 8.15;
+        const auto a = o.rig.svc->amend_draft(r.order_refs[0], 2, 9.85);
+        REQUIRE(a);
+        const auto list = o.rig.svc->validate(*a);
+        INFO(codes(list).toStdString());
+        CHECK(has(list, "stop_loss.stop.side", Issue::Refusal));
+    }
+    SECTION("live: its held stop changed on another source's quote") {
+        o.rig.go_live();
+        o.opt_quote_provider = "other";
+        const auto a = o.rig.svc->amend_draft(r.order_refs[2], 2, kNaN, 8.50);
+        REQUIRE(a);
+        CHECK(has(o.rig.svc->validate(*a), "bracket.option.quote", Issue::Refusal));
+    }
+    SECTION("live, after the entry fills: its active stop moved to the bid") {
+        o.opt_ask = 9.90;
+        o.rig.broker->tick();
+        REQUIRE(o.rig.spin_until([&] { return o.rig.order(r.order_refs[0]).state == OrderState::Filled; }));
+        o.opt_ask = 10.00;
+        o.rig.go_live();
+        const auto a = o.rig.svc->amend_draft(r.order_refs[2], 2, kNaN, 9.80);
+        REQUIRE(a);
+        const auto list = o.rig.svc->validate(*a);
+        INFO(codes(list).toStdString());
+        CHECK(has(list, "stop.side", Issue::Refusal));
+        o.opt_quote_provider = "other";
+        const auto b = o.rig.svc->amend_draft(r.order_refs[2], 2, kNaN, 8.50);
+        REQUIRE(b);
+        CHECK(has(o.rig.svc->validate(*b), "bracket.option.quote", Issue::Refusal));
+    }
+}
+
+TEST_CASE("a live change to an option bracket on its own price is written only while the option's quote is fresh", "[trading][bracket][option]") {
+    OptionRig o;
+    const auto r = o.send_acked(o.premium_draft());
+    REQUIRE(r.sent);
+    REQUIRE(o.rig.spin_until([&] { return o.working(r); }));
+    demo::DemoBroker::Faults slow;
+    slow.delay_dispatch_ms = 300;
+    o.rig.broker->set_faults(slow);
+    o.rig.svc->set_ack_timeout_ms(5000);
+    auto change = [&](int k, double limit, double stop) {
+        const auto a = o.rig.svc->amend_draft(r.order_refs[k], 2, limit, stop);
+        REQUIRE(a);
+        QSet<QString> acks;
+        for (const auto& i : o.rig.svc->validate(*a))
+            if (i.level == Issue::Warning) acks.insert(i.code);
+        QVector<Issue> list;
+        const auto c = o.rig.svc->confirm(*a, acks, &list);
+        INFO(codes(list).toStdString());
+        REQUIRE(c);
+        REQUIRE(o.rig.svc->submit(*c).sent);
+    };
+    auto settled = [&](int k) {
+        return o.rig.spin_until([&] { return !o.rig.order(r.order_refs[k]).pending_amend; }, 2500);
+    };
+    SECTION("paper: no such check") {
+        o.opt_bid_age = 4'000;
+        change(0, 9.95, kNaN);
+        o.rig.clock += 60'000;
+        REQUIRE(o.rig.spin_until([&] { return o.rig.order(r.order_refs[0]).request.limit_price == Approx(9.95); }, 2500));
+    }
+    SECTION("live") {
+        o.rig.go_live();
+        o.opt_bid_age = 4'000;  // the bid 4 s old when confirmed; the limit is 5 s
+        SECTION("the entry: its bid stale by the write, nothing written") {
+            change(0, 9.95, kNaN);
+            o.rig.clock += 2'000;
+            REQUIRE(settled(0));
+            CHECK(o.rig.order(r.order_refs[0]).request.limit_price == Approx(9.90));
+            INFO(o.rig.order(r.order_refs[0]).message.toStdString());
+            CHECK(o.rig.order(r.order_refs[0]).message.contains("option's quote went stale"));
+        }
+        SECTION("the held stop: its bid stale by the write, nothing written") {
+            change(2, kNaN, 8.50);
+            o.rig.clock += 2'000;
+            REQUIRE(settled(2));
+            CHECK(o.rig.order(r.order_refs[2]).request.stop_price == Approx(8.00));
+            CHECK(o.rig.order(r.order_refs[2]).message.contains("option's quote went stale"));
+        }
+        SECTION("fresh when written: the change lands") {
+            change(2, kNaN, 8.50);
+            REQUIRE(o.rig.spin_until([&] { return o.rig.order(r.order_refs[2]).request.stop_price == Approx(8.50); }, 2500));
+        }
+    }
+}
+
 TEST_CASE("an option bracket on its own price may buy at the market, its stop not through the bid", "[trading][bracket][option]") {
     OptionRig o;
     auto d = o.premium_draft();
@@ -929,6 +1053,54 @@ TEST_CASE("an option bracket isn't placed while the account is short the option,
     CHECK_FALSE(has(o.issues(o.premium_draft()), "bracket.option.short", Issue::Refusal));
 }
 
+TEST_CASE("an option bracket isn't placed while the account could become short the option before it fills", "[trading][bracket][option]") {
+    OptionRig o;
+    SECTION("a sell of it from outside the app is working") {
+        market::OrderUpdate u;
+        u.handle = {"demo", {}, "901"};
+        u.state = OrderState::Working;
+        u.account = "DEMO001";
+        u.perm_ref = "p901";
+        u.app_owned = false;
+        u.details = market::OrderDetails{o.call.code, Side::Sell, 1, market::OrderType::Limit, 20.0, market::Tif::Day};
+        o.rig.hub.publish(market::OrdersTopic{"demo"}, u);
+        REQUIRE(o.rig.spin_until([&] { return o.rig.svc->order("ext:demo:p901") != nullptr; }));
+        CHECK(has(o.issues(o.draft()), "bracket.option.short", Issue::Refusal));
+        CHECK(has(o.issues(o.premium_draft()), "bracket.option.short", Issue::Refusal));
+    }
+    SECTION("a sell to close of it is working: no short can come of it") {
+        o.rig.broker->set_position(o.call.code, 3, 10.00, 100, true);
+        o.rig.wait_position(o.call.code, 3);
+        const auto sold = o.rig.send(o.rig.place(o.call, Side::Sell, 1, 20.00));
+        INFO(sold.message.toStdString());
+        REQUIRE(sold.sent);
+        REQUIRE(o.rig.spin_until([&] { return o.rig.order(sold.order_ref).state == OrderState::Working; }));
+        CHECK(o.rig.order(sold.order_ref).request.effect == market::PositionEffect::Close);
+        const auto list = o.issues(o.premium_draft());
+        INFO(codes(list).toStdString());
+        CHECK_FALSE(has(list, "bracket.option.short", Issue::Refusal));
+    }
+    SECTION("a fill on it the broker's positions don't show yet") {
+        const auto bought = o.rig.send(o.rig.place(o.call, Side::Buy, 1, 9.50));
+        REQUIRE(bought.sent);
+        REQUIRE(o.rig.spin_until([&] { return o.rig.order(bought.order_ref).state == OrderState::Working; }));
+        market::Execution x;
+        x.account = "DEMO001";
+        x.order_ref = bought.order_ref;
+        x.exec_id = "qb2-late-fill";
+        x.symbol = o.call.code;
+        x.side = Side::Buy;
+        x.qty = 1;
+        x.price = 9.50;
+        x.time = QDateTime::currentMSecsSinceEpoch();
+        x.received = x.time + 60'000;  // after the position list the service holds
+        x.broker_order_id = o.rig.order(bought.order_ref).broker_order_id;
+        o.rig.hub.publish(market::ExecutionsTopic{"demo"}, x);
+        REQUIRE(o.rig.spin_until([&] { return o.rig.order(bought.order_ref).filled() > 0; }));
+        CHECK(has(o.issues(o.premium_draft()), "bracket.option.fill", Issue::Refusal));
+    }
+}
+
 TEST_CASE("a live option bracket's stop is checked on the broker's own streaming quote for the option", "[trading][bracket][option]") {
     OptionRig o;
     auto d = o.premium_draft();
@@ -950,6 +1122,29 @@ TEST_CASE("a live option bracket's stop is checked on the broker's own streaming
         SECTION("the broker's, but not streaming now: refused") {
             o.opt_feed = "offline";
             CHECK(has(o.issues(d), "bracket.option.quote", Issue::Refusal));
+        }
+        SECTION("the broker's, but its bid older than the live limit: refused, whatever the entry") {
+            o.opt_bid_age = 6'000;
+            const auto list = o.issues(d);
+            INFO(codes(list).toStdString());
+            CHECK(has(list, "bracket.option.quote", Issue::Refusal));
+        }
+        SECTION("the broker's, but no bid (a far out-of-the-money option): refused") {
+            o.opt_bid = 0;
+            CHECK(has(o.issues(d), "bracket.option.quote", Issue::Refusal));
+        }
+        SECTION("strict when confirmed, its bid old by the submit: not sent") {
+            QSet<QString> acks;
+            for (const auto& i : o.issues(d))
+                if (i.level == Issue::Warning) acks.insert(i.code);
+            const auto c = o.rig.svc->confirm_bracket(d, acks);
+            REQUIRE(c);
+            o.opt_bid_age = 6'000;
+            const auto r = o.rig.svc->submit_bracket(*c);
+            CHECK_FALSE(r.sent);
+            CHECK(has(r.issues, "bracket.option.quote", Issue::Refusal));
+            spin(30);
+            CHECK(o.rig.broker->dispatched() == 0);
         }
         SECTION("no quote: refused") {
             o.have_opt = false;
@@ -1011,6 +1206,16 @@ TEST_CASE("a live option bracket on its own price is written only while the opti
             INFO(r.message.toStdString());
             REQUIRE(r.sent);
             o.rig.clock += 2'000;  // the bid 6 s old when the router writes, the ask 2 s
+            none_written(r);
+        }
+        SECTION("a limit entry and a stop-limit: the bid goes stale while it waits, and none of the three is written") {
+            d.stop_type = OrderType::StopLimit;
+            d.stop_limit_price = 7.90;
+            o.opt_bid_age = 4'000;
+            const auto r = o.send_acked(d);
+            INFO(r.message.toStdString());
+            REQUIRE(r.sent);
+            o.rig.clock += 2'000;
             none_written(r);
         }
         SECTION("a limit entry: an old ask alone doesn't stop it") {
@@ -1077,6 +1282,12 @@ TEST_CASE("the journal keeps what an option bracket's exits are on, and reads a 
         REQUIRE(r.sent);
         REQUIRE(o.rig.spin_until([&] { return o.working(r); }));
         o.restart_with(R"(UPDATE order_op SET payload_json = replace(payload_json, ',"exit_basis":"underlying"', ''))");
+        {
+            std::lock_guard l(o.rig.user->mutex());
+            auto s = o.rig.user->db().prepare("SELECT COUNT(*) FROM order_op WHERE payload_json LIKE '%exit_basis%'");
+            REQUIRE(s.step());
+            CHECK(s.i64(0) == 0);  // as B10 wrote them
+        }
         for (const auto& ref : r.order_refs) CHECK(o.rig.order(ref).request.exit_basis == market::ExitBasis::Underlying);
         CHECK(o.rig.svc->bracket_problem(r.bracket_id).isEmpty());
         // Its levels still move, by the underlying's rules.
