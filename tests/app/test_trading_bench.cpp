@@ -192,3 +192,48 @@ TEST_CASE("a restart with a year of finished history reads this year's orders, n
         CHECK(everything.size() == n + 1000);
     }
 }
+
+TEST_CASE("settings reads, and a settings write behind queued journal writes (0021, DE4)", "[.bench]") {
+    QTemporaryDir dir;
+    auto user = store::UserStore::open(dir.path() + "/user.db");
+    orders::OrderJournal journal(*user);
+    fill_journal(journal, 200);
+    for (int i = 0; i < 80; ++i) user->set_setting(QString("chart_button_%1").arg(i), true);
+    user->set_setting("watchlist_widths", "{\"Symbol\":80}");
+    journal.flush();
+
+    constexpr int kReads = 1000;
+    int found = 0;
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kReads; ++i) found += user->setting("watchlist_widths").toString().isEmpty() ? 0 : 1;
+    const double reads_ms = ms_since(t0);
+    REQUIRE(found == kReads);
+
+    // The median of several rounds, each with its own queue of 2,000 journal writes.
+    auto behind_a_batch = [&](const QString& key, const QVariant& value) {
+        std::vector<double> ms;
+        for (int round = 0; round < 9; ++round) {
+            for (int k = 0; k < 2000; ++k) {
+                market::OrderUpdate u;
+                u.handle = {"demo", QString("ref-%1").arg(k % 200), QString::number(k % 200 + 1)};
+                u.state = OrderState::Working;
+                u.source = "order_status";
+                u.account = "DEMO001";
+                u.app_owned = true;
+                u.time = kT0 + Millis(round) * 100000 + k;
+                journal.append_update(u.handle.order_ref, u);
+            }
+            const auto start = std::chrono::steady_clock::now();
+            user->set_setting(key, value);
+            ms.push_back(ms_since(start));
+            journal.flush();
+        }
+        std::sort(ms.begin(), ms.end());
+        return ms[ms.size() / 2];
+    };
+    const double width_ms = behind_a_batch("watchlist_widths", "{\"Symbol\":90}");
+    const double limit_ms = behind_a_batch("trading_max_contracts", 5);
+    std::printf("[bench] %d settings reads %.3f ms; behind 2,000 queued journal writes: a width save %.3f ms, a trading limit %.3f ms\n",
+                kReads, reads_ms, width_ms, limit_ms);
+    std::fflush(stdout);
+}

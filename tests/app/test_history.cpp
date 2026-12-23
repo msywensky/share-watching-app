@@ -961,7 +961,8 @@ TEST_CASE("the user db's v3 migration drops order_op.perm_id and keeps the journ
         REQUIRE(db);
         REQUIRE(db->exec("CREATE TABLE order_op (op_id TEXT PRIMARY KEY, kind TEXT NOT NULL, order_ref TEXT NOT NULL, "
                          "client_id INTEGER, broker_order_id TEXT, perm_id TEXT, created_at INTEGER NOT NULL);"
-                         "INSERT INTO order_op VALUES ('op-1', 'place', 'ref-1', NULL, '12', NULL, 1);"));
+                         "INSERT INTO order_op VALUES ('op-1', 'place', 'ref-1', NULL, '12', NULL, 1);"
+                         "CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);"));
         db->set_user_version(2);
     }
     auto user = store::UserStore::open(path);

@@ -7,6 +7,7 @@
 
 #include <QDate>
 #include <QHash>
+#include <QSet>
 #include <QStringList>
 #include <QJsonObject>
 #include <QString>
@@ -47,6 +48,7 @@ public:
     ~StoreWriter();  // finishes the queued jobs
     // Waits for the job's transaction; true if it committed (the order journal's intent-before-transmit needs to know).
     bool run(Job job);
+    std::future<bool> submit(Job job);  // queues it; the answer is run's
     void post(Job job);
     void flush();  // waits until everything posted so far is committed
     qint64 batches() const { return batches_; }
@@ -254,8 +256,19 @@ public:
     static int known_version();
     bool newer_than_build() const { return opened_version_ > known_version(); }
 
+    // Settings, from any thread. Read once, when the store opens: a read never touches the file, and a change another
+    // process makes to it shows after a restart. A write is seen by the next read at once; it is committed when set_setting
+    // returns for the keys keys::waits names (store/setting_keys.hpp), and soon after for the others. (Committed survives a
+    // crash of the app; a power cut can lose the last commits, as for the order journal: WAL with synchronous=NORMAL.)
     QVariant setting(const QString& key, const QVariant& fallback = {});
-    void set_setting(const QString& key, const QVariant& value);
+    // False: it could not be saved. Reads return it until the app closes, and it is in unsaved_settings() until a later
+    // write of it succeeds. A value equal to the stored one isn't written again, unless it is unsaved.
+    bool set_setting(const QString& key, const QVariant& value);
+    // One entry of a setting that is a JSON object, committed when this returns: the file's other entries stay as they are,
+    // whatever this copy of them says (another window of the app may have changed them).
+    bool set_setting_entry(const QString& key, const QString& entry, const QVariant& value);
+    bool has_setting(const QString& key);  // a row is stored for it, readable or not
+    QStringList unsaved_settings();        // the keys whose last waited write failed
 
     QVector<Watchlist> watchlists();
     qint64 add_watchlist(const QString& name);
@@ -295,8 +308,14 @@ private:
     UserStore() = default;
     std::unique_ptr<Db> db_;
     std::recursive_mutex m_;
+    bool load_settings(QString* error);
+    bool saved(const QString& key, bool ok);
     std::unique_ptr<StoreWriter> writer_;
     int opened_version_{0};
+    std::mutex settings_m_;              // never held while waiting for the writer or the database
+    QHash<QString, QVariant> settings_;  // the setting table, each value as it reads back from its JSON
+    QSet<QString> unreadable_;           // stored rows that aren't a JSON array of one value
+    QSet<QString> unsaved_;
 };
 
 QString iso_day(Millis utc_ms);  // YYYY-MM-DD (UTC)

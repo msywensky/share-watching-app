@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "store/setting_keys.hpp"
 
+#include <QSet>
+
 #include <cmath>
 #include <optional>
 
@@ -52,6 +54,17 @@ std::optional<QVariantMap> read(const QVariant& v) {
 
 }  // namespace
 
+bool keys::waits(const QString& name) {
+    static const QSet<QString> marked = [] {
+        QSet<QString> s;
+        for_each([&](const auto& k) {
+            if (k.waits) s.insert(k.name);
+        });
+        return s;
+    }();
+    return marked.contains(name) || name.startsWith(QLatin1String(kBrokerPrefix)) || name.startsWith(QLatin1String(kUseForPrefix));
+}
+
 template <class T>
 T get_setting(UserStore& u, const SettingKey<T>& key) {
     const QVariant v = u.setting(key.name);
@@ -62,13 +75,20 @@ T get_setting(UserStore& u, const SettingKey<T>& key) {
 }
 
 template <class T>
-void set_setting(UserStore& u, const SettingKey<T>& key, const std::type_identity_t<T>& value) {
-    u.set_setting(key.name, QVariant::fromValue(value));
+bool set_setting(UserStore& u, const SettingKey<T>& key, const std::type_identity_t<T>& value) {
+    if (value == key.def && !u.has_setting(key.name)) return true;
+    return u.set_setting(key.name, QVariant::fromValue(value));
+}
+
+template <class T>
+bool setting_damaged(UserStore& u, const SettingKey<T>& key) {
+    return u.has_setting(key.name) && !read<T>(u.setting(key.name));
 }
 
 #define SWA_SETTING_TYPE(T)                                     \
     template T get_setting<T>(UserStore&, const SettingKey<T>&); \
-    template void set_setting<T>(UserStore&, const SettingKey<T>&, const std::type_identity_t<T>&);
+    template bool set_setting<T>(UserStore&, const SettingKey<T>&, const std::type_identity_t<T>&); \
+    template bool setting_damaged<T>(UserStore&, const SettingKey<T>&);
 SWA_SETTING_TYPE(bool)
 SWA_SETTING_TYPE(int)
 SWA_SETTING_TYPE(double)

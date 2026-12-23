@@ -31,6 +31,7 @@ public:
     Stmt& bind(int i, const QString& v);
     Stmt& bind_null(int i);
     bool step();  // true = row available
+    bool failed() const { return !s_ || failed_; }  // after step() returned false: an error, not the end of the rows
     bool run();   // step to completion; true on success
     void reset();
     qint64 i64(int c) const;
@@ -41,6 +42,7 @@ public:
 private:
     Db* db_{nullptr};
     sqlite3_stmt* s_{nullptr};
+    bool failed_{false};
 };
 
 class Db {
