@@ -1,7 +1,9 @@
 # Plan: a chart in the watchlist
 
 Status: **Accepted by the owner, 2026-12-23** (decision 0022). D1 to D9 are answered; D5 was answered otherwise than
-recommended, which brought two more questions (D5a, D5b). Checked against `main` at `d46c60f`. Phases are numbered
+recommended, which brought two more questions (D5a, D5b). Amended the same day after a review against the DRY and
+efficiency plan (0021): see [Order with the DRY plan](#order-with-the-dry-and-efficiency-plan-0021). Checked against `main`
+at `d46c60f`. Phases are numbered
 **W0 to W3**. Decisions go in `docs/decisions/0022-watchlist-chart.md`. When a phase starts, `STATUS.md` changes in the
 same change.
 
@@ -108,6 +110,26 @@ Each phase is one PR, leaves `main` working, and passes `ctest -LE perf`.
 
 `code-reviewer` reviews every phase.
 
+### Order with the DRY and efficiency plan (0021)
+
+Both plans start from the same `main`, and three of their files are shared: `chart_window.cpp` (W1; DE1, DE2, DE8),
+`panels.cpp` (W2; DE1, DE3, DE5) and `main_window.cpp` (W2; DE3). Nothing in 0021 changes a decision here. The order:
+
+1. **W1 first, while no DE phase is open in `chart_window.cpp`.** W1's exit compares chart window screenshots with
+   `main`'s. DE1 (number formatting) and DE2 (the order lines' "≈") change what chart windows show, so if one lands while
+   W1 is in review, the screenshots are taken again against the new `main`. DE2 and W1 both need the trading-safety
+   review and both work next to the order lines; they never run at the same time. DE3, DE4, DE6 and DE7 (the settings and
+   store side) can run alongside W1.
+2. **DE1, then DE2 and DE8**, after W1 merges. DE1's sweep then covers the moved code (`format_price` in the badges,
+   `auto_decimals` in the series code) where it now lives, in `chart_feed.cpp`.
+3. **DE5 before W2.** DE5 replaces the watchlist's own column-width code (`panels.cpp:456-503`) with `ColumnChooser`, in
+   the constructor where W2 puts its splitter (`panels.cpp:501`). W2 builds on the new code instead of the old.
+4. **W2 after DE5**, and after DE1 if it can wait, so its new text uses `swa::fmt` from the start.
+
+What the watchlist chart takes from 0021's findings is in W2: the default setup kept in memory (finding 11), the row found
+by symbol (finding 12), and the shared formatter (finding 4). It adds no `Setting` key (DE3, DE4), no table (DE5), no
+migration (DE7, so no version number to share with AB3) and no trade history lease (so nothing to DE8's cost).
+
 ### W0. Documents
 
 - This plan, decision record 0022, the `STATUS.md` rows, and the plan's line in `CLAUDE.md` and `README.md`.
@@ -119,7 +141,9 @@ Each phase is one PR, leaves `main` working, and passes `ctest -LE perf`.
 
 ### W1. Share the chart window's data and indicator code (D1)
 
-A refactor with no visible change, as Q0 was for the order ticket.
+A refactor with no visible change, as Q0 was for the order ticket. It is a partial split of `chart_window.cpp`: 0021
+leaves splitting that file to "a separate decision", and D1 is that decision for the data and indicator code only. The
+rest of the file stays as it is.
 
 - **New `ui::ChartFeed`** (`src/ui/chart_feed.{hpp,cpp}`, a `QObject` in `swa_ui`, since it needs `AppContext`). Given an
   `AppContext` and a `chart::ChartView`, it holds what `ChartWindow` holds for its series today:
@@ -165,10 +189,12 @@ A refactor with no visible change, as Q0 was for the order ticket.
   `ChartStudies` as the holders.
 - **Exit:**
   - suite green;
-  - demo screenshots of a chart window with indicators, order lines and a bracket draft, unchanged from `main`'s;
+  - demo screenshots of a chart window with indicators, order lines and a bracket draft, unchanged from `main`'s (taken
+    again if DE1 or DE2 lands during the review);
   - trading-safety review. The order lines' drag checks rely on the chart's Quotes demand, and that code moves.
 
 This is first, and alone, because it moves code next to the order lines. It should be reviewable as "nothing changed".
+It goes in before DE1, DE2 and DE8, never alongside them (see "Order with the DRY and efficiency plan").
 
 ### W2. The chart in the watchlist
 
@@ -184,16 +210,23 @@ This is first, and alone, because it moves code next to the order lines. It shou
 - **Following the default setup at once (D5b).** `ChartWindow::save_default_setup` emits `default_setup_saved`;
   `MainWindow` passes it to the watchlist, whose chart reads the setup again and re-attaches. `MainWindow` also passes
   `PluginManager::loaded_module` to it, as it does to each chart window.
+- **The default setup is kept in memory, never read on a row change.** The chart reads it when it is switched on and
+  when `default_setup_saved` comes, and keeps it. A row change reuses it. Each read is a query and a JSON parse on the
+  GUI thread under the store's lock (`UserStore::layout_template`, `stores.cpp:865`): the cost 0021's finding 11 names for
+  settings, which DE4 doesn't cover for setups.
 - **`WatchlistPanel`:**
   - the vertical splitter (D8) and the **Chart** button (D9). Hide hides the splitter, so the table and the chart
     together;
   - the current row drives the chart, 250 ms after it stops changing (D2). An option row shows its underlying (D3);
   - the chart's demand (D6, D7);
   - `state()` gains `chart`: `{on, height, interval, type, volume, symbol}`. `restore` clamps the height and selects the
-    saved symbol's row;
+    saved symbol's row. The symbol is saved as text and the row is found by its symbol, never by `WatchItem::instrument`:
+    DE6 stops using `watch_item.instrument_id` and DE7 drops it;
   - removing the row shown moves the chart to the new current row; removing the last row leaves the empty hint.
     Move up and Move down keep the chart on its symbol.
 - **`MainWindow`:** `set_theme` also themes the watchlist chart.
+- **Number text** that W2 writes (the header, the menu) goes through `swa::fmt` (`src/base/format.hpp`) if DE1 has
+  merged. If not, DE1's sweep covers it: its exit searches all of `src`.
 - **`app/main.cpp`:** `--watchlist-chart` switches the chart on for the run, as `--option-chain` opens the chain, so the
   `--screenshot` smoke test can show it.
 - **Documents, in the same change:**
@@ -223,6 +256,9 @@ This is first, and alone, because it moves code next to the order lines. It shou
     unchanged;
   - saving a new default setup from a chart window changes the watchlist chart's indicators at once; a script reload
     re-attaches them;
+  - the default setup is read once when the chart is switched on and once per save, and not at all on a row change (a
+    counting `UserStore` seam or the store's query count);
+  - a restored workspace selects the saved symbol's row by its symbol, also after the row's position changed;
   - switching Chart off detaches its studies;
   - the Chart button, the height, the interval, the type, Volume and the symbol are kept across a workspace save and
     restore. A workspace saved before W2 restores with the chart off;
@@ -276,8 +312,10 @@ This is first, and alone, because it moves code next to the order lines. It shou
   each pane is thin. The panes keep their weights from the setup; the owner sizes the chart with the splitter.
 - **Narrow docks.** The price axis takes about 72 px. In a side column 260 px wide the plot is about 190 px, enough for
   about 20 bars at the default spacing.
-- **Merges with the DRY plan.** DE5 rewrites the watchlist's column layout code in the same constructor, and DE1 the price
-  formatting. Whichever lands second rebases. Neither changes what the other does.
+- **Merges with the DRY plan.** Three files are shared with 0021's phases (`chart_window.cpp`, `panels.cpp`,
+  `main_window.cpp`), and both plans edit `RUNTIME_MODEL.md`, `orm.json`'s `source` entry and the watchlist's row in
+  `requirements-traceability.md`. The order in "Order with the DRY and efficiency plan" keeps one plan's phase from
+  rebasing over the other's while either is in review. Neither plan changes what the other decides.
 
 ## Not in this plan
 

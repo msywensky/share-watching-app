@@ -44,7 +44,9 @@ The owner chose otherwise than recommended on one:
     `ChartView`.
 
 The others follow the recommendations:
-- **D1:** the chart window's data code is shared through `ui::ChartFeed` (W1, no visible change), not copied.
+- **D1:** the chart window's data code is shared through `ui::ChartFeed` (W1, no visible change), not copied. This is
+  the "separate decision" that 0021 ("Not in this plan") leaves for splitting `chart_window.cpp`, taken for the data and
+  indicator code only; the rest of the file stays.
 - **D2:** the chart shows the current row, by click or arrow keys, 250 ms after it stops changing. Double-click is
   unchanged.
 - **D3:** an option row shows its underlying.
@@ -55,3 +57,14 @@ The others follow the recommendations:
   view) or the watchlist's Live is off. The series stays open while hidden; the missed bars are fetched when it is shown.
 - **D8:** the chart keeps its height when the panel is resized, the table takes the change, and neither side collapses.
 - **D9:** a Chart button on the watchlist's toolbar, off by default; the chart's right-click menu has no trading items.
+
+## With the DRY and efficiency plan (0021)
+
+Reviewed against [`dry-efficiency-plan.md`](../dry-efficiency-plan.md) on 2026-12-23. No decision of either plan changes.
+- **Order:** W1 before DE1, DE2 and DE8 (all in `chart_window.cpp`), never alongside them; DE5 before W2 (the watchlist's
+  constructor); W2 after DE1 if it can wait. DE3, DE4, DE6 and DE7 can run alongside W1.
+- **W2 takes three of 0021's points:** the default setup is kept in memory, never read on a row change (finding 11); the
+  saved row is found by its symbol, not `WatchItem::instrument` (finding 12, DE6 and DE7); new number text goes through
+  `swa::fmt` (finding 4, DE1).
+- **Nothing for 0021 to absorb:** the watchlist chart adds no `Setting` key, no table layout, no migration and no trade
+  history lease.
