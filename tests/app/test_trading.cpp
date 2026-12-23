@@ -887,7 +887,7 @@ TEST_CASE("a preview is shown and never stored", "[trading][preview]") {
     REQUIRE(ok);
     rig.journal->flush();
     std::lock_guard lock(rig.user->mutex());
-    for (const char* table : {"order_preview", "order_op", "order_event"}) {
+    for (const char* table : {"order_op", "order_event"}) {
         INFO(table);
         auto s = rig.user->db().prepare(QString("SELECT count(*) FROM %1").arg(table));
         REQUIRE(s.step());

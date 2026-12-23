@@ -83,8 +83,9 @@ The owner's answers to the three questions it raised (2026-12-23):
 
 - One formatting module and one settings catalogue become the places new UI code takes these from. `code-reviewer`
   checks that new code doesn't define its own.
-- If the user store's migration (DE7) lands, builds from before it refuse trading on the migrated file, as for v4 and
-  v5. Its version number is shared with AB3's bump: whichever merges second takes the next number.
+- Builds from B10 (2026-12-21) up to DE7 refuse trading on the file its migration made (version 6), as for v4 and v5; older
+  ones have no such check. AB3's bump takes the
+  next number, 7.
 - The market store's unused columns stay until a market-store migration is needed for another reason (D9);
   `instrument.fetched_at` stays for good, as a debugging aid.
 - Number text follows the user's locale everywhere (D1), so tests compare with the formatter's output, never with
@@ -100,8 +101,17 @@ The owner's answers to the three questions it raised (2026-12-23):
   | A column width save behind 2,000 queued journal writes | 13 to 16 ms | 0.013 to 0.015 ms |
   | A trading limit behind the same queue (waits, by D5) | 14 to 17 ms | 14 to 18 ms |
 
-- **DE7:** the journal's start-up read at 1,000, 10,000 and 50,000 orders, before and after; whether the indexes earned
-  their place.
+- **DE7** (one PC, Release, MSVC; three runs of a median of five; `swa_tests "a restart with a year of finished history*"`):
+  the start-up read with that many finished orders from an earlier year and 1,000 open ones from this year.
+
+  | Finished orders | Without `order_event_state` | With it |
+  |---|---|---|
+  | 1,000 | 19 to 22 ms | 18 to 23 ms |
+  | 10,000 | 66 to 68 ms | 46 to 55 ms |
+  | 50,000 | 415 to 438 ms | 180 to 188 ms |
+
+  One order read by its ref takes about 0.1 ms at every size. Its op statement alone took 34 ms at 50,000 orders before,
+  because it scanned `order_op`.
 - **DE8:** a fill's GUI-thread time at 4,999 rows, and at 50,000 rows with 1, 4 and 9 charts, before and after the
   partial rebuild, divided by step (`rebuild_env`, `normalise`, `build_trades`, `accounts`, the charts).
 
@@ -109,6 +119,10 @@ The owner's answers to the three questions it raised (2026-12-23):
 
 Every write of `TrackedOrder::state`, of `JournalOrder::state` and of `TrackedOrder`'s 33 fields: what triggers it, whether
 it is journaled, whether the replay reproduces it, and whether it is transient or persisted.
+
+To decide there, from DE7's second review: an order that an error rejected and that then filled replays as partially filled
+even when its fills cover the whole quantity, so it shows as Unknown at every start until it is marked resolved. The replay
+could say Filled then.
 
 ## As built in DE1 (2026-12-23)
 
@@ -217,4 +231,45 @@ After the trading-safety review:
 - **More columns are written and never read** than the plan listed, found by checking every column. They are kept as a record:
   on `order_op`, the profile, connection generation, payload hash and acknowledgements; on `order_event`, the broker's reported
   filled, average and remaining; and the times plugins, workspaces, layouts and scripts were saved. The plan's exit criterion
-  now says so, and `orm.json` observation 8 lists them.
+  now says so, and `orm.json` ("Columns that nothing reads") lists them.
+
+## As built in DE7 (2026-12-23)
+
+- **One replay, two reads:** `OrderJournal::load(since)` for the start and `load_order(ref)` for one order share it. The one-order
+  read uses the ref indexes and no longer scans `order_op`. Which orders a start reads changed in one case, below.
+- **The event index earned its place, the `created_at` one didn't** (another 5 % at 50,000 orders, against the plan's quarter),
+  so only `order_event_state` was added. Asking for the last state order by order, or choosing the orders from indexes alone,
+  was slower than the query as it stood, so that stayed.
+- **The gain depends on real order refs.** They are UUIDs, so an order's rows are scattered through the index. The benchmark
+  used "ref-1", "ref-2", which showed almost no gain; it now uses UUIDs.
+- **User version 6** drops the `order_current` view, the `order_preview` table and `watch_item.instrument_id`, and adds the index.
+  No `order_op` or `order_event` row changes (tested row by row), and `user2.db.bak-v5` holds the store from before.
+- **Older builds on a version 6 file:** builds from B10 (2026-12-21) on refuse to place or change orders when they open it;
+  earlier ones have no such check. A build already running when the file is updated goes on trading, and what it records is
+  kept. Builds from before DE6 also show an
+  empty watchlist there, because they ask for the dropped column. The rows are still in the file.
+- **Two windows updating the store at once:** the second one sees that the step is done instead of failing on it
+  (`store::migrate`).
+
+After the trading-safety review:
+- **An update step is made whole or not at all, also when another program holds the lock.** A `BEGIN` that failed was ignored, so
+  each statement went in on its own, and a store left half updated never opened again. The app now says that another program is
+  using the store, and the next start tries again.
+- **The same for order intents:** when the writer gets no transaction, a write whose caller waits for the answer doesn't run. An
+  intent reported as not recorded (so nothing was sent) could be in the file and come back at the next start as an order that
+  may have been sent. Queued writes (fills, statuses) are still tried one by one.
+- **The price cache has the same writer,** so its waiting writes are skipped too: bars that couldn't be saved leave their range
+  uncovered, the chart says so, and the range is asked for again at the next load. Clearing a corrected minute's coverage is a
+  queued write, which is still tried.
+- **A newer build that updates the store first counts:** the version check (`store.newer`) sees the version the file has then.
+- **The copy from before an update is SQLite's own backup,** made under the lock: it holds what other windows still have in the
+  WAL, and is never one of a store already updated. An earlier copy goes only once the new one is whole. If it can't be made, the
+  update goes on and the log says so; if an earlier copy is in use, the new one keeps its `.part` name and the log gives it.
+- **A journal that can't be read to its end refuses placing and changing orders** (`journal.unread`) until a start reads it
+  whole. A read that breaks off is tried once more first. An order the app could read can still be cancelled; one it couldn't
+  comes back from the broker as an order from outside the app, which can only be cancelled with the broker. Before, a damaged
+  file looked like a journal without those orders. "Show earlier orders" failing changes nothing about trading: the start's
+  read has every order that may be open. It adds no order then, and the panel says so.
+- **The start-up read keeps an old order that an error rejected and that then filled** (the replay counts it as working:
+  the start now reads every rejected order that has an execution and lets the replay decide), and an
+  event without a ref, which the app never writes, no longer hides the open orders of earlier years.

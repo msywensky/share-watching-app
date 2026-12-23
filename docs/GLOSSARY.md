@@ -44,7 +44,7 @@ set by a decision, the decision is named. The data model and runtime terms are d
 - **Outside order.** An order placed outside the app (in TWS, or by another API client). It is shown read-only
   (`OrderUpdate::app_owned` is false).
 - **Preview.** The broker's answer to "what would this cost", from IB's `whatIf` (commission, margin change, equity after
-  the order). It is a state (`OrderState::Previewed`) and a record (`order_preview`).
+  the order). It is shown in the ticket and not stored (decision 0021, D7).
 - **Paper / live (`PaperFlag`).** Whether an account is a paper or a live account. `Unknown` always refuses trading
   (`src/market/broker.hpp`).
 - **Live sign-off.** The owner's written consent, in `trading.ini` in the data folder (`[trading] live_signed_off=true`).
@@ -72,6 +72,9 @@ set by a decision, the decision is named. The data model and runtime terms are d
 - **Store too new (`store.newer`).** The refusal of placing and changing orders when `user2.db` has a newer
   `user_version` than the build knows (`UserStore::newer_than_build`), so an older build never re-sends an order whose
   payload it can't read. Cancelling still works (decision 0018, B10).
+- **Order record not read (`journal.unread`).** The refusal of placing and changing orders when a read of the order journal
+  broke off (a damaged file), because an open order may be missing from the app. Orders the app could read can still be
+  cancelled; any others only with the broker (decision 0021, DE7).
 
 ## Brackets and conditional orders
 

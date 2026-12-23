@@ -276,7 +276,8 @@ OrdersPanel::OrdersPanel(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
     earlier_->setToolTip("Also list the Filled and Closed orders from earlier days");
     top->insertWidget(2, earlier_);
     connect(earlier_, &QCheckBox::toggled, this, [this](bool on) {
-        if (on && svc_) svc_->show_earlier();
+        if (on && svc_ && !svc_->show_earlier())
+            message_->setText("Orders from earlier years couldn't be read from the app's order record.");
         model_->set_show_earlier(on);
         refresh_counts();
     });

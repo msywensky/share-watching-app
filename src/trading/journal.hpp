@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // swa_trading: the order journal (docs/ib-alpaca-trading-plan.md, Phase 8 item 2). Append-only tables in user2.db:
 // every place, amend or cancel is committed to order_op BEFORE it is dispatched (fail closed); broker statuses,
-// executions and commissions are appended to order_event; order_current derives the state. Nothing in it knows a
+// executions and commissions are appended to order_event, and an order's state is their replay (load). Nothing in it knows a
 // broker: ids are strings, corrections arrive as Execution::corrects.
 #pragma once
 
@@ -115,6 +115,9 @@ struct UnderlyingMark {
 QString broker_of_outside_ref(const QString& order_ref);
 // The statement OrderJournal::read_fills runs (?1 = the watermark, ?2 = the chunk size); public for the query-plan test.
 QString fill_read_sql();
+// The statements load(since) (?1 = since) and load_order (?1 = the ref) choose their orders with; public for the same test.
+QString startup_read_sql();
+QString one_order_read_sql();
 
 class OrderJournal {
 public:
@@ -135,10 +138,15 @@ public:
                           const std::optional<UnderlyingMark>& underlying = std::nullopt);
 
     // The orders to read: every order that is not yet final, and every order placed since `since`. A final order placed
-    // before `since` stays in the journal; load(0) reads every order. With `order_ref`, only that order.
-    QVector<JournalOrder> load(Millis since = 0, const QString& order_ref = {});
+    // before `since` stays in the journal; load(0) reads every order. A read that breaks off is
+    // tried once more. `failed`, when given, is set to whether that one did too (a damaged file): orders or events may then be missing from what is returned, so nothing may be sent on it.
+    QVector<JournalOrder> load(Millis since = 0, bool* failed = nullptr);
+    // One order, by the same replay, through the ref indexes: its cost doesn't grow with the journal. None: no op names it.
+    // (A replaced order's last_op_id is its own last op here; load(), which reads the replacement too, gives that one.)
+    // `failed` as for load(): none is returned then, which doesn't mean the journal has no such order.
+    std::optional<JournalOrder> load_order(const QString& order_ref, bool* failed = nullptr);
     // One order's state as the journal's events fold to it: the same replay load() does, so it is what the running app
-    // holds. (order_current keeps the last reported status, which is not the order's state; see RUNTIME_MODEL.md 4.4(b).)
+    // holds.
     // For tests and diagnosis only (0021 D10): the app reads order state from OrderService.
     struct Current {
         QString state, broker_status;

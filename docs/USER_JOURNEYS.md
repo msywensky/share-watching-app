@@ -42,7 +42,7 @@ A step where the code and `RUNTIME_MODEL.md` disagreed at `64dd520` carries **RM
 | `ui::OrdersPanel`, `ui::OrdersModel` | `src/ui/orders_panel.cpp` | GUI | Orders dock: Amend, Cancel, Cancel all working, Check again, Mark resolved. |
 | `ui::PortfolioPanel` | `src/ui/portfolio_panel.cpp` | GUI | "Trade…" and "Close position…"; Positions and Transactions tabs. |
 | `orders::OrderService` | `src/trading/order_service.cpp` | GUI | The only validator, the state machine, the confirmation, journal-before-dispatch. |
-| `orders::OrderJournal` | `src/trading/journal.cpp` | GUI caller, SW writer | `order_op`, `order_event` and `order_preview` in `user2.db`. |
+| `orders::OrderJournal` | `src/trading/journal.cpp` | GUI caller, SW writer | `order_op` and `order_event` in `user2.db`. |
 | `store::StoreWriter` | `src/store/stores.cpp:139-180` | SW | Every SQL write to `user2.db`. |
 | `hub::DataHub` | `src/hub/hub.cpp:153-190` | any → GUI | `OrdersTopic` and `ExecutionsTopic` are ordered subscriptions: FIFO per topic, drained on the GUI thread by a queued call. |
 | `ib::IbOrderRouter` | `src/ib/ib_orders.cpp` | GUI and FT | Writes on the IB feed thread (`client_.post`, `:386`); answers return queued (`:372-375`). |
@@ -101,7 +101,6 @@ sequenceDiagram
         TK->>SVC: preview(OrderRequest)
         SVC->>RT: preview (IB whatIf on the feed thread)
         RT-->>SVC: OrderPreview
-        JRN-)SW: post INSERT order_preview
     end
     U->>TK: S6 Submit…
     TK->>SVC: confirm(Draft, acks)
@@ -206,7 +205,7 @@ only at the target checks, `account_refusal`, the contract checks and a non-posi
 | S2 | Ticket shows "Finding the contract at the broker…" | `OrderTicket::resolve_contract` (`order_ticket.cpp:435-458`) → `IbOrderRouter::resolve` (`ib_orders.cpp:235-260`, ladder from the market rule `:200-224`) / `AlpacaOrderRouter::resolve` (`alpaca_trading.cpp:710-774`) / `DemoBroker::resolve` (`demo_broker.cpp:90`) | GUI; IB lookups go through FT and answer queued | Alpaca only: `broker_contract` upsert through `BrokerContractCache::put` (`alpaca_trading.cpp:734`). No `order_*` row |
 | S3 | Quote line with ages | `OrderTicket::watch_quote` (`order_ticket.cpp:460-476`): `QuoteService::hold` (`:465`), `SnapshotTopic` at 250 ms (`:471-472`) | GUI | none |
 | S4 | Issues list; Submit enabled | `OrderTicket::revalidate` (`order_ticket.cpp:583-680`) → `OrderService::validate` (`order_service.cpp:391`) → `validate_order` (`:420-617`); `submit_->setEnabled` (`order_ticket.cpp:678`) | GUI | none |
-| S5 | Preview (IB, demo; hidden for Alpaca: `capabilities().preview = false`, `alpaca_trading.cpp:696`) | `OrderTicket::on_preview` (`order_ticket.cpp:698-727`) → `OrderService::preview` (`order_service.cpp:879-900`, `account_refusal` at `:889`) → `IbOrderRouter::preview` (`ib_orders.cpp:280-340`) → `OrderJournal::record_preview` (`journal.cpp:265-282`) | GUI → FT (IB) → GUI → SW | `order_preview[payload_json, result_json, at]` |
+| S5 | Preview (IB, demo; hidden for Alpaca: `capabilities().preview = false`, `alpaca_trading.cpp:696`) | `OrderTicket::on_preview` (`order_ticket.cpp:698-727`) → `OrderService::preview` (`order_service.cpp:879-900`, `account_refusal` at `:889`) → `IbOrderRouter::preview` (`ib_orders.cpp:280-340`) | GUI → FT (IB) → GUI | none (not stored since 0021 D7) |
 | S6 | Submit… | `OrderTicket::on_submit` (`order_ticket.cpp:729-739`) → `OrderService::confirm` (`order_service.cpp:619-636`): hash `:629`, generation `:630`, paper `:632`, `expires_at = now + 30 s` `:634` | GUI | none |
 | S7 | Confirmation: LIVE/PAPER banner, masked account, broker name, countdown | `OrderConfirmDialog` (`order_ticket.cpp:100-155`), `exec()` (`:745-747`). Enter defaults to Cancel (`:128-129`) | GUI (modal loop) | none |
 | S8 | Place order | `OrderService::submit` (`order_service.cpp:638-673`): expiry `:641`, re-validate `:645`, generation `:658`, account and paper `:662`, hash `:666` | GUI | none |
@@ -320,7 +319,7 @@ flowchart LR
 |---|---|---|---|---|
 | Account lost from the login | `rebuild_accounts` (`order_ticket.cpp:300-325`), `ticket.account.gone` (`:586-591`) | Ticket; the draft is never moved to another account | GUI | none |
 | Account and broker (`broker.none`, `broker.blocked`, `account.missing`, `account.unknown`, `account.live`, `account.off`) | `OrderService::account_refusal` (`order_service.cpp:393-418`) | Ticket issue list; `account.off` links to Settings → Trading (`order_ticket.cpp:666`) | GUI | none |
-| Live sign-off | `trading.ini` (`main.cpp:324-325`) → `account.live` (`order_service.cpp:410-411`); Settings → Trading greys the box (`dialogs.cpp:1493`) | Ticket; Settings → Trading | GUI | none. The sign-off is outside SQLite (`orm.json` observation 7). `setting.trading_enabled` cannot be switched on for that account (`dialogs.cpp:1545`) |
+| Live sign-off | `trading.ini` (`main.cpp:324-325`) → `account.live` (`order_service.cpp:410-411`); Settings → Trading greys the box (`dialogs.cpp:1493`) | Ticket; Settings → Trading | GUI | none. The sign-off is outside SQLite (`orm.json`, "Live sign-off is outside the model"). `setting.trading_enabled` cannot be switched on for that account (`dialogs.cpp:1545`) |
 | Contract and size | `validate_order` (`order_service.cpp:492-513`) | Ticket | GUI | none |
 | Price, session, quote | `validate_order` (`order_service.cpp:518-546`) | Ticket | GUI | none |
 | Covered close and limits | `available_to_close` (`order_service.cpp:338-362`), `validate_order` (`:548-579`); limits from `setting.trading_max_*` (`:147-156`) | Ticket | GUI | none |
@@ -705,7 +704,7 @@ stateDiagram-v2
 | Edge | Trigger (UI action, `OrderOp`, or broker `OrderEvent`) | Code | Row written |
 |---|---|---|---|
 | T01 | Ticket opened; a `Draft` is built from its fields | `OrderTicket::draft` (`order_ticket.cpp:559-581`); `orders::Draft` (`order_service.hpp:48-52`); `TrackedOrder::state` defaults to Draft (`order_service.hpp:82`) but every constructor path overrides it | none |
-| T02 | Preview button (IB, demo) | `OrderTicket::on_preview` (`order_ticket.cpp:698-727`) → `OrderService::preview` (`order_service.cpp:879-900`). Nothing sets `OrderState::Previewed` (DOC-05) | `order_preview` |
+| T02 | Preview button (IB, demo) | `OrderTicket::on_preview` (`order_ticket.cpp:698-727`) → `OrderService::preview` (`order_service.cpp:879-900`). Nothing sets `OrderState::Previewed` (DOC-05) | none |
 | T03 | Place order → `OrderOp::Place` committed | `OrderService::send` (`order_service.cpp:774-792`) | `order_op[place]`, `order_event[local/submitting]` |
 | T04 | Router refused before the transmit | Dispatch callback (`order_service.cpp:848-851`) | `order_event[local/rejected]` |
 | T05 | IB `PreSubmitted`/`Submitted` (`ib_orders.cpp:160`); Alpaca `new`/`accepted` (`alpaca_trading.cpp:588`); demo `publish_order` | `on_update` (`order_service.cpp:1273`). A Submitting report for a dispatched order keeps the state (`:1266`) | `order_event[order_status` or `open_order/working]` |
@@ -732,8 +731,8 @@ stateDiagram-v2
 | T26 | Restart: the journal is replayed | `OrderJournal::load` (`journal.cpp:284-409`) folds the status events; `load_journal` (`order_service.cpp:1419-1432`) reads every order of the current year and every unfinished one (DEF-03, fixed in #54); `from_journal` (`:1449-1483`) maps every non-final state to Unknown (`:1469-1482`) | none |
 
 A late status after a final one is written to the journal and changes nothing (`fold_state`, `journal.cpp:44-49`;
-`order_service.cpp:1186-1192`). The `order_current` view keeps the last reported status instead (`stores.cpp:100-110`); no code
-reads it (`RUNTIME_MODEL.md` §4.4(b)).
+`order_service.cpp:1186-1192`). The `order_current` view, which kept the last reported status
+instead, is gone (`RUNTIME_MODEL.md` §4.4(b)).
 
 ---
 

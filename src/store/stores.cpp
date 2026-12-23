@@ -128,6 +128,15 @@ SELECT 1;
     // lost its condition; this one refuses trading on a file newer than it knows. AB3's app-target brackets bump it again.
     R"SQL(
 SELECT 1;
+)SQL",
+    // v6 (decision 0021, DE7): what nothing reads goes (the order_current view, which showed the last status reported and
+    // not the order's state; stored previews; the watchlist's instrument id, which belongs to one market file), and the
+    // index the start-up read finds each order's last state through. No order_op or order_event row changes.
+    R"SQL(
+DROP VIEW IF EXISTS order_current;
+DROP TABLE IF EXISTS order_preview;
+ALTER TABLE watch_item DROP COLUMN instrument_id;
+CREATE INDEX order_event_state ON order_event(order_ref, id) WHERE state IS NOT NULL;
 )SQL"};
 
 
@@ -192,7 +201,11 @@ void StoreWriter::loop() {
         {
             std::lock_guard lock(db_m_);
             Transaction tx(db_);
-            for (auto& it : batch) it.job(db_);
+            // No transaction (another program held the lock too long): a job whose caller waits for the answer doesn't run, or an
+            // order intent reported as not recorded could be in the file after all. The others are tried one by one: nobody
+            // would run them again, and a fill among them must not be lost for want of a transaction.
+            for (auto& it : batch)
+                if (tx.begun() || !it.done) it.job(db_);
             committed = tx.commit();
         }
         ++batches_;
@@ -513,9 +526,10 @@ void MarketStore::write_bars_locked(Db& db, SeriesId series, const QVector<BarRe
     }
 }
 
-void MarketStore::write_bars(SeriesId series, const QVector<BarRec>& bars) {
-    if (bars.isEmpty() || !series) return;
-    writer_->run([&](Db& db) { write_bars_locked(db, series, bars); });
+bool MarketStore::write_bars(SeriesId series, const QVector<BarRec>& bars) {
+    if (bars.isEmpty()) return true;
+    if (!series) return false;
+    return writer_->run([&](Db& db) { write_bars_locked(db, series, bars); });
 }
 
 void MarketStore::post_bars(SeriesId series, const QVector<BarRec>& bars) {
@@ -651,10 +665,13 @@ QVector<Coverage> MarketStore::coverage(SeriesId series) {
 }
 
 void MarketStore::clear_coverage(SeriesId series, Millis from, Millis to) {
-    writer_->run([&](Db& db) {
+    // Posted, then waited for: a posted job is still tried when the writer gets no transaction. Skipped, a corrected minute
+    // would count as covered and keep its old bar.
+    writer_->post([series, from, to](Db& db) {
         auto s = db.prepare("DELETE FROM coverage WHERE series_id = ?1 AND from_t >= ?2 AND to_t <= ?3");
         s.bind(1, series).bind(2, from).bind(3, to).run();
     });
+    writer_->flush();
 }
 
 void MarketStore::set_instrument_earliest(InstrumentId id, Millis t) {

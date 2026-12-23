@@ -960,18 +960,24 @@ void HistoryService::load(const SeriesKey& key, int priority) {
     auto fallback = std::make_shared<std::atomic<bool>>(false);  // the provider has no data at this resolution
     auto any_bars = std::make_shared<std::atomic<bool>>(false);
     auto last_error = std::make_shared<std::atomic<int>>(int(FetchError::None));
+    auto unsaved = std::make_shared<std::atomic<bool>>(false);  // bars came, and the store couldn't take them
     const BarRec* initial_last = initial ? last_real(initial->bars) : nullptr;
     const Millis shown_last = initial_last ? initial_last->t : 0;
     for (const auto& seg : segments) {
         provider_->fetch(in, src, seg.from, seg.to, priority,
-                         [this, key, in, src, sid, seg, pending, shown_last, priority, fallback, any_bars, last_error](market::FetchResult r) {
+                         [this, key, in, src, sid, seg, pending, shown_last, priority, fallback, any_bars, last_error, unsaved](market::FetchResult r) {
             const Millis t_now = now_ms();
             bool revised = false;
             const Millis end = std::min(seg.to, t_now);
             if (r.ok() || r.error == FetchError::NoData) {
                 if (!r.bars.isEmpty()) {
                     for (auto& b : r.bars) b.status = b.t_end > t_now - kFinaliseMs ? kBarProvisional : 0;
-                    store_.write_bars(sid, r.bars);
+                }
+                if (!r.bars.isEmpty() && !store_.write_bars(sid, r.bars)) {
+                    // Like an error, never written as coverage: the range is asked for again on the next load.
+                    unsaved->store(true);
+                    qWarning().noquote() << "Chart" << in.symbol() << key.str() << "- the bars received could not be saved";
+                } else if (!r.bars.isEmpty()) {
                     any_bars->store(true);
                     revised = shown_last > 0 && r.bars.front().t < shown_last;
                     const Millis final_end = std::min(end, t_now - kFinaliseMs);
@@ -1018,6 +1024,9 @@ void HistoryService::load(const SeriesKey& key, int priority) {
                 }
                 publish_snapshot(key, snap, revised);
                 if (last_error->load() != int(FetchError::None)) fail(key, fetch_error_text(FetchError(last_error->load())));
+                else if (unsaved->load())
+                    fail(key, tr("Prices were received but could not be saved, because another program is using the price cache. They "
+                                 "are asked for again when the chart is loaded again."));
                 bool again = fallback->load();  // load again from the next coarser resolution
                 {
                     std::lock_guard lock(m_);

@@ -432,11 +432,11 @@ time. DE9 goes last: it touches every order.
 - `order_preview` (D7): the journal stops writing it; the table goes in DE7's migration.
 - `OrderJournal::current` and `op_count` (D10): labelled as test and diagnostic seams in `journal.hpp`.
 - The journal's `instrument.id`: no change.
-- `orm.json`: observation 8 records each item's fate. `session_regular`, `listing_source`, `delisted` and
+- `orm.json`: observation 8 ("Columns that nothing reads" since DE7) records each item's fate. `session_regular`, `listing_source`, `delisted` and
   `series.earliest_t` are marked "drop with the next market-store migration"; `fetched_at` is marked "kept for
   debugging (D9)".
 - **Exit:** no code writes a column that nothing reads, except `instrument.fetched_at` (D9) and the columns kept as a record
-  (`orm.json` observation 8: the journal's record of what was confirmed and sent, and the times rows were saved).
+  (`orm.json` "Columns that nothing reads": the journal's record of what was confirmed and sent, and the times rows were saved).
 
 ### DE7. The journal's start-up read, and the user store's one migration (findings 10, 12)
 
@@ -446,7 +446,7 @@ time. DE9 goes last: it touches every order.
 2. **The migration** (the next `user_version`):
    - a partial index `order_event(order_ref, id) WHERE state IS NOT NULL`, so the "last state" subquery reads only
      state-bearing events, and an index on `order_op(created_at)`; added only if a test build with them is faster by
-     a quarter or more at 50,000 orders;
+     a quarter or more at 50,000 orders (*as built: the first earned its place, the second didn't; 0021*);
    - `DROP TABLE order_preview` (D7), `DROP VIEW order_current` (D8), and `ALTER TABLE watch_item DROP COLUMN
      instrument_id`.
 3. **Version order.** AB3 also bumps `user_version` (the v5 comment in `stores.cpp`). Whichever merges second takes the
