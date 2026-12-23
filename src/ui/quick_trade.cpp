@@ -237,7 +237,7 @@ QuickTradePanel::QuickTradePanel(AppContext& ctx, QWidget* parent)
                        static_cast<QWidget*>(mode_box_), static_cast<QWidget*>(basis_box_), static_cast<QWidget*>(tp_box_),
                        static_cast<QWidget*>(sl_box_)}) {
         w->setFocusPolicy(Qt::StrongFocus);
-        w->installEventFilter(this);
+        wheel_only_with_focus(w);
     }
     for (auto* b : {buy_, sell_}) b->setFocusPolicy(Qt::TabFocus);
     // Tab order (Q4, QB3): the fields in reading order, then the buttons; the step buttons take no focus (the arrow keys
@@ -871,15 +871,6 @@ void QuickTradePanel::refresh() {
     update_buttons();
     update_status();
     fit_width();
-}
-
-bool QuickTradePanel::eventFilter(QObject* o, QEvent* e) {
-    if (e->type() == QEvent::Wheel)
-        if (auto* w = qobject_cast<QWidget*>(o); w && !w->hasFocus()) {
-            e->ignore();
-            return true;  // not focused: the wheel changes nothing
-        }
-    return QFrame::eventFilter(o, e);
 }
 
 void QuickTradePanel::revalidate() {

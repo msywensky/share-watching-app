@@ -12,11 +12,13 @@
 #include <QDoubleSpinBox>
 #include <QFileInfo>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QTimer>
+#include <QWheelEvent>
 
 #include "test_support.hpp"
 #include "trading_rig.hpp"
@@ -1780,6 +1782,114 @@ TEST_CASE("the ticket estimates only from live quotes, says why when it can't, a
         CHECK_FALSE(texts.contains("Loss if filled at stop"));
         CHECK_FALSE(texts.contains("Gain at target"));
         CHECK(texts.join("\n").contains("quote 1 min old, not live. The loss at the stop and the gain at the target can't be shown."));
+    }
+}
+
+TEST_CASE("only the owner's typing or a live quote sets a limit exit", "[ui][bracket][option][estimate]") {
+    OptionUi c;
+    c.option_ticket();
+    auto* t = c.ticket();
+    REQUIRE(std::isfinite(t->plan().target_estimate));
+    auto* tp = t->target_limit_box();
+    auto* sl = t->stop_exit_limit_box();
+    auto type = [](QDoubleSpinBox* b, const QString& text) {  // as the keyboard does, without the commit
+        auto* e = b->findChild<QLineEdit*>();
+        e->setText(text);
+        Q_EMIT e->textEdited(text);
+    };
+    auto stale = [&](bool on) {
+        c.o.opt_age = on ? 60000 : 0;
+        t->option_quote_moved();
+    };
+    auto limits = [&] { t->exit_type_box()->setCurrentIndex(t->exit_type_box()->findData(int(OrderType::Limit))); };
+
+    SECTION("the wheel over a box without focus, or a step in an empty one, sets nothing") {
+        stale(true);
+        limits();
+        for (auto* b : t->findChildren<QAbstractSpinBox*>()) {
+            QWheelEvent wheel(QPointF(5, 5), b->mapToGlobal(QPointF(5, 5)), QPoint(), QPoint(0, 120), Qt::NoButton, Qt::NoModifier,
+                              Qt::NoScrollPhase, false);
+            const QString before = b->text();
+            b->clearFocus();
+            QApplication::sendEvent(b, &wheel);
+            CHECK(b->text() == before);
+        }
+        for (auto* b : {tp, sl}) b->stepBy(1);
+        CHECK(std::isnan(t->plan().target_exit_limit));
+        CHECK(std::isnan(t->plan().stop_exit_limit));
+        CHECK_FALSE(t->review_button()->isEnabled());
+    }
+    SECTION("the value already there, typed again, is the owner's") {
+        limits();
+        stale(true);
+        CHECK(t->estimate_note()->text().endsWith("The limits you haven't typed are from the last live quotes."));
+        const double was = t->plan().target_exit_limit;
+        type(tp, tp->text());
+        Q_EMIT tp->editingFinished();
+        c.o.opt_bid += 1.00;
+        c.o.opt_ask += 1.00;
+        const double other = t->plan().stop_exit_limit;
+        stale(false);
+        CHECK(t->plan().target_exit_limit == Approx(was));
+        CHECK(t->plan().stop_exit_limit > other);  // the other still follows
+    }
+    SECTION("0 is no limit: it follows the estimate again, or is asked for") {
+        limits();
+        tp->setValue(12.00);
+        REQUIRE(t->plan().target_exit_limit == Approx(12.00));
+        stale(true);
+        tp->setValue(0);
+        CHECK(std::isnan(t->plan().target_exit_limit));
+        CHECK(t->estimate_note()->text().endsWith("Type the exits' limits."));
+        CHECK_FALSE(t->review_button()->isEnabled());
+        stale(false);
+        CHECK(std::isfinite(t->plan().target_exit_limit));
+        CHECK(tp->value() == Approx(t->plan().target_exit_limit));
+    }
+    SECTION("another strike or side with no live quote empties both limits, typed or not") {
+        limits();
+        tp->setValue(12.00);
+        stale(true);
+        SECTION("strike") {
+            auto* k = t->strike_box();
+            REQUIRE(k->count() > 1);
+            k->setCurrentIndex(k->currentIndex() == 0 ? 1 : 0);
+        }
+        SECTION("side") { t->findChild<QPushButton*>("bracket_sell")->click(); }
+        CHECK(std::isnan(t->plan().target_exit_limit));
+        CHECK(std::isnan(t->plan().stop_exit_limit));
+        CHECK_FALSE(t->review_button()->isEnabled());
+    }
+    SECTION("the portfolio's display freshness doesn't make an old quote live") {
+        c.o.rig.svc->set_freshness_ms(600000);
+        stale(true);
+        CHECK(std::isnan(t->plan().target_estimate));
+        limits();
+        CHECK(std::isnan(t->plan().target_exit_limit));
+    }
+    SECTION("text typed and not committed is what Review confirms, and the dialog's figures are at the limits") {
+        limits();
+        sl->setValue(1.00);
+        for (auto* b : t->findChildren<QCheckBox*>())
+            if (b->objectName() != t->findChild<QCheckBox*>("bracket_trigger_rth")->objectName()) b->setChecked(true);
+        spin(50);
+        INFO(codes(t->issues()).toStdString());
+        REQUIRE(t->review_button()->isEnabled());
+        type(tp, "13.00");
+        QString all;
+        t->on_confirm_dialog = [&](ui::BracketConfirmDialog* d) {
+            for (auto* l : d->findChildren<QLabel*>()) all += l->text() + "\n";
+            // The quotes move behind the dialog: nothing in it, or in what is sent, does.
+            c.o.opt_bid += 2.00;
+            c.o.opt_ask += 2.00;
+            t->option_quote_moved();
+            QTimer::singleShot(0, d, [d] { d->reject(); });
+        };
+        t->review_button()->click();
+        INFO(all.toStdString());
+        CHECK(t->plan().target_exit_limit == Approx(13.00));
+        CHECK(all.contains("(at its limit 13.00, the least it sells for"));
+        CHECK(all.contains("(at its limit 1.00, the least it sells for"));
     }
 }
 

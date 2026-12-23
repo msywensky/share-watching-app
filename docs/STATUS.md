@@ -90,7 +90,7 @@ checked against a live broker, unless the row says so.
 | Quick Trade TP/SL QB6 | Alpaca owner's paper check | Not started | — | Folded into AB7's session where it can be |
 | DRY/efficiency DE0 | The plan and decision record 0021; the runtime model's Orders dock sentence corrected | Accepted (owner, 2026-12-23): D1 to D12 answered | — | Merge #105 |
 | DRY/efficiency DE1 | One formatting module in `swa_base`, in the user's locale (D1); copied helpers removed | Built | The owner's look at the changed text (the bracket ticket, order lines, Quick Trade) | — |
-| DRY/efficiency DE2 | One "≈" estimate rule, one option bracket confirmation, one confirmation lifetime | Built | A trading-safety review; the owner's look at the chart ticket outside market hours | Stacked on DE1 |
+| DRY/efficiency DE2 | One "≈" estimate rule, one option bracket confirmation, one confirmation lifetime | Built; safety review done, its findings fixed | The owner's look at the chart ticket outside market hours | Stacked on DE1 |
 | DRY/efficiency DE3 | Settings keys in one catalogue | Not started | — | — |
 | DRY/efficiency DE4 | Settings read from memory; display settings posted, trading settings still waited on | Not started | — | After DE3 |
 | DRY/efficiency DE5 | Every table's column layout through `ColumnChooser` | Not started | — | — |

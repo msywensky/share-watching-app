@@ -133,3 +133,12 @@ it is journaled, whether the replay reproduces it, and whether it is transient o
 - **One addition:** without an estimate the confirmation says why the loss and the gain aren't shown. Before, the two rows
   were just missing.
 - **The countdown** is the time the service has left (`ui::confirm_deadline`), for a single order and a stock bracket too.
+- **After the trading-safety review (2026-12-23).** It found nothing sent that differs from what is confirmed. Changed:
+  - **The wheel** changes a box of the chart ticket only while it has focus, as in Quick Trade (`ui::wheel_only_with_focus`, now
+    one rule for both), and an empty box can't be stepped. A scroll over the ticket could set both limits to one tick.
+  - **A value typed again** counts as typed, though it didn't change the box. 0 is no limit: it follows the estimate again.
+  - **"Live" is never older than 15 s** for an estimate, whatever "Live marks no older than" allows (up to 10 minutes).
+  - **A limit exit's loss and gain are at its limit**, the least it sells for, with the estimate beside it.
+  - **Review takes text typed and not yet committed,** and refuses text that isn't a value.
+  - **"Quote now" says when the option's quote** is delayed, a snapshot or old. The ticket's note says when limits that weren't
+    typed are from the last live quotes.

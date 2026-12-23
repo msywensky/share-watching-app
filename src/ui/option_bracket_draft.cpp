@@ -45,6 +45,16 @@ QString OptionEstimateInputs::problem(const QString& underlying) const {
 }
 
 namespace {
+constexpr Millis kStrictQuoteMs = 15000;
+
+// " (delayed)", " (snapshot)" or " (1 min old)" for a quote that isn't live, else nothing.
+QString not_live_text(const market::MarketQuote& q, Millis now) {
+    if (q.delayed) return " (delayed)";
+    if (!q.stream) return " (snapshot)";
+    const Millis t = std::max(q.bid_time, q.ask_time);
+    return t > 0 && now - t > kStrictQuoteMs ? QString(" (%1 old)").arg(fmt::age(now - t)) : QString();
+}
+
 double two_sided_mid(const market::MarketQuote& q) {
     return market::valid_price(q.bid) && market::valid_price(q.ask) && q.ask >= q.bid ? (q.bid + q.ask) / 2 : kNaN;
 }
@@ -59,7 +69,8 @@ OptionEstimateInputs option_estimate_inputs(const AppContext& ctx, EstimateRule 
     if (rule == EstimateRule::Strict) {
         // As a followed price: an estimate from a stale, delayed or snapshot quote would show levels and a loss the market
         // no longer gives.
-        const Millis fresh = ctx.orders ? ctx.orders->freshness_ms() : 15000;
+        // Never older than 15 s, whatever the portfolio's display setting allows (up to 10 minutes): limits start from it.
+        const Millis fresh = std::min<Millis>(ctx.orders ? ctx.orders->freshness_ms() : kStrictQuoteMs, kStrictQuoteMs);
         auto mid_of = [&](const std::optional<market::MarketQuote>& q, QString* issue) {
             if (!q) return kNaN;
             if (const QString p = follow_problem(q, Follow::Mid, now, fresh); !p.isEmpty()) {
@@ -116,6 +127,12 @@ BracketConfirmDetails option_bracket_confirm_details(const AppContext& ctx, cons
         // Exits on the underlying's price: the option's price there is only an estimate.
         auto at = [&](int leg, const char* whose) {
             const double p = legs[leg].trigger ? estimate.at(legs[leg].trigger->price) : kNaN;
+            // A limit exit never sells below its limit, and may sell there: the figure is at the limit.
+            if (const double limit = legs[leg].limit_price; legs[leg].type == OrderType::Limit && std::isfinite(limit))
+                return (market_entry ? about : QString()) + fmt::money_signed((limit - paid) * units, currency) +
+                       QString(" (at its limit %1, the least it sells for%2)")
+                           .arg(fmt::price(limit), std::isfinite(p) ? QString::fromUtf8("; ≈ %1 at the %2's level").arg(fmt::price(p, 2), whose)
+                                                                    : QString());
             if (!std::isfinite(p)) return QString();
             return about + fmt::money_signed((p - paid) * units, currency) +
                    QString(" (estimated, if it sells near %1 at the %2's level)").arg(fmt::price(p, 2), whose);
@@ -125,7 +142,8 @@ BracketConfirmDetails option_bracket_confirm_details(const AppContext& ctx, cons
     }
     QStringList quotes;
     if (option_quote && (std::isfinite(option_quote->bid) || std::isfinite(option_quote->ask)))
-        quotes << QString("option bid %1 · ask %2").arg(fmt::price(option_quote->bid), fmt::price(option_quote->ask));
+        quotes << QString("option bid %1 · ask %2%3")
+                      .arg(fmt::price(option_quote->bid), fmt::price(option_quote->ask), not_live_text(*option_quote, now));
     if (std::isfinite(estimate.und)) quotes << QString("%1 %2").arg(sym, fmt::price(estimate.und));
     d.quote_now = quotes.join(QString::fromUtf8(" · "));
     for (const auto& i : issues)
@@ -150,7 +168,8 @@ BracketConfirmDetails option_bracket_confirm_details(const AppContext& ctx, cons
             d.cautions << QString::fromUtf8("The ≈ prices are Black-Scholes estimates at IV %1: real fills move with volatility and decay.")
                               .arg(fmt::percent(estimate.iv));
         else
-            d.cautions << estimate.problem(sym) + " The loss at the stop and the gain at the target can't be shown.";
+            d.cautions << estimate.problem(sym) +
+                              (legs[1].type == OrderType::Limit ? "" : " The loss at the stop and the gain at the target can't be shown.");
     }
     // When the exits end (QB3, T6), from the calendar's close for the option today.
     if (const auto end = calendar_close(ctx.calendar)(in, now)) d.session_close = end->text;

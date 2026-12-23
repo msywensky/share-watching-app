@@ -272,6 +272,7 @@ private:
     bool option_limit_chosen_{false};  // typed by hand: the mid no longer moves it
     bool target_limit_chosen_{false};  // typed by hand: the target's estimate no longer moves its limit
     bool stop_limit_chosen_{false};    // the same for the stop's
+    bool commit_typed();  // false: some text isn't a value the box takes
     double target_limit_at_{kNaN}, stop_limit_at_{kNaN};  // the level each following limit was estimated at
     QTimer estimate_timer_;
     bool chain_stale_{false};          // the chain changed while the confirmation was open: loaded again after it

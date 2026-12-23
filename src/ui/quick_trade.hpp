@@ -173,7 +173,6 @@ protected:
     void hideEvent(QHideEvent* e) override;
     void paintEvent(QPaintEvent* e) override;
     void changeEvent(QEvent* e) override;
-    bool eventFilter(QObject* o, QEvent* e) override;  // the wheel changes a field only while it has focus
     bool event(QEvent* e) override;                    // a row's content changed: fit_width
 
 private:

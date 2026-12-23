@@ -136,6 +136,7 @@ void LadderSpinBox::set_ladder(const market::TickLadder& l) {
 }
 
 void LadderSpinBox::stepBy(int steps) {
+    if (blank_at_minimum_ && value() <= minimum()) return;
     Q_EMIT user_edited();
     if (ladder_.tiers.isEmpty()) {
         QDoubleSpinBox::stepBy(steps);
@@ -180,9 +181,30 @@ int LadderSpinBox::width_for(const QString& text) const {
 }
 
 QAbstractSpinBox::StepEnabled LadderSpinBox::stepEnabled() const {
+    if (blank_at_minimum_ && value() <= minimum()) return StepNone;
     StepEnabled e = StepUpEnabled;
     if (value() > minimum()) e |= StepDownEnabled;
     return e;
+}
+
+namespace {
+class WheelGuard : public QObject {
+public:
+    using QObject::QObject;
+    bool eventFilter(QObject* o, QEvent* e) override {
+        if (e->type() == QEvent::Wheel)
+            if (auto* w = qobject_cast<QWidget*>(o); w && !w->hasFocus()) {
+                e->ignore();
+                return true;
+            }
+        return QObject::eventFilter(o, e);
+    }
+};
+}  // namespace
+
+void wheel_only_with_focus(QWidget* w) {
+    if (w->focusPolicy() == Qt::WheelFocus) w->setFocusPolicy(Qt::StrongFocus);  // else the wheel gives it the focus first
+    w->installEventFilter(new WheelGuard(w));
 }
 
 // ================================================================ FitLabel

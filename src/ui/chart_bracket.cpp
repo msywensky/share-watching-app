@@ -9,6 +9,7 @@
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QLineEdit>
 #include <QLocale>
 #include <QPushButton>
 #include <QSpinBox>
@@ -62,6 +63,19 @@ double fallback_increment(double v) { return std::abs(v) < 1 ? 0.0001 : 0.01; }
 int decimals_for(double v) { return std::abs(v) < 1 ? 4 : 2; }
 
 QString r_text(double r) { return fmt::number(r, 1) + "R"; }
+
+// `take` also when what was typed is the value already there: valueChanged says nothing then, but it is the owner's now.
+constexpr const char* kRetyped = "swa_retyped";
+template <class F>
+void on_retyped(QDoubleSpinBox* b, F take) {
+    if (auto* e = b->findChild<QLineEdit*>())
+        QObject::connect(e, &QLineEdit::textEdited, b, [b](const QString& t) { b->setProperty(kRetyped, !t.isEmpty()); });
+    QObject::connect(b, &QDoubleSpinBox::editingFinished, b, [b, take] {
+        if (!b->property(kRetyped).toBool()) return;
+        b->setProperty(kRetyped, false);
+        take();
+    });
+}
 
 }  // namespace
 
@@ -709,14 +723,16 @@ void BracketTicket::build_ui() {
         revalidate();
         Q_EMIT changed();
     });
-    connect(option_limit_, &QDoubleSpinBox::valueChanged, this, [this] {
+    auto take_option_limit = [this] {
         if (loading_ || sending() || !plan_.option || plan_.option_entry_type == OrderType::Market) return;
         plan_.option_limit = snap_price(option_limit_->value(), option_ladder());
         option_limit_chosen_ = true;  // typed: the mid no longer moves it
         load_boxes();
         revalidate();
         Q_EMIT changed();
-    });
+    };
+    connect(option_limit_, &QDoubleSpinBox::valueChanged, this, take_option_limit);
+    on_retyped(option_limit_, take_option_limit);
     connect(method_, &QComboBox::currentIndexChanged, this, [this] {
         if (loading_ || sending()) return;
         plan_.method = market::TriggerMethod(method_->currentData().toInt());
@@ -740,22 +756,25 @@ void BracketTicket::build_ui() {
         revalidate();
         Q_EMIT changed();
     });
-    // Each exit's limit on its own: typing one leaves the other following its estimate.
-    for (const bool target : {true, false})
-        connect(target ? target_exit_limit_ : stop_exit_limit_, &QDoubleSpinBox::valueChanged, this, [this, target] {
+    // Each exit's limit on its own: typing one leaves the other following its estimate. 0 is no limit: it follows again.
+    for (const bool target : {true, false}) {
+        auto take = [this, target] {
             if (loading_ || sending() || !plan_.option) return;
-            if (target) {
-                plan_.target_exit_limit = snap_price(target_exit_limit_->value(), option_ladder());
-                target_limit_chosen_ = true;
-            } else {
-                plan_.stop_exit_limit = snap_price(stop_exit_limit_->value(), option_ladder());
-                stop_limit_chosen_ = true;
-            }
-            show_estimate_note(estimate_inputs());  // it asks for the limits still to be typed
+            const double v = (target ? target_exit_limit_ : stop_exit_limit_)->value();
+            (target ? target_limit_chosen_ : stop_limit_chosen_) = v > 0;
+            (target ? plan_.target_exit_limit : plan_.stop_exit_limit) = v > 0 ? snap_price(v, option_ladder()) : kNaN;
+            if (v > 0) show_estimate_note(estimate_inputs());  // it asks for the limits still to be typed
+            else refresh_estimates();
             load_boxes();
             revalidate();
             Q_EMIT changed();
-        });
+        };
+        connect(target ? target_exit_limit_ : stop_exit_limit_, &QDoubleSpinBox::valueChanged, this, take);
+        on_retyped(target ? target_exit_limit_ : stop_exit_limit_, take);
+    }
+    // The wheel over the ticket is a scroll of the chart's reader, never a new price or quantity.
+    for (auto* b : findChildren<QAbstractSpinBox*>()) wheel_only_with_focus(b);
+    for (auto* b : findChildren<QComboBox*>()) wheel_only_with_focus(b);
     connect(discard_, &QPushButton::clicked, this, [this] { Q_EMIT discarded(); });
     connect(review_, &QPushButton::clicked, this, &BracketTicket::review);
 }
@@ -1068,8 +1087,10 @@ void BracketTicket::refresh_estimates() {
     // quotes (decision 0021, O2): when the quotes stop being live the limit stays, unless its level then moves. It was for
     // another level, so the box is empty until the quotes are live again or a limit is typed.
     if (plan_.exit_type == OrderType::Limit) {
-        auto follow = [this](bool chosen, double estimate, double level, double& limit, double& estimated_at) {
+        auto follow = [this](QDoubleSpinBox* box, bool chosen, double estimate, double level, double& limit, double& estimated_at) {
             if (chosen) return;
+            // An empty box about to be typed in stays empty, and so does the limit: they never disagree.
+            if (!std::isfinite(limit) && box->hasFocus()) return;
             if (std::isfinite(estimate)) {
                 limit = snap_price(std::max(estimate, 0.01), option_ladder());
                 estimated_at = level;
@@ -1077,8 +1098,8 @@ void BracketTicket::refresh_estimates() {
                 limit = kNaN;
             }
         };
-        follow(target_limit_chosen_, plan_.target_estimate, plan_.target, plan_.target_exit_limit, target_limit_at_);
-        follow(stop_limit_chosen_, plan_.stop_estimate, plan_.stop, plan_.stop_exit_limit, stop_limit_at_);
+        follow(target_exit_limit_, target_limit_chosen_, plan_.target_estimate, plan_.target, plan_.target_exit_limit, target_limit_at_);
+        follow(stop_exit_limit_, stop_limit_chosen_, plan_.stop_estimate, plan_.stop, plan_.stop_exit_limit, stop_limit_at_);
     }
     show_estimate_note(s);
 }
@@ -1094,6 +1115,8 @@ void BracketTicket::show_estimate_note(const OptionEstimateInputs& s) {
         t = s.problem(in_.symbol());
     if (plan_.exit_type == OrderType::Limit && (!std::isfinite(plan_.target_exit_limit) || !std::isfinite(plan_.stop_exit_limit)))
         t += " Type the exits' limits.";
+    else if (plan_.exit_type == OrderType::Limit && !s.ok() && !(target_limit_chosen_ && stop_limit_chosen_))
+        t += " The limits you haven't typed are from the last live quotes.";
     if (estimate_note_->text() != t) estimate_note_->setText(t);
 }
 
@@ -1427,8 +1450,30 @@ void BracketTicket::abandon(const QString& why) {
     dialog_->reject();
 }
 
+bool BracketTicket::commit_typed() {
+    // Text typed and not yet committed (a button need not take the focus): taken now, or refused, never sent as the old value.
+    bool ok = true;
+    for (auto* b : findChildren<QAbstractSpinBox*>()) {
+        if (!b->isEnabled() || b->isHidden()) continue;
+        const auto* d = qobject_cast<QDoubleSpinBox*>(b);
+        if (!d || d->cleanText() != d->textFromValue(d->value())) {  // an empty box with no value is no edit
+            QString text = b->text();
+            int pos = 0;
+            ok = b->validate(text, pos) == QValidator::Acceptable && ok;
+            b->interpretText();
+        }
+        if (b->property(kRetyped).toBool()) Q_EMIT b->editingFinished();
+    }
+    return ok;
+}
+
 void BracketTicket::review() {
     if (!svc_ || dialog_) return;
+    if (!commit_typed()) {
+        status_->setText("A quantity, price or level as typed isn't valid, so nothing was sent. Check it and press again.");
+        return;
+    }
+    load_boxes();  // a box with focus isn't moved by the quotes: it shows what is confirmed
     QVector<orders::Issue> issues;
     const auto c = svc_->confirm_bracket(draft(), acks_, &issues);
     if (!c) {
