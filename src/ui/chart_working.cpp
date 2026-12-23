@@ -17,6 +17,7 @@
 #include <map>
 
 #include "market/market.hpp"
+#include "store/setting_keys.hpp"
 #include "store/stores.hpp"
 #include "ui/chart_bracket.hpp"
 #include "ui/chart_orders.hpp"
@@ -31,11 +32,8 @@ using market::OrderType;
 using orders::TrackedOrder;
 
 bool drag_confirm(store::UserStore* u) {
-    if (!u) return true;
-    const QVariant v = u->setting(kChartOrderDragConfirmKey, true);
-    // Anything but a clear "off" asks: a damaged value never makes a drag send unasked.
-    const QString s = v.toString().trimmed().toLower();
-    return !(s == "false" || s == "0" || s == "off" || s == "no");
+    // Anything but a clear "off" asks: a damaged value reads as the default, and never makes a drag send unasked.
+    return store::get_setting(u, store::keys::chart_order_drag_confirm);
 }
 
 // ---------------------------------------------------------------- a dragged line

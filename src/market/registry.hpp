@@ -22,6 +22,7 @@
 
 #include "base/inflight.hpp"
 #include "market/providers.hpp"
+#include "store/setting_keys.hpp"
 #include "store/stores.hpp"
 
 namespace swa::hub {
@@ -120,7 +121,7 @@ public:
     const BrokerEntry* entry(const QString& id) const;
     QVector<const BrokerEntry*> providing(Feature f) const;
 
-    static QString setting_name(const QString& broker, const QString& key) { return "broker_" + broker + "_" + key; }
+    static QString setting_name(const QString& broker, const QString& key) { return store::keys::kBrokerPrefix + broker + "_" + key; }
     BrokerSettings settings(const QString& id, store::UserStore& user) const;
     void save(const QString& id, const BrokerSettings& s, store::UserStore& user) const;
     bool configured(const QString& id, store::UserStore& user) const;
@@ -130,6 +131,9 @@ public:
     // default rank (IB when configured, otherwise Alpaca), else `fallback`.
     QString selected(Feature f, store::UserStore& user, const QString& fallback = "demo") const;
     QString default_for(Feature f, store::UserStore& user, const QString& fallback = "demo") const;
+    // The "Use for" choice as stored: "" = automatic.
+    static QString use_for_name(Feature f) { return store::keys::kUseForPrefix + feature_key(f); }
+    static QString chosen(Feature f, store::UserStore& user);
     static void set_selected(Feature f, store::UserStore& user, const QString& id);  // "" = automatic
 
 private:

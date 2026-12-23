@@ -25,6 +25,7 @@
 
 #include "base/base.hpp"
 #include "portfolio/portfolio.hpp"
+#include "store/setting_keys.hpp"
 #include "trading/order_service.hpp"
 #include "ui/column_chooser.hpp"
 #include "ui/order_ticket.hpp"
@@ -288,13 +289,13 @@ OrdersPanel::OrdersPanel(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
     table_->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
     table_->setContextMenuPolicy(Qt::CustomContextMenu);
     // The broker portfolio's positions and executions, of the account chosen above.
-    positions_ = new PositionsTable(ctx_, "orders_positions_layout", this);
+    positions_ = new PositionsTable(ctx_, store::keys::orders_positions_layout.name, this);
     positions_->setObjectName("ordersPositions");
     positions_->set_account(QString());
     connect(positions_, &PositionsTable::open_symbol, this, &OrdersPanel::open_symbol);
     connect(positions_, &PositionsTable::add_to_watchlist, this, &OrdersPanel::add_to_watchlist);
     // The layout the Portfolio panel's Transactions tab kept is kept here.
-    transactions_ = new TransactionsTable(ctx_, "portfolio_transactions_layout", this);
+    transactions_ = new TransactionsTable(ctx_, store::keys::portfolio_transactions_layout.name, this);
     transactions_->setObjectName("ordersTransactions");
     views_ = new QStackedWidget(this);
     views_->addWidget(table_);

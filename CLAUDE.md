@@ -73,7 +73,7 @@ build\bin\swa_tests.exe "coverage subtraction and range splitting"      # one te
 build\bin\swa_tests.exe --list-tests
 ```
 
-- App tests are split by area: `tests/app/test_<area>.cpp` (`base`, `format`, `market`, `history`, `live`,
+- App tests are split by area: `tests/app/test_<area>.cpp` (`base`, `format`, `settings`, `market`, `history`, `live`,
   `portfolio`, `scripting`, `ui`, `alpaca`, `alpaca_trading`, `options`, `ibproto`, `ib`, `ib_data`, `ib_options`, `ib_account`,
   `ib_orders`, `ib_measure`, `trading`, `trading_fixes`, `stop_orders`, `brackets`, `trading_ui`, `trading_bench`,
   `broker_conformance`, `trades`, `trades_engine`, `trades_service`, `trades_ui`, `chart_trades`, `chart_orders`,

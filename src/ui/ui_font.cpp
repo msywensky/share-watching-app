@@ -6,6 +6,7 @@
 
 #include <algorithm>
 
+#include "store/setting_keys.hpp"
 #include "store/stores.hpp"
 
 namespace swa::ui {
@@ -36,15 +37,15 @@ const QHash<QString, QFont>& system_class_fonts() {
 
 UiFont load_ui_font(store::UserStore& user) {
     UiFont f;
-    f.family = user.setting("ui_font_family", "").toString().trimmed();
-    const double size = user.setting("ui_font_size", 0).toDouble();
+    f.family = store::get_setting(user, store::keys::ui_font_family).trimmed();
+    const double size = store::get_setting(user, store::keys::ui_font_size);
     f.size = size > 0 ? std::clamp(size, UiFont::kMinSize, UiFont::kMaxSize) : 0;
     return f;
 }
 
 void save_ui_font(store::UserStore& user, const UiFont& f) {
-    user.set_setting("ui_font_family", f.family);
-    user.set_setting("ui_font_size", f.size > 0 ? std::clamp(f.size, UiFont::kMinSize, UiFont::kMaxSize) : 0.0);
+    store::set_setting(user, store::keys::ui_font_family, f.family);
+    store::set_setting(user, store::keys::ui_font_size, f.size > 0 ? std::clamp(f.size, UiFont::kMinSize, UiFont::kMaxSize) : 0.0);
 }
 
 QFont resolve_ui_font(const UiFont& u) {

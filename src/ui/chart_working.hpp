@@ -35,7 +35,6 @@ namespace swa::ui {
 
 // Settings → Trading (decision 0018, "Dragging a working line"): ask before a dragged line modifies its order (default on).
 // Off: releasing the line sends the modify. The plan's key (docs/bracket-orders-plan.md, "Store changes").
-inline constexpr const char* kChartOrderDragConfirmKey = "chart_order_drag_confirm";
 bool drag_confirm(store::UserStore* u);
 
 // ---------------------------------------------------------------- a dragged line

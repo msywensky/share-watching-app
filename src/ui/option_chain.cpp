@@ -28,6 +28,7 @@
 
 #include "market/market.hpp"
 #include "options/options.hpp"
+#include "store/setting_keys.hpp"
 #include "store/stores.hpp"
 #include "ui/link_button.hpp"
 #include "ui/order_ticket.hpp"
@@ -413,23 +414,23 @@ OptionChainPanel::OptionChainPanel(AppContext& ctx, QWidget* parent) : QWidget(p
 
     // Fields: remembered per machine; Last or Volume shown means the rows ask for trades too.
     QVector<ChainField> fields;
-    for (const auto& n : ctx_.user ? ctx_.user->setting("chain_fields", QStringList()).toStringList() : QStringList())
+    for (const auto& n : store::get_setting(ctx_.user, store::keys::chain_fields))
         for (auto f : all_chain_fields())
             if (chain_field_name(f) == n) fields.push_back(f);
     apply_fields(fields.isEmpty() ? default_chain_fields() : fields);
     // Columns are movable and their order remembered (a saved order for another column set is ignored:
     // QHeaderView refuses a state with a different number of sections).
-    remember_columns(table_->horizontalHeader(), ctx_.user, "chain_columns");
+    remember_columns(table_->horizontalHeader(), ctx_.user, store::keys::chain_columns.name);
     connect(columns_, &QToolButton::clicked, this, &OptionChainPanel::columns_menu);
 
-    const int saved = ctx_.user ? ctx_.user->setting("chain_strikes", options::OptionChainService::kDefaultStrikes).toInt() : 10;
+    const int saved = store::get_setting(ctx_.user, store::keys::chain_strikes);
     svc_->set_strike_count(saved);
     rebuild_strike_choices();
     connect(strikes_, &QComboBox::currentIndexChanged, this, [this] {
         if (updating_) return;
         const int n = strikes_->currentData().toInt();
         svc_->set_strike_count(n);
-        if (ctx_.user) ctx_.user->set_setting("chain_strikes", n);  // the last choice is remembered
+        if (ctx_.user) store::set_setting(*ctx_.user, store::keys::chain_strikes, n);  // the last choice is remembered
     });
     connect(expiry_, &QComboBox::currentIndexChanged, this, [this] {
         if (updating_) return;
@@ -618,7 +619,7 @@ void OptionChainPanel::columns_menu() {
     apply_fields(next);
     QStringList names;
     for (auto x : next) names << chain_field_name(x);
-    if (ctx_.user) ctx_.user->set_setting("chain_fields", names);
+    if (ctx_.user) store::set_setting(*ctx_.user, store::keys::chain_fields, names);
 }
 
 void OptionChainPanel::rebuild_expiries() {

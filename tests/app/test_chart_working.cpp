@@ -274,11 +274,11 @@ TEST_CASE("the drag switch asks by default, and only a clear off sends on releas
     TempStores s;
     CHECK(ui::drag_confirm(nullptr));
     CHECK(ui::drag_confirm(s.user.get()));
-    s.user->set_setting(ui::kChartOrderDragConfirmKey, false);
+    s.user->set_setting(store::keys::chart_order_drag_confirm.name, false);
     CHECK_FALSE(ui::drag_confirm(s.user.get()));
-    s.user->set_setting(ui::kChartOrderDragConfirmKey, "garbage");
+    s.user->set_setting(store::keys::chart_order_drag_confirm.name, "garbage");
     CHECK(ui::drag_confirm(s.user.get()));
-    s.user->set_setting(ui::kChartOrderDragConfirmKey, true);
+    s.user->set_setting(store::keys::chart_order_drag_confirm.name, true);
     CHECK(ui::drag_confirm(s.user.get()));
 }
 
@@ -432,7 +432,7 @@ TEST_CASE("Undo and Esc put a dragged line back and send nothing", "[chart][work
 
 TEST_CASE("dragging a working line with ask off sends the modify on release", "[chart][working]") {
     WorkRig c;
-    c.s.user->set_setting(ui::kChartOrderDragConfirmKey, false);
+    c.s.user->set_setting(store::keys::chart_order_drag_confirm.name, false);
     SECTION("a bracket's stop loss") {
         const auto r = c.working_bracket();
         const QString sl = r.order_refs[2];
@@ -479,7 +479,7 @@ TEST_CASE("dragging a working line with ask off sends the modify on release", "[
 
 TEST_CASE("a modify refused by the broker puts the line back, for a leg and for a single order", "[chart][working][errors]") {
     WorkRig c;
-    c.s.user->set_setting(ui::kChartOrderDragConfirmKey, false);
+    c.s.user->set_setting(store::keys::chart_order_drag_confirm.name, false);
     auto refused_later = [&](const QString& ref, double dy, double old_price) {
         demo::DemoBroker::Faults hold;
         hold.hold_dispatch = true;
@@ -785,7 +785,7 @@ TEST_CASE("the close warning shows under the stop loss's tag, on the card and in
 // ================================================================ review fixes
 TEST_CASE("a move ended while the button is still down never comes back in the same drag", "[chart][working][errors]") {
     WorkRig c;
-    c.s.user->set_setting(ui::kChartOrderDragConfirmKey, false);  // a release would send
+    c.s.user->set_setting(store::keys::chart_order_drag_confirm.name, false);  // a release would send
     const auto r = c.working_bracket();
     const QString sl = r.order_refs[2];
     const QRectF t = c.tag(sl);
@@ -830,7 +830,7 @@ TEST_CASE("a move ended while the button is still down never comes back in the s
 
 TEST_CASE("a press that moves less than 4 px is a click, not a move", "[chart][working]") {
     WorkRig c;
-    c.s.user->set_setting(ui::kChartOrderDragConfirmKey, false);
+    c.s.user->set_setting(store::keys::chart_order_drag_confirm.name, false);
     const auto r = c.working_bracket();
     const int before = c.rig.broker->dispatched();
     const QRectF t = c.tag(r.order_refs[1]);
@@ -862,7 +862,7 @@ TEST_CASE("no line has a grip while a modify couldn't be sent from the chip's ac
 TEST_CASE("a move through the market always gets the prompt, and Send modify sends only what the prompt showed",
           "[chart][working]") {
     WorkRig c;
-    c.s.user->set_setting(ui::kChartOrderDragConfirmKey, false);  // the switch off: these still ask
+    c.s.user->set_setting(store::keys::chart_order_drag_confirm.name, false);  // the switch off: these still ask
     const auto r = c.working_bracket();
     c.fill_entry(r);  // the exits work at the broker (not held)
     const int before = c.rig.broker->dispatched();
@@ -885,7 +885,7 @@ TEST_CASE("a move through the market always gets the prompt, and Send modify sen
         CHECK(c.rig.broker->dispatched() == before);
     }
     SECTION("the market moves through the new price while the prompt is open: asked again first") {
-        c.s.user->set_setting(ui::kChartOrderDragConfirmKey, true);
+        c.s.user->set_setting(store::keys::chart_order_drag_confirm.name, true);
         const double to = c.drag_to(r.order_refs[1], 10.20);
         REQUIRE(c.w->move_prompt());
         c.rig.bid = 10.30;
@@ -1114,7 +1114,7 @@ TEST_CASE("a single order on a broker that replaces is drawn as its new order, t
     demo::DemoBroker::Options o;
     o.replace_mode = true;
     WorkRig c(o);
-    c.s.user->set_setting(ui::kChartOrderDragConfirmKey, false);
+    c.s.user->set_setting(store::keys::chart_order_drag_confirm.name, false);
     const auto single = c.rig.send(c.rig.place(TradeRig::stock(), Side::Buy, 5, 9.80));
     REQUIRE(single.sent);
     REQUIRE(wait_until([&] { return c.line(single.order_ref) && c.line(single.order_ref)->grip; }, 3000));
@@ -1171,8 +1171,8 @@ namespace {
 // Places a buy bracket of 10 from the chart (stop 0.2 ATR, target 0.4 ATR): Review, then Place. Returns the new bracket's
 // id, empty when none was recorded.
 QString click_place(WorkRig& c, double entry) {
-    c.s.user->set_setting(ui::kBracketStopAtrKey, 0.2);
-    c.s.user->set_setting(ui::kBracketTargetAtrKey, 0.4);
+    c.s.user->set_setting(store::keys::bracket_stop_atr.name, 0.2);
+    c.s.user->set_setting(store::keys::bracket_target_atr.name, 0.4);
     QSet<QString> before;
     for (const auto& o : c.rig.svc->orders()) before << o.request.bracket_id;
     c.w->start_bracket(market::Side::Buy, entry);
@@ -1634,8 +1634,8 @@ TEST_CASE("every bracket state on the chart, as pictures in both themes", "[.scr
             WorkRig c;
             theme(c);
             c.paint();
-            c.s.user->set_setting(ui::kBracketStopAtrKey, 0.2);
-            c.s.user->set_setting(ui::kBracketTargetAtrKey, 0.4);
+            c.s.user->set_setting(store::keys::bracket_stop_atr.name, 0.2);
+            c.s.user->set_setting(store::keys::bracket_target_atr.name, 0.4);
             c.w->start_bracket(market::Side::Buy, 9.80);
             REQUIRE(wait_until([&] { return c.w->bracket_ticket() && c.w->bracket_ticket()->review_button()->isEnabled(); }, 3000));
             c.w->bracket_ticket()->quantity_box()->setValue(10);

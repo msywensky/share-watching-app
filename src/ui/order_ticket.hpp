@@ -44,8 +44,6 @@ QString paper_text(market::PaperFlag p);  // "PAPER", "LIVE", "UNKNOWN"
 // The quantity buttons' values (Settings → Trading): four positive whole numbers, comma- or space-separated.
 // Empty result: not valid. Defaults are the strings the settings fall back to.
 QVector<int> parse_qty_buttons(const QString& text);
-inline constexpr const char* kDefaultQtyButtonsShares = "1, 5, 10, 100";
-inline constexpr const char* kDefaultQtyButtonsOptions = "1, 2, 5, 10";
 QVector<int> qty_buttons_for(AppContext& ctx, bool option);  // the stored values, or the defaults when missing or invalid
 
 // The header's contract name: never cut with "…". It is shown at the large font if it fits one line, else the font

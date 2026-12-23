@@ -717,7 +717,7 @@ TEST_CASE("error 101 lowers the line capacity for the session, keeps it only awa
         rig->apply(ds);
         REQUIRE(wait_for([&] { return pool_changes > 0 && rig->live->capacity() == refuse_from - 1; }));
         swa_test::spin(100);
-        return std::make_pair(rig->live->capacity(), rig->stores.user->setting(ib::IbLiveProvider::kLearnedSetting).toString());
+        return std::make_pair(rig->live->capacity(), rig->stores.user->setting(store::keys::ib_learned_lines.name).toString());
     };
     SECTION("kept") {
         const auto [cap, kept] = run(20, 13, false);
@@ -739,7 +739,7 @@ TEST_CASE("error 101 lowers the line capacity for the session, keeps it only awa
 TEST_CASE("a capacity kept from an earlier session applies only for the same configured number of lines", "[ib][live]") {
     {
         IbRig rig({}, false);
-        rig.stores.user->set_setting(ib::IbLiveProvider::kLearnedSetting, "100:64");
+        rig.stores.user->set_setting(store::keys::ib_learned_lines.name, "100:64");
         ib::IbLiveProvider::Options lo;
         ib::IbLiveProvider again(rig.client, *rig.contracts, rig.hub, rig.cal, lo, nullptr, rig.stores.user.get());
         CHECK(again.capacity() == 64);

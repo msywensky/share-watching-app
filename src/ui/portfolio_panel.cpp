@@ -23,6 +23,7 @@
 #include "market/market.hpp"
 #include "market/symbology.hpp"
 #include "portfolio/portfolio.hpp"
+#include "store/setting_keys.hpp"
 #include "ui/column_chooser.hpp"
 #include "ui/format.hpp"
 #include "ui/link_button.hpp"
@@ -411,7 +412,7 @@ PortfolioPanel::PortfolioPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
     }
     pv->addLayout(grid);
     tabs_ = new QTabWidget(page);
-    table_ = new PositionsTable(ctx_, "portfolio_positions_layout", page);
+    table_ = new PositionsTable(ctx_, store::keys::portfolio_positions_layout.name, page);
     table_->setObjectName("portfolioPositions");
     connect(table_, &PositionsTable::open_symbol, this, &PortfolioPanel::open_symbol);
     connect(table_, &PositionsTable::add_to_watchlist, this, &PortfolioPanel::add_to_watchlist);

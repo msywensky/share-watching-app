@@ -224,14 +224,13 @@ OrderService::OrderService(hub::DataHub& hub, OrderJournal& journal, store::User
     : QObject(parent), hub_(hub), journal_(journal), user_(user) {
     setProperty("swaLiveUser", "Order ticket");
     if (user_) {
-        const auto map = user_->setting("trading_enabled").toMap();
+        const auto map = store::get_setting(*user_, store::keys::trading_enabled);
         for (auto it = map.begin(); it != map.end(); ++it) enabled_.insert(it.key(), it.value().toBool());
-        seen_ = user_->setting("trading_accounts_seen").toStringList();
-        limits_.max_contracts = user_->setting("trading_max_contracts", limits_.max_contracts).toInt();
-        limits_.max_shares = user_->setting("trading_max_shares", limits_.max_shares).toInt();
-        limits_.max_notional = user_->setting("trading_max_notional", limits_.max_notional).toDouble();
-        limits_.market_quote_max_age_s =
-            std::clamp(user_->setting("trading_market_quote_max_age_s", limits_.market_quote_max_age_s).toInt(), 1, 15);
+        seen_ = store::get_setting(*user_, store::keys::trading_accounts_seen);
+        limits_.max_contracts = store::get_setting(*user_, store::keys::trading_max_contracts);
+        limits_.max_shares = store::get_setting(*user_, store::keys::trading_max_shares);
+        limits_.max_notional = store::get_setting(*user_, store::keys::trading_max_notional);
+        limits_.market_quote_max_age_s = store::get_setting(*user_, store::keys::trading_market_quote_max_age_s);
         if (user_->newer_than_build())
             qWarning().noquote() << "Orders: the data folder's store is version" << user_->opened_version() << "and this build knows"
                                  << store::UserStore::known_version() << "- placing and changing orders is off (cancels still work)";
@@ -255,7 +254,7 @@ void OrderService::set_env(Env env) {
 
 void OrderService::set_limits(const Limits& in) {
     Limits l = in;
-    l.market_quote_max_age_s = std::clamp(in.market_quote_max_age_s, 1, 15);
+    l.market_quote_max_age_s = store::keys::trading_market_quote_max_age_s.in_range(in.market_quote_max_age_s);
     const Limits was = limits_;
     const bool contracts = l.max_contracts != was.max_contracts, shares = l.max_shares != was.max_shares;
     const bool notional = l.max_notional != was.max_notional, quote_age = l.market_quote_max_age_s != was.market_quote_max_age_s;
@@ -264,10 +263,10 @@ void OrderService::set_limits(const Limits& in) {
     // Every check reads the limits: an op confirmed under the old ones is refused at the router's last look.
     bump_epoch();
     if (!user_) return;
-    if (contracts) user_->set_setting("trading_max_contracts", l.max_contracts);
-    if (shares) user_->set_setting("trading_max_shares", l.max_shares);
-    if (notional) user_->set_setting("trading_max_notional", l.max_notional);
-    if (quote_age) user_->set_setting("trading_market_quote_max_age_s", l.market_quote_max_age_s);
+    if (contracts) store::set_setting(*user_, store::keys::trading_max_contracts, l.max_contracts);
+    if (shares) store::set_setting(*user_, store::keys::trading_max_shares, l.max_shares);
+    if (notional) store::set_setting(*user_, store::keys::trading_max_notional, l.max_notional);
+    if (quote_age) store::set_setting(*user_, store::keys::trading_market_quote_max_age_s, l.market_quote_max_age_s);
 }
 
 namespace {
@@ -358,7 +357,7 @@ void OrderService::set_account_enabled(const QString& broker_id, const QString& 
     if (user_) {
         QVariantMap map;
         for (auto it = enabled_.begin(); it != enabled_.end(); ++it) map.insert(it.key(), it.value());
-        user_->set_setting("trading_enabled", map);
+        store::set_setting(*user_, store::keys::trading_enabled, map);
     }
     Q_EMIT accounts_changed();
 }
@@ -378,7 +377,7 @@ void OrderService::remember_account(const QString& broker_id, const QString& acc
     const QString key = broker_id + "/" + account;
     if (seen_.contains(key)) return;
     seen_.push_back(key);
-    if (user_) user_->set_setting("trading_accounts_seen", seen_);
+    if (user_) store::set_setting(*user_, store::keys::trading_accounts_seen, seen_);
 }
 
 void OrderService::on_status(const QString& id, const hub::BrokerStatus& s) {
