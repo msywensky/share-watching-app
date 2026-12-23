@@ -18,6 +18,7 @@ Share Watching App (SWA) is a Qt 6 / C++20 desktop charting app being rebuilt ar
   Alpaca brackets (stocks finished, options added) have AB0 to AB7: `docs/alpaca-bracket-orders-plan.md` (decisions in
   `docs/decisions/0019-…`).
   TP / SL on Quick Trade has QB0 to QB6: `docs/quick-trade-tpsl-plan.md` (decisions in `docs/decisions/0020-…`).
+  DRY and efficiency fixes have DE0 to DE9: `docs/dry-efficiency-plan.md` (decisions in `docs/decisions/0021-…`).
   Recorded decisions: `docs/decisions/0009-…`.
 
 EODHD, the gap filler and FX are gone. Alpaca provides stock history, live streams, symbols (with the Nasdaq Trader

@@ -132,8 +132,10 @@ changes it. The state after a restart must equal the state the running app had.
   `before_change`, `net_floor`, `maybe_sent`, `resolved`, `status_filled`, `checked`, `replaces`, `replaced_by`
   (`order_service.hpp:77-119`). Some are transient and reset on restart; some are not reconstructed from the journal.
   `client_id` and `last_op` are: a restart reads them from `order_op` (`journal.cpp:335-343`, `order_service.cpp:1482-1483`).
-- **Resolved for readers:** `OrderJournal::current` replays the events with `fold_state` (`journal.cpp:430`), so the
-  state the Orders dock checks is the app's state. The `order_current` view still holds the last reported status (§4.4(b)).
+- **Resolved for readers of the journal:** `OrderJournal::current` replays the events with `fold_state` (`journal.cpp:525`),
+  so it gives the app's state; only tests call it. The Orders dock reads no journal: it shows `TrackedOrder` from
+  `OrderService::orders()` and follows `order_changed` (`src/ui/orders_panel.cpp`). The `order_current` view still holds
+  the last reported status (§4.4(b)).
 
 **Enforcement required (Rule):**
 1. One `apply(TrackedOrder&, event)` function, called by the live path and by the journal replay. **Not implemented:**
@@ -281,8 +283,9 @@ can't be amended" (`tests/app/test_trading.cpp:1213` and `:1230`).
 **(b) The order state and `order_current` can disagree. Fixed for readers.** The view takes the latest state-bearing
 event (`src/store/stores.cpp:100-117`: `ORDER BY e.id DESC LIMIT 1`). The app's state is the fold of the events
 (`fold_state`, `journal.hpp:44`). After `filled`, a late `working` status shows as `working` in the view and stays
-`filled` in the app. `OrderJournal::current` (`journal.cpp:430`) replays the events, so the Orders dock reads the app's
-state. No code queries the view. Test: "the journal reports an order's state as the app holds it, also after a late status"
+`filled` in the app. `OrderJournal::current` (`journal.cpp:525`) replays the events, so a reader of the journal gets the
+app's state; only tests call it, and the Orders dock reads `OrderService::orders()`, not the journal. No code queries the
+view. Test: "the journal reports an order's state as the app holds it, also after a late status"
 (`tests/app/test_trading.cpp:1245`). The view itself is unchanged.
 
 ---
@@ -303,7 +306,7 @@ value; **P3** = a copy that is allowed but should be documented.
 | D4 | Stock and option price | The portfolio's `MarkInputs` copy is removed; `inputs_of` reads `SnapshotTopic` when it makes a mark (`portfolio.cpp:345`). The snapshot subscription is the trigger. Options too (decision 0012): `QuoteService` takes an option's prices from its `OptionTickTopic` while held, and the order checks and the ticket read the same snapshot. | `QuoteService` → `SnapshotTopic` (commit `8aabce2`; options: decision 0012) | Greeks and model fields stay on `OptionTick` (not a copy of a price). `Feed::in` keeps only the delayed flag. | **P2: done** |
 | D5 | Instrument metadata | The portfolio no longer keeps its own instrument map (`resolve` asks the master each time). **Kept on purpose:** `HistoryService::instruments_` (`history.hpp:193`). It is also the set of instruments with an open series, and `on_live_bar` reads it on the hot path under the history lock. Replacing it needs a membership set and master lookups outside that lock. | `InstrumentMaster` | `HistoryService::instruments_` (open-series membership); the ticket and chain snapshots | **P3: partly done** |
 | D6 | Order request | `OrderOp::request` (`broker.hpp:200`); `TrackedOrder::request` (`order_service.hpp:81`); `payload_json` (`journal.cpp:173`); `JournalOrder::request` (`journal.hpp:56`) | `payload_json` and `TrackedOrder::request` (what was sent). `payload_hash` is the SHA-256 of `{kind, request, broker_order_id}` as confirmed (a place's request has no `order_ref` yet), checked again at submit (`order_service.cpp:641`, `:678`; `journal.cpp:155-161`): it pins what the user confirmed, not the stored `payload_json`, which adds the new `order_ref` and `replaces_ref` (DOC-03) | no change beyond §4.4(a). | **P3** |
-| D7 | Order state | `OrderJournal::current` replays the events (`load(0, ref)`), so it matches the app. `on_execution`'s fill transition goes through `fold_state`, and the state it reaches is journaled as a `local` event (`OrderService::journal_local`), so an order filled by its executions alone replays as filled (`USER_JOURNEYS_FINDINGS.md` DEF-02). Local transitions (`set_state`, dispatch, timeouts) still assign state directly, and each one is journaled, so the replay covers them. | `TrackedOrder` (in memory); the journal's events | `order_current` (last status; no code reads it) | **P1: partly done** |
+| D7 | Order state | `OrderJournal::current` replays the events (`load(0, ref)`), so it matches the app (only tests call it; the Orders dock reads `OrderService::orders()`). `on_execution`'s fill transition goes through `fold_state`, and the state it reaches is journaled as a `local` event (`OrderService::journal_local`), so an order filled by its executions alone replays as filled (`USER_JOURNEYS_FINDINGS.md` DEF-02). Local transitions (`set_state`, dispatch, timeouts) still assign state directly, and each one is journaled, so the replay covers them. | `TrackedOrder` (in memory); the journal's events | `order_current` (last status; no code reads it) | **P1: partly done** |
 | D8 | Limits and switches | `OrderService::limits_` and `enabled_`; `Setting` rows (`order_service.cpp:148-157`, `:175-190`, `:277`, `:284`) | `Setting` (persisted) and the service (in memory) | not a duplicate: the setting is the stored form, read once at start-up and written on change. | none |
 | D9 | Latest quote per instrument | consumers read `SnapshotTopic` through `hub_.last` (done with D4). | `QuoteService` aggregate, published on the hub | hub last-value cache (generic) | **P2: done** |
 | D10 | Broker contract | `BrokerContractCache` (`registry.hpp:136`); `IbContracts::pending_` (`ib_contracts.hpp:76`) | the store row | not a duplicate: no in-memory map of contracts was found; `pending_` holds in-flight lookups only. | none |

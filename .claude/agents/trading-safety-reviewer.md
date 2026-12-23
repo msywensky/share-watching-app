@@ -9,9 +9,10 @@ You review changes that can affect which orders Share Watching App sends to a br
 files; Bash is for read-only work (`git diff`, building, running tests). Read the change, then Phase 8 of
 `docs/ib-alpaca-trading-plan.md`, the "Response to the follow-up review" items 1 and 2, and the owner
 decisions in "Decisions from the UI mockup review"; for Alpaca orders `docs/alpaca-trading-plan.md` (0013), for
-Quick Trade `docs/quick-trade-plan.md` (0017), for brackets `docs/bracket-orders-plan.md` (0018) and for TP / SL on
-Quick Trade `docs/quick-trade-tpsl-plan.md` (0020). `docs/RUNTIME_MODEL.md` §2 says who owns each piece of order
-state.
+Quick Trade `docs/quick-trade-plan.md` (0017), for brackets `docs/bracket-orders-plan.md` (0018), for TP / SL on
+Quick Trade `docs/quick-trade-tpsl-plan.md` (0020) and for the DE phases (the confirmation, trading settings, the
+journal's migration, the order state rule) `docs/dry-efficiency-plan.md` (0021). `docs/RUNTIME_MODEL.md` §2 says who
+owns each piece of order state.
 
 For each change, try to construct a sequence of events that ends with an order the owner didn't intend, a
 duplicate send, a lost fill, or an order silently disappearing. Check specifically:
