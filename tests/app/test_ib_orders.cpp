@@ -369,7 +369,7 @@ TEST_CASE("IB stop and stop-limit orders go out as STP and STP LMT with the stop
     stop.request.limit_price = kNaN;
     stop.request.stop_price = 1.45;
     REQUIRE(rig.dispatch(stop).sent);
-    REQUIRE(rig.sent("3").size() == 1);
+    REQUIRE(wait_for([&] { return rig.sent("3").size() == 1; }));
     const auto p1 = rig.sent("3").back();
     CHECK(p1.value(18) == "STP");
     CHECK(p1.value(19).isEmpty());  // no limit price
@@ -381,6 +381,7 @@ TEST_CASE("IB stop and stop-limit orders go out as STP and STP LMT with the stop
     sl.request.stop_price = 1.45;
     const auto r = rig.dispatch(sl);
     REQUIRE(r.sent);
+    REQUIRE(wait_for([&] { return rig.sent("3").size() == 2; }));  // the server reads it a moment later
     const auto p2 = rig.sent("3").back();
     CHECK(p2.value(18) == "STP LMT");
     CHECK(p2.value(19) == "1.4");
