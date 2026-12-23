@@ -3,7 +3,8 @@
 Status: **Accepted by the owner, 2026-12-23** (decision 0022). D1 to D9 are answered; D5 was answered otherwise than
 recommended, which brought two more questions (D5a, D5b). Amended the same day after a review against the DRY and
 efficiency plan (0021): see [Order with the DRY plan](#order-with-the-dry-and-efficiency-plan-0021). Checked against `main`
-at `d46c60f`. Phases are numbered
+at `d46c60f`. The mockup was approved on 2026-12-23, and DE1 and DE2 merged before W1 the same day (the owner's choice;
+W1 is built on `a79a510`). Phases are numbered
 **W0 to W3**. Decisions go in `docs/decisions/0022-watchlist-chart.md`. When a phase starts, `STATUS.md` changes in the
 same change.
 
@@ -122,6 +123,11 @@ Both plans start from the same `main`, and three of their files are shared: `cha
    store side) can run alongside W1.
 2. **DE1, then DE2 and DE8**, after W1 merges. DE1's sweep then covers the moved code (`format_price` in the badges,
    `auto_decimals` in the series code) where it now lives, in `chart_feed.cpp`.
+
+   *As it went (2026-12-23):* DE1 (#107) and DE2 (#109) were finished first, and the owner merged them before W1. Their
+   overlap with W1 was small (DE1: the Renko box in the badges, which stays in `ChartWindow`; DE2: `rebuild_orders` and
+   `start_bracket`, which W1 leaves alone), so W1 was rebased onto them and its screenshots were taken against `main`
+   with both. DE8 still waits for W1.
 3. **DE5 before W2.** DE5 replaces the watchlist's own column-width code (`panels.cpp:456-503`) with `ColumnChooser`, in
    the constructor where W2 puts its splitter (`panels.cpp:501`). W2 builds on the new code instead of the old.
 4. **W2 after DE5**, and after DE1 if it can wait, so its new text uses `swa::fmt` from the start.
@@ -137,7 +143,7 @@ migration (DE7, so no version number to share with AB3) and no trade history lea
   on the price pane and one in a pane of its own, in the dark and light themes, at the default width of the side column.
 - **Exit:** the owner's answers recorded in 0022 and in this plan, and the mockup (`new-ui.html`, "Watchlist chart":
   the chart on, an option row, no row, the right-click menu, a taller panel, a narrow side column, Chart off, Hide).
-  Both done 2026-12-23; the owner reviews the mockup.
+  Both done 2026-12-23; the owner approved the mockup the same day (#108).
 
 ### W1. Share the chart window's data and indicator code (D1)
 
@@ -155,14 +161,19 @@ rest of the file stays as it is.
   - the 30 Hz repaint timer;
   - the market-state badges.
 - **Its owner tells it:**
-  - whether it is on screen (a function: `shown_in_workspace` for a chart window);
-  - Live on or off;
-  - the extra channels (the chart window's `orders_need_quotes_` adds the Quotes channel);
-  - the name the Live symbols panel shows (`swaLiveUser`).
+  - what to open and close (`open(instrument, interval, session)`, `close(keep_quote)`), and the header's text;
+  - whether to ask for live data, in one call: `update_demand(instrument, interval, wanted, extra channels)`, where
+    `wanted` is the owner's Live on, not muted, and on screen (`shown_in_workspace` for a chart window), and the extra
+    channels are the chart window's Quotes channel while `orders_need_quotes_`;
+  - the name the Live symbols panel shows (`set_live_user`, the `swaLiveUser` property on the feed, which is the
+    demand's context).
 - **It tells its owner:**
-  - that the series changed, and whether it was revised, and that it repainted. The chart window's triggers run on both;
-  - that a fetch failed;
-  - that the price decimals changed. The chart window rebuilds its order lines then (`chart_window.cpp:1226`).
+  - that the series changed (`series_changed(revised, recovered)`; `recovered`: it loaded after a fetch error), and that
+    it repainted. The chart window's triggers run on both;
+  - that a fetch failed, that the feed status changed, and that the symbol was muted or unmuted (the window updates its
+    demand and badges).
+  - The price decimals stay the window's check: on `series_changed` it compares the view's decimals with its order
+    lines' (`orders_decimals_`) and rebuilds them, as before.
 - **New `ui::ChartStudies`** (`src/ui/chart_studies.{hpp,cpp}`), for D5. Given a study id prefix, an `IndicatorHost` and
   a `ChartView`:
   - reads a setup's layers (`load_layers_json`'s rules, with the earlier one-item format), and flattens them for the view
@@ -192,6 +203,14 @@ rest of the file stays as it is.
   - demo screenshots of a chart window with indicators, order lines and a bracket draft, unchanged from `main`'s (taken
     again if DE1 or DE2 lands during the review);
   - trading-safety review. The order lines' drag checks rely on the chart's Quotes demand, and that code moves.
+  - *As it went (2026-12-23):* suite green; the chart screenshots byte-identical to `main`'s but for the bracket card's
+    clock. The owner asked for a code review only and waived the trading-safety review for W1; the Quotes channel the
+    drag checks need is still pinned by `test_chart_working.cpp` ("a chart drawing the app's orders asks for the bid and ask live, and stops once
+    they're gone"). The code
+    review found no change of behaviour; its findings were fixed in the PR: the window deletes its feed and studies
+    before its view, `ChartFeed::open` closes a series still open, `ChartStudies` detaches what it attached (whatever
+    the layers hold now), the muted flag is the window's again (for its own symbol, as before), and a window-level test
+    covers the demand's name, an unchanged demand and muting.
 
 This is first, and alone, because it moves code next to the order lines. It should be reviewable as "nothing changed".
 It goes in before DE1, DE2 and DE8, never alongside them (see "Order with the DRY and efficiency plan").
@@ -207,7 +226,10 @@ It goes in before DE1, DE2 and DE8, never alongside them (see "Order with the DR
   - "Select a symbol in the watchlist" when no row is selected.
 - **`chart::ChartView::set_legend_read_only(bool)`** (D5b): no eye, gear or × drawn or hit, and no settings request from a
   double-click on the legend or a plotted line. Chart windows never call it.
-- **Following the default setup at once (D5b).** `ChartWindow::save_default_setup` emits `default_setup_saved`;
+- **The feed status on a new row.** `ChartFeed::open` keeps the last symbol's feed state until the new symbol's first
+  `FeedStatus` (as chart windows always have): with a row change on every arrow key, clear it on `open()` of another
+  instrument (found in W1's code review; a visible change, so not in W1).
+- **Following the default setup at once (D5b). `ChartWindow::save_default_setup` emits `default_setup_saved`;
   `MainWindow` passes it to the watchlist, whose chart reads the setup again and re-attaches. `MainWindow` also passes
   `PluginManager::loaded_module` to it, as it does to each chart window.
 - **The default setup is kept in memory, never read on a row change.** The chart reads it when it is switched on and
