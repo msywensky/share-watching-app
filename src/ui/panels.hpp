@@ -38,6 +38,8 @@ class WatchlistChart;
 
 // Keeps a table's row height in step with its font (Settings -> Display).
 void follow_font_row_height(QTableView* t);
+// The row height follow_font_row_height gives a table in font f.
+int font_row_height(const QFont& f);
 
 
 // A symbol's state now, shown as an icon at the start of every symbol in the Watchlist, Live symbols

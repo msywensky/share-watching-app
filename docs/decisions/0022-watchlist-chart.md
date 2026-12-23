@@ -76,19 +76,29 @@ Reviewed against [`dry-efficiency-plan.md`](../dry-efficiency-plan.md) on 2026-1
 Details the plan left open, settled while building W2:
 - **The in-chart header line.** The slim header above the chart names the symbol and the interval, so the chart's own first
   line starts with the values (the day's change, O H L C V) and repeats neither. `ChartView::set_header` with an empty
-  title draws no "title · interval" head. Chart windows always pass a title, so theirs is unchanged.
+  title draws no "title · interval" head. A chart window passes a title once it has a symbol, so its header is
+  unchanged; one that hasn't opened a symbol yet used to draw a bare "  ·  5m" and now draws nothing.
 - **The kept height (D8).** The chart keeps its height while the panel has room. When the layout gives the panel less
   (a restored dock layout, another panel opened beside it), the chart has what is left above the table's minimum,
   never under 120 px. Once the room is back, it returns to its kept height. Only a drag of the handle changes that
-  height.
+  height. The first height (40%) is taken once the panel is shown and its dock layout has settled. Before the first
+  show the splitter has Qt's default size, so a chart switched on before the window shows (`--watchlist-chart`, a
+  workspace restored at start) waits for the show.
 - **The legend's hit areas (D5b).** A read-only legend has empty button rectangles, and `legend_at` never pads an empty
   one into a hit. Without that check, a 4 px box at the view's corner would have answered as the eye.
 - **Hide.** Hide hides the splitter, so the table and the chart go together, and the button reads Show.
 - **The view's minimum.** A chart window's view is at least 320 × 220 px. The watchlist's chart sets its own view's minimum
   to 120 × 60 px, so the 120 px chart (D8) fits with its header and a narrow side column doesn't widen. The panes share
   the height as usual. In the default layout (Watchlist, Portfolio, Trigger events and Live symbols stacked in one
-  column) 40% of the watchlist is under 120 px, so a first chart starts at 120 px until the handle is dragged or the
-  column has more room.
+  column) 40% of the watchlist is under 120 px, so a first chart starts at 120 px and keeps it (D8) until the handle is
+  dragged: more room later goes to the table.
+- **`--watchlist-chart`** acts as a click on Chart does, as `--option-chain` opens the chain: the workspace then saves
+  the chart on.
+- **A workspace restored while the chart is on** gives the chart its interval, type and Volume together
+  (`WatchlistChart::restore`), and the row shown next opens one series. Set one by one, the interval would first
+  reopen the old symbol.
+- **The menu** shows the current interval and chart type after the item, in the shortcut column (the mockup's dimmed
+  "5m ▸").
 - **Test seams.** `WatchlistChart::setup_reads()` counts the reads of the default setup, and `study_attaches()` counts
   the chart's own attaches. `IndicatorHost` also re-attaches a failed study by itself when its series updates, so the
   host's attach count can't answer "once per row change".

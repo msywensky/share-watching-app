@@ -168,7 +168,7 @@ void WatchlistChart::show_row(const Instrument& row, const Instrument& target) {
     row_ = row;
     const bool same = target.valid() && in_.valid() && target.id == in_.id;
     in_ = target;
-    if (same && (feed_->is_open() || !on_)) {
+    if (same && !stale_ && (feed_->is_open() || !on_)) {
         update_header();  // e.g. an option row of the same underlying
         return;
     }
@@ -177,13 +177,24 @@ void WatchlistChart::show_row(const Instrument& row, const Instrument& target) {
     else update_header();
 }
 
-void WatchlistChart::set_interval(Interval iv) {
-    if (iv == iv_) return;
+void WatchlistChart::take_interval(Interval iv) {
     iv_ = iv;
     interval_->blockSignals(true);
     interval_->setCurrentIndex(interval_->findData(int(iv)));
     interval_->blockSignals(false);
     view_->auto_scale_all();  // a range fits the old interval's bars
+}
+
+void WatchlistChart::take_chart_type(chart::ChartType t) {
+    type_ = t;
+    auto c = view_->config();
+    c.type = t;
+    view_->set_config(c);
+}
+
+void WatchlistChart::set_interval(Interval iv) {
+    if (iv == iv_) return;
+    take_interval(iv);
     if (on_ && in_.valid()) reopen();
     else update_header();
     Q_EMIT state_changed();
@@ -191,10 +202,7 @@ void WatchlistChart::set_interval(Interval iv) {
 
 void WatchlistChart::set_chart_type(chart::ChartType t) {
     if (t == type_) return;
-    type_ = t;
-    auto c = view_->config();
-    c.type = t;
-    view_->set_config(c);
+    take_chart_type(t);
     if (on_) attach_studies();  // Renko and Kagi studies compute on the chart's own bricks
     update_badges();
     Q_EMIT state_changed();
@@ -205,6 +213,19 @@ void WatchlistChart::set_volume(bool on) {
     volume_ = on;
     apply_layers();
     Q_EMIT state_changed();
+}
+
+void WatchlistChart::restore(Interval iv, chart::ChartType t, bool volume) {
+    const bool reopen_needed = iv != iv_ || t != type_;  // Volume is only a layer's visibility
+    if (iv != iv_) take_interval(iv);
+    if (t != type_) take_chart_type(t);
+    if (volume != volume_) {
+        volume_ = volume;
+        apply_layers();
+    }
+    if (on_ && reopen_needed) stale_ = true;
+    update_header();
+    update_badges();
 }
 
 void WatchlistChart::set_live(bool on) {
@@ -269,6 +290,7 @@ void WatchlistChart::apply_layers() {
 }
 
 void WatchlistChart::reopen() {
+    stale_ = false;
     update_header();
     if (!in_.valid()) {
         feed_->update_demand(in_, iv_, false);
@@ -338,13 +360,14 @@ std::unique_ptr<QMenu> WatchlistChart::make_menu(QWidget* parent) {
     open->setEnabled(in_.valid());
     open_new->setEnabled(in_.valid());
     m->addSeparator();
-    auto* ivm = m->addMenu("Interval");
+    // The current value after a tab: QMenu draws it in the shortcut column, as the mockup's dimmed "5m ▸".
+    auto* ivm = m->addMenu("Interval\t" + interval_name(iv_));
     for (auto iv : all_intervals()) {
         auto* a = ivm->addAction(interval_name(iv), [this, iv] { set_interval(iv); });
         a->setCheckable(true);
         a->setChecked(iv == iv_);
     }
-    auto* tm = m->addMenu("Chart type");
+    auto* tm = m->addMenu("Chart type\t" + chart::chart_type_name(type_));
     for (auto t : chart::all_chart_types()) {
         auto* a = tm->addAction(chart::chart_type_name(t), [this, t] { set_chart_type(t); });
         a->setCheckable(true);

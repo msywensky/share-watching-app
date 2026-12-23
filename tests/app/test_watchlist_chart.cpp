@@ -18,6 +18,7 @@
 #include <QLabel>
 #include <QMenu>
 #include <QMouseEvent>
+#include <QPainter>
 #include <QSplitter>
 #include <QSplitterHandle>
 #include <QTableView>
@@ -168,9 +169,11 @@ void drag_handle(QSplitter* s, int dy) {
 }
 
 // Opens the table's right-click menu on `row` and picks the item `text`.
-void pick_row_menu(ui::WatchlistPanel& p, int row, const QString& text) {
+// Returns whether it was picked. Its timers go with the call (a context object): none fires in a later test case.
+bool pick_row_menu(ui::WatchlistPanel& p, int row, const QString& text) {
     bool picked = false;
-    QTimer::singleShot(50, [&] {
+    QObject scope;
+    QTimer::singleShot(50, &scope, [&] {
         auto* m = qobject_cast<QMenu*>(QApplication::activePopupWidget());
         if (!m) return;
         for (auto* a : m->actions())
@@ -181,13 +184,14 @@ void pick_row_menu(ui::WatchlistPanel& p, int row, const QString& text) {
         QKeyEvent press(QEvent::KeyPress, picked ? Qt::Key_Return : Qt::Key_Escape, Qt::NoModifier);
         QApplication::sendEvent(m, &press);
     });
-    QTimer::singleShot(3000, [] {  // never left open, whatever happened
+    QTimer::singleShot(3000, &scope, [] {  // never left open, whatever happened
         if (auto* m = QApplication::activePopupWidget()) m->close();
     });
     const QPoint at = p.view()->visualRect(p.model()->index(row, 0)).center();
     Q_EMIT p.view()->customContextMenuRequested(at);
     CHECK(picked);
     spin(20);
+    return picked;
 }
 
 // A watchlist panel on its own: AAPL, MSFT, SPY and QQQ (its first-run rows), real (not synthetic) stocks.
@@ -235,7 +239,17 @@ struct WlRig {
     }
     ui::WatchlistChart& chart() { return *panel->chart(); }
     void select(int row) { panel->view()->setCurrentIndex(panel->model()->index(row, 0)); }
-    void settle() { spin(ui::WatchlistPanel::kChartRowDelayMs + 120); }
+    // The row delay, then until the chart has the current row (or none): a fixed wait alone can be short under load.
+    void settle() {
+        spin(ui::WatchlistPanel::kChartRowDelayMs + 20);
+        (void)wait_until([&] {
+            const auto cur = panel->view()->currentIndex();
+            const auto& rows = panel->model()->rows();
+            if (!cur.isValid() || cur.row() >= int(rows.size())) return !chart().row_instrument().valid();
+            return chart().row_instrument().id == rows[cur.row()]->in.id;
+        }, 2000);
+        spin(20);
+    }
     int row_of(const QString& symbol) const {
         const auto& rows = panel->model()->rows();
         for (int r = 0; r < int(rows.size()); ++r)
@@ -453,10 +467,8 @@ TEST_CASE("an option row's chart shows its underlying and says so, or why there 
     CHECK(r.chart().instrument().id == r.aapl.id);
     CHECK(r.chart().row_instrument().id == call.id);
     CHECK(r.chart().header_symbol() == "AAPL");
-    CHECK(r.chart().header_name() == "underlying of " + call.display_name());
-    CHECK(r.hist.open_instruments() == QSet<InstrumentId>{r.aapl.id});  // never a chart of the contract
-
     CHECK(r.chart().header_name() == "underlying of AAPL 18 Dec 26 250 C");
+    CHECK(r.hist.open_instruments() == QSet<InstrumentId>{r.aapl.id});  // never a chart of the contract
 
     // An option whose underlying isn't known (the panel finds none): no chart, and the chart says why.
     r.chart().show_row(call, Instrument{});
@@ -565,7 +577,8 @@ TEST_CASE("the watchlist's chart never shows trades or bracket orders", "[watchl
     CHECK(t.win->chart_windows().size() == windows);
     // Its menu has none of a chart window's trading items (D9).
     auto m = c.make_menu();
-    CHECK(menu_texts(*m) == QStringList{"Open in active window", "Open in new window", "Interval", "Chart type", "Volume", "Reset axis"});
+    CHECK(menu_texts(*m) == QStringList{"Open in active window", "Open in new window", "Interval\t" + interval_name(c.interval()),
+                                        "Chart type\t" + chart::chart_type_name(c.chart_type()), "Volume", "Reset axis"});
 
     // A new fill and a new bracket: the chart window draws them, the watchlist's chart still nothing.
     const int marks = w->view()->trade_overlay().marks.size();
@@ -636,6 +649,31 @@ TEST_CASE("the watchlist's chart shows the default setup's indicators on its pri
     CHECK(price_pane);
     CHECK(own_pane);
     CHECK(volume);
+
+    // A double-click on a plotted line asks for nothing (D5b). Found with the legend made editable for the search: there,
+    // a double-click on the line asks for the item's settings.
+    auto* v = r.chart().view();
+    int settings = 0;
+    QObject::connect(v, &chart::ChartView::item_settings_requested, [&] { ++settings; });
+    auto dbl = [&](QPoint at) {
+        QMouseEvent e(QEvent::MouseButtonDblClick, QPointF(at), QPointF(v->mapToGlobal(at)), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(v, &e);
+    };
+    v->set_legend_read_only(false);
+    (void)v->grab();
+    QPoint on_line;
+    for (int x = v->width() / 4; x < v->width() / 2 && on_line.isNull(); x += 3)
+        for (int y = 0; y < v->height() && on_line.isNull(); ++y)
+            if (v->legend_at(QPoint(x, y)).second == chart::ChartView::LegendPart::None) {
+                dbl(QPoint(x, y));
+                if (settings > 0) on_line = QPoint(x, y);
+            }
+    REQUIRE_FALSE(on_line.isNull());
+    v->set_legend_read_only(true);
+    (void)v->grab();
+    settings = 0;
+    dbl(on_line);
+    CHECK(settings == 0);
 
     // The menu's Volume hides it, and the setup isn't read again.
     const int reads = r.chart().setup_reads();
@@ -799,6 +837,7 @@ TEST_CASE("the default setup is read when the chart is switched on and on each s
 TEST_CASE("the watchlist's chart is kept across a workspace save and restore, and finds its row by symbol",
           "[watchlist][chart][workspace]") {
     WinRig r;
+    r.hist.set_provider(&r.provider);  // the fetches a restore asks for are counted
     auto& wl = r.start();
     wl.view()->setCurrentIndex(wl.model()->index(2, 0));  // SPY
     spin(ui::WatchlistPanel::kChartRowDelayMs + 80);
@@ -847,6 +886,44 @@ TEST_CASE("the watchlist's chart is kept across a workspace save and restore, an
     REQUIRE(wait_until([&] { return wl.splitter()->height() - wl.splitter()->handleWidth() - wl.view()->minimumHeight() > height; }, 2000));
     REQUIRE(wait_until([&] { return r.chart().height() == height; }, 2000));
 
+    // Restored while on, from another symbol and interval: one series opened, the restored symbol's at the restored
+    // interval (never the old symbol at the restored interval first).
+    int qqq_row = -1;
+    for (int i = 0; i < int(wl.model()->rows().size()); ++i)
+        if (wl.model()->rows()[i]->in.id == r.qqq.id) qqq_row = i;
+    REQUIRE(qqq_row >= 0);
+    wl.view()->setCurrentIndex(wl.model()->index(qqq_row, 0));
+    r.chart().set_interval(Interval::M5);
+    r.chart().set_chart_type(chart::ChartType::Candles);
+    REQUIRE(wait_until([&] { return r.chart().instrument().id == r.qqq.id; }, 2000));
+    spin(50);
+    r.provider.clear();
+    const int attaches = r.chart().study_attaches();
+    r.win->restore_workspace("w2");
+    spin(ui::WatchlistPanel::kChartRowDelayMs + 80);
+    CHECK(r.chart().instrument().id == r.spy.id);
+    CHECK(r.chart().interval() == Interval::H1);
+    CHECK(r.chart().chart_type() == chart::ChartType::Line);
+    CHECK(r.chart().study_attaches() == attaches + 1);
+    CHECK_FALSE(r.provider.asked().contains("QQQ"));
+
+    // A saved symbol no longer in the list: the current row, or the first when there is none.
+    auto saved = wl.state();
+    auto c = saved["chart"].toObject();
+    c["symbol"] = "GONE";
+    saved["chart"] = c;
+    wl.set_chart_on(false);
+    wl.view()->setCurrentIndex(wl.model()->index(1, 0));
+    wl.restore(saved);
+    spin(50);
+    CHECK(r.chart().row_instrument().id == wl.model()->rows()[1]->in.id);
+    wl.set_chart_on(false);
+    wl.view()->setCurrentIndex(QModelIndex());
+    wl.restore(saved);
+    spin(50);
+    CHECK(wl.view()->currentIndex().row() == 0);
+    CHECK(r.chart().row_instrument().id == wl.model()->rows()[0]->in.id);
+
     // A workspace saved before W2 (no chart object) restores with the chart off.
     wl.restore(QJsonObject{{"live", true}, {"hidden", false}, {"link", 1}});
     CHECK_FALSE(wl.chart_on());
@@ -892,6 +969,52 @@ TEST_CASE("resizing the watchlist changes the table's height and keeps the chart
     p.set_chart_on(true);
     spin(30);
     CHECK(r.chart().height() == 120);
+
+    // A larger interface font: the table's minimum is the header and two rows at the new row height.
+    const int row_h = table->verticalHeader()->defaultSectionSize();
+    QFont big = p.font();
+    big.setPointSize(big.pointSize() * 2);
+    p.setFont(big);
+    spin(30);
+    REQUIRE(table->verticalHeader()->defaultSectionSize() > row_h);
+    CHECK(table->minimumHeight() ==
+          table->horizontalHeader()->sizeHint().height() + 2 * table->verticalHeader()->defaultSectionSize() + 2 * table->frameWidth());
+}
+
+TEST_CASE("switched on, or restored, before the window is shown (as --watchlist-chart and a start are), the chart gets "
+          "40% of the laid-out watchlist, or its kept height",
+          "[watchlist][chart][workspace]") {
+    WinRig r;
+    r.win->resize(1400, 900);
+    r.win->restore_workspace("none");
+    for (int k = 1; k < 4; ++k) r.win->panel_docks()[k]->closeDockWidget();  // the watchlist has the side column
+    auto* wl = r.win->watchlist();
+    wl->set_chart_on(true);  // main.cpp's order: before the window is shown
+    CHECK(wl->chart_height() == 0);  // nothing taken from the splitter's size before its first layout
+    r.win->show();
+    REQUIRE(wait_until([&] { return wl->chart_height() > 0; }, 2000));
+    spin(100);
+    const int total = wl->splitter()->height() - wl->splitter()->handleWidth();
+    REQUIRE(total * 0.4 > 130);  // room for 40%, over the 120 px minimum
+    CHECK(std::abs(wl->chart_height() - int(total * 0.4)) <= 2);
+    CHECK(r.chart().height() == wl->chart_height());
+    drag_handle(wl->splitter(), 40);
+    const int kept = wl->chart_height();
+    CHECK(kept == r.chart().height());
+    r.win->save_workspace("before-show");
+
+    // A start: a new window restores the workspace before it is shown.
+    r.win.reset();
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    r.win = std::make_unique<ui::MainWindow>(r.ctx);
+    r.win->resize(1400, 900);
+    r.win->restore_workspace("before-show");
+    wl = r.win->watchlist();
+    REQUIRE(wl->chart_on());
+    CHECK(wl->chart_height() == kept);
+    r.win->show();
+    REQUIRE(wait_until([&] { return r.chart().height() == kept; }, 2000));
+    CHECK(wl->chart_height() == kept);
 }
 
 TEST_CASE("removing the row the chart shows moves it to the new current row; Move up and Move down keep its symbol",
@@ -925,7 +1048,8 @@ TEST_CASE("removing the row the chart shows moves it to the new current row; Mov
     CHECK(r.chart().instrument().id == p.model()->rows()[cur.row()]->in.id);
     CHECK(r.hist.open_instruments() == QSet<InstrumentId>{r.chart().instrument().id});
     // Removing every row: the empty hint.
-    while (!p.model()->rows().empty()) pick_row_menu(p, 0, "Remove");
+    for (int left = 8; !p.model()->rows().empty() && left > 0; --left) REQUIRE(pick_row_menu(p, 0, "Remove"));
+    REQUIRE(p.model()->rows().empty());
     spin(30);
     CHECK_FALSE(r.chart().instrument().valid());
     CHECK(r.chart().header_symbol() == "No symbol");
@@ -1172,8 +1296,8 @@ TEST_CASE("the watchlist chart's header drops the company name first when narrow
 TEST_CASE("the watchlist's chart, as pictures in both themes", "[.screenshot][watchlist][chart][gallery]") {
     // SWA_WATCHLIST_SHOT=<folder>: the app on the demo market with the watchlist's chart on DEMO1 and a default setup of
     // EMA 20 and RSI 14 (and a Trades layer, which the watchlist's chart leaves out). The other side panels are closed so
-    // the watchlist has the column: app.png, watchlist.png, option.png (an option row: its underlying); "-light" for the
-    // light theme.
+    // the watchlist has the column: app.png, watchlist.png, menu.png (its right-click menu, Interval open), option.png (an
+    // option row: its underlying); "-light" for the light theme.
     const QString dir = qEnvironmentVariable("SWA_WATCHLIST_SHOT");
     if (dir.isEmpty()) return;
     REQUIRE(QDir().mkpath(dir));
@@ -1246,6 +1370,26 @@ TEST_CASE("the watchlist's chart, as pictures in both themes", "[.screenshot][wa
             spin(400);
             CHECK(win.grab().save(QDir(dir).filePath("app" + suffix)));
             CHECK(wl->grab().save(QDir(dir).filePath("watchlist" + suffix)));
+            {  // its right-click menu (D9), with the Interval submenu open
+                auto m = c.make_menu(&c);
+                m->popup(c.mapToGlobal(QPoint(40, 60)));
+                spin(100);
+                auto* ivm = m->actions().value(3) ? m->actions()[3]->menu() : nullptr;
+                REQUIRE(ivm);
+                m->setActiveAction(m->actions()[3]);
+                ivm->popup(m->mapToGlobal(QPoint(m->width(), m->actionGeometry(m->actions()[3]).top())));
+                spin(100);
+                QPixmap both(m->width() + ivm->width(), std::max(m->height(), ivm->height()));
+                both.fill(Qt::transparent);
+                {
+                    QPainter painter(&both);
+                    painter.drawPixmap(0, 0, m->grab());
+                    painter.drawPixmap(m->width(), m->actionGeometry(m->actions()[3]).top(), ivm->grab());
+                }
+                CHECK(both.save(QDir(dir).filePath("menu" + suffix)));
+                ivm->close();
+                m->close();
+            }
             // An option row: its underlying, and the header says so.
             Instrument call;
             call.code = "DEMO1261218C00170000";

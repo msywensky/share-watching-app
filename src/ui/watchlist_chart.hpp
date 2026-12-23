@@ -55,6 +55,9 @@ public:
     chart::ChartType chart_type() const { return type_; }
     void set_volume(bool on);
     bool volume() const { return volume_; }
+    // A workspace's values, applied together without opening anything: the row the panel shows next opens the series
+    // once, at the restored interval (each setter alone would reopen the old symbol first).
+    void restore(Interval iv, chart::ChartType t, bool volume);
     // The watchlist's Live (D7): off asks for no live data.
     void set_live(bool on);
     // Chart priority (D6) while on screen, on, Live on and the symbol not switched off in Live symbols (D7).
@@ -97,6 +100,8 @@ private:
     void apply_setup();       // layers and chart settings from setup_ (the chart type stays type_)
     void apply_layers();      // layers_ to the view
     void reopen();            // the series and studies for in_, or the empty chart
+    void take_interval(Interval iv);         // the value and the drop-down, nothing reopened
+    void take_chart_type(chart::ChartType t);  // the value and the view's config, nothing re-attached
     void attach_studies();
     void update_header();
     void update_name_text();
@@ -119,6 +124,7 @@ private:
     Interval iv_{Interval::M5};
     chart::ChartType type_{chart::ChartType::Candles};
     bool volume_{true};
+    bool stale_{false};  // restore() changed what the open series shows: the next show_row reopens it
     std::optional<QJsonObject> setup_;  // the default setup as last read (kept in memory: never read on a row change)
     int setup_reads_{0};
     int study_attaches_{0};

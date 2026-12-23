@@ -106,7 +106,7 @@ build\bin\ShareWatchingApp.exe --build-indicators --demo   # build and load ever
 
 Trade history: `--trade-history` (start on the Trade history view), `--demo --demo-trade-history` (about three years of
 synthetic fills, never stored; refused without `--demo`). Other options: `--ib` / `--ib-port <port>` (use TWS or IB Gateway on this computer for stock history and live data, cache `market-ib.db`),
-`--option-chain` (open the Option Chain window), `--watchlist-chart` (show the chart below the watchlist for the run), `--data-dir`, `--layout 2x2`, `--chart-type`, `--fresh-workspace`, `--prebuilt-indicators`
+`--option-chain` (open the Option Chain window), `--watchlist-chart` (switch on the chart below the watchlist, as its Chart button does; saved with the workspace, as `--option-chain`'s chain is), `--data-dir`, `--layout 2x2`, `--chart-type`, `--fresh-workspace`, `--prebuilt-indicators`
 (no compiler), `--screenshot-delay`. `--screenshot` is the standard smoke test for UI changes. Log:
 `bin/logs/swa.log` (keys redacted by `base::redact()`). Trading is off until switched on per account in Settings →
 Trading; `--demo` trades against the synthetic demo broker. Live accounts stay unavailable unless `trading.ini` in the data

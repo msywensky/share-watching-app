@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
     QCommandLineOption ind_opt("indicators", "Comma-separated indicator ids to add to the active window.", "ids");
     QCommandLineOption fresh_opt("fresh-workspace", "Ignore the saved workspace.");
     QCommandLineOption chain_opt("option-chain", "Open the Option Chain window (placed as Settings → Charts says).");
-    QCommandLineOption watch_chart_opt("watchlist-chart", "Show the chart below the watchlist's table for this run.");
+    QCommandLineOption watch_chart_opt("watchlist-chart", "Switch on the chart below the watchlist's table, as its Chart button does (saved with the workspace).");
     QCommandLineOption prebuilt_opt("prebuilt-indicators",
                                     "Do not use a C++ toolchain: built-in indicators load the modules shipped with the app "
                                     "(as on a PC without a compiler); user scripts are not built.");

@@ -249,8 +249,9 @@ It goes in before DE1, DE2 and DE8, never alongside them (see "Order with the DR
 - **`MainWindow`:** `set_theme` also themes the watchlist chart.
 - **Number text** that W2 writes (the header, the menu) goes through `swa::fmt` (`src/base/format.hpp`) if DE1 has
   merged. If not, DE1's sweep covers it: its exit searches all of `src`.
-- **`app/main.cpp`:** `--watchlist-chart` switches the chart on for the run, as `--option-chain` opens the chain, so the
-  `--screenshot` smoke test can show it.
+- **`app/main.cpp`:** `--watchlist-chart` switches the chart on, as `--option-chain` opens the chain, so the
+  `--screenshot` smoke test can show it. Like that option, it acts as a click does: the workspace saves the chart on (W2
+  review).
 - **Documents, in the same change:**
   - `RUNTIME_MODEL.md`: a row for the watchlist chart (owner `WatchlistPanel`, GUI thread, its `ChartFeed`'s series,
     quote hold and demand, its `ChartStudies`' studies, saved in the Workspace data, the default setup only read);

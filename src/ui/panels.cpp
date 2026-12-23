@@ -67,12 +67,14 @@ public:
         if (o == t_ && e->type() == QEvent::FontChange) apply();
         return false;
     }
-    void apply() { t_->verticalHeader()->setDefaultSectionSize(std::max(22, QFontMetrics(t_->font()).height() + 8)); }
+    void apply() { t_->verticalHeader()->setDefaultSectionSize(font_row_height(t_->font())); }
 
 private:
     QTableView* t_;
 };
 }  // namespace
+
+int font_row_height(const QFont& f) { return std::max(22, QFontMetrics(f).height() + 8); }
 
 void follow_font_row_height(QTableView* t) { t->installEventFilter(new RowHeightFollower(t)); }
 
@@ -558,7 +560,9 @@ WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
 void WatchlistPanel::showEvent(QShowEvent* e) {
     QWidget::showEvent(e);
     demand_timer_.start();
-    if (chart_btn_->isChecked()) apply_chart_height();  // a height restored before the panel was laid out
+    // A height restored, or the chart switched on, before the panel was laid out. Once the show's layout has settled:
+    // the dock layout gives the panel its final size a moment after the show, and 40% of the first is a few px short.
+    if (chart_btn_->isChecked()) QTimer::singleShot(0, this, &WatchlistPanel::apply_chart_height);
 }
 
 void WatchlistPanel::hideEvent(QHideEvent* e) {
@@ -569,7 +573,7 @@ void WatchlistPanel::hideEvent(QHideEvent* e) {
 bool WatchlistPanel::eventFilter(QObject* o, QEvent* e) {
     if (o == table_->viewport() && e->type() == QEvent::Resize) demand_timer_.start();
     // After the splitter's own resize: the chart keeps its height where there is room, the table takes the rest.
-    if (o == split_ && e->type() == QEvent::Resize && chart_btn_->isChecked() && chart_height_ > 0)
+    if (o == split_ && e->type() == QEvent::Resize && chart_btn_->isChecked())
         QTimer::singleShot(0, this, &WatchlistPanel::apply_chart_height);
     if (o == table_ && e->type() == QEvent::FontChange) {
         fit_soon(true);  // the interface font comes after the first fit
@@ -828,9 +832,9 @@ void WatchlistPanel::restore(const QJsonObject& o) {
     set_link_group(o["link"].toInt(0));  // workspaces saved before the button: No link
     // A workspace saved before W2 has no chart object: the chart stays off.
     const QJsonObject c = o["chart"].toObject();
-    if (auto iv = interval_from(c["interval"].toString())) chart_->set_interval(*iv);
-    if (auto t = chart::chart_type_from(c["type"].toString())) chart_->set_chart_type(*t);
-    chart_->set_volume(c["volume"].toBool(true));
+    // Together, and before the row: a chart already on opens one series, the restored symbol's at the restored interval.
+    chart_->restore(interval_from(c["interval"].toString()).value_or(chart_->interval()),
+                    chart::chart_type_from(c["type"].toString()).value_or(chart_->chart_type()), c["volume"].toBool(true));
     chart_height_ = std::max(0, c["height"].toInt(0));  // clamped to the panel when shown
     chart_symbol_ = c["symbol"].toString();
     const bool on = c["on"].toBool(false);
@@ -906,14 +910,18 @@ void WatchlistPanel::show_current_row() {
 }
 
 int WatchlistPanel::table_min_height() const {
-    // The header and two rows (D8).
-    return table_->horizontalHeader()->sizeHint().height() + 2 * table_->verticalHeader()->defaultSectionSize() + 2 * table_->frameWidth();
+    // The header and two rows (D8). The row height comes from the font by the follower's rule, not from the header's
+    // section size: on a font change this panel's filter runs before the follower's has set the new size.
+    return table_->horizontalHeader()->sizeHint().height() + 2 * font_row_height(table_->font()) + 2 * table_->frameWidth();
 }
 
 void WatchlistPanel::apply_chart_height() {
     if (!chart_btn_->isChecked()) return;
+    // Not laid out until shown: before the first show the splitter has Qt's default size, and 40% of that would be kept
+    // as the height. The show and the splitter's resizes call this again.
+    if (!split_->isVisible()) return;
     const int total = split_->height() - split_->handleWidth();
-    if (total <= 0) return;  // not laid out yet: done on the first show
+    if (total <= 0) return;
     const int table_min = table_min_height();
     const int chart_min = chart_->minimumHeight();
     int h = chart_height_ > 0 ? chart_height_ : int(total * 0.4);  // the first time: 40% (D8)
