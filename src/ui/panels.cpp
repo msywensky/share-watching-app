@@ -3,6 +3,7 @@
 
 #include "base/format.hpp"
 #include "store/setting_keys.hpp"
+#include "ui/column_chooser.hpp"
 #include "ui/link_button.hpp"
 
 #include <QCheckBox>
@@ -25,7 +26,6 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QScopedValueRollback>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
@@ -176,48 +176,46 @@ QString symbol_state_tip(SymbolState st) {
 }
 
 // ================================================================ watchlist
-void remember_columns(QHeaderView* h, store::UserStore* user, const QString& key) {
-    h->setSectionsMovable(true);
-    h->setFirstSectionMovable(true);
-    if (user) {
-        const QByteArray state = QByteArray::fromBase64(user->setting(key).toString().toLatin1());
-        if (!state.isEmpty() && h->restoreState(state)) h->setSectionsMovable(true);
-    }
-    // Widths change often while dragging: save once things settle.
-    auto* timer = new QTimer(h);
-    timer->setSingleShot(true);
-    timer->setInterval(400);
-    QObject::connect(timer, &QTimer::timeout, h, [h, user, key] {
-        if (user) user->set_setting(key, QString::fromLatin1(h->saveState().toBase64()));
-    });
-    QObject::connect(h, &QHeaderView::sectionMoved, timer, [timer] { timer->start(); });
-    QObject::connect(h, &QHeaderView::sectionResized, timer, [timer] { timer->start(); });
-    h->setContextMenuPolicy(Qt::CustomContextMenu);
-    QObject::connect(h, &QHeaderView::customContextMenuRequested, h, [h, timer](const QPoint& p) {
-        QMenu m(h);
-        m.addAction("Reset column order", [h, timer] {
-            for (int logical = 0; logical < h->count(); ++logical) h->moveSection(h->visualIndex(logical), logical);
-            timer->start();
-        });
-        m.exec(h->mapToGlobal(p));
-    });
+namespace {
+// Once: the chosen columns and the widths older versions kept under two keys become one layout.
+void convert_watchlist_layout(store::UserStore& user) {
+    namespace keys = store::keys;
+    if (user.has_setting(keys::watchlist_layout.name)) return;
+    if (!user.has_setting(keys::watchlist_columns.name) && !user.has_setting(keys::watchlist_widths.name)) return;
+    const auto& all = WatchlistModel::all_columns();
+    QStringList order;
+    for (const auto& c : store::get_setting(user, keys::watchlist_columns))
+        if (all.contains(c) && !order.contains(c)) order << c;
+    if (order.isEmpty()) order = WatchlistModel::default_columns();
+    QStringList hidden;
+    for (const auto& c : all)
+        if (!order.contains(c)) hidden << c;
+    QHash<QString, int> widths;
+    const auto saved = QJsonDocument::fromJson(store::get_setting(user, keys::watchlist_widths).toUtf8()).object();
+    for (auto it = saved.begin(); it != saved.end(); ++it)
+        if (all.contains(it.key()) && it.value().toInt() > 0) widths[it.key()] = it.value().toInt();
+    store::set_setting(user, keys::watchlist_layout, column_layout_json(order + hidden, hidden, widths));
+    user.remove_setting(keys::watchlist_columns.name);  // queued behind the new one
+    user.remove_setting(keys::watchlist_widths.name);
 }
+}  // namespace
 
 // ---------------------------------------------------------------- WatchlistModel
+const QStringList& WatchlistModel::all_columns() {
+    static const QStringList all = {"Symbol", "Description", "Last", "Chg", "Chg %", "Bid", "Ask", "Currency", "Status", "Updated",
+                                    "Open", "High", "Low", "Volume", "Prev close", "IV", "Delta", "Source"};
+    return all;
+}
+QStringList WatchlistModel::default_columns() { return store::keys::watchlist_columns.def; }
+
 WatchlistModel::WatchlistModel(AppContext& ctx, QObject* parent) : LiveTableModel(parent), ctx_(ctx) {}
 
 int WatchlistModel::rowCount(const QModelIndex& parent) const { return parent.isValid() ? 0 : int(rows_.size()); }
-int WatchlistModel::columnCount(const QModelIndex& parent) const { return parent.isValid() ? 0 : int(cols_.size()); }
+int WatchlistModel::columnCount(const QModelIndex& parent) const { return parent.isValid() ? 0 : int(all_columns().size()); }
 
 QVariant WatchlistModel::headerData(int section, Qt::Orientation o, int role) const {
-    if (o == Qt::Horizontal && role == Qt::DisplayRole && section >= 0 && section < cols_.size()) return cols_[section];
+    if (o == Qt::Horizontal && role == Qt::DisplayRole && section >= 0 && section < all_columns().size()) return all_columns()[section];
     return {};
-}
-
-void WatchlistModel::set_columns(const QStringList& cols) {
-    beginResetModel();
-    cols_ = cols;
-    endResetModel();
 }
 
 void WatchlistModel::reset_rows(std::vector<std::unique_ptr<Row>> rows) {
@@ -257,7 +255,7 @@ void WatchlistModel::apply_snapshot(InstrumentId id, const hub::QuoteSnapshot& s
         if (flash_ && std::isfinite(row.last_shown) && std::isfinite(s.last) && s.last != row.last_shown) {
             row.flash_until = now + 450;
             row.flash_up = s.last > row.last_shown;
-            const int c = int(cols_.indexOf("Last"));
+            const int c = int(all_columns().indexOf("Last"));
             if (c >= 0) QTimer::singleShot(460, this, [this, r, c] { mark_changed(r, c); });
         }
         row.last_shown = s.last;
@@ -371,9 +369,9 @@ QString WatchlistModel::cell_text(int r, const QString& col) const {
 }
 
 QVariant WatchlistModel::data(const QModelIndex& idx, int role) const {
-    if (!idx.isValid() || idx.row() >= int(rows_.size()) || idx.column() >= cols_.size()) return {};
+    if (!idx.isValid() || idx.row() >= int(rows_.size()) || idx.column() >= all_columns().size()) return {};
     const Row& row = *rows_[idx.row()];
-    const QString& col = cols_[idx.column()];
+    const QString& col = all_columns()[idx.column()];
     switch (role) {
         case Qt::DisplayRole: return cell_text(idx.row(), col);
         case Qt::TextAlignmentRole: {
@@ -454,55 +452,25 @@ WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
     table_->horizontalHeader()->setStretchLastSection(true);
     table_->horizontalHeader()->setSectionsMovable(true);
     table_->horizontalHeader()->setFirstSectionMovable(true);
-    // Column widths: the user's are kept by column name; the others fit their contents (fit_columns).
-    const auto saved_widths = QJsonDocument::fromJson(store::get_setting(*ctx_.user, store::keys::watchlist_widths).toUtf8()).object();
-    for (auto it = saved_widths.begin(); it != saved_widths.end(); ++it)
-        if (it.value().toInt() > 0) widths_[it.key()] = it.value().toInt();
-    widths_timer_.setSingleShot(true);
-    widths_timer_.setInterval(400);  // dragging an edge changes the width often: save once it settles
-    connect(&widths_timer_, &QTimer::timeout, this, &WatchlistPanel::save_widths);
     fit_timer_.setSingleShot(true);
     fit_timer_.setInterval(500);  // not restarted by later ticks: a streaming list fits at most twice a second
     connect(&fit_timer_, &QTimer::timeout, this, [this] {
         const bool full = std::exchange(fit_full_, false);
-        fit_columns(!full);
+        cols_->refit(!full);
     });
-    connect(table_->horizontalHeader(), &QHeaderView::sectionResized, this, [this](int logical, int, int size) {
-        auto* h = table_->horizontalHeader();
-        // Not the user's: our own fitting, and the last column, which stretches to the panel's edge.
-        if (sizing_ || size <= 0 || (h->stretchLastSection() && h->visualIndex(logical) == h->count() - 1)) return;
-        const QString name = model_->columns().value(logical);
-        if (name.isEmpty()) return;
-        widths_[name] = size;
-        widths_timer_.start();
-    });
-    // Dragging a column header reorders the chosen columns (Settings shows the same order).
-    connect(table_->horizontalHeader(), &QHeaderView::sectionMoved, this, [this] {
-        auto* h = table_->horizontalHeader();
-        QStringList order;
-        for (int vis = 0; vis < h->count(); ++vis) order << model_->columns().value(h->logicalIndex(vis));
-        if (order.size() != model_->columns().size() || order == model_->columns()) return;
-        store::set_setting(*ctx_.user, store::keys::watchlist_columns, order);
-        QTimer::singleShot(0, this, [this, order] {
-            auto* hh = table_->horizontalHeader();
-            {
-                const QSignalBlocker quiet(hh);
-                for (int logical = 0; logical < hh->count(); ++logical)
-                    if (hh->visualIndex(logical) != logical) hh->moveSection(hh->visualIndex(logical), logical);
-            }
-            show_columns(order);
-        });
-    });
-    table_->horizontalHeader()->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(table_->horizontalHeader(), &QHeaderView::customContextMenuRequested, this, [this](const QPoint& p) {
-        QMenu m(this);
-        m.addAction("Choose and order columns…", [this] { settings_dialog(); });
-        m.addAction("Fit columns to contents", [this] { fit_columns_to_contents(); });
-        m.exec(table_->horizontalHeader()->mapToGlobal(p));
+    convert_watchlist_layout(*ctx_.user);
+    ColumnChooser::Options columns;
+    columns.fit_to_contents = true;
+    for (const auto& c : WatchlistModel::all_columns())
+        if (!WatchlistModel::default_columns().contains(c)) columns.default_hidden << c;
+    columns.extra_actions = [this](QMenu& m) { m.addAction("Fit columns to contents", [this] { fit_columns_to_contents(); }); };
+    cols_ = new ColumnChooser(table_, ctx_.user, store::keys::watchlist_layout.name, columns);
+    connect(cols_, &ColumnChooser::shown_changed, this, [this] {
+        for (auto& r : model_->rows()) r->demand.reset();  // the channels may have changed (Bid/Ask)
+        update_demand();
     });
     v->addWidget(table_, 1);
     live_on_ = live_->isChecked();
-    show_columns(store::get_setting(*ctx_.user, store::keys::watchlist_columns));
     // New values (and rows) can be wider than their column; the interface font changes every width.
     connect(model_, &QAbstractItemModel::dataChanged, this, [this] { fit_soon(false); });
     connect(model_, &QAbstractItemModel::rowsInserted, this, [this] { fit_soon(false); });
@@ -557,50 +525,12 @@ bool WatchlistPanel::eventFilter(QObject* o, QEvent* e) {
     return QWidget::eventFilter(o, e);
 }
 
-void WatchlistPanel::show_columns(const QStringList& cols) {
-    {
-        const QScopedValueRollback<bool> ours(sizing_, true);
-        model_->set_columns(cols);
-    }
-    fit_columns(false);
-}
-
-void WatchlistPanel::fit_columns(bool grow_only) {
-    auto* h = table_->horizontalHeader();
-    const QStringList& cols = model_->columns();
-    const QScopedValueRollback<bool> ours(sizing_, true);
-    if (!grow_only) fitted_.clear();
-    for (int i = 0; i < cols.size() && i < h->count(); ++i) {
-        const QString& name = cols[i];
-        if (const auto it = widths_.constFind(name); it != widths_.cend()) {
-            if (!grow_only && h->sectionSize(i) != *it) h->resizeSection(i, *it);
-            continue;
-        }
-        // As QTableView::resizeColumnToContents: the widest cell, or the header's text. (Public on the base class.)
-        const int want = std::max(static_cast<const QAbstractItemView*>(table_)->sizeHintForColumn(i), h->sectionSizeHint(i));
-        if (want <= 0 || (grow_only && want <= fitted_.value(name))) continue;
-        fitted_[name] = want;
-        h->resizeSection(i, want);
-    }
-}
-
 void WatchlistPanel::fit_soon(bool full) {
     fit_full_ = fit_full_ || full;
     if (!fit_timer_.isActive()) fit_timer_.start();
 }
 
-void WatchlistPanel::save_widths() {
-    widths_timer_.stop();
-    QJsonObject o;
-    for (auto it = widths_.cbegin(); it != widths_.cend(); ++it) o[it.key()] = it.value();
-    store::set_setting(*ctx_.user, store::keys::watchlist_widths, QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)));
-}
-
-void WatchlistPanel::fit_columns_to_contents() {
-    widths_.clear();
-    save_widths();
-    fit_columns(false);
-}
+void WatchlistPanel::fit_columns_to_contents() { cols_->fit_all(); }
 
 Instrument WatchlistPanel::chart_target(const Instrument& in) const {
     if (!in.is_option()) return in;
@@ -631,7 +561,7 @@ void WatchlistPanel::update_demand() {
         if (last < 0) last = int(rows.size()) - 1;  // the table ends above the bottom edge
     }
     // Bid and Ask columns need the Quotes channel too.
-    const bool quotes = model_->columns().contains("Bid") || model_->columns().contains("Ask");
+    const bool quotes = cols_->is_shown("Bid") || cols_->is_shown("Ask");
     const int channels = hub::default_channels(hub::WatchlistDemand) | (quotes ? hub::QuotesChannel : 0);
     for (int r = 0; r < int(rows.size()); ++r) {
         auto& row = *rows[r];
@@ -677,12 +607,9 @@ void WatchlistPanel::reload() {
         row->hold = ctx_.quotes->hold(row->in);  // released with the row
         rows.push_back(std::move(row));
     }
-    {
-        const QScopedValueRollback<bool> ours(sizing_, true);
-        model_->reset_rows(std::move(rows));
-    }
+    model_->reset_rows(std::move(rows));
     for (auto& r : model_->rows()) subscribe_row(*r);
-    fit_columns(false);  // then wider as the prices and status icons come in
+    cols_->refit();  // then wider as the prices and status icons come in
     demand_timer_.start();
 }
 
@@ -790,17 +717,10 @@ void WatchlistPanel::settings_dialog() {
     d.setWindowTitle("Watchlist settings");
     auto* f = new QFormLayout(&d);
     auto* cols = new QListWidget(&d);
-    const QStringList all = {"Symbol", "Description", "Last", "Chg", "Chg %", "Bid", "Ask", "Currency", "Status", "Updated",
-                             "Open", "High", "Low", "Volume", "Prev close", "IV", "Delta", "Source"};
-    for (const auto& c : model_->columns()) {
+    for (const auto& c : cols_->order()) {
         auto* it = new QListWidgetItem(c, cols);
-        it->setCheckState(Qt::Checked);
+        it->setCheckState(cols_->is_shown(c) ? Qt::Checked : Qt::Unchecked);
     }
-    for (const auto& c : all)
-        if (!model_->columns().contains(c)) {
-            auto* it = new QListWidgetItem(c, cols);
-            it->setCheckState(Qt::Unchecked);
-        }
     cols->setDragDropMode(QAbstractItemView::InternalMove);
     f->addRow("Columns (drag to reorder)", cols);
     auto* dec = new QSpinBox(&d);
@@ -816,18 +736,18 @@ void WatchlistPanel::settings_dialog() {
     connect(bb, &QDialogButtonBox::accepted, &d, &QDialog::accept);
     connect(bb, &QDialogButtonBox::rejected, &d, &QDialog::reject);
     if (d.exec() != QDialog::Accepted) return;
-    QStringList chosen;
-    for (int i = 0; i < cols->count(); ++i)
+    QStringList order, chosen;
+    for (int i = 0; i < cols->count(); ++i) {
+        order << cols->item(i)->text();
         if (cols->item(i)->checkState() == Qt::Checked) chosen << cols->item(i)->text();
+    }
     if (chosen.isEmpty()) chosen = {"Symbol", "Last"};
-    store::set_setting(*ctx_.user, store::keys::watchlist_columns, chosen);
     store::set_setting(*ctx_.user, store::keys::watchlist_decimals, dec->value());
     store::set_setting(*ctx_.user, store::keys::watchlist_flash, flash->isChecked());
     model_->set_decimals(dec->value());
     model_->set_flash(flash->isChecked());
-    show_columns(chosen);
-    for (auto& r : model_->rows()) r->demand.reset();  // channels may have changed (Bid/Ask)
-    update_demand();
+    cols_->set_layout(order, chosen);
+    cols_->refit();  // the decimals change the widths too
 }
 
 QJsonObject WatchlistPanel::state() const {
@@ -867,7 +787,12 @@ LiveSymbolsPanel::LiveSymbolsPanel(AppContext& ctx, QWidget* parent) : QWidget(p
     tree_->setColumnCount(4);
     tree_->setHeaderLabels({"Symbol", "Live", "Feed", "Used by"});
     tree_->setRootIsDecorated(false);
-    remember_columns(tree_->header(), ctx_.user, store::keys::live_symbols_columns.name);
+    // Older versions fitted the first three on every change, so only the last one's width was the user's.
+    convert_header_state(tree_, ctx_.user, store::keys::live_symbols_columns.name, store::keys::live_symbols_layout.name,
+                         [](const QString& name) { return name == "Used by"; });
+    ColumnChooser::Options fit;
+    fit.fit_to_contents = true;
+    cols_ = new ColumnChooser(tree_, ctx_.user, store::keys::live_symbols_layout.name, fit);
     tree_->setToolTip("Every symbol something wants live. Symbols beyond the provider's stream lines are refreshed by "
                       "snapshots. Switch one off to free its line: it then gets no live data anywhere.");
     v->addWidget(tree_);
@@ -937,8 +862,8 @@ void LiveSymbolsPanel::rebuild(const QVector<hub::LiveSymbol>& rows) {
         connect(b, &QToolButton::toggled, this, [this, name](bool on) { set_muted(name, !on); });
         tree_->setItemWidget(it, 1, b);
     }
-    for (int c = 0; c < 3; ++c) tree_->resizeColumnToContents(c);
     refresh_feeds();
+    cols_->refit();
 }
 
 void LiveSymbolsPanel::refresh_feeds() {
@@ -981,7 +906,9 @@ TriggerEventsPanel::TriggerEventsPanel(AppContext* ctx, QWidget* parent) : QWidg
     tree_->setColumnCount(5);
     tree_->setHeaderLabels({"Time", "Symbol", "Window", "Layer", "Message"});
     tree_->setRootIsDecorated(false);
-    remember_columns(tree_->header(), ctx ? ctx->user : nullptr, store::keys::trigger_event_columns.name);
+    auto* user = ctx ? ctx->user : nullptr;
+    convert_header_state(tree_, user, store::keys::trigger_event_columns.name, store::keys::trigger_events_layout.name);
+    new ColumnChooser(tree_, user, store::keys::trigger_events_layout.name);  // the tree's child
     v->addWidget(tree_);
     connect(tree_, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem* it) {
         Q_EMIT activate(it->data(0, Qt::UserRole).toString(), it->data(1, Qt::UserRole).toLongLong());

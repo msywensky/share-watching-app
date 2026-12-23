@@ -14,7 +14,10 @@
 #include <QPushButton>
 #include <QTableView>
 #include <QTimer>
+#include <QTreeView>
 #include <QVBoxLayout>
+
+#include <algorithm>
 
 #include "store/stores.hpp"
 
@@ -30,12 +33,69 @@ struct Applying {
     ~Applying() { flag = before; }
 };
 
+QHeaderView* header_of(QAbstractItemView* view) {
+    if (auto* t = qobject_cast<QTableView*>(view)) return t->horizontalHeader();
+    return qobject_cast<QTreeView*>(view)->header();
+}
+
+QStringList names_of(const QAbstractItemModel* model) {
+    QStringList out;
+    for (int i = 0; model && i < model->columnCount(); ++i) {
+        const QString own = model->headerData(i, Qt::Horizontal, kColumnNameRole).toString();
+        out << (own.isEmpty() ? model->headerData(i, Qt::Horizontal).toString() : own);
+    }
+    return out;
+}
+
+// The column that fills the space left at the right edge; -1 when none does.
+int stretched_last(const QHeaderView* h) {
+    if (!h->stretchLastSection()) return -1;
+    for (int v = h->count() - 1; v >= 0; --v)
+        if (const int logical = h->logicalIndex(v); !h->isSectionHidden(logical)) return logical;
+    return -1;
+}
+
+bool sized_by_hand(const QHeaderView* h, int logical) {
+    const auto mode = h->sectionResizeMode(logical);
+    return mode != QHeaderView::Stretch && mode != QHeaderView::ResizeToContents && logical != stretched_last(h);
+}
+
 }  // namespace
 
-ColumnChooser::ColumnChooser(QTableView* view, store::UserStore* user, const QString& key, const Options& options)
-    : QObject(view), view_(view), header_(view->horizontalHeader()), user_(user), key_(key), options_(options) {
-    if (auto* model = view->model())
-        for (int i = 0; i < model->columnCount(); ++i) names_ << model->headerData(i, Qt::Horizontal).toString();
+QString column_layout_json(const QStringList& order, const QStringList& hidden, const QHash<QString, int>& widths) {
+    QJsonObject w;
+    for (auto it = widths.cbegin(); it != widths.cend(); ++it) w[it.key()] = it.value();
+    return QString::fromUtf8(QJsonDocument(QJsonObject{{"order", QJsonArray::fromStringList(order)},
+                                                       {"hidden", QJsonArray::fromStringList(hidden)},
+                                                       {"widths", w}})
+                                 .toJson(QJsonDocument::Compact));
+}
+
+void convert_header_state(QAbstractItemView* view, store::UserStore* user, const QString& old_key, const QString& key,
+                          const std::function<bool(const QString&)>& keep_width) {
+    if (!user || !user->has_setting(old_key) || user->has_setting(key)) return;
+    const QStringList names = names_of(view->model());
+    // Restored on a header of its own: the state holds more than the layout (resize modes, sizes), and the table keeps its own.
+    QHeaderView old(Qt::Horizontal);
+    old.setModel(view->model());
+    if (old.restoreState(QByteArray::fromBase64(user->setting(old_key).toString().toLatin1())) && old.count() == names.size()) {
+        QStringList order;
+        QHash<QString, int> widths;
+        for (int v = 0; v < old.count(); ++v) {
+            const int logical = old.logicalIndex(v);
+            const QString& name = names[logical];
+            order << name;
+            const int w = old.sectionSize(logical);
+            if (w > 0 && w != old.defaultSectionSize() && sized_by_hand(&old, logical) && (!keep_width || keep_width(name))) widths[name] = w;
+        }
+        user->set_setting(key, column_layout_json(order, {}, widths));
+    }
+    user->remove_setting(old_key);  // queued behind the new one
+}
+
+ColumnChooser::ColumnChooser(QAbstractItemView* view, store::UserStore* user, const QString& key, const Options& options)
+    : QObject(view), view_(view), header_(header_of(view)), user_(user), key_(key), options_(options) {
+    names_ = names_of(view->model());
     header_->setSectionsMovable(true);
     header_->setFirstSectionMovable(true);
     timer_ = new QTimer(this);
@@ -44,15 +104,55 @@ ColumnChooser::ColumnChooser(QTableView* view, store::UserStore* user, const QSt
     connect(timer_, &QTimer::timeout, this, &ColumnChooser::save);
     load();
     connect(header_, &QHeaderView::sectionMoved, this, [this] {
-        if (!applying_) timer_->start();
+        if (applying_ || resetting_) return;
+        order_ = with_absent(order());
+        timer_->start();
+        if (header_->stretchLastSection())  // another column may stretch now: the one before gets its own width back
+            QTimer::singleShot(0, this, [this] {
+                apply_widths();
+                refit();
+            });
     });
     connect(header_, &QHeaderView::sectionResized, this, [this](int logical, int, int size) {
-        if (applying_ || size <= 0 || logical < 0 || logical >= names_.size() || header_->isSectionHidden(logical)) return;
-        widths_[name_of(logical)] = size;  // the user dragged an edge (or double-clicked it to fit)
+        if (applying_ || resetting_ || size <= 0 || logical < 0 || logical >= names_.size() || header_->isSectionHidden(logical)) return;
+        if (!sized_by_hand(header_, logical)) return;
+        const QString name = name_of(logical);
+        // The header putting back the width a column had before it stretched, not the user.
+        if (!widths_.contains(name) && (size == fitted_.value(name) || size == header_->defaultSectionSize())) return;
+        widths_[name] = size;  // the user dragged an edge (or double-clicked it to fit)
         timer_->start();
     });
+    if (auto* model = view->model()) {
+        connect(model, &QAbstractItemModel::modelAboutToBeReset, this, [this] { resetting_ = true; });
+        connect(model, &QAbstractItemModel::modelReset, this, &ColumnChooser::columns_changed);  // after the header's own slot
+    }
     header_->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(header_, &QHeaderView::customContextMenuRequested, this, [this](const QPoint& p) { show_menu(header_->mapToGlobal(p)); });
+}
+
+void ColumnChooser::columns_changed() {
+    // A closing tree deletes its header, then its model, which resets as it goes.
+    if (!header_) return;
+    const QStringList names = names_of(view_->model());
+    if (names != names_) {
+        names_ = names;
+        fitted_.clear();
+    }
+    apply_order(merged_order(order_));
+    apply_visibility();
+    apply_widths();
+    resetting_ = false;
+}
+
+// `present` with the columns that aren't there now put back after the one that precedes them in the remembered order.
+QStringList ColumnChooser::with_absent(QStringList present) const {
+    if (!options_.columns_vary) return present;
+    for (int i = 0; i < order_.size(); ++i) {
+        if (present.contains(order_[i])) continue;
+        const int before = i > 0 ? int(present.indexOf(order_[i - 1])) : -1;
+        present.insert(before + 1, order_[i]);
+    }
+    return present;
 }
 
 QStringList ColumnChooser::order() const {
@@ -115,36 +215,37 @@ void ColumnChooser::load() {
             for (const auto& v : o["hidden"].toArray()) saved_hidden << v.toString();
             const auto w = o["widths"].toObject();
             for (auto it = w.begin(); it != w.end(); ++it)
-                if (names_.contains(it.key()) && it.value().toInt() > 0) widths_[it.key()] = it.value().toInt();
+                if ((options_.columns_vary || names_.contains(it.key())) && it.value().toInt() > 0) widths_[it.key()] = it.value().toInt();
         }
     }
     hidden_.clear();
     for (const auto& n : options_.default_hidden)
         if (names_.contains(n) && (!have || !saved_order.contains(n))) hidden_.insert(n);  // a column the user hasn't met yet
     for (const auto& n : saved_hidden)
-        if (names_.contains(n)) hidden_.insert(n);
+        if (options_.hiding && names_.contains(n)) hidden_.insert(n);
     if (!can_hide(QString())) {  // a saved layout that shows nothing is no layout
         hidden_.clear();
         for (const auto& n : options_.default_hidden)
             if (names_.contains(n)) hidden_.insert(n);
     }
     Applying guard(applying_);
-    apply_order(merged_order(saved_order));
+    order_ = saved_order;
+    order_.removeDuplicates();
+    apply_order(merged_order(order_));
     apply_visibility();
     apply_widths();
 }
 
 void ColumnChooser::save() {
+    order_ = with_absent(order());
     if (!user_) return;
-    QJsonArray ord, hidden;
-    for (const auto& n : order()) {
-        ord << n;
+    QStringList hidden;
+    for (const auto& n : order_)
         if (hidden_.contains(n)) hidden << n;
-    }
-    QJsonObject widths;
-    for (auto it = widths_.begin(); it != widths_.end(); ++it)
-        if (names_.contains(it.key())) widths[it.key()] = it.value();
-    user_->set_setting(key_, QString::fromUtf8(QJsonDocument(QJsonObject{{"order", ord}, {"hidden", hidden}, {"widths", widths}}).toJson(QJsonDocument::Compact)));
+    QHash<QString, int> widths;
+    for (auto it = widths_.cbegin(); it != widths_.cend(); ++it)
+        if (options_.columns_vary || names_.contains(it.key())) widths[it.key()] = it.value();
+    user_->set_setting(key_, column_layout_json(order_, hidden, widths));
 }
 
 void ColumnChooser::apply_order(const QStringList& order) {
@@ -171,15 +272,30 @@ void ColumnChooser::apply_widths() {
         if (const int logical = logical_of(it.key()); logical >= 0 && !header_->isSectionHidden(logical)) header_->resizeSection(logical, it.value());
 }
 
-void ColumnChooser::refit() {
+void ColumnChooser::refit(bool grow_only) {
     if (!options_.fit_to_contents) return;
     Applying guard(applying_);
-    for (int i = 0; i < names_.size(); ++i)
-        if (!header_->isSectionHidden(i) && !widths_.contains(names_[i])) view_->resizeColumnToContents(i);
+    if (!grow_only) fitted_.clear();
+    for (int i = 0; i < names_.size(); ++i) {
+        const QString& name = names_[i];
+        if (header_->isSectionHidden(i) || widths_.contains(name)) continue;
+        // As the views' resizeColumnToContents: the widest cell, or the header's text.
+        const int want = std::max(view_->sizeHintForColumn(i), header_->sectionSizeHint(i));
+        if (want <= 0 || (grow_only && want <= fitted_.value(name))) continue;
+        fitted_[name] = want;
+        header_->resizeSection(i, want);
+    }
+}
+
+void ColumnChooser::fit_all() {
+    widths_.clear();
+    refit();
+    save();
 }
 
 bool ColumnChooser::set_shown(const QString& name, bool on) {
-    if (!names_.contains(name)) return false;
+    if (!options_.hiding || !names_.contains(name)) return false;
+    const bool was = is_shown(name);
     if (on) hidden_.remove(name);
     else if (!can_hide(name)) return false;
     else hidden_.insert(name);
@@ -187,6 +303,7 @@ bool ColumnChooser::set_shown(const QString& name, bool on) {
     apply_widths();  // a column shown again comes back at the width the user gave it
     refit();
     save();
+    if (was != on) Q_EMIT shown_changed();
     return true;
 }
 
@@ -198,15 +315,20 @@ void ColumnChooser::set_layout(const QStringList& order, const QStringList& show
         else hidden.insert(n);
     }
     if (!any) return;  // at least one column that doesn't depend on the view
+    if (!options_.hiding) hidden.clear();
+    const bool changed = hidden != hidden_;
     hidden_ = hidden;
     apply_order(merged_order(order));
     apply_visibility();
     apply_widths();
     refit();
     save();
+    if (changed) Q_EMIT shown_changed();
 }
 
 void ColumnChooser::reset() {
+    const auto was = hidden_;
+    order_.clear();
     hidden_.clear();
     for (const auto& n : options_.default_hidden)
         if (names_.contains(n)) hidden_.insert(n);
@@ -219,6 +341,7 @@ void ColumnChooser::reset() {
     }
     refit();
     save();
+    if (was != hidden_) Q_EMIT shown_changed();
 }
 
 void ColumnChooser::set_forced_hidden(const QString& name, bool hidden) {
@@ -231,7 +354,7 @@ void ColumnChooser::set_forced_hidden(const QString& name, bool hidden) {
 
 std::unique_ptr<QMenu> ColumnChooser::make_menu(QWidget* parent) {
     auto menu = std::make_unique<QMenu>(parent);
-    for (const auto& n : order()) {
+    for (const auto& n : options_.hiding ? order() : QStringList()) {
         auto* a = menu->addAction(label(n));
         a->setCheckable(true);
         a->setChecked(is_shown(n));
@@ -239,9 +362,10 @@ std::unique_ptr<QMenu> ColumnChooser::make_menu(QWidget* parent) {
         a->setEnabled(!is_shown(n) || can_hide(n));  // the last column can't be hidden
         connect(a, &QAction::triggered, this, [this, n](bool on) { set_shown(n, on); });
     }
-    menu->addSeparator();
+    if (options_.hiding) menu->addSeparator();
     // After the menu has closed, so the dialog isn't opened from inside a menu.
-    connect(menu->addAction("Columns…"), &QAction::triggered, this, [this] { QTimer::singleShot(0, this, [this] { edit(); }); });
+    connect(menu->addAction(options_.hiding ? "Columns…" : "Column order…"), &QAction::triggered, this, [this] { QTimer::singleShot(0, this, [this] { edit(); }); });
+    if (options_.extra_actions) options_.extra_actions(*menu);
     connect(menu->addAction("Reset columns"), &QAction::triggered, this, [this] { reset(); });
     return menu;
 }
@@ -254,10 +378,10 @@ void ColumnChooser::show_menu(const QPoint& global_pos) {
 void ColumnChooser::edit() {
     QDialog d(view_->window());
     d.setObjectName("columnsDialog");
-    d.setWindowTitle("Columns");
+    d.setWindowTitle(options_.hiding ? "Columns" : "Column order");
     d.resize(380, 500);  // every column in view without scrolling
     auto* v = new QVBoxLayout(&d);
-    v->addWidget(new QLabel("Tick the columns to show. Drag a column to move it.", &d));
+    v->addWidget(new QLabel(options_.hiding ? "Tick the columns to show. Drag a column to move it." : "Drag a column to move it.", &d));
     auto* list = new QListWidget(&d);
     list->setObjectName("columnsList");
     list->setDragDropMode(QAbstractItemView::InternalMove);
@@ -267,7 +391,7 @@ void ColumnChooser::edit() {
     v->addWidget(buttons);
 
     auto validate = [this, list, buttons] {  // at least one column that doesn't depend on the view
-        bool ok = false;
+        bool ok = !options_.hiding;
         for (int i = 0; i < list->count(); ++i) {
             const auto* it = list->item(i);
             if (it->checkState() == Qt::Checked && !options_.view_dependent.contains(it->data(Qt::UserRole).toString())) ok = true;
@@ -281,7 +405,7 @@ void ColumnChooser::edit() {
             for (const auto& n : order) {
                 auto* it = new QListWidgetItem(label(n), list);
                 it->setData(Qt::UserRole, n);
-                it->setCheckState(hidden.contains(n) ? Qt::Unchecked : Qt::Checked);
+                if (options_.hiding) it->setCheckState(hidden.contains(n) ? Qt::Unchecked : Qt::Checked);
             }
         }
         validate();
@@ -301,7 +425,7 @@ void ColumnChooser::edit() {
     for (int i = 0; i < list->count(); ++i) {
         const QString n = list->item(i)->data(Qt::UserRole).toString();
         ord << n;
-        if (list->item(i)->checkState() == Qt::Checked) chosen << n;
+        if (!options_.hiding || list->item(i)->checkState() == Qt::Checked) chosen << n;
     }
     set_layout(ord, chosen);
 }

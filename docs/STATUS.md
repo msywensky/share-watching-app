@@ -95,7 +95,7 @@ checked against a live broker, unless the row says so.
 | DRY/efficiency DE2 | One "≈" estimate rule, one option bracket confirmation, one confirmation lifetime | Built; safety review done, its findings fixed; merged before watchlist chart W1 | #109, 2026-12-23 | The owner's look at the chart ticket outside market hours |
 | DRY/efficiency DE3 | Settings keys in one catalogue | Built | #110, 2026-12-23 | — |
 | DRY/efficiency DE4 | Settings read from memory; display settings posted, trading settings still waited on | Built; safety review done, its findings fixed | #111, 2026-12-23 | — |
-| DRY/efficiency DE5 | Every table's column layout through `ColumnChooser` | Not started | — | Before watchlist chart W2 (the watchlist's constructor; 0022) |
+| DRY/efficiency DE5 | Every table's column layout through `ColumnChooser` | Built | — | The owner's look at each table after upgrading: is the layout kept? Before watchlist chart W2 (the watchlist's constructor; 0022) |
 | DRY/efficiency DE6 | Unused storage, code only (`instrument.fetched_at` kept, D9) | Not started | — | — |
 | DRY/efficiency DE7 | The journal's start-up read; the user store's migration (indexes, drops) | Not started | — | After DE6; version number shared with AB3 |
 | DRY/efficiency DE8 | The trade history's partial rebuild: charts skip unchanged underlyings; only touched groups recomputed | Not started | — | After watchlist chart W1 (both in `chart_window.cpp`; 0022) |

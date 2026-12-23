@@ -30,6 +30,7 @@ struct ChainRow;
 
 namespace swa::ui {
 
+class ColumnChooser;
 class LinkButton;
 class QuickTradePanel;
 
@@ -97,6 +98,7 @@ public:
     // For tests and the main window.
     OptionChainModel* model() const { return model_; }
     QTableView* view() const { return table_; }
+    ColumnChooser* columns() const { return cols_; }  // their order
     QComboBox* expiry_box() const { return expiry_; }
     QComboBox* strikes_box() const { return strikes_; }
     QComboBox* class_box() const { return class_; }
@@ -148,6 +150,7 @@ private:
     QComboBox* class_{nullptr};
     QToolButton* centre_{nullptr};
     QToolButton* columns_{nullptr};
+    ColumnChooser* cols_{nullptr};
     QLabel* und_{nullptr};
     QLabel* status_{nullptr};
     QLabel* greeks_{nullptr};

@@ -806,6 +806,17 @@ bool UserStore::has_setting(const QString& key) {
     return settings_.contains(key) || unreadable_.contains(key);
 }
 
+void UserStore::remove_setting(const QString& key) {
+    std::lock_guard lock(settings_m_);
+    settings_.remove(key);
+    unreadable_.remove(key);
+    unsaved_.remove(key);
+    writer_->post([key](Db& db) {
+        auto s = db.prepare("DELETE FROM setting WHERE key = ?1");
+        s.bind(1, key).run();
+    });
+}
+
 QStringList UserStore::unsaved_settings() {
     std::lock_guard lock(settings_m_);
     QStringList out(unsaved_.cbegin(), unsaved_.cend());

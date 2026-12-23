@@ -267,6 +267,7 @@ public:
     // One entry of a setting that is a JSON object, committed when this returns: the file's other entries stay as they are,
     // whatever this copy of them says (another window of the app may have changed them).
     bool set_setting_entry(const QString& key, const QString& entry, const QVariant& value);
+    void remove_setting(const QString& key);
     bool has_setting(const QString& key);  // a row is stored for it, readable or not
     QStringList unsaved_settings();        // the keys whose last waited write failed
 
