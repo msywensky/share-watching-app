@@ -303,8 +303,9 @@ After the trading-safety review:
   The partial one normalises the touched brokers' rows again, compares their fills with the last ones, and builds again only
   the trades of contracts whose fills differ. `TradeHistoryService` runs either, on the GUI thread or a worker.
 - **Two rules of the engine changed, so that a part can equal the whole:**
-  - corrections, commissions and the recorded underlying are joined by exec id **within a broker** (any account). Before, a
-    row could join another broker's execution of the same id. Rows with no broker join only each other: the journal writes an
+  - corrections, commissions and the recorded underlying are joined by exec id **within a broker** (any account). The
+    store keeps an exec id once for all brokers, so two brokers' executions never share one; but a commission or a correction
+    could join another broker's execution. Rows with no broker join only each other: the journal writes an
     order's rows under one ref, so their executions have no broker either;
   - trades that open and close at the same times are ordered by the fill that opened them, not by which contract came first.
 - **An account's answers are compared too.** The paper flag is known only from the login on, and a rate or a history start can
@@ -312,11 +313,17 @@ After the trading-safety review:
 - **The clock:** a fill read after the close and before the clock's timer gives a full rebuild, and a result that was started
   before the close keeps the close as its next clock. Before, a rebuild on a worker that ran over the close left the day's
   options open until midnight.
-- **An expired option's check** (in the money, or no cached index close) is made when its trade is built. A close that arrives
-  in the price cache later counts at the next full rebuild (midnight, a start or Refresh), no longer at the next fill.
+- **An expired option's value and check** (a cash-settled one's intrinsic value, in the money or not) need its underlying's
+  close from the price cache. The service remembers the closes it asked for and didn't get, for options that expired within
+  the last week; once one is there, the next fill gives a full rebuild. A close from longer ago counts at the next full
+  rebuild.
 - **A lease taken after new rows or a change nobody looked at** gets a full rebuild, so every chart is drawn again.
 - **Charts** keep their layer while `underlying_generation(symbol)` is unchanged. `for_underlying` finds a leg's fill by a
   binary search.
 - **Checked:** partial against full over 1,000 seeds of random rows (40 in the suite), the synthetic history read in parts, and
   the service on either thread. The measurement is in `test_chart_trades.cpp`, where the chart windows are, not in
   `test_trades_service.cpp` as the plan said.
+
+After the code review: a change marked while nobody looked was lost when a read already scheduled then ran (an option could stay
+open past its expiry until midnight, or a symbol the master had just learnt stay missing); that read's rebuild is now a full one.
+The closes above were left to the next full rebuild, which also showed a cash-settled option's P&L without its value until then.

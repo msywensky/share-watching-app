@@ -186,7 +186,7 @@ struct RowsRig : TradesRig {
 }  // namespace
 
 TEST_CASE("after every batch of rows a partial rebuild gives what a full one gives", "[trades][rebuild]") {
-    int corrected = 0, dups = 0, skips = 0, ties = 0, expired = 0, left_out = 0;
+    int corrected = 0, dups = 0, skips = 0, ties = 0, expired = 0, left_out = 0, exercised = 0, settled = 0;
     // Seeds 1 to 40; SWA_REBUILD_SEED and SWA_REBUILD_SEEDS (at least 40) name others. DE8 ran 1 to 1,000.
     const quint32 first = std::max(1, qEnvironmentVariableIntValue("SWA_REBUILD_SEED"));
     const quint32 count = std::max(40, qEnvironmentVariableIntValue("SWA_REBUILD_SEEDS"));
@@ -196,6 +196,7 @@ TEST_CASE("after every batch of rows a partial rebuild gives what a full one giv
         r.now = r.ny(2026, 10, 16, seed % 2 ? 20 : 12);  // after or before the 16 October expiry's close
         r.login = {{"ib/A1", market::PaperFlag::Live}, {"ib/A2", market::PaperFlag::Paper}, {"alpaca/A1", market::PaperFlag::Paper}};
         r.rates["alpaca"] = trades::FeeRate{0.65, 0.01};
+        if (seed % 4) r.closes = {{"SPX 2026-10-16", 5812.5}, {"AAPL 2026-10-16", 262.0}};  // both calls in the money
         if (seed % 3 == 0)
             r.stores.user->set_setting(trades::history_start_key("ib", "A2"), QString::number(r.ny(2026, 10, 15, 0)));
         RandomRows make(r, seed);
@@ -235,7 +236,11 @@ TEST_CASE("after every batch of rows a partial rebuild gives what a full one giv
         left_out += part.normalised.before_start;
         const auto& c = part.trades.closed;
         for (int i = 1; i < c.size(); ++i) ties += c[i].close_time == c[i - 1].close_time && c[i].open_time == c[i - 1].open_time;
-        for (const auto& t : c) expired += t.expired;
+        for (const auto& t : c) {
+            expired += t.expired;
+            exercised += t.check == trades::Trade::Check::MayBeExercised;
+            settled += t.expired && t.root == "SPXW" && t.check == trades::Trade::Check::None;
+        }
     }
     // The batches held what they are for.
     CHECK(corrected > 100);
@@ -243,6 +248,8 @@ TEST_CASE("after every batch of rows a partial rebuild gives what a full one giv
     CHECK(skips > 100);
     CHECK(ties > 40);
     CHECK(expired > 20);
+    CHECK(exercised > 5);
+    CHECK(settled > 5);
     CHECK(left_out > 20);
 }
 
@@ -407,6 +414,66 @@ TEST_CASE("an option that expires with no new fill closes at the clock, after a 
         REQUIRE(r.settle());
         CHECK(r.svc->trades().closed.size() == 1);
     }
+}
+
+TEST_CASE("a change marked while nobody looks isn't lost when a read already scheduled runs", "[trades][service][rebuild]") {
+    RowsRig r;
+    const Millis close = r.ny(2026, 10, 16, 16);
+    r.now = close - 3600000;
+    r.buy("AAPL261016C00260000", 1, 2.0, r.ny(2026, 10, 16, 10));
+    r.buy("NEWCO", 1, 5.0, r.ny(2026, 10, 16, 10), 0.0, "A1", "alpaca");  // the master doesn't know it yet
+    r.start();
+    REQUIRE(r.svc->trades().open.size() == 1);
+    // A fill is signalled, and the last lease goes before it is read.
+    r.buy("TSLA", 1, 250, r.ny(2026, 10, 16, 15));
+    r.svc->on_executions_changed();
+    r.lease.release();
+    SECTION("the clock") {
+        r.now = close + 1000;
+        r.svc->on_clock();
+    }
+    SECTION("the symbol master") {
+        r.master.insert("NEWCO", {InstrumentKind::Stock, 1, {}});
+        r.svc->on_instruments_changed();
+    }
+    REQUIRE(r.settle());  // the read runs with no lease held
+    r.lease = r.svc->lease();
+    spin(20);
+    REQUIRE(r.settle());
+    CHECK(shows(*r.svc, r));
+}
+
+TEST_CASE("an expired option is valued again at the next fill once its underlying's close is known", "[trades][service][rebuild]") {
+    RowsRig r;
+    r.now = r.ny(2026, 10, 16, 16, 5);
+    r.buy("SPXW261016C05800000", 1, 4.0, r.ny(2026, 10, 16, 10));
+    r.buy("AAPL261016C00260000", 1, 2.0, r.ny(2026, 10, 16, 10));
+    r.start();
+    r.svc->set_worker_rows(GENERATE(1 << 30, 0));
+    auto next_fill = [&] {
+        r.buy("TSLA", 1, 250, r.ny(2026, 10, 16, 15));
+        r.read();
+        CHECK(shows(*r.svc, r));
+        return r.svc->last_cost().full;
+    };
+    auto trade = [&](const QString& root) {
+        for (const auto& t : r.svc->trades().closed)
+            if (t.root == root) return t;
+        return trades::Trade{};
+    };
+    using Check = trades::Trade::Check;
+    CHECK_FALSE(next_fill());
+    CHECK(trade("SPXW").check == Check::CashValueUnknown);
+    CHECK(trade("AAPL").check == Check::None);
+    r.closes["SPX 2026-10-16"] = 5812.5;
+    CHECK(next_fill());
+    CHECK(trade("SPXW").check == Check::None);
+    CHECK(trade("SPXW").exit == Catch::Approx(12.5));
+    CHECK_FALSE(next_fill());  // AAPL's is still missing
+    r.closes["AAPL 2026-10-16"] = 262;
+    CHECK(next_fill());
+    CHECK(trade("AAPL").check == Check::MayBeExercised);
+    CHECK_FALSE(next_fill());
 }
 
 namespace {

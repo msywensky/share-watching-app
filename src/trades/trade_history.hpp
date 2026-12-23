@@ -202,6 +202,8 @@ private:
             brokers += o.brokers;
         }
     };
+    // Closes Env::close_on had no answer for, asked for options that expired within the last week: (symbol, date).
+    using Closes = QSet<std::pair<QString, QDate>>;
     // One rebuild, on whichever thread it runs: the rows, the last result (when only a part is built again) and the Env.
     struct Job {
         quint64 generation{0};
@@ -210,6 +212,7 @@ private:
         RowsByBroker rows;
         Derived derived;
         Env env;
+        std::shared_ptr<Closes> missing;  // filled by env.close_on, on the thread that computes
         bool include_demo{false};
     };
     struct Built {
@@ -218,6 +221,7 @@ private:
         bool full{false};
         Derived derived;
         QSet<QString> underlyings;  // changed; when not full
+        Closes missing;
         RebuildCost cost;
     };
     static Built compute(Job job);
@@ -262,6 +266,7 @@ private:
     QHash<QString, Answers> answers_;
     Scope pending_{true, {}};  // not yet handed to a rebuild
     Scope running_;            // the worker's: pending again when its result is dropped
+    Closes missing_closes_;    // of the result shown: once one is in the price cache, the next rebuild is full
     quint64 all_changed_{0};   // the last full rebuild applied
     QHash<QString, quint64> underlying_changed_;  // since then, by upper-case symbol
     mutable QHash<QString, Results> cache_;

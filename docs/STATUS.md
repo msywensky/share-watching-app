@@ -98,7 +98,7 @@ checked against a live broker, unless the row says so.
 | DRY/efficiency DE5 | Every table's column layout through `ColumnChooser` | Built | #113, 2026-12-23 | The owner's look at each table after upgrading: is the layout kept? Before watchlist chart W2 (the watchlist's constructor; 0022) |
 | DRY/efficiency DE6 | Unused storage, code only (`instrument.fetched_at` kept, D9) | Built | #114, 2026-12-23 | — |
 | DRY/efficiency DE7 | The journal's start-up read; the user store's migration (index, drops), `user_version` 6 | Built; safety review done, its findings fixed | #115, 2026-12-23 | AB3's migration takes the next number, 7 |
-| DRY/efficiency DE8 | The trade history's partial rebuild: charts skip unchanged underlyings; only touched groups recomputed | Built | — | Merge |
+| DRY/efficiency DE8 | The trade history's partial rebuild: charts skip unchanged underlyings; only touched groups recomputed | Built; code review done, its findings fixed | — | Merge |
 | DRY/efficiency DE9 | One rule for order state, with a restart-equivalence test | Not started | — | The owner's paper check on IB and Alpaca |
 | Watchlist chart W0 | The plan, decision record 0022 and the mockup (`docs/mockups/new-ui.html`, "Watchlist chart") | Accepted (owner, 2026-12-23): D1 to D9 answered, and D5a, D5b; mockup approved (owner, 2026-12-23) | #108, 2026-12-23 | — |
 | Watchlist chart W1 | The chart window's data and indicator code moved into `ui::ChartFeed` and `ui::ChartStudies`; no visible change (D1) | Built on DE1 and DE2 (they merged first, owner 2026-12-23); code review done, its findings fixed; trading-safety review waived by the owner (2026-12-23) | #112, 2026-12-23 | — |

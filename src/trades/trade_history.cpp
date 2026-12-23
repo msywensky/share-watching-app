@@ -370,6 +370,7 @@ TradeHistoryService::Built TradeHistoryService::compute(Job job) {
         b.derived = std::move(job.derived);
         b.underlyings = rebuild_brokers(b.derived, job.rows, job.scope.brokers, job.env, job.include_demo, &b.cost);
     }
+    b.missing = std::move(*job.missing);
     return b;
 }
 
@@ -415,8 +416,10 @@ Env TradeHistoryService::rebuild_env(Millis now) {
 
 void TradeHistoryService::rebuild(bool full) {
     ++generation_;
+    // A change marked while no lease was held (stale_) is covered by this rebuild too, also when a read that was already
+    // scheduled then asks for a partial one.
+    pending_.full |= full || stale_;
     stale_ = false;
-    pending_.full |= full;
     // One worker at a time: a rebuild asked for while one runs starts when it lands.
     if (!worker_busy_) start_rebuild();
 }
@@ -425,10 +428,21 @@ void TradeHistoryService::start_rebuild() {
     const Millis now = env_.now ? env_.now() : now_ms();
     // The clock's timer is due but hasn't run: options have expired in contracts no new row touches.
     if (next_clock_ > 0 && now >= next_clock_) pending_.full = true;
+    // An expired option was valued without its underlying's close, which is in the price cache now.
+    if (!pending_.full && env_.close_on)
+        pending_.full = std::any_of(missing_closes_.cbegin(), missing_closes_.cend(),
+                                    [this](const auto& c) { return env_.close_on(c.first, c.second).has_value(); });
     QElapsedTimer t;
     t.start();
     Job job;
     job.env = rebuild_env(now);
+    job.missing = std::make_shared<Closes>();
+    if (env_.close_on)
+        job.env.close_on = [ask = env_.close_on, missing = job.missing, from = today().addDays(-7)](const QString& s, const QDate& d) {
+            const auto close = ask(s, d);
+            if (!close && d >= from) missing->insert({s, d});
+            return close;
+        };
     cost_.env = t.nsecsElapsed() / 1000;
     running_ = std::exchange(pending_, {});
     job.generation = generation_;
@@ -472,7 +486,9 @@ void TradeHistoryService::apply(Built b) {
     if (b.full) {
         all_changed_ = b.generation;
         underlying_changed_.clear();
+        missing_closes_ = std::move(b.missing);
     } else {
+        missing_closes_ += b.missing;
         for (const auto& u : std::as_const(b.underlyings)) underlying_changed_.insert(u, b.generation);
     }
     derived_ = std::move(b.derived);
