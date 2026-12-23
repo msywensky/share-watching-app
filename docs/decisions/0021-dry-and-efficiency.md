@@ -183,8 +183,9 @@ After the trading-safety review:
   intent among them, was saved with a later one.
 - **"Waits for the disk" means a crash of the app, not a power cut:** the stores use WAL with `synchronous=NORMAL`, so the last
   commits can be lost with the power. That was so before, for the order journal too.
-- **Left to the owner:** with drag confirmation off, a limit dragged through the market asks first only when there is a price to
-  compare with. Asking whenever there is none would be safer, and would ask often for quiet options.
+- **Kept as it is (owner, 2026-12-23):** with drag confirmation off, a limit dragged through the market asks first only when
+  there is a recent price to compare with; without one the change is sent. Asking whenever there is none would ask often for
+  quiet options.
 
 ## As built in DE5 (2026-12-23)
 
