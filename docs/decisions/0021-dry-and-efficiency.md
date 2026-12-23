@@ -92,7 +92,14 @@ The owner's answers to the three questions it raised (2026-12-23):
 
 ## Measurements (to fill in)
 
-- **DE4:** settings reads, and a width save while a journal batch is queued, before and after.
+- **DE4** (one PC, Release, MSVC; three runs; `swa_tests "settings reads*"`):
+
+  | | Before | After |
+  |---|---|---|
+  | 1,000 settings reads | 4.3 to 7.0 ms | 0.11 to 0.19 ms |
+  | A column width save behind 2,000 queued journal writes | 13 to 16 ms | 0.013 to 0.015 ms |
+  | A trading limit behind the same queue (waits, by D5) | 14 to 17 ms | 14 to 18 ms |
+
 - **DE7:** the journal's start-up read at 1,000, 10,000 and 50,000 orders, before and after; whether the indexes earned
   their place.
 - **DE8:** a fill's GUI-thread time at 4,999 rows, and at 50,000 rows with 1, 4 and 9 charts, before and after the
@@ -154,3 +161,15 @@ it is journaled, whether the replay reproduces it, and whether it is transient o
   `trading_enabled` still reads as no account enabled.
 - **On and off** are read the same way for every switch (true, 1, on, yes; false, 0, off, no; else the default).
 - **`link_intervals`** and `ChartWindow::interval_chosen` are gone (O3). A row left in a store is ignored.
+
+## As built in DE4 (2026-12-23)
+
+- **Reads:** `UserStore` reads the `setting` table once, when it opens, and answers from that copy under its own lock. A read
+  no longer waits for a journal write on another thread.
+- **Writes that wait** are marked in the catalogue (`SettingKey::waits`); `keys::waits` adds every `broker_*` and `use_for_*`
+  key. The rule goes by the key's name inside `UserStore::set_setting`, so a caller that writes by name can't miss it.
+- **Memory and file stay in step:** the copy changes and the write is queued under one lock, so two threads writing one key
+  leave the file with what a read returns. The wait for the commit is outside that lock (`StoreWriter::submit`).
+- **When a waited write fails** (a full disk), the app keeps the new value until it closes, and the log says which setting
+  wasn't saved. Before, a read went back to the old value. The order service already kept its own limits and switches
+  either way.

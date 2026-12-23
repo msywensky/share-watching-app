@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "store/setting_keys.hpp"
 
+#include <QSet>
+
 #include <cmath>
 #include <optional>
 
@@ -51,6 +53,17 @@ std::optional<QVariantMap> read(const QVariant& v) {
 }
 
 }  // namespace
+
+bool keys::waits(const QString& name) {
+    static const QSet<QString> marked = [] {
+        QSet<QString> s;
+        for_each([&](const auto& k) {
+            if (k.waits) s.insert(k.name);
+        });
+        return s;
+    }();
+    return marked.contains(name) || name.startsWith(QLatin1String(kBrokerPrefix)) || name.startsWith(QLatin1String(kUseForPrefix));
+}
 
 template <class T>
 T get_setting(UserStore& u, const SettingKey<T>& key) {

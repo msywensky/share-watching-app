@@ -47,6 +47,7 @@ public:
     ~StoreWriter();  // finishes the queued jobs
     // Waits for the job's transaction; true if it committed (the order journal's intent-before-transmit needs to know).
     bool run(Job job);
+    std::future<bool> submit(Job job);  // queues it; the answer is run's
     void post(Job job);
     void flush();  // waits until everything posted so far is committed
     qint64 batches() const { return batches_; }
@@ -254,6 +255,9 @@ public:
     static int known_version();
     bool newer_than_build() const { return opened_version_ > known_version(); }
 
+    // Settings, from any thread. Read once, when the store opens: a read never touches the file, and a change another
+    // process makes to it shows after a restart. A write is seen by the next read at once; it is on disk when set_setting
+    // returns for the keys keys::waits names (store/setting_keys.hpp), and soon after for the others.
     QVariant setting(const QString& key, const QVariant& fallback = {});
     void set_setting(const QString& key, const QVariant& value);
 
@@ -295,8 +299,11 @@ private:
     UserStore() = default;
     std::unique_ptr<Db> db_;
     std::recursive_mutex m_;
+    void load_settings();
     std::unique_ptr<StoreWriter> writer_;
     int opened_version_{0};
+    std::mutex settings_m_;              // never held while waiting for the writer or the database
+    QHash<QString, QVariant> settings_;  // the setting table, each value as it reads back from its JSON
 };
 
 QString iso_day(Millis utc_ms);  // YYYY-MM-DD (UTC)
