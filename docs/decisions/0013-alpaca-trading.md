@@ -1,6 +1,7 @@
 # 0013: Alpaca trading (stock and single-leg options)
 
-Status: accepted for phases A0 and A1; A2 and A3 are built against the fake, and their owner checks are open. Decisions 1–11 below are the plan's, as proposed in
+Status: accepted for phases A0 and A1; A2, A3 (#49) and A4 (#63) are built against the fakes, and their owner checks are open. A5 is
+not started. Decisions 1–11 below are the plan's, as proposed in
 `docs/alpaca-trading-plan.md`; the status notes say when each one takes effect. Recorded as built at the end of each phase.
 
 ## Context

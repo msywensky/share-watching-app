@@ -6,8 +6,11 @@ and options, with **Interactive Brokers** (IB) and **Alpaca** as its data source
 ## Status
 
 The app is being rebuilt around Interactive Brokers and Alpaca, with option chains, a broker-only
-portfolio and single-leg trading. The phase-by-phase state, and the checks still waiting on the owner, are in
-[`docs/STATUS.md`](docs/STATUS.md). The scope of each phase is in `docs/ib-alpaca-trading-plan.md`.
+portfolio, single-leg trading, bracket orders on the chart, Quick Trade beside the option chain and a trade history
+page. The phase-by-phase state, and the checks still waiting on the owner, are in
+[`docs/STATUS.md`](docs/STATUS.md). The scope of each phase is in `docs/ib-alpaca-trading-plan.md` and the feature
+plans listed under [Documentation](#documentation). Most trading features are built and tested against the demo broker
+and scripted fakes of IB and Alpaca; their checks on the owner's paper accounts are listed in `docs/STATUS.md`.
 
 Without an Alpaca or IB connection the app runs in **demo mode** (synthetic data). The IB client is
 written from IB's public protocol documentation; it contains no IB SDK code.
@@ -32,15 +35,20 @@ written from IB's public protocol documentation; it contains no IB SDK code.
   for the expiry (M = monthly, W = weekly, with days to expiry) and for how many strikes, and can centre
   the strikes on the last price. Contracts stream within the provider's quote capacity; the rest show as
   not streaming. The chain's **Trade** button shows Quick Trade beside it (see trading, below).
-- **Broker portfolio** (IB): positions and account values come from the broker only. Manual
+- **Broker portfolio** (IB and Alpaca): positions and account values come from the broker only. Manual
   transactions, CSV import and the cost-basis engine were removed. Positions are marked from the live
-  stream where the market data allows it; delayed data never gives a live mark.
-- **Single-leg trading** (off until you switch it on):
+  stream where the market data allows it; delayed data never gives a live mark. Alpaca's account and positions
+  refresh every 30 s while trading is on for the account. The columns of the positions and transactions tables can
+  be chosen, moved and resized (**Columns…** or the header's menu).
+- **Trading** on IB, Alpaca and the demo broker: single-leg orders and brackets, no spreads (off until you switch it
+  on):
   - Turn it on per account in **Settings → Trading**. The page only appears when a broker that can trade
     is registered; every order still needs a confirmation.
   - Open the ticket from a chart's right-click menu (**Trade SYMBOL…**) or from the option chain's
-    (**Buy …** / **Sell …**). Orders are single-leg, limit or market, DAY only. The ticket previews the order
-    (IB's `whatIf`: commission, margin change and equity after the order) before it is confirmed.
+    (**Buy …** / **Sell …**). Ticket orders are single-leg, limit or market, DAY only, with quantity buttons and
+    Bid/Mid/Ask toggles the limit follows until you type a price. On IB the ticket previews the order (`whatIf`:
+    commission, margin change and equity after the order) before it is confirmed. An option sale that could leave
+    the account short asks for an acknowledgement first.
   - **Quick Trade** is a compact order form beside the option chain (its **Trade** button shows or hides it).
     Click a call or a put to load it: a click on Bid follows the bid, on Ask the ask, and on any other cell of that
     side the mid. Strike loads nothing. The price drop-down switches between Ask, Mid and Bid (↑ marks the one being
@@ -50,14 +58,50 @@ written from IB's public protocol documentation; it contains no IB SDK code.
     there are no naked shorts from the panel (the full ticket still allows them, with its warning). The header shows
     PAPER or LIVE beside the account. Every order goes through the same confirmation as the ticket, and the price sent
     is the price shown when you pressed. A new underlying clears the form; another expiry or re-centring keeps it.
+  - **TP / SL on Quick Trade** (IB; the demo broker offers the Option price only): a switch turns BUY into a
+    bracket, the option bought with a take profit and a stop loss. The levels are in the **Option price** (exits on the option's own price; on IB, paper accounts
+    only until the owner's paper check accepts them) or the **Stock price** (exits that wait for the underlying's
+    price, held by IB as order conditions). They start at +50 % and −25 % of the entry (Settings → Trading) and
+    follow it until you type or step them; switching the basis converts them through the option's implied
+    volatility. The status line shows risk and reward, and the bracket's three orders go through one confirmation.
+    Not offered on Alpaca yet.
+  - **Bracket orders on the chart** (stocks and ETFs on IB, Alpaca and the demo broker): right-click
+    **Buy/Sell bracket at P**, or use the Bracket tool, to draft an entry with a take profit and a stop loss
+    (stop or stop-limit). The entry is a limit or a stop order by where P is against the market, or a market order.
+    The exits start at 1 × and 2 × ATR(14) of the chart's bars (Settings → Trading), and the
+    draft's lines and the ticket over the chart move together. One confirmation sends the three orders; the exits
+    are held until the entry fills, then work as one-cancels-other. Alpaca brackets take a market or limit entry.
+  - **Option brackets on the chart** (IB): the bracket ticket's Shares/Options toggle buys a call or a put from the
+    chain (the first expiry after today, the strike nearest the price) at a limit or the market, with exits that wait for the underlying's
+    price on the chart, held by IB. Each level shows the option's estimated ("≈") price and P&L.
+  - **Orders on the chart**: the app's working orders and brackets are drawn as lines with a tag, a P&L and a ×
+    to cancel; outside orders are dimmed. Drag a working line to modify it (after a prompt you can turn off in
+    Settings → Trading). A bracket's card has **Cancel exits** and **Flatten** (cancels its orders, then opens
+    the ticket for what it holds; never sends the close itself). Fifteen minutes before the session closes, a warning
+    shows on a filled bracket whose Day exits are about to expire. The chart's account chip picks whose orders are
+    drawn.
   - Per-account limits on contracts, shares and notional value apply before anything is sent.
-  - **View → Orders** lists Working, Filled, Closed and Unknown orders. An order is Unknown when the app
-    has not had a clear answer from the broker (for example, no acknowledgement within 10 seconds); it
-    blocks a duplicate of itself until you resolve it with **Mark resolved**. Orders survive restarts, and
-    orders placed outside the app are shown read-only.
+  - **View → Orders** lists Working, Filled, Closed and Unknown orders, then the account's Positions and
+    Transactions. An order is Unknown when the app has not had a clear answer from the broker (for example, no
+    acknowledgement within 10 seconds); it blocks a duplicate of itself until you resolve it with **Mark resolved**.
+    Orders survive restarts, and orders placed outside the app are shown read-only.
   - `--demo` trades against a synthetic demo broker.
   - **Live accounts stay unavailable** until the owner signs off: the app reads
     `live_signed_off` from the `[trading]` section of `trading.ini` in the data folder and never writes it.
+- **Trade history** (**View → Trade history**, Ctrl+2; Ctrl+1 goes back to the charts, which keep streaming): the
+  journal's fills paired into round trips, every broker and year, outside orders included. Filters by timeframe,
+  month, account and ticker; KPI cards (net P&L, win rate, profit factor, averages, medians, largest win and loss);
+  a Monday-to-Friday P&L calendar with weekly totals and the chosen day's trades; cumulative P&L, calls against puts,
+  and win rate and P&L by ticker. Fees are estimated from Settings → Trading for a broker that doesn't report
+  commissions (Alpaca). **Clear history** hides a paper account's earlier fills (after a paper reset) and **Restore**
+  brings them back; nothing is deleted. `--demo --demo-trade-history` shows about three years of synthetic fills.
+- **Trades on the chart**: a Trades layer marks one account's entries and exits on the symbol's chart (an option's
+  on its underlying's), with lines from entry to exit, badges, open-position lines and a hover card with the trade's
+  figures. The chart's Trades menu picks the account, today's trades or all, stocks, options, lines, and text always
+  or on hover.
+- **Chart legend and price axis**: the legend shows the day's change after the timeframe. A stock's latest
+  pre-market or after-hours price shows as a **Pre** or **Post** tag on the price axis, with a dotted line, until a
+  regular-hours trade (beside the last-price tag, or in its place on an extended-hours intraday chart).
 - **Up to 20 chart windows** (dock, tab, split, float) with layout presets and symbol-link groups.
 - **Layers** are containers: indicator layers hold indicators, trigger layers hold triggers and
   drawings layers hold drawings, beside the chart layer (Bars, Candles, Hollow, Volume Candles, Line,
@@ -88,7 +132,8 @@ written from IB's public protocol documentation; it contains no IB SDK code.
   each indicator's inputs and values. A `</>` button opens the C++ source.
 - **Script editor**: syntax highlighting, Ctrl+B to build, a problems list and **hot reload**.
 - **Triggers** (rule builder or indicator alert conditions), **drawings** anchored to time and price,
-  and a **watchlist**. The Watchlist, Portfolio, Orders and Trigger events are windows of their own that
+  and a **watchlist** (its column widths are kept). The Watchlist, Portfolio, Orders, Trigger events and Live symbols
+  (every symbol wanted live, who wants it, whether it streams, and a switch to mute it) are windows of their own that
   can be moved, tabbed, floated and closed independently (View menu to reopen them).
 - **Demo mode**: synthetic US instruments (DEMO1, DEMO2, DEMOETF), a synthetic live feed with bid/ask,
   a synthetic option chain and a synthetic broker, offline, with no account. Demo data is always labelled
@@ -250,6 +295,8 @@ build\bin\ShareWatchingApp.exe --symbol DEMO1 --interval 5m --indicators swa.vwa
 | `--alpaca` | Alpaca for stock history and live data |
 | `--ib`, `--ib-port <port>` | IB (TWS or IB Gateway on this computer) for stock history and live data, for this run |
 | `--option-chain` | open the Option Chain window |
+| `--trade-history` | start on the Trade history view instead of the charts |
+| `--demo-trade-history` | with `--demo` only: about three years of synthetic fills on the Trade history page, never stored |
 | `--symbol <s>`, `--interval <i>` | open a symbol in the active window, at an interval |
 | `--indicators <ids>` | add indicators (comma-separated ids) to the active window |
 | `--layout <preset>`, `--chart-type <key>` | layout preset (`1`, `2x2`, `2x4`, …) and chart type for the active window |
@@ -317,9 +364,15 @@ $env:SWA_IB_LIVE_PORT = "7497"; build\bin\swa_tests.exe "a real paper TWS report
 
 - `docs/ib-alpaca-trading-plan.md`: the phased plan, the source of truth for the rebuild.
 - `docs/STATUS.md`: what each phase has built, what is merged, and the owner's checks still open.
-- Feature plans, each with its decision record in `docs/decisions/`: `docs/trade-history-plan.md` (0015),
-  `docs/chart-trade-overlays-plan.md` (0016) and `docs/quick-trade-plan.md` (Quick Trade, 0017).
-- `docs/USER_JOURNEYS.md`: what a user does, step by step, and the tests behind each step.
+- Feature plans, each with its decision record in `docs/decisions/`: `docs/alpaca-trading-plan.md` (Alpaca trading,
+  0013), `docs/trade-history-plan.md` (0015), `docs/chart-trade-overlays-plan.md` (0016), `docs/quick-trade-plan.md`
+  (Quick Trade, 0017), `docs/bracket-orders-plan.md` (brackets on the chart, 0018), `docs/alpaca-bracket-orders-plan.md`
+  (Alpaca brackets, 0019, a draft) and `docs/quick-trade-tpsl-plan.md` (TP / SL on Quick Trade, 0020). Their mockups are
+  in `docs/mockups/`.
+- `docs/data-model/orm.json` and `docs/RUNTIME_MODEL.md`: what the SQLite stores hold, and what the program holds in
+  memory, who owns it and on which thread.
+- `docs/USER_JOURNEYS.md`: what a user does, step by step, and the tests behind each step. `docs/GLOSSARY.md`: the
+  project's terms.
 - `docs/decisions/`: design decisions and the deviations from the original design.
 - `docs/requirements-traceability.md`: requirements mapped to code and tests.
 - `CONTRIBUTING.md`: how to contribute, and the clean-room rule for the IB client.

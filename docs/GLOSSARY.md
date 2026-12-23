@@ -63,6 +63,82 @@ set by a decision, the decision is named. The data model and runtime terms are d
 - **Unknown.** An order state that means the app does not know what the broker did with an order: no acknowledgement in
   time, an unclassified error, or a broker status that could still change. Unknown is not final. It blocks a duplicate of
   the same order until the owner marks it resolved.
+- **Order type.** `market::OrderType`: Limit, Market, Stop or StopLimit, stored by IB's codes LMT, MKT, STP and STP LMT
+  (`order_type_code`). The ticket and Quick Trade's single orders offer Limit and Market; stops and stop-limits are a
+  bracket's stop loss (decision 0018, B1).
+- **Position effect.** Whether an order opens or closes a position (`market::PositionEffect`), decided by the order
+  service at the confirmation (`OrderService::position_effect`) and bound by its hash. A sale that could leave the
+  account short is an open, and an option one shows the uncovered-short warning (Alpaca A4, decision 0013).
+- **Store too new (`store.newer`).** The refusal of placing and changing orders when `user2.db` has a newer
+  `user_version` than the build knows (`UserStore::newer_than_build`), so an older build never re-sends an order whose
+  payload it can't read. Cancelling still works (decision 0018, B10).
+
+## Brackets and conditional orders
+
+- **Bracket.** Three orders sent as one unit: an **entry**, a **take profit** and a **stop loss**
+  (`market::BracketRole`), sharing a `bracket_id`; the exits name the entry as their `parent_ref`. One confirmation hash
+  covers the three legs, and the journal records them in one transaction (`OrderJournal::record_ops`). After that each
+  leg is an ordinary order (decision 0018).
+- **Held exits.** A bracket's exits wait at the broker until the entry fills; then they work as one-cancels-other.
+  While the entry may still fill, the exits count once against what can be sold (`OrderService::bracket_exit_hold`,
+  `available_without_exits`).
+- **OCA group.** IB's one-cancels-all group: a bracket's exits are in one, so a fill of one cancels the other.
+- **Orphan exit.** An exit whose entry ended unfilled, or whose leg the broker no longer reports. The order service
+  cancels it with an ordinary cancel (`OrderService::cancel_orphans`).
+- **Bracket flag.** The chart's note on a bracket whose position no longer matches its exits, for example after a sale
+  outside the bracket (`OrderService::bracket_flag`).
+- **Flatten.** The bracket card's action: it checks it can cancel every order of the bracket, cancels them, waits until
+  each is final and the positions include the last fill, then opens the ticket for what the bracket holds. It never
+  sends the close itself (D5 of decision 0018).
+- **Close warning.** Fifteen minutes before the session closes, a filled bracket whose Day exits will expire is flagged
+  on the chart, on its card and in the Orders window (`ui::expiring_brackets`, D6 of decision 0018).
+- **Trigger (price condition).** A price on another contract that an order waits for at the broker before it is sent
+  (`market::PriceTrigger`: the watched contract, above or below, the level, the method Last or Midpoint, regular hours
+  only). IB holds it as an order condition (decision 0018, B9). Only IB offers it (`BrokerCapabilities::conditional_exits`).
+- **Option bracket.** A bracket whose entry buys an option to open. Its **exit basis** (`market::ExitBasis`) says what
+  the exits watch: **Underlying** (each exit waits for the underlying's price through a trigger, B10) or **Premium**
+  (a limit take profit and a stop or stop-limit stop loss on the option's own price, decision 0020). A stock's
+  bracket is **Own**. A broker lists the kinds it holds in `BrokerCapabilities::option_bracket_modes`, and one rule
+  checks a group's shape everywhere (`market::bracket_shape_problem`).
+- **"≈" price.** The option's estimated price at an exit's underlying level: Black-Scholes at the option's implied
+  volatility now, at today's time to expiry (`ui::option_estimate`). Display only: no confirmation binds it.
+- **Order lines.** The app's orders drawn on a chart (`chart::OrderOverlay`, built by `ui::chart_orders`): a working line
+  with a grip can be dragged to modify the order, after a prompt (`ui::OrderMovePrompt`) unless Settings → Trading's
+  `chart_order_drag_confirm` is off. The **account chip** chooses whose orders a chart draws.
+
+## Quick Trade
+
+- **Quick Trade.** The compact order form beside the option chain (`ui::QuickTradePanel`, decision 0017). It shares
+  the ticket's draft, confirmation and send through `ui::OrderFormCore`.
+- **Following.** Quick Trade's and the ticket's limit price tracking the Ask, Mid or Bid until the owner types a price
+  (`ui::followed_price`). While following, a quote that isn't live (stale, one-sided, crossed, delayed or a
+  snapshot) turns the buttons off (`ui::follow_problem`).
+- **Frozen at the press.** The order sent is the one built when BUY or SELL was pressed, with the typed text committed
+  and the followed price taken then; nothing typed or quoted while the confirmation is open changes it.
+- **Sell rule.** Quick Trade's SELL closes only what is held: a long position, less the working, pending and Unknown
+  sells against it, on a complete position list for the current connection (`QuickTradePanel::sell_problem`).
+- **TP / SL.** Quick Trade's switch that turns BUY into an option bracket (decision 0020). Its **basis** is **Option
+  price** (Premium exits) or **Stock price** (Underlying exits); the rows start at Settings → Trading's percentages and
+  follow the entry until typed.
+
+## Trade history and chart trades
+
+- **Fill row.** A read copy of one journal execution or commission row, with its order's broker, paper flag and
+  multiplier (`orders::FillRow`, `OrderJournal::read_fills`). Outside orders' fills are included. Nothing on the order
+  path reads it.
+- **Trade (round trip).** Fills of one broker, account and symbol from a flat position back to flat (`trades::Trade`,
+  built by `trades::build_trades`). Its net P&L is after fees.
+- **Fee estimate.** A per-contract or per-share fee from Settings → Trading, used for a broker that doesn't report
+  commissions (Alpaca) (`trades::FeeRate`).
+- **History start (Clear history).** A paper account's start time for the trade history
+  (`trade_history_start.<broker>.<account>`): its earlier fills are left out, and nothing in the journal is deleted
+  (decision 0015, D18).
+- **Lease.** A hold on `TradeHistoryService` (`TradeHistoryService::Lease`): the service reads the journal only while
+  the page or a chart's Trades layer holds one.
+- **Trades layer.** A chart layer that draws one account's trades on the chart's symbol, an option's on its
+  underlying (`chart::TradeOverlay`, built from `trades::for_underlying`; decision 0016).
+- **Underlying mark.** The underlying's price recorded with a live option fill (`orders::UnderlyingMark`, in the
+  execution's `raw_json.underlying`), so the Trades layer can place an option's fill on the stock's chart.
 
 ## Brokers and market data
 
@@ -92,8 +168,9 @@ set by a decision, the decision is named. The data model and runtime terms are d
 - **Pool.** A capacity for streams that the allocator divides between demands. A shared pool (such as IB's market data
   lines) is never allocated twice (`market::ResourceAllocator`).
 - **Price hold.** A consumer's claim on an instrument's price (`history::QuoteWatch`, from `QuoteService::hold`). The
-  price snapshot exists only while something holds the instrument: the order ticket while it shows it, and each portfolio
-  position, stock or option (decision 0012).
+  price snapshot exists only while something holds the instrument: an order form while it shows it (the ticket, Quick
+  Trade, the chart's bracket ticket), each chart's instrument while its series is open, and each portfolio position,
+  stock or option (decision 0012).
 - **Provider.** An implementation of one of the provider interfaces: `IHistoryProvider`, `ISymbolProvider`,
   `ILiveProvider`, `IOptionChainProvider`, `IBrokerAccount`, or `IOrderRouter` (`src/market/`).
 - **Snapshot.** A one-off quote for an instrument that has no stream. `SnapshotRotator` refreshes the snapshots fairly and

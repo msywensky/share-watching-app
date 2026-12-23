@@ -10,6 +10,7 @@ Share Watching App (SWA) is a Qt 6 / C++20 desktop charting app being rebuilt ar
 - **Phase state** (what is built, merged, and still waiting on the owner's checks): `docs/STATUS.md`. Update it in the
   same change whenever a phase changes state.
 - **Phase scope** (what each phase must do; the source of truth for that work): `docs/ib-alpaca-trading-plan.md`.
+  Alpaca trading has A0 to A5: `docs/alpaca-trading-plan.md` (decisions in `docs/decisions/0013-…`).
   The trade history page has its own phases, H0 to H8: `docs/trade-history-plan.md` (decisions in `docs/decisions/0015-…`).
   Trades on the charts have C0 to C4: `docs/chart-trade-overlays-plan.md` (decisions in `docs/decisions/0016-…`).
   Quick Trade on the option chain has Q0 to Q4: `docs/quick-trade-plan.md` (decisions in `docs/decisions/0017-…`).
@@ -72,14 +73,20 @@ build\bin\swa_tests.exe --list-tests
 ```
 
 - App tests are split by area: `tests/app/test_<area>.cpp` (`base`, `market`, `history`, `live`,
-  `portfolio`, `scripting`, `ui`, `alpaca`, `options`, `ibproto`, `ib`, `ib_data`, `ib_options`, `ib_account`, `ib_orders`, `ib_measure`,
-  `trading`, `trading_ui`, `broker_conformance`, `trades`, `trades_engine`, `trades_service`, `trades_ui`, `chart_trades`, `chart_orders`, `chart_bracket`, `chart_working`, `option_bracket`, `quick_trade_tpsl`, `perf`), with `test_main.cpp` (entry point, offscreen `QApplication`). The broker
+  `portfolio`, `scripting`, `ui`, `alpaca`, `alpaca_trading`, `options`, `ibproto`, `ib`, `ib_data`, `ib_options`, `ib_account`,
+  `ib_orders`, `ib_measure`, `trading`, `trading_fixes`, `stop_orders`, `brackets`, `trading_ui`, `trading_bench`,
+  `broker_conformance`, `trades`, `trades_engine`, `trades_service`, `trades_ui`, `chart_trades`, `chart_orders`,
+  `chart_bracket`, `chart_working`, `option_bracket`, `quick_trade_tpsl`, `perf`), with `test_main.cpp` (entry point,
+  offscreen `QApplication`). The broker
   conformance suite is `tests/app/broker_conformance.hpp`: a new order router passes it over its own fake.
   Sentence-style names and `[tag]`s. Shared fixtures are in `tests/app/test_support.hpp` (namespace
   `swa_test`, inline): `TempStores` (temp SQLite stores), `spin(ms)` (pump the Qt event loop), scripted
   history providers (`ScriptedHistory`, `NoMinuteHistory`, ...), `FakeLive` (an `ILiveProvider` that
   records diffs and snapshot calls), `FakeHttp` (a scripted `HttpTransport`) and `FakeAlpacaStream`
-  (a local `QWebSocketServer` speaking Alpaca's MessagePack stream protocol). New files go in `tests/app/CMakeLists.txt`. UI tests run widgets
+  (a local `QWebSocketServer` speaking Alpaca's MessagePack stream protocol). Area rigs: `test_ib_support.hpp` (`FakeIbServer`,
+  a scripted TWS), `trading_rig.hpp` (`TradeRig`: an `OrderService` over the demo broker, and helpers that publish broker updates
+  and executions) and `trades_rig.hpp` (the trade engine's `Env`, a small instrument master, fee rates and a builder of
+  journal fill rows). New files go in `tests/app/CMakeLists.txt`. UI tests run widgets
   under the offscreen platform.
 - `ntf_tests` loads plugins built from `indicators/swa_*/plugin.cpp` into `build/test-plugins`.
 - **Fixtures must be synthetic.** The repo never contains market data, API keys or recorded vendor
@@ -119,14 +126,14 @@ Two halves:
    | L0 | `swa_base` (types, `Instrument`, `BarRec`, paths, logging/redaction, `SecretStore`) |
    | L1 | `swa_hub` (`hub::DataHub`: typed pub/sub topics and live-demand priorities) |
    | L2 | `swa_store` (SQLite: market cache db and user db, `PRAGMA user_version` migrations) |
-   | L3 / L3.5 | `swa_market` (provider interfaces, US calendars, instrument master, symbology, `RequestScheduler`, `ResourceAllocator`, `SnapshotRotator`, `FeedThread`, `BrokerRegistry`, `msgpack`, Nasdaq symbol files), `swa_demo` (synthetic provider, load generator), `swa_alpaca` (REST + MessagePack stream); `swa_ibproto` (IB wire protocol, Qt only) and `swa_ib` (IB adapters), decision 0010 |
+   | L3 / L3.5 | `swa_market` (provider and broker interfaces and order types in `broker.hpp`, US calendars, instrument master, symbology, `RequestScheduler`, `ReconnectPolicy`, `ResourceAllocator`, `SnapshotRotator`, `FeedThread`, `MessageBucket`, `BrokerRegistry` and `BrokerContractCache`, Black-Scholes (`market::bs`), SIP trade rules, `msgpack`, Nasdaq symbol files), `swa_demo` (synthetic provider, load generator, `DemoBroker`), `swa_alpaca` (REST + MessagePack stream; trading: order lane, trade-updates stream, account, router); `swa_ibproto` (IB wire protocol, Qt only) and `swa_ib` (IB adapters: client, pacer, contracts, history, live, options, account, order router), decision 0010 |
    | L4 | `swa_history` (`HistoryService`, `LiveBarBuilder`, `QuoteService`, transforms), `swa_options` (`OptionChainService`) |
-   | L5–L6 | `swa_indicators`, `swa_scripting`, `swa_portfolio`, `swa_trading` (`OrderJournal`, `OrderService`; namespace `swa::orders`), `swa_trades` (the trade history: round trips and statistics over the journal's fills, and `TradeHistoryService`, read-only; above `swa_trading`, which never links it; decision 0015), `swa_chart` |
-   | L7 | `swa_ui` (main window, ADS docks, panels, dialogs, chart windows, script editor) |
+   | L5–L6 | `swa_indicators`, `swa_scripting`, `swa_portfolio`, `swa_trading` (`OrderJournal`, `OrderService`, brackets; namespace `swa::orders`), `swa_trades` (the trade history: round trips and statistics over the journal's fills, `TradeHistoryService`, and `trades::for_underlying` for the charts' Trades layer, read-only; above `swa_trading`, which never links it; decisions 0015, 0016), `swa_chart` (`ChartView`, chart types, the trade and order overlays) |
+   | L7 | `swa_ui` (main window, ADS docks, panels, dialogs, chart windows, script editor; the order ticket and `OrderFormCore`, Quick Trade, the Orders window, the chart's bracket ticket and working orders, the trade history page) |
    | L8 | `swa_app_lib` (`app/live.*`) + `app/main.cpp`: the composition root |
 
 **Data flow.** Provider code implements the `swa_market` interfaces (`IHistoryProvider`, `ISymbolProvider`,
-`ILiveProvider`, later `IOptionChainProvider`, `IBrokerAccount`, `IOrderRouter`). Each provider module
+`ILiveProvider`, `IOptionChainProvider`, `IBrokerAccount`, `IOrderRouter`). Each provider module
 registers a `market::BrokerEntry` (settings fields, factory, Test connection); `main.cpp` builds the
 `BrokerRegistry` and picks one entry per feature (`--demo`/`--alpaca`, the "Use for" setting, or the
 default: IB, then Alpaca when configured, then Demo). Settings → Brokers is generated from the entries. `HistoryService` is a read-through cache: it checks stored, typed

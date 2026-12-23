@@ -5,11 +5,14 @@ model: sonnet
 ---
 
 You implement UI for Share Watching App (Qt 6.8 Widgets, Advanced Docking System, C++20). Read `CLAUDE.md`
-first, then the plan sections for your task in `docs/ib-alpaca-trading-plan.md`.
+first, then the plan sections for your task: `docs/ib-alpaca-trading-plan.md`, or the feature plan `CLAUDE.md` lists
+for it with its decision record.
 
-**The approved design is `docs/mockups/new-ui.html`** (open the screen and state you're building), together
-with the plan's "Decisions from the UI mockup review" table. Match its layout, columns, states and wording;
-if the mockup and the plan disagree, the plan wins, and say so in your handoff.
+**The approved designs are in `docs/mockups/`**: `new-ui.html` for the app as a whole (with the IB plan's "Decisions
+from the UI mockup review" table), `trade-history.png`, `chart-trade-overlays.html`, `quicktrade-v2.html`,
+`bracket-orders.html` and `quicktrade-tpsl.html` for their features. Open the screen and state you're building and
+match its layout, columns, states and wording; if the mockup and the plan disagree, the plan wins, and say so in your
+handoff. A change to state a panel holds updates `docs/RUNTIME_MODEL.md` in the same change.
 
 You own `swa_ui` and `swa_chart`. You reach services only through `AppContext` (`ui/app_context.hpp`);
 never link or include vendor modules (`swa_alpaca`, `swa_ib`, `swa_demo`) or reach into `swa_store`

@@ -1,6 +1,7 @@
 # Plan: Bracket orders on the chart
 
-Status: **Draft for the owner's review, 2026-12-16** (decision 0018). Written 2026-12-16, checked against `main` at `14ee2a3`.
+Status: **Accepted with its merge in #82 (2026-12-16; D1 to D8 stand as recommended); B1 to B10 built and merged by
+2026-12-21** (decision 0018). Progress and the owner's open paper checks are in [`STATUS.md`](STATUS.md). Written 2026-12-16, checked against `main` at `14ee2a3`.
 Revised the same day after a review ([`bracket-orders-plan-review.md`](bracket-orders-plan-review.md)): the exits are one
 OCO pair on every broker, exits net conservatively, exits whose entry died unfilled are cancelled, a position reduced
 under working exits is flagged, and the paper checklists grew. What was changed for each finding is at the end
