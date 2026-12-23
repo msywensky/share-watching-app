@@ -43,6 +43,7 @@
 #include "store/setting_keys.hpp"
 #include "store/stores.hpp"
 #include "ui/chart_window.hpp"
+#include "ui/watchlist_chart.hpp"
 #include "ui/dialogs.hpp"
 #include "ui/link_button.hpp"
 #include "ui/option_chain.hpp"
@@ -229,6 +230,7 @@ void MainWindow::apply_display_settings() {
     apply_ui_font(load_ui_font(*ctx_.user));
     const ChartPrefs prefs = load_chart_prefs(*ctx_.user);  // Settings -> Charts
     for (auto* w : charts_) w->apply_chart_prefs(prefs);
+    if (watchlist_) watchlist_->chart()->set_show_outside_hours(prefs.show_outside_hours);
     update_new_chart_buttons();
 }
 
@@ -296,6 +298,7 @@ ads--CDockWidget { background: palette(window); border-color: %8; }
     docks_->setStyleSheet(ads_sheet_ + tabs);
     const auto t = theme == "dark" ? chart::Theme::dark_theme() : chart::Theme::light_theme();
     for (auto* w : charts_) w->set_theme(t);
+    if (watchlist_) watchlist_->chart()->set_theme(t);
 }
 
 void MainWindow::build_panels() {
@@ -325,6 +328,11 @@ void MainWindow::build_panels() {
     connect(portfolio_, &PortfolioPanel::open_symbol, this,
             [this](const Instrument& in, bool new_window) { send_to_charts(portfolio_->link_group(), in, new_window); });
     connect(watchlist_->link_button(), &LinkButton::group_chosen, this, &MainWindow::schedule_save);
+    connect(watchlist_, &WatchlistPanel::state_changed, this, &MainWindow::schedule_save);
+    // The watchlist's chart (decision 0022) re-attaches a rebuilt script's items, as each chart window does.
+    if (ctx_.plugins)
+        connect(ctx_.plugins, &scripting::PluginManager::loaded_module, watchlist_,
+                [this](const QString& sid, bool) { watchlist_->chart()->scripts_reloaded(sid); });
     // The Option Chain window: registered with the dock manager (closed) so layouts can place it;
     // View → Option chain opens it where Settings → Charts says.
     chain_ = new OptionChainPanel(ctx_);
@@ -721,6 +729,8 @@ ChartWindow* MainWindow::new_chart_window(const QString& symbol, const QString& 
     connect(w, &ChartWindow::state_changed, this, &MainWindow::schedule_save);
     connect(w, &ChartWindow::symbol_chosen, this, [this, w](int g, const Instrument& in) { link_symbol(w, g, in); });
     connect(w, &ChartWindow::trigger_event, this, [this](const TriggerEvent& e) { triggers_->add(e); });
+    // A new default setup reaches the watchlist's chart at once (decision 0022 D5b).
+    connect(w, &ChartWindow::default_setup_saved, this, [this] { watchlist_->chart()->default_setup_saved(); });
     // One account for every chart's trades (0016 O3): the one picked in any chart's Trades menu. A new chart reads the
     // saved choice (chart_trades_account) itself.
     connect(w, &ChartWindow::trades_account_chosen, this, [this](const QString& key) {

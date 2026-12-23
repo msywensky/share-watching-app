@@ -44,6 +44,8 @@ BarSeriesPtr ChartFeed::snapshot() const { return open_ ? ctx_.history->snapshot
 
 void ChartFeed::open(const Instrument& in, Interval iv, SessionMode session) {
     if (open_) close(in.id == in_.id);  // one series at a time: the history's reference to the last one is released
+    // Another symbol starts without the last one's feed state ("Live", "Snapshots"), until its own status arrives.
+    if (in.id != in_.id) feed_state_.clear();
     in_ = in;
     iv_ = iv;
     session_ = session;

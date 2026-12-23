@@ -245,6 +245,7 @@ Q_SIGNALS:
     void state_changed();
     void focused(swa::ui::ChartWindow* w);
     void new_chart_requested(swa::ui::ChartWindow* w);  // right-click "New chart in <colour>"
+    void default_setup_saved();                          // Save ▸ Save as default wrote the default setup
 
 protected:
     bool eventFilter(QObject* o, QEvent* e) override;

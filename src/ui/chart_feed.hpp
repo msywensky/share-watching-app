@@ -37,8 +37,9 @@ public:
 
     // Opens `in` at `iv` (`session` applies to intraday intervals; the key uses Regular hours otherwise) and shows it:
     // clears the last fetch error, sets the view's series, header, trading dates and the quote's previous close, holds the
-    // quote and follows the feed status. It asks for no live data: the owner calls update_demand. A series still open is
-    // closed first (keeping the quote hold when `in` is the same instrument).
+    // quote and follows the feed status (another instrument starts with none, until its own arrives). It asks for no live
+    // data: the owner calls update_demand. A series still open is closed first (keeping the quote hold when `in` is the
+    // same instrument).
     void open(const Instrument& in, Interval iv, SessionMode session);
     // keep_quote: the same instrument opens again at once (RTH/ETH, interval, chart settings), so the quote hold stays and its
     // snapshot (previous close, latest price) isn't lost while the series reopens. The feed status and the live demand are

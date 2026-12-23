@@ -44,6 +44,7 @@
 #include "ui/app_context.hpp"
 #include "ui/chart_window.hpp"
 #include "ui/main_window.hpp"
+#include "ui/panels.hpp"
 #include "ui/chart_prefs.hpp"
 
 using namespace swa;
@@ -86,6 +87,7 @@ int main(int argc, char** argv) {
     QCommandLineOption ind_opt("indicators", "Comma-separated indicator ids to add to the active window.", "ids");
     QCommandLineOption fresh_opt("fresh-workspace", "Ignore the saved workspace.");
     QCommandLineOption chain_opt("option-chain", "Open the Option Chain window (placed as Settings → Charts says).");
+    QCommandLineOption watch_chart_opt("watchlist-chart", "Show the chart below the watchlist's table for this run.");
     QCommandLineOption prebuilt_opt("prebuilt-indicators",
                                     "Do not use a C++ toolchain: built-in indicators load the modules shipped with the app "
                                     "(as on a PC without a compiler); user scripts are not built.");
@@ -95,7 +97,8 @@ int main(int argc, char** argv) {
                                         "With --demo: the trade history shows about three years of synthetic fills (never stored) "
                                         "instead of the journal's.");
     cli.addOptions({demo_opt, alpaca_opt, ib_opt, ib_port_opt, data_opt, shot_opt, delay_opt, exit_opt, build_opt, symbol_opt, interval_opt,
-                    layout_opt, ind_opt, fresh_opt, type_opt, prebuilt_opt, chain_opt, history_opt, demo_history_opt});
+                    layout_opt, ind_opt, fresh_opt, type_opt, prebuilt_opt, chain_opt, watch_chart_opt, history_opt,
+                    demo_history_opt});
     cli.process(app);
     if (cli.isSet(demo_history_opt) && !cli.isSet(demo_opt)) {
         std::cerr << "--demo-trade-history needs --demo: synthetic fills are shown only in demo mode." << std::endl;
@@ -618,6 +621,10 @@ int main(int argc, char** argv) {
         }
     }
     if (cli.isSet(chain_opt)) win->open_option_chain();
+    if (cli.isSet(watch_chart_opt)) {
+        win->show_watchlist();
+        win->watchlist()->set_chart_on(true);
+    }
     // The screenshot smoke test's start on the Trade history view. Charts restored behind it load when first shown.
     if (cli.isSet(history_opt)) win->show_view(ui::MainWindow::View::TradeHistory);
     if (cli.isSet(type_opt)) {
