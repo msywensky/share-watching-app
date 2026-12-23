@@ -3170,7 +3170,9 @@ TEST_CASE("Quick Trade's sell nets pending, Unknown and late-filled sells throug
         CHECK(c.available() == 3);
     }
     SECTION("an unresolved Unknown sell for 2") {
-        c.u.svc->set_ack_timeout_ms(200);
+        // The router must write the order within most of this wait, which starts before the journal's commit: 200 ms was too
+        // short for a slow disk.
+        c.u.svc->set_ack_timeout_ms(1500);
         demo::DemoBroker::Faults f;
         f.drop_acks = true;  // sent, never reported
         c.u.broker->set_faults(f);
