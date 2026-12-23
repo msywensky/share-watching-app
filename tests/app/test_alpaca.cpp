@@ -790,12 +790,13 @@ TEST_CASE("the broker registry picks configured providers by rank and remembers 
     market::BrokerSettings s;
     s.values = {{"key_id", "PKSYNTHETIC"}, {"secret", "synthetic-secret"}, {"plan", "basic"}, {"rate_limit", 150}};
     reg.save("alpaca", s, *ts.user);
-    CHECK(ts.user->setting("broker_alpaca_plan").toString() == "basic");
+    CHECK(ts.user->setting("broker_alpaca_rate_limit").toInt() == 150);
     CHECK(ts.user->setting("broker_alpaca_secret").toString().isEmpty());  // never in the database
     CHECK(reg.configured("alpaca", *ts.user));
     CHECK(reg.selected(market::Live, *ts.user) == "alpaca");
     const auto back = reg.settings("alpaca", *ts.user);
     CHECK(back.text("key_id") == "PKSYNTHETIC");
+    CHECK(back.text("plan") == "basic");  // the default: read back, though not stored
     CHECK(alpaca::config_from(back.values).rate_per_minute == 150);
     CHECK(alpaca::config_from(back.values).effective_feed() == "iex");
     // An explicit "Use for" choice wins.

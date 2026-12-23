@@ -155,10 +155,10 @@ it is journaled, whether the replay reproduces it, and whether it is transient o
 - **The catalogue:** `src/store/setting_keys.hpp` has a `SettingKey<T>` per key (name, type, default and, where it has one, its
   range), read with `store::get_setting` and written with `store::set_setting`. A key built at run time has its prefix there
   and is built by its owner. No stored name or encoding changed, so no migration.
-- **A damaged value reads as the key's default,** everywhere. Most readers did this already; the plain ones read damaged text as
-  0 or on. It matters for the trading limits: a damaged `trading_max_contracts`, `trading_max_shares` or
-  `trading_max_notional` read as 0, which refused orders, and now reads as its default (10, 500, $10,000). A damaged
-  `trading_enabled` still reads as no account enabled.
+- **A damaged value reads as the key's default.** Most readers did this already; the plain ones read damaged text as
+  0 or on. The exception is the trading limits: a damaged `trading_max_contracts`, `trading_max_shares` or
+  `trading_max_notional` counts as 0, as before, which refuses opening orders until it is set again (the default could be above
+  the owner's limit; changed after DE4's safety review). A damaged `trading_enabled` still reads as no account enabled.
 - **On and off** are read the same way for every switch (true, 1, on, yes; false, 0, off, no; else the default).
 - **`link_intervals`** and `ChartWindow::interval_chosen` are gone (O3). A row left in a store is ignored.
 
@@ -170,6 +170,18 @@ it is journaled, whether the replay reproduces it, and whether it is transient o
   key. The rule goes by the key's name inside `UserStore::set_setting`, so a caller that writes by name can't miss it.
 - **Memory and file stay in step:** the copy changes and the write is queued under one lock, so two threads writing one key
   leave the file with what a read returns. The wait for the commit is outside that lock (`StoreWriter::submit`).
-- **When a waited write fails** (a full disk), the app keeps the new value until it closes, and the log says which setting
-  wasn't saved. Before, a read went back to the old value. The order service already kept its own limits and switches
-  either way.
+- **When a waited write fails** (a full disk), the app keeps the new value until it closes, Settings names the settings that
+  weren't saved, and pressing OK there again retries them. Before, a read went back to the old value and nothing was said.
+
+After the trading-safety review:
+- **Two windows of the app on one store** (the real one and `--demo`): a value that didn't change isn't written, and an account
+  switch changes only its own entry in the file, so a window with an old copy can't put back a safeguard the other changed.
+  It still works with its old copy until it restarts.
+- **The store doesn't open when its settings can't be read to the end:** the safeguards would read as their defaults.
+- **`portfolio_mark_freshness_s` waits too:** it decides whether a dragged order line has a price to warn with.
+- **A failed COMMIT is rolled back** (`Transaction::commit`). It could stay open, so that a write reported as failed, an order
+  intent among them, was saved with a later one.
+- **"Waits for the disk" means a crash of the app, not a power cut:** the stores use WAL with `synchronous=NORMAL`, so the last
+  commits can be lost with the power. That was so before, for the order journal too.
+- **Left to the owner:** with drag confirmation off, a limit dragged through the market asks first only when there is a price to
+  compare with. Asking whenever there is none would be safer, and would ask often for quiet options.

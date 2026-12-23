@@ -49,7 +49,8 @@ bool Stmt::step() {
     if (!s_) return false;
     const int rc = sqlite3_step(s_);
     if (rc == SQLITE_ROW) return true;
-    if (rc != SQLITE_DONE) qWarning() << "sqlite step failed:" << (db_ ? db_->last_error() : QString());
+    failed_ = rc != SQLITE_DONE;
+    if (failed_) qWarning() << "sqlite step failed:" << (db_ ? db_->last_error() : QString());
     return false;
 }
 bool Stmt::run() {
@@ -138,8 +139,10 @@ Transaction::~Transaction() {
     if (!done_) db_.exec("ROLLBACK");
 }
 bool Transaction::commit() {
-    done_ = true;
-    return db_.exec("COMMIT");
+    // A COMMIT that fails can leave the transaction open: the destructor then rolls it back, or a write reported as failed
+    // would go in with a later one.
+    done_ = db_.exec("COMMIT");
+    return done_;
 }
 
 bool migrate(Db& db, const std::vector<QString>& migrations, QString* error, int* from_out) {

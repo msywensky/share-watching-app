@@ -1477,6 +1477,11 @@ void SettingsDialog::save() {
     store::set_setting(*u, store::keys::build_on_save, build_on_save_->isChecked());
     store::set_setting(*u, store::keys::portfolio_mark_freshness_s, mark_freshness_->value());
     if (ctx_.portfolio) ctx_.portfolio->set_freshness_ms(mark_freshness_->value() * 1000);
+    if (const QStringList unsaved = u->unsaved_settings(); !unsaved.isEmpty())
+        QMessageBox::warning(this, "Settings not saved",
+                             "These settings could not be saved to disk: " + unsaved.join(", ") +
+                                 ".\n\nThey apply until the app closes, then go back to their old values. Check that the disk isn't full, "
+                                 "then open Settings and press OK to try again.");
 }
 
 void SettingsDialog::show_page(const QString& page) {
@@ -1705,10 +1710,11 @@ void TradingPage::save() {
             }
     auto* svc = ctx_.orders;
     if (!svc) return;
+    const bool retry = ctx_.user && ctx_.user->unsaved_settings().contains(store::keys::trading_enabled.name);
     for (auto it = boxes_.begin(); it != boxes_.end(); ++it) {
         if (!it.value()->isEnabled()) continue;  // greyed out: the stored setting stays as it was
         const QString broker = it.key().section('/', 0, 0), account = it.key().section('/', 1);
-        if (svc->account_enabled(broker, account) != it.value()->isChecked()) svc->set_account_enabled(broker, account, it.value()->isChecked());
+        if (retry || svc->account_enabled(broker, account) != it.value()->isChecked()) svc->set_account_enabled(broker, account, it.value()->isChecked());
     }
     orders::OrderService::Limits l;
     l.max_contracts = max_contracts_->value();

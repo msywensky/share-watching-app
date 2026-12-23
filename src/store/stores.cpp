@@ -774,7 +774,7 @@ std::unique_ptr<UserStore> UserStore::open(const QString& path, QString* error) 
     if (!s->db_) return nullptr;
     // The version migrate() read and migrated from: one read, so the guard and the migrations can't see different files.
     if (!migrate(*s->db_, kUserMigrations, error, &s->opened_version_)) return nullptr;
-    s->load_settings();
+    if (!s->load_settings(error)) return nullptr;
     s->writer_ = std::make_unique<StoreWriter>(*s->db_, s->m_);
     return s;
 }
@@ -790,10 +790,35 @@ std::optional<QVariant> setting_value(const QString& text) {
 }
 }  // namespace
 
-void UserStore::load_settings() {
+// False when the table can't be read to its end: the safeguards it holds would read as their defaults.
+bool UserStore::load_settings(QString* error) {
     auto s = db_->prepare("SELECT key, value FROM setting");
-    while (s.step())
+    while (s.step()) {
         if (auto v = setting_value(s.text(1))) settings_.insert(s.text(0), std::move(*v));
+        else unreadable_.insert(s.text(0));
+    }
+    if (s.failed() && error) *error = "the settings can't be read: " + db_->last_error();
+    return !s.failed();
+}
+
+bool UserStore::has_setting(const QString& key) {
+    std::lock_guard lock(settings_m_);
+    return settings_.contains(key) || unreadable_.contains(key);
+}
+
+QStringList UserStore::unsaved_settings() {
+    std::lock_guard lock(settings_m_);
+    QStringList out(unsaved_.cbegin(), unsaved_.cend());
+    out.sort();
+    return out;
+}
+
+bool UserStore::saved(const QString& key, bool ok) {
+    std::lock_guard lock(settings_m_);
+    if (ok) unsaved_.remove(key);
+    else unsaved_.insert(key);
+    if (!ok) qWarning() << "setting not saved:" << key;
+    return ok;
 }
 
 QVariant UserStore::setting(const QString& key, const QVariant& fallback) {
@@ -801,25 +826,58 @@ QVariant UserStore::setting(const QString& key, const QVariant& fallback) {
     return settings_.value(key, fallback);
 }
 
-void UserStore::set_setting(const QString& key, const QVariant& value) {
+bool UserStore::set_setting(const QString& key, const QVariant& value) {
     QJsonArray a;
     a.append(QJsonValue::fromVariant(value));
     const QString text = QString::fromUtf8(QJsonDocument(a).toJson(QJsonDocument::Compact));
+    // As it reads back from its text, so a read gives the same type before and after a restart.
+    const QVariant stored = setting_value(text).value_or(QVariant());
+    const auto wrote = std::make_shared<bool>(false);
     // By value: the job outlives this call.
-    auto job = [key, text](Db& db) {
+    auto job = [key, text, wrote](Db& db) {
         auto s = db.prepare("INSERT OR REPLACE INTO setting (key, value) VALUES (?1, ?2)");
-        if (!s.bind(1, key).bind(2, text).run()) qWarning() << "setting not saved:" << key;
+        *wrote = s.bind(1, key).bind(2, text).run();
+        if (!*wrote) qWarning() << "setting not saved:" << key;
     };
     std::future<bool> committed;
     {
         // The map and the queue change together, so two threads writing one key leave the file with what a read returns.
         std::lock_guard lock(settings_m_);
-        // As it reads back from its text, so a read gives the same type before and after a restart.
-        settings_.insert(key, setting_value(text).value_or(QVariant()));
+        if (const auto it = settings_.constFind(key); it != settings_.cend() && *it == stored && !unsaved_.contains(key)) return true;
+        settings_.insert(key, stored);
+        unreadable_.remove(key);
         if (keys::waits(key)) committed = writer_->submit(std::move(job));
         else writer_->post(std::move(job));
     }
-    if (committed.valid() && !committed.get()) qWarning() << "setting not saved:" << key;
+    if (!committed.valid()) return true;
+    const bool ok = committed.get();
+    return saved(key, ok && *wrote);
+}
+
+bool UserStore::set_setting_entry(const QString& key, const QString& entry, const QVariant& value) {
+    const auto wrote = std::make_shared<bool>(false);
+    std::future<bool> committed;
+    {
+        std::lock_guard lock(settings_m_);
+        auto map = settings_.value(key).toMap();
+        map.insert(entry, value);
+        settings_.insert(key, map);
+        unreadable_.remove(key);
+        committed = writer_->submit([key, entry, value, wrote](Db& db) {
+            QVariantMap in_file;
+            {
+                auto s = db.prepare("SELECT value FROM setting WHERE key = ?1");
+                if (s.bind(1, key).step()) in_file = setting_value(s.text(0)).value_or(QVariant()).toMap();
+                if (s.failed()) return;  // never write over entries that can't be read now
+            }
+            in_file.insert(entry, value);
+            const QJsonArray a{QJsonValue::fromVariant(in_file)};
+            auto s = db.prepare("INSERT OR REPLACE INTO setting (key, value) VALUES (?1, ?2)");
+            *wrote = s.bind(1, key).bind(2, QString::fromUtf8(QJsonDocument(a).toJson(QJsonDocument::Compact))).run();
+        });
+    }
+    const bool ok = committed.get();
+    return saved(key, ok && *wrote);
 }
 
 QVector<Watchlist> UserStore::watchlists() {

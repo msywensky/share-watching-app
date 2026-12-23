@@ -17,6 +17,8 @@
 #include "store/setting_keys.hpp"
 #include "store/stores.hpp"
 #include "trades/round_trips.hpp"
+#include "trading/journal.hpp"
+#include "trading/order_service.hpp"
 
 using namespace swa_test;
 namespace keys = swa::store::keys;
@@ -139,7 +141,8 @@ TEST_CASE("only the settings that gate trading or choose a broker wait for the d
         if (k.waits) waiting.insert(k.name);
     });
     CHECK(waiting == QSet<QString>{"trading_enabled", "trading_accounts_seen", "trading_max_contracts", "trading_max_shares",
-                                   "trading_max_notional", "trading_market_quote_max_age_s", "chart_order_drag_confirm"});
+                                   "trading_max_notional", "trading_market_quote_max_age_s", "chart_order_drag_confirm",
+                                   "portfolio_mark_freshness_s"});
     CHECK(keys::waits(market::BrokerRegistry::setting_name("ib", "port")));
     CHECK(keys::waits(market::BrokerRegistry::use_for_name(market::Orders)));
     CHECK_FALSE(keys::waits(trades::history_start_key("ib", "DU1")));
@@ -183,7 +186,16 @@ TEST_CASE("closing the store saves every queued setting, and a reopened store re
     s.user->set_setting("raw_null", QVariant());
     keys::for_each([&](const auto& k) { before.insert(k.name, s.user->setting(k.name)); });
     for (const char* k : {"raw_long", "raw_null"}) before.insert(k, s.user->setting(k));
+    // The last write is still queued when the store starts to close.
+    HeldWriter held(*s.user);
+    s.user->set_setting("raw_last", "queued");
+    before.insert("raw_last", "queued");
+    std::thread letting_go([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        held.release();
+    });
     s.user.reset();
+    letting_go.join();
     s.user = store::UserStore::open(path);
     REQUIRE(s.user);
     for (auto it = before.cbegin(); it != before.cend(); ++it) {
@@ -228,4 +240,140 @@ TEST_CASE("threads writing one setting leave the file with the value a read retu
         s.user->writer().flush();
         REQUIRE(on_disk(path, "chain_strikes") == QString("[%1]").arg(store::get_setting(*s.user, keys::chain_strikes)));
     }
+}
+
+// ---------------------------------------------------------------- after the trading-safety review of DE4
+namespace {
+void on_db(store::UserStore& u, const QString& sql) {
+    std::lock_guard lock(u.mutex());
+    REQUIRE(u.db().exec(sql));
+}
+// Every write of `key` fails until allow().
+void refuse_writes(store::UserStore& u, const QString& key) {
+    on_db(u, QString("CREATE TRIGGER refuse BEFORE INSERT ON setting WHEN NEW.key = '%1' BEGIN SELECT RAISE(ABORT, 'refused'); END").arg(key));
+}
+void allow_writes(store::UserStore& u) { on_db(u, "DROP TRIGGER refuse"); }
+
+struct Service {
+    explicit Service(store::UserStore& u) : journal(u), orders(hub, journal, &u) {}
+    hub::DataHub hub;
+    swa::orders::OrderJournal journal;
+    swa::orders::OrderService orders;
+};
+}  // namespace
+
+TEST_CASE("a second window with an old copy of the settings puts back nothing its user didn't change", "[settings][store][trading]") {
+    TempStores s;
+    const QString path = s.dir.path() + "/user.db";
+    store::set_setting(*s.user, keys::chart_order_drag_confirm, false);
+    store::set_setting(*s.user, keys::trading_enabled, {{"ib/A", true}, {"ib/B", false}});
+    auto old = store::UserStore::open(path);  // the second window
+    REQUIRE(old);
+    Service first(*s.user), second(*old);
+
+    // The first window turns the safeguards on.
+    CHECK(store::set_setting(*s.user, keys::chart_order_drag_confirm, true));
+    first.orders.set_account_enabled("ib", "A", false);
+    CHECK(store::set_setting(*s.user, keys::theme, "light"));
+    s.user->writer().flush();
+    // The second saves the values it knows, unchanged, and switches another account.
+    CHECK(store::set_setting(*old, keys::chart_order_drag_confirm, false));
+    CHECK(store::set_setting(*old, keys::theme, "dark"));  // the default, and nothing was stored when it started
+    second.orders.set_account_enabled("ib", "B", true);
+    old->writer().flush();
+
+    CHECK(on_disk(path, "chart_order_drag_confirm") == "[true]");
+    CHECK(on_disk(path, "theme") == "[\"light\"]");
+    CHECK(on_disk(path, "trading_enabled") == "[{\"ib/A\":false,\"ib/B\":true}]");
+}
+
+TEST_CASE("a trading limit that can't be read refuses opening orders until it is set again", "[settings][trading]") {
+    TempStores s;
+    on_db(*s.user, "INSERT INTO setting (key, value) VALUES ('trading_max_contracts', 'junk'), ('trading_max_notional', '[\"lots\"]')");
+    s.user.reset();
+    s.user = store::UserStore::open(s.dir.path() + "/user.db");
+    REQUIRE(s.user);
+    {
+        Service svc(*s.user);
+        CHECK(svc.orders.limits().max_contracts == 0);
+        CHECK(svc.orders.limits().max_notional == 0);
+        CHECK(svc.orders.limits().max_shares == keys::trading_max_shares.def);  // absent, not damaged
+        auto l = svc.orders.limits();
+        l.max_contracts = keys::trading_max_contracts.def;  // the default is written too: the damaged row must go
+        l.max_notional = 1000;
+        svc.orders.set_limits(l);
+    }
+    CHECK_FALSE(store::setting_damaged(*s.user, keys::trading_max_contracts));
+    CHECK(on_disk(s.dir.path() + "/user.db", "trading_max_contracts") == "[10]");
+    Service again(*s.user);
+    CHECK(again.orders.limits().max_contracts == 10);
+    CHECK(again.orders.limits().max_notional == 1000);
+}
+
+TEST_CASE("a switch-off or a limit that can't be saved says so, and is saved when tried again", "[settings][store][trading]") {
+    TempStores s;
+    const QString path = s.dir.path() + "/user.db";
+    {
+        Service svc(*s.user);
+        svc.orders.set_account_enabled("demo", "DEMO001", true);
+        refuse_writes(*s.user, "trading_enabled");
+        svc.orders.set_account_enabled("demo", "DEMO001", false);
+        CHECK_FALSE(svc.orders.account_enabled("demo", "DEMO001"));  // off in this session all the same
+        CHECK(s.user->unsaved_settings() == QStringList{"trading_enabled"});
+        CHECK(on_disk(path, "trading_enabled") == "[{\"demo/DEMO001\":true}]");
+        allow_writes(*s.user);
+        svc.orders.set_account_enabled("demo", "DEMO001", false);
+        CHECK(s.user->unsaved_settings().isEmpty());
+
+        refuse_writes(*s.user, "trading_max_shares");
+        auto l = svc.orders.limits();
+        l.max_shares = 7;
+        svc.orders.set_limits(l);
+        CHECK(s.user->unsaved_settings() == QStringList{"trading_max_shares"});
+        CHECK_FALSE(store::set_setting(*s.user, keys::trading_max_shares, 7));  // still refused: tried, not skipped as unchanged
+        allow_writes(*s.user);
+        svc.orders.set_limits(l);  // the same limits again
+        CHECK(s.user->unsaved_settings().isEmpty());
+    }
+    s.user.reset();
+    s.user = store::UserStore::open(path);
+    REQUIRE(s.user);
+    Service after(*s.user);
+    CHECK_FALSE(after.orders.account_enabled("demo", "DEMO001"));
+    CHECK(after.orders.limits().max_shares == 7);
+}
+
+TEST_CASE("a store whose settings can't be read doesn't open", "[settings][store]") {
+    TempStores s;
+    const QString path = s.dir.path() + "/user.db";
+    s.user.reset();
+    {
+        auto db = store::Db::open(path);
+        REQUIRE(db);
+        REQUIRE(db->exec("ALTER TABLE setting RENAME TO setting_gone"));
+    }
+    QString error;
+    CHECK_FALSE(store::UserStore::open(path, &error));
+    CHECK(error.startsWith("the settings can't be read"));
+}
+
+TEST_CASE("a commit that fails leaves nothing for a later one to save", "[store]") {
+    QTemporaryDir dir;
+    auto db = store::Db::open(dir.path() + "/t.db");
+    REQUIRE(db);
+    REQUIRE(db->exec("CREATE TABLE parent (id INTEGER PRIMARY KEY);"
+                     "CREATE TABLE child (p INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)"));
+    {
+        store::Transaction tx(*db);
+        REQUIRE(db->exec("INSERT INTO child VALUES (1)"));
+        CHECK_FALSE(tx.commit());  // no such parent
+    }
+    {
+        store::Transaction tx(*db);
+        REQUIRE(db->exec("INSERT INTO parent VALUES (1)"));  // with the child still there, this commit would save both
+        CHECK(tx.commit());
+    }
+    auto n = db->prepare("SELECT COUNT(*) FROM child");
+    REQUIRE(n.step());
+    CHECK(n.i64(0) == 0);
 }

@@ -225,11 +225,18 @@ OrderService::OrderService(hub::DataHub& hub, OrderJournal& journal, store::User
     setProperty("swaLiveUser", "Order ticket");
     if (user_) {
         const auto map = store::get_setting(*user_, store::keys::trading_enabled);
-        for (auto it = map.begin(); it != map.end(); ++it) enabled_.insert(it.key(), it.value().toBool());
+        for (auto it = map.begin(); it != map.end(); ++it) enabled_.insert(it.key(), it.value().typeId() == QMetaType::Bool && it.value().toBool());
         seen_ = store::get_setting(*user_, store::keys::trading_accounts_seen);
-        limits_.max_contracts = store::get_setting(*user_, store::keys::trading_max_contracts);
-        limits_.max_shares = store::get_setting(*user_, store::keys::trading_max_shares);
-        limits_.max_notional = store::get_setting(*user_, store::keys::trading_max_notional);
+        // A stored limit that can't be read is 0, which refuses every opening order until it is set again: the default could
+        // be above what the owner chose.
+        auto limit = [this](const auto& key) {
+            if (!store::setting_damaged(*user_, key)) return store::get_setting(*user_, key);
+            qWarning().noquote() << "Orders: the saved" << key.name << "can't be read - opening orders are refused until it is set again";
+            return decltype(key.def){};
+        };
+        limits_.max_contracts = limit(store::keys::trading_max_contracts);
+        limits_.max_shares = limit(store::keys::trading_max_shares);
+        limits_.max_notional = limit(store::keys::trading_max_notional);
         limits_.market_quote_max_age_s = store::get_setting(*user_, store::keys::trading_market_quote_max_age_s);
         if (user_->newer_than_build())
             qWarning().noquote() << "Orders: the data folder's store is version" << user_->opened_version() << "and this build knows"
@@ -258,15 +265,21 @@ void OrderService::set_limits(const Limits& in) {
     const Limits was = limits_;
     const bool contracts = l.max_contracts != was.max_contracts, shares = l.max_shares != was.max_shares;
     const bool notional = l.max_notional != was.max_notional, quote_age = l.market_quote_max_age_s != was.market_quote_max_age_s;
-    if (!contracts && !shares && !notional && !quote_age) return;  // Settings saved with nothing changed: nothing to redo
-    limits_ = l;
-    // Every check reads the limits: an op confirmed under the old ones is refused at the router's last look.
-    bump_epoch();
+    if (contracts || shares || notional || quote_age) {  // else Settings was saved with nothing changed: nothing to redo
+        limits_ = l;
+        // Every check reads the limits: an op confirmed under the old ones is refused at the router's last look.
+        bump_epoch();
+    }
     if (!user_) return;
-    if (contracts) store::set_setting(*user_, store::keys::trading_max_contracts, l.max_contracts);
-    if (shares) store::set_setting(*user_, store::keys::trading_max_shares, l.max_shares);
-    if (notional) store::set_setting(*user_, store::keys::trading_max_notional, l.max_notional);
-    if (quote_age) store::set_setting(*user_, store::keys::trading_market_quote_max_age_s, l.market_quote_max_age_s);
+    // One whose last write failed is written again.
+    const QStringList unsaved = user_->unsaved_settings();
+    auto save = [&](bool changed, const auto& key, auto value) {
+        if (changed || unsaved.contains(key.name)) store::set_setting(*user_, key, value);
+    };
+    save(contracts, store::keys::trading_max_contracts, l.max_contracts);
+    save(shares, store::keys::trading_max_shares, l.max_shares);
+    save(notional, store::keys::trading_max_notional, l.max_notional);
+    save(quote_age, store::keys::trading_market_quote_max_age_s, l.market_quote_max_age_s);
 }
 
 namespace {
@@ -354,11 +367,8 @@ QVector<OrderService::AccountChoice> OrderService::accounts() const {
 void OrderService::set_account_enabled(const QString& broker_id, const QString& account, bool on) {
     enabled_.insert(broker_id + "/" + account, on);
     bump_epoch();
-    if (user_) {
-        QVariantMap map;
-        for (auto it = enabled_.begin(); it != enabled_.end(); ++it) map.insert(it.key(), it.value());
-        store::set_setting(*user_, store::keys::trading_enabled, map);
-    }
+    // This account only: another window of the app may have switched others since this one started.
+    if (user_) user_->set_setting_entry(store::keys::trading_enabled.name, broker_id + "/" + account, on);
     Q_EMIT accounts_changed();
 }
 

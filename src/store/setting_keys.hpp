@@ -30,12 +30,18 @@ template <class T>
 T get_setting(UserStore* u, const SettingKey<T>& key) {
     return u ? get_setting(*u, key) : key.def;
 }
+// True once the value is on disk, or queued for a key that doesn't wait; false when it could not be saved. A value that is
+// already the stored one (or the default, with nothing stored) isn't written: a second window of the app, whose copy may be
+// old, then puts back nothing its user didn't change.
 template <class T>
-void set_setting(UserStore& u, const SettingKey<T>& key, const std::type_identity_t<T>& value);
+bool set_setting(UserStore& u, const SettingKey<T>& key, const std::type_identity_t<T>& value);
+// A value is stored and it isn't a T: get_setting reads the default. Where that isn't safe (a trading limit), ask this.
+template <class T>
+bool setting_damaged(UserStore& u, const SettingKey<T>& key);
 
 namespace keys {
 
-// For SettingKey::waits: a setting that gates trading or undoes a safeguard, so a crash can't lose a switch-off.
+// For SettingKey::waits: a setting that gates trading or undoes a safeguard, so a crash of the app can't lose a switch-off.
 inline constexpr bool kWaits = true;
 
 // ---------------------------------------------------------------- keys built at run time
@@ -87,7 +93,7 @@ inline const SettingKey<QString> trigger_event_columns{"trigger_event_columns", 
 inline const SettingKey<QString> portfolio_positions_layout{"portfolio_positions_layout", ""};
 inline const SettingKey<QString> orders_positions_layout{"orders_positions_layout", ""};
 inline const SettingKey<QString> portfolio_transactions_layout{"portfolio_transactions_layout", ""};
-inline const SettingKey<int> portfolio_mark_freshness_s{"portfolio_mark_freshness_s", 15};
+inline const SettingKey<int> portfolio_mark_freshness_s{"portfolio_mark_freshness_s", 15, nullptr, kWaits};  // also how old an estimate's quote may be
 
 // ---------------------------------------------------------------- trading: the switches and limits (OrderService)
 inline const SettingKey<QVariantMap> trading_enabled{"trading_enabled", {}, nullptr, kWaits};  // <broker>/<account>: on

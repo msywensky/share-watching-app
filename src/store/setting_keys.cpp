@@ -75,13 +75,20 @@ T get_setting(UserStore& u, const SettingKey<T>& key) {
 }
 
 template <class T>
-void set_setting(UserStore& u, const SettingKey<T>& key, const std::type_identity_t<T>& value) {
-    u.set_setting(key.name, QVariant::fromValue(value));
+bool set_setting(UserStore& u, const SettingKey<T>& key, const std::type_identity_t<T>& value) {
+    if (value == key.def && !u.has_setting(key.name)) return true;
+    return u.set_setting(key.name, QVariant::fromValue(value));
+}
+
+template <class T>
+bool setting_damaged(UserStore& u, const SettingKey<T>& key) {
+    return u.has_setting(key.name) && !read<T>(u.setting(key.name));
 }
 
 #define SWA_SETTING_TYPE(T)                                     \
     template T get_setting<T>(UserStore&, const SettingKey<T>&); \
-    template void set_setting<T>(UserStore&, const SettingKey<T>&, const std::type_identity_t<T>&);
+    template bool set_setting<T>(UserStore&, const SettingKey<T>&, const std::type_identity_t<T>&); \
+    template bool setting_damaged<T>(UserStore&, const SettingKey<T>&);
 SWA_SETTING_TYPE(bool)
 SWA_SETTING_TYPE(int)
 SWA_SETTING_TYPE(double)

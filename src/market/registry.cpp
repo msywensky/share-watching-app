@@ -84,7 +84,8 @@ void BrokerRegistry::save(const QString& id, const BrokerSettings& s, store::Use
             else base::SecretStore::write(name, v);
             if (!v.isEmpty()) base::add_secret(v);
         } else {
-            user.set_setting(name, s.values.value(f.key));
+            // The default with nothing stored isn't a change (store::set_setting).
+            if (user.has_setting(name) || s.values.value(f.key) != f.default_value) user.set_setting(name, s.values.value(f.key));
         }
     }
 }
@@ -115,7 +116,7 @@ QString BrokerRegistry::selected(Feature f, store::UserStore& user, const QStrin
 QString BrokerRegistry::chosen(Feature f, store::UserStore& user) { return user.setting(use_for_name(f)).toString(); }
 
 void BrokerRegistry::set_selected(Feature f, store::UserStore& user, const QString& id) {
-    user.set_setting(use_for_name(f), id);
+    if (!id.isEmpty() || user.has_setting(use_for_name(f))) user.set_setting(use_for_name(f), id);
 }
 
 // ================================================================ contract cache
