@@ -6,7 +6,7 @@
 
 #include "trading_rig.hpp"
 
-#include <thread>
+#include <sqlite3.h>
 
 #include "ui/orders_panel.hpp"
 
@@ -656,9 +656,11 @@ void write_mixed_history(orders::OrderJournal& j) {
     write_order(j, "old-open", old + 10, std::nullopt);
     write_order(j, "old-late", old + 20, OrderState::Filled);  // filled, then a late Working: the last state isn't final
     event("old-late", OrderState::Working, "order_status", old + 25);
-    write_order(j, "old-error", old + 30, OrderState::Rejected);  // an error's rejection, then its fill
+    write_order(j, "old-error", old + 30, std::nullopt);  // rejected by an error alone, then a fill, which outranks it
     event("old-error", OrderState::Rejected, "error", old + 32, "201");
     fill("old-error", "e1", 4, 10.5, old + 33);
+    write_order(j, "old-refused", old + 35, std::nullopt);
+    event("old-refused", OrderState::Rejected, "error", old + 36, "201");
     write_order(j, "old-corrected", old + 40, std::nullopt);
     fill("old-corrected", "c1", 6, 10, old + 42);
     fill("old-corrected", "c2", 5, 10.25, old + 43, "c1");
@@ -701,12 +703,22 @@ TEST_CASE("the start-up read and the one-order read give the same orders, with o
         return out;
     };
     const auto everything = journal.load(), restart = journal.load(year_start);
-    CHECK(everything.size() == 8);
+    CHECK(everything.size() == 9);
     QStringList refs;
     for (const auto& o : restart) refs << o.order_ref;
-    // Everything but last year's orders whose last state is final, oldest first. The error's rejection is a final last
-    // state: its fill came as an execution, which carries none.
-    CHECK(refs == QStringList{"old-open", "old-late", "old-silent", "new-final", "new-open"});
+    // Everything but last year's finished orders, oldest first.
+    CHECK(refs == QStringList{"old-open", "old-late", "old-error", "old-silent", "new-final", "new-open"});
+    // What the replay makes of them, written out: the comparisons below only say that the reads agree.
+    auto at = [&](const QString& ref) { return *std::find_if(everything.begin(), everything.end(), [&](const auto& o) { return o.order_ref == ref; }); };
+    CHECK(at("old-late").state == OrderState::Filled);
+    CHECK((at("old-error").state == OrderState::PartiallyFilled && !at("old-error").state_from_error && at("old-error").filled == 4));
+    CHECK((at("old-refused").state == OrderState::Rejected && at("old-refused").state_from_error && at("old-refused").message == "201"));
+    const auto corrected = at("old-corrected");
+    CHECK((corrected.state == OrderState::Filled && corrected.filled == 5 && corrected.avg_fill == 10.25 && corrected.commission == 1.25));
+    REQUIRE(corrected.executions.size() == 1);
+    CHECK(corrected.executions[0].exec_id == "c2");
+    CHECK_FALSE(at("old-silent").state);
+    CHECK((at("old-silent").last_op_id == "op-silent" && !at("old-silent").last_op_dispatched && at("old-silent").max_quantity == 3));
     for (const auto& o : everything) {
         INFO(o.order_ref.toStdString());
         const auto one = journal.load_order(o.order_ref);
@@ -771,7 +783,7 @@ TEST_CASE("the user store's v6 migration keeps every journal row and drops what 
         REQUIRE(db->exec("UPDATE watch_item SET instrument_id = 77; INSERT INTO order_preview (payload_json, at) VALUES ('{}', 1);"));
         ops = rows(*db, "order_op");
         events = rows(*db, "order_event");
-        REQUIRE(ops.size() == 8);
+        REQUIRE(ops.size() == 9);
         REQUIRE(events.size() > 15);
     }
     auto user = store::UserStore::open(path);
@@ -796,27 +808,127 @@ TEST_CASE("the user store's v6 migration keeps every journal row and drops what 
     CHECK(exists(*before, "order_preview"));
 }
 
-TEST_CASE("two windows that update the user store at once both open it", "[store][journal]") {
+TEST_CASE("a journal that can't be read to its end says so", "[store][journal]") {
+    QTemporaryDir dir;
+    auto user = store::UserStore::open(dir.path() + "/user2.db");
+    orders::OrderJournal journal(*user);
+    write_mixed_history(journal);
+    const Millis year_start = QDateTime(QDate(2027, 1, 1), QTime(0, 0)).toMSecsSinceEpoch();
+    auto all_failed = [&](bool expected) {
+        bool everything = !expected, restart = !expected, one = !expected;
+        (void)journal.load(0, &everything);
+        (void)journal.load(year_start, &restart);
+        const auto order = journal.load_order("old-open", &one);
+        CHECK(everything == expected);
+        CHECK(restart == expected);
+        CHECK(one == expected);
+        CHECK(order.has_value() != expected);
+    };
+    all_failed(false);
+    // SQLite breaks each statement off after its first few steps, as it does on a damaged page.
+    sqlite3_progress_handler(user->db().raw(), 20, [](void*) { return 1; }, nullptr);
+    all_failed(true);
+    sqlite3_progress_handler(user->db().raw(), 0, nullptr, nullptr);
+    all_failed(false);
+    // The orders alone, without their events, aren't the whole either.
+    REQUIRE(user->db().exec("ALTER TABLE order_event RENAME TO gone"));
+    all_failed(true);
+}
+
+TEST_CASE("an order record that can't be read keeps placing and changing orders off, and cancelling on", "[trading][journal]") {
+    TradeRig rig;
+    const auto placed = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.90));
+    REQUIRE(placed.sent);
+    REQUIRE(rig.spin_until([&] { return rig.order(placed.order_ref).state == OrderState::Working; }));
+    REQUIRE_FALSE(rig.svc->place_refusal("demo", "DEMO001"));
+    rig.journal->flush();
+    auto refused = [&] {
+        const auto no = rig.svc->place_refusal("demo", "DEMO001");
+        return no && no->code == "journal.unread";
+    };
+    SECTION("at the start") {
+        REQUIRE(rig.user->db().exec("ALTER TABLE order_event RENAME TO gone"));
+        rig.restart();
+        REQUIRE(rig.spin_until([&] { return !rig.svc->place_refusal("demo", "DEMO001") || refused(); }));
+        CHECK(refused());
+    }
+    SECTION("when the broker reports an order that isn't in memory") {
+        REQUIRE(rig.user->db().exec("ALTER TABLE order_op RENAME TO gone"));
+        int told = 0;
+        QObject::connect(rig.svc.get(), &orders::OrderService::accounts_changed, [&] { ++told; });
+        auto u = update_for(rig, placed.order_ref, OrderState::Working);
+        u.handle = {"demo", "from-an-earlier-year", "99"};
+        publish(rig, u);
+        CHECK(refused());
+        CHECK(told > 0);  // the forms check again
+    }
+    CHECK(has(rig.issues(rig.place(TradeRig::stock(), Side::Buy, 5, 9.80)), "journal.unread", Issue::Refusal));
+    const auto amend = rig.svc->amend_draft(placed.order_ref, 12, 9.85);
+    REQUIRE(amend);
+    const auto issues = rig.svc->validate(*amend);
+    INFO(codes(issues).toStdString());
+    // At the start the order itself couldn't be read: the broker's report made it one from outside the app, never changed here.
+    CHECK(has(issues, rig.order(placed.order_ref).app_owned ? "journal.unread" : "order.outside", Issue::Refusal));
+    swa::orders::Draft cancel;
+    cancel.kind = market::OrderOp::Cancel;
+    cancel.target_ref = placed.order_ref;
+    cancel.request = rig.order(placed.order_ref).request;
+    CHECK_FALSE(has(rig.svc->validate(cancel), "journal.unread", Issue::Refusal));
+}
+
+TEST_CASE("the start-up read keeps an old order whose fill outranks an error, whatever else the events hold", "[trading][journal]") {
+    QTemporaryDir dir;
+    auto user = store::UserStore::open(dir.path() + "/user2.db");
+    orders::OrderJournal journal(*user);
+    write_mixed_history(journal);
+    const Millis year_start = QDateTime(QDate(2027, 1, 1), QTime(0, 0)).toMSecsSinceEpoch();
+    auto refs = [&] {
+        QStringList out;
+        for (const auto& o : journal.load(year_start)) out << o.order_ref;
+        return out;
+    };
+    const auto before = refs();
+    CHECK(before.contains("old-error"));          // rejected by an error alone, then filled: the replay says partially filled
+    CHECK_FALSE(before.contains("old-refused"));  // rejected by an error alone, and nothing else
+    // A final event with no ref, which only an edit from outside can make, hides no order.
+    REQUIRE(user->db().exec("INSERT INTO order_event (order_ref, source, state) VALUES (NULL, 'order_status', 'filled')"));
+    CHECK(refs() == before);
+}
+
+TEST_CASE("an order reported as not recorded is not in the journal, and a queued event isn't lost with it", "[store][journal]") {
     QTemporaryDir dir;
     const QString path = dir.path() + "/user2.db";
-    REQUIRE(store::UserStore::open(path));
-    {
-        auto db = store::Db::open(path);
-        REQUIRE(db);
-        REQUIRE(make_user_store_v5(*db));
-    }
-    // The other window holds the write lock while this one starts to migrate, and finishes the same step first.
+    auto user = store::UserStore::open(path);
+    REQUIRE(user);
+    orders::OrderJournal journal(*user);
+    write_order(journal, "first", 1000, std::nullopt);
+    journal.flush();
+    // Another program holds the lock until just after the writer has given up on its transaction.
     auto other = store::Db::open(path);
     REQUIRE(other);
+    sqlite3_busy_handler(user->db().raw(), [](void* o, int) {
+        static_cast<store::Db*>(o)->exec("ROLLBACK");
+        return 0;
+    }, other.get());
+    market::OrderOp op;
+    op.op_id = "op-second";
+    op.kind = market::OrderOp::Place;
+    op.request.order_ref = "second";
     REQUIRE(other->exec("BEGIN IMMEDIATE"));
-    std::unique_ptr<store::UserStore> mine;
-    std::thread t([&] { mine = store::UserStore::open(path); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    CHECK(other->exec("DROP VIEW order_current; DROP TABLE order_preview; ALTER TABLE watch_item DROP COLUMN instrument_id;"
-                      "CREATE INDEX order_event_state ON order_event(order_ref, id) WHERE state IS NOT NULL; PRAGMA user_version=6; COMMIT;"));
-    t.join();
-    REQUIRE(mine);
-    CHECK(mine->db().user_version() == store::UserStore::known_version());
+    CHECK_FALSE(journal.record_op(op, 2000));  // so nothing is sent
+    CHECK(journal.op_count("second") == 0);    // and no start shows it as an order that may have been
+    REQUIRE(other->exec("BEGIN IMMEDIATE"));
+    market::OrderUpdate u;
+    u.handle = {"demo", "first", "7"};
+    u.state = OrderState::Filled;
+    u.source = "order_status";
+    u.time = 3000;
+    journal.append_update("first", u);
+    journal.flush();
+    REQUIRE(journal.load_order("first"));
+    CHECK(journal.load_order("first")->state == OrderState::Filled);
+    CHECK(journal.record_op(op, 4000));
+    CHECK(journal.op_count("second") == 1);
 }
 
 TEST_CASE("a restart leaves a finished order from an earlier year in the journal; show_earlier reads it in", "[trading][journal]") {

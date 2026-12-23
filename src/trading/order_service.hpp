@@ -392,6 +392,7 @@ private:
     TrackedOrder* match(const QString& broker, const QString& order_ref, const QString& broker_order_id, const QString& perm_ref,
                         const QString& account, const QString& client_id);
     void load_journal(bool startup);
+    void journal_not_read();  // a read of the journal broke off: see journal_unread_
     // The order as its journal events fold to it, as a restart reads it in.
     TrackedOrder from_journal(const JournalOrder& j) const;
     // An app order a broker reports that isn't in memory, read back from the journal and added; nullptr if the journal
@@ -479,6 +480,9 @@ private:
     int freshness_ms_{15000};
     int ack_timeout_ms_{10000};
     bool live_signed_off_{false};
+    // A read of the journal broke off in this run (a damaged file), so orders may be missing here: places and amends are
+    // refused (journal.unread) until a later start reads it whole.
+    bool journal_unread_{false};
     std::function<bool(CrashPoint)> crash_;
     QHash<QString, bool> enabled_;           // broker/account -> trading on
     QStringList seen_;                       // broker/account seen on any login

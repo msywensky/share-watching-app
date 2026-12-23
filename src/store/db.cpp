@@ -2,7 +2,6 @@
 #include "store/db.hpp"
 
 #include <QFile>
-#include <QFileInfo>
 #include <QDebug>
 
 #include <cmath>
@@ -127,41 +126,84 @@ Stmt Db::prepare(const QString& sql) {
 
 int Db::user_version() {
     auto s = prepare("PRAGMA user_version");
-    return s.step() ? static_cast<int>(s.i64(0)) : 0;
+    return s.step() ? static_cast<int>(s.i64(0)) : -1;
 }
-void Db::set_user_version(int v) { exec(QString("PRAGMA user_version=%1").arg(v)); }
+bool Db::set_user_version(int v) { return exec(QString("PRAGMA user_version=%1").arg(v)); }
 qint64 Db::last_insert_id() const { return sqlite3_last_insert_rowid(db_); }
 int Db::changes() const { return sqlite3_changes(db_); }
 QString Db::last_error() const { return db_ ? QString::fromUtf8(sqlite3_errmsg(db_)) : QString(); }
 
-Transaction::Transaction(Db& db) : db_(db) { db_.exec("BEGIN IMMEDIATE"); }
+Transaction::Transaction(Db& db) : db_(db), begun_(db.exec("BEGIN IMMEDIATE")) {}
 Transaction::~Transaction() {
-    if (!done_) db_.exec("ROLLBACK");
+    if (begun_ && !done_) db_.exec("ROLLBACK");
 }
 bool Transaction::commit() {
+    if (!begun_) return false;
     // A COMMIT that fails can leave the transaction open: the destructor then rolls it back, or a write reported as failed
     // would go in with a later one.
     done_ = db_.exec("COMMIT");
     return done_;
 }
 
+namespace {
+
+// A whole copy of the store at `path`, what is still in its WAL included, through SQLite's backup: copying the file alone
+// misses commits another open window keeps in the WAL. A copy that is there already goes only once the new one is whole.
+bool copy_store(const QString& path, const QString& to) {
+    const QString part = to + ".part";
+    QFile::remove(part);
+    sqlite3 *src = nullptr, *dst = nullptr;
+    bool ok = sqlite3_open_v2(path.toUtf8().constData(), &src, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK &&
+              sqlite3_open_v2(part.toUtf8().constData(), &dst, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK;
+    if (ok) {
+        sqlite3_busy_timeout(src, 5000);
+        auto* b = sqlite3_backup_init(dst, "main", src, "main");
+        ok = b && sqlite3_backup_step(b, -1) == SQLITE_DONE;
+        ok = sqlite3_backup_finish(b) == SQLITE_OK && ok;
+    }
+    ok = sqlite3_close_v2(dst) == SQLITE_OK && ok;
+    sqlite3_close_v2(src);
+    if (!ok) {
+        QFile::remove(part);
+        return false;
+    }
+    QFile::remove(to);
+    return QFile::rename(part, to);
+}
+
+}  // namespace
+
 bool migrate(Db& db, const std::vector<QString>& migrations, QString* error, int* from_out) {
+    const int known = static_cast<int>(migrations.size());
+    auto fail = [&](const char* why) {
+        if (error) *error = QString("%1: %2").arg(QString::fromUtf8(why), db.last_error());
+        return false;
+    };
+    const char* const unreadable = "its version can't be read";
     const int from = db.user_version();
+    if (from < 0) return fail(unreadable);
     if (from_out) *from_out = from;
-    if (from >= static_cast<int>(migrations.size())) return true;
-    if (from > 0 && QFileInfo::exists(db.path())) {
-        db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-        const QString bak = db.path() + ".bak-v" + QString::number(from);
-        QFile::remove(bak);
-        if (!QFile::copy(db.path(), bak)) qWarning() << "no copy of the store from before the update:" << bak;
-    }
-    for (int v = from; v < static_cast<int>(migrations.size()); ++v) {
+    if (from >= known) return true;
+    bool copied = false;
+    for (int v = from; v < known; ++v) {
         Transaction tx(db);
-        if (db.user_version() > v) continue;  // another window of the app made this step while this one waited for the lock
+        if (!tx.begun()) return fail("it needs an update and another program is using it. Close other windows of the app and try again");
+        const int at = db.user_version();
+        if (at < 0) return fail(unreadable);
+        if (at > v) continue;  // another window of the app made this step while this one waited for the lock
+        if (from > 0 && !copied) {
+            // The lock is held, so the copy is of exactly this version.
+            copied = true;
+            const QString bak = db.path() + ".bak-v" + QString::number(v);
+            if (!copy_store(db.path(), bak)) qWarning() << "no copy of the store from before the update:" << bak;
+        }
         if (!db.exec(migrations[static_cast<std::size_t>(v)], error)) return false;
-        db.set_user_version(v + 1);
-        if (!tx.commit()) return false;
+        if (!db.set_user_version(v + 1) || !tx.commit()) return fail("its update could not be saved");
     }
+    // A newer build may have taken the file past the versions known here while this one waited: that counts as opened so.
+    const int now = db.user_version();
+    if (now < 0) return fail(unreadable);
+    if (now > known && from_out) *from_out = now;
     return true;
 }
 

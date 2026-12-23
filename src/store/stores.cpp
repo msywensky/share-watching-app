@@ -201,7 +201,11 @@ void StoreWriter::loop() {
         {
             std::lock_guard lock(db_m_);
             Transaction tx(db_);
-            for (auto& it : batch) it.job(db_);
+            // No transaction (another program held the lock too long): a job whose caller waits for the answer doesn't run, or an
+            // order intent reported as not recorded could be in the file after all. The others are tried one by one: nobody
+            // would run them again, and a fill among them must not be lost for want of a transaction.
+            for (auto& it : batch)
+                if (tx.begun() || !it.done) it.job(db_);
             committed = tx.commit();
         }
         ++batches_;

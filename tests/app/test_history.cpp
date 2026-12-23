@@ -2,6 +2,11 @@
 // SWA tests: history service and store. Synthetic fixtures only (P21).
 #include "test_support.hpp"
 
+#include <functional>
+#include <utility>
+
+#include <sqlite3.h>
+
 
 TEST_CASE("coverage subtraction and range splitting", "[history]") {
     using history::Range;
@@ -146,6 +151,122 @@ TEST_CASE("store schemas start at version 1 and leave the legacy files untouched
     }
 }
 
+
+namespace {
+
+// Runs `act` once, the first time `db` finds the store locked, then lets it try again: another window's work at the very
+// moment this one waits for the lock.
+struct WhenBusy {
+    std::function<void()> act;
+    bool done{false};
+    WhenBusy(store::Db& db, std::function<void()> f) : act(std::move(f)) {
+        sqlite3_busy_handler(db.raw(), [](void* self, int) {
+            auto* w = static_cast<WhenBusy*>(self);
+            if (std::exchange(w->done, true)) return 0;
+            w->act();
+            return 1;
+        }, this);
+    }
+};
+
+int rows_of(store::Db& db, const QString& table) {
+    auto s = db.prepare("SELECT count(*) FROM " + table);
+    return s.step() ? int(s.i64(0)) : -1;
+}
+
+}  // namespace
+
+TEST_CASE("a store update is made whole or not at all", "[store][migrate]") {
+    QTemporaryDir dir;
+    const QString path = dir.path() + "/m.db";
+    const QString v1 = "CREATE TABLE a (x INTEGER, y INTEGER); INSERT INTO a VALUES (1, 2);";
+    const std::vector<QString> migrations = {v1, "ALTER TABLE a DROP COLUMN y; CREATE TABLE b (z INTEGER); INSERT INTO b VALUES (3);"};
+    {
+        auto db = store::Db::open(path);
+        REQUIRE(db);
+        REQUIRE(store::migrate(*db, {v1}));
+    }
+    auto mine = store::Db::open(path), other = store::Db::open(path);
+    REQUIRE((mine && other));
+    QString error;
+    int from = -1;
+    auto untouched = [&] { return mine->user_version() == 1 && rows_of(*mine, "a WHERE y = 2") == 1; };
+
+    SECTION("another program keeps the store locked") {
+        mine->exec("PRAGMA busy_timeout=20");
+        REQUIRE(other->exec("BEGIN IMMEDIATE"));
+        CHECK_FALSE(store::migrate(*mine, migrations, &error, &from));
+        CHECK(error.contains("another program is using it"));
+        REQUIRE(other->exec("ROLLBACK"));
+        CHECK(untouched());
+        CHECK(store::migrate(*mine, migrations, &error, &from));  // the next start
+        CHECK(from == 1);
+        CHECK(rows_of(*mine, "b") == 1);
+    }
+    SECTION("the lock is freed just after this one gave up on it") {
+        // Each statement would now succeed on its own.
+        sqlite3_busy_handler(mine->raw(), [](void* o, int) {
+            static_cast<store::Db*>(o)->exec("ROLLBACK");
+            return 0;
+        }, other.get());
+        REQUIRE(other->exec("BEGIN IMMEDIATE"));
+        CHECK_FALSE(store::migrate(*mine, migrations, &error, &from));
+        CHECK_FALSE(error.isEmpty());
+        CHECK(untouched());
+    }
+    SECTION("a statement fails part way") {
+        const std::vector<QString> broken = {v1, "ALTER TABLE a DROP COLUMN y; CREATE TABLE a (again INTEGER);"};
+        CHECK_FALSE(store::migrate(*mine, broken, &error, &from));
+        CHECK(error.contains("already exists"));
+        CHECK(untouched());
+        CHECK(store::migrate(*mine, migrations, &error, &from));
+    }
+    SECTION("another window makes the same update first") {
+        REQUIRE(other->exec("BEGIN IMMEDIATE"));
+        WhenBusy busy(*mine, [&] { REQUIRE(other->exec(migrations[1] + "PRAGMA user_version=2; COMMIT;")); });
+        CHECK(store::migrate(*mine, migrations, &error, &from));
+        CHECK(busy.done);
+        CHECK(from == 1);
+        CHECK(mine->user_version() == 2);
+        CHECK(rows_of(*mine, "b") == 1);  // once
+        CHECK_FALSE(QFileInfo::exists(path + ".bak-v1"));  // the copy is that window's to make, not one of the updated file
+    }
+    SECTION("a newer build updates it first") {
+        REQUIRE(other->exec("BEGIN IMMEDIATE"));
+        WhenBusy busy(*mine, [&] { REQUIRE(other->exec(migrations[1] + "CREATE TABLE c (n INTEGER); PRAGMA user_version=3; COMMIT;")); });
+        CHECK(store::migrate(*mine, migrations, &error, &from));
+        CHECK(busy.done);
+        CHECK(from == 3);  // newer than this build knows: what UserStore::newer_than_build goes by
+        CHECK(mine->user_version() == 3);
+    }
+}
+
+TEST_CASE("the copy made before a store update holds everything, also what another window has open", "[store][migrate]") {
+    QTemporaryDir dir;
+    const QString path = dir.path() + "/m.db";
+    const std::vector<QString> migrations = {"CREATE TABLE a (x INTEGER); INSERT INTO a VALUES (1);", "DROP TABLE a;"};
+    auto mine = store::Db::open(path);
+    REQUIRE(mine);
+    REQUIRE(store::migrate(*mine, {migrations[0]}));
+    // A window that is reading keeps later commits out of the main file: they are in the WAL alone.
+    auto other = store::Db::open(path);
+    REQUIRE((other && other->exec("BEGIN")));
+    REQUIRE(rows_of(*other, "a") == 1);
+    REQUIRE(mine->exec("INSERT INTO a VALUES (2)"));
+    QFile stale(path + ".bak-v1");  // one from an earlier try goes
+    REQUIRE(stale.open(QIODevice::WriteOnly));
+    stale.write("old");
+    stale.close();
+    REQUIRE(store::migrate(*mine, migrations));
+    CHECK(rows_of(*mine, "sqlite_master WHERE name = 'a'") == 0);
+    {
+        auto copy = store::Db::open(path + ".bak-v1", true);
+        REQUIRE(copy);
+        CHECK(copy->user_version() == 1);
+        CHECK(rows_of(*copy, "a") == 2);
+    }
+    CHECK(QDir(dir.path()).entryList({"*.part*"}).isEmpty());
+}
 
 TEST_CASE("a watchlist row is kept by its symbol, without an instrument id", "[store]") {
     TempStores s;

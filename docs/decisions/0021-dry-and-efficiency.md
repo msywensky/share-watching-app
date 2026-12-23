@@ -83,7 +83,8 @@ The owner's answers to the three questions it raised (2026-12-23):
 
 - One formatting module and one settings catalogue become the places new UI code takes these from. `code-reviewer`
   checks that new code doesn't define its own.
-- Builds from before DE7 refuse trading on the file its migration made (version 6), as for v4 and v5. AB3's bump takes the
+- Builds from B10 (2026-12-21) up to DE7 refuse trading on the file its migration made (version 6), as for v4 and v5; older
+  ones have no such check. AB3's bump takes the
   next number, 7.
 - The market store's unused columns stay until a market-store migration is needed for another reason (D9);
   `instrument.fetched_at` stays for good, as a debugging aid.
@@ -231,15 +232,33 @@ After the trading-safety review:
 ## As built in DE7 (2026-12-23)
 
 - **One replay, two reads:** `OrderJournal::load(since)` for the start and `load_order(ref)` for one order share it. The one-order
-  read uses the ref indexes and no longer scans `order_op`. Which orders a start reads hasn't changed.
+  read uses the ref indexes and no longer scans `order_op`. Which orders a start reads changed in one case, below.
 - **The event index earned its place, the `created_at` one didn't** (another 5 % at 50,000 orders, against the plan's quarter),
   so only `order_event_state` was added. Asking for the last state order by order, or choosing the orders from indexes alone,
   was slower than the query as it stood, so that stayed.
 - **The gain depends on real order refs.** They are UUIDs, so an order's rows are scattered through the index. The benchmark
   used "ref-1", "ref-2", which showed almost no gain; it now uses UUIDs.
 - **User version 6** drops the `order_current` view, the `order_preview` table and `watch_item.instrument_id`, and adds the index.
-  No `order_op` or `order_event` row changes (tested row by row), and `user2.db.bak-v5` holds the file from before.
-- **Older builds on a version 6 file** refuse to place or change orders, as after v4 and v5. Builds from before DE6 also show an
+  No `order_op` or `order_event` row changes (tested row by row), and `user2.db.bak-v5` holds the store from before.
+- **Older builds on a version 6 file:** builds from B10 (2026-12-21) on refuse to place or change orders when they open it;
+  earlier ones have no such check. A build already running when the file is updated goes on trading, and what it records is
+  kept. Builds from before DE6 also show an
   empty watchlist there, because they ask for the dropped column. The rows are still in the file.
 - **Two windows updating the store at once:** the second one sees that the step is done instead of failing on it
-  (`store::migrate`). A copy that can't be made before an update is now logged.
+  (`store::migrate`).
+
+After the trading-safety review:
+- **An update step is made whole or not at all, also when another program holds the lock.** A `BEGIN` that failed was ignored, so
+  each statement went in on its own, and a store left half updated never opened again. The app now says that another program is
+  using the store, and the next start tries again.
+- **The same for order intents:** when the writer gets no transaction, a write whose caller waits for the answer doesn't run. An
+  intent reported as not recorded (so nothing was sent) could be in the file and come back at the next start as an order that
+  may have been sent. Queued writes (fills, statuses) are still tried one by one.
+- **A newer build that updates the store first counts:** the version check (`store.newer`) sees the version the file has then.
+- **The copy from before an update is SQLite's own backup,** made under the lock: it holds what other windows still have in the
+  WAL, and is never one of a store already updated. An earlier copy goes only once the new one is whole. If it can't be made, the
+  update goes on and the log says so.
+- **A journal that can't be read to its end refuses placing and changing orders** (`journal.unread`) until a start reads it
+  whole; cancelling still works. Before, a damaged file looked like a journal without those orders.
+- **The start-up read keeps an old order that an error rejected and that then filled** (the replay counts it as working), and an
+  event without a ref, which the app never writes, no longer hides the open orders of earlier years.

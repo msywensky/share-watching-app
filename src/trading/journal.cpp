@@ -368,9 +368,11 @@ QString op_read_sql(const QString& which) {
 }
 
 // The orders `ops` reads, with the events `which_events` keeps folded in (`bind_events` binds its parameter, given the
-// refs read). The one replay behind the start-up read and the one-order read. The caller holds the store's lock.
+// refs read). The one replay behind the start-up read and the one-order read. The caller holds the store's lock. `failed`:
+// either read broke off.
 QVector<JournalOrder> replay(store::Db& db, store::Stmt ops, const QString& which_events,
-                             const std::function<void(store::Stmt&, const QVector<QString>&)>& bind_events) {
+                             const std::function<void(store::Stmt&, const QVector<QString>&)>& bind_events, bool* failed) {
+    bool broke_off = false;
     std::map<QString, JournalOrder> orders;
     QVector<QString> order;  // first-seen order
     {
@@ -404,6 +406,7 @@ QVector<JournalOrder> replay(store::Db& db, store::Stmt ops, const QString& whic
             if (!s.is_null(2))
                 if (auto r = orders.find(s.text(2)); r != orders.end() && r->first != ref) r->second.last_op_id = s.text(10);
         }
+        broke_off = s.failed();
     }
     {
         auto s = db.prepare(
@@ -461,6 +464,7 @@ QVector<JournalOrder> replay(store::Db& db, store::Stmt ops, const QString& whic
                 }
             }
         }
+        broke_off = broke_off || s.failed();
         for (auto& [ref, list] : execs) {
             auto& o = orders[ref];
             double qty = 0, value = 0;
@@ -486,6 +490,7 @@ QVector<JournalOrder> replay(store::Db& db, store::Stmt ops, const QString& whic
     }
     QVector<JournalOrder> out;
     for (const auto& ref : order) out.push_back(orders[ref]);
+    if (failed) *failed = broke_off;
     return out;
 }
 
@@ -494,38 +499,45 @@ QVector<JournalOrder> replay(store::Db& db, store::Stmt ops, const QString& whic
 QString startup_read_sql() {
     // ?1 = since. Kept: an order with no state or a state that is not final, or placed since then. "Final" is the last
     // state-bearing event's state, found with one pass over the index that holds those events alone (order_event_state).
+    // One such state isn't: a Rejected that only an error report said, on an order with an execution, which the replay
+    // counts as working. (An event with no ref, which the app never writes, would empty the NOT IN for every order.)
     // Only the ops are chosen here: the events are then read for the orders this kept (PERF-04).
     return op_read_sql("order_ref NOT IN (SELECT e.order_ref FROM order_event e "
                        "WHERE e.id IN (SELECT MAX(id) FROM order_event WHERE state IS NOT NULL GROUP BY order_ref) "
-                       "AND e.state IN ('filled', 'cancelled', 'rejected', 'replaced')) "
+                       "AND e.state IN ('filled', 'cancelled', 'rejected', 'replaced') AND e.order_ref IS NOT NULL "
+                       "AND NOT (e.state = 'rejected' AND e.source = 'error' AND EXISTS "
+                       "(SELECT 1 FROM order_event x WHERE x.order_ref = e.order_ref AND x.source = 'execution'))) "
                        "OR order_ref IN (SELECT order_ref FROM order_op WHERE created_at >= ?1)");
 }
 
 QString one_order_read_sql() { return op_read_sql("order_ref = ?1"); }
 
-QVector<JournalOrder> OrderJournal::load(Millis since) {
+QVector<JournalOrder> OrderJournal::load(Millis since, bool* failed) {
     flush();
     std::lock_guard lock(user_.mutex());
     auto& db = user_.db();
     if (since <= 0)  // every app order's events (an outside order has no op)
-        return replay(db, db.prepare(op_read_sql("1")), "order_ref IN (SELECT order_ref FROM order_op)", [](store::Stmt&, const QVector<QString>&) {});
+        return replay(db, db.prepare(op_read_sql("1")), "order_ref IN (SELECT order_ref FROM order_op)", [](store::Stmt&, const QVector<QString>&) {}, failed);
     auto ops = db.prepare(startup_read_sql());
     ops.bind(1, since);
     return replay(db, std::move(ops), "order_ref IN (SELECT value FROM json_each(?1))", [](store::Stmt& s, const QVector<QString>& kept) {
         QJsonArray refs;
         for (const auto& ref : kept) refs.append(ref);
         s.bind(1, QString::fromUtf8(QJsonDocument(refs).toJson(QJsonDocument::Compact)));
-    });
+    }, failed);
 }
 
-std::optional<JournalOrder> OrderJournal::load_order(const QString& order_ref) {
+std::optional<JournalOrder> OrderJournal::load_order(const QString& order_ref, bool* failed) {
     flush();
     std::lock_guard lock(user_.mutex());
     auto& db = user_.db();
     auto ops = db.prepare(one_order_read_sql());
     ops.bind(1, order_ref);
-    const auto found = replay(db, std::move(ops), "order_ref = ?1", [&](store::Stmt& s, const QVector<QString>&) { s.bind(1, order_ref); });
-    if (found.isEmpty()) return std::nullopt;
+    bool broke_off = false;
+    const auto found =
+        replay(db, std::move(ops), "order_ref = ?1", [&](store::Stmt& s, const QVector<QString>&) { s.bind(1, order_ref); }, &broke_off);
+    if (failed) *failed = broke_off;
+    if (broke_off || found.isEmpty()) return std::nullopt;
     return found.front();
 }
 

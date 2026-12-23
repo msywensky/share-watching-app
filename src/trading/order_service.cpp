@@ -699,6 +699,11 @@ std::optional<Issue> OrderService::account_refusal(const QString& broker_id, con
         return refuse("store.newer", tr("This data folder was last used by a newer version of the app, whose orders this version may "
                                         "not read in full. Placing and changing orders is off here: use the newer version. "
                                         "Cancelling still works."));
+    // An order that is still open may be missing here: it would be sent again, or left out of what a close may sell.
+    if (journal_unread_)
+        return refuse("journal.unread", tr("The app couldn't read all of its order record, so open orders may be missing here. Placing "
+                                           "and changing orders is off until it reads the record at a start. Check your orders with the "
+                                           "broker. Cancelling still works."));
     if (paper == market::PaperFlag::Live && !live_signed_off_)
         return refuse("account.live", tr("Live trading is not available yet: it needs the owner's sign-off after the paper run."));
     if (!account_enabled(broker_id, account))
@@ -1743,7 +1748,7 @@ QVector<Issue> OrderService::validate_bracket(const BracketDraft& d, const QSet<
     // The exits' own checks, named by their role. What the entry already said (the account, the broker) isn't said twice.
     // Only the codes about the account and the broker, which are the same for the three legs; a price or a ladder refusal of
     // an exit is its own.
-    static const QSet<QString> shared{"account.off", "account.unknown", "account.live", "account.missing", "store.newer", "broker.none", "broker.blocked",
+    static const QSet<QString> shared{"account.off", "account.unknown", "account.live", "account.missing", "store.newer", "journal.unread", "broker.none", "broker.blocked",
                                       "type", "tif", "options", "contract.unresolved", "contract.untradable", "contract.adjusted"};
     QSet<QString> said;
     for (const auto& i : out)
@@ -3097,12 +3102,22 @@ void OrderService::load_journal(bool startup) {
     const Millis since = startup ? start_of_year(now()) : 0;
     QSet<QString> in_memory;
     for (const auto& o : orders_) in_memory.insert(o.order_ref);
-    for (const auto& j : journal_.load(since)) {
+    bool failed = false;
+    const auto read = journal_.load(since, &failed);
+    if (failed) journal_not_read();
+    for (const auto& j : read) {
         if (in_memory.contains(j.order_ref)) continue;
         const TrackedOrder& added = add_order(from_journal(j));
         order_keys_.insert(added.order_ref, order_key(added));  // as read: its first echo from the broker is no change
     }
     schedule_executions_changed();  // the portfolio's transactions include what was read
+}
+
+void OrderService::journal_not_read() {
+    if (std::exchange(journal_unread_, true)) return;
+    qCritical().noquote() << "Orders: the order journal can't be read to its end - placing and changing orders is off (cancels still work)";
+    // Queued: a broker's report may be half applied here. The forms check again what they may send.
+    QMetaObject::invokeMethod(this, [this] { Q_EMIT accounts_changed(); }, Qt::QueuedConnection);
 }
 
 TrackedOrder* OrderService::restore(const QString& broker_id, const QString& order_ref) {
@@ -3111,7 +3126,9 @@ TrackedOrder* OrderService::restore(const QString& broker_id, const QString& ord
     // outside the app" (DEF-08). Once per order: if the journal doesn't have it, the outside order made from the report
     // carries the ref from then on.
     if (order_ref.isEmpty() || order_ref.startsWith("ext:") || find(order_ref)) return nullptr;
-    const auto found = journal_.load_order(order_ref);
+    bool failed = false;
+    const auto found = journal_.load_order(order_ref, &failed);
+    if (failed) journal_not_read();
     if (!found || found->broker != broker_id) return nullptr;
     TrackedOrder& added = add_order(from_journal(*found));
     qInfo().noquote() << "Order" << order_ref << "read back from the journal: the broker reported it";
