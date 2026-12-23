@@ -2,6 +2,11 @@
 // SWA tests: history service and store. Synthetic fixtures only (P21).
 #include "test_support.hpp"
 
+#include <functional>
+#include <utility>
+
+#include <sqlite3.h>
+
 
 TEST_CASE("coverage subtraction and range splitting", "[history]") {
     using history::Range;
@@ -122,9 +127,10 @@ TEST_CASE("store schemas start at version 1 and leave the legacy files untouched
         REQUIRE(f.open(QIODevice::ReadOnly));
         CHECK(f.readAll() == before[name]);
     }
-    // The user db is at version 5 (the order journal: Phase 8, then order_op.perm_id dropped, then B10's marker for option
-    // brackets, then QB2's for exits on the option's own price); the market db at 2 (the option chain cache, Phase 3).
-    for (const auto& [file, version] : {std::pair{QString(store::kUserDbFile), 5}, std::pair{QString(store::kDemoMarketDbFile), 2}}) {
+    // The user db is at version 6 (the order journal: Phase 8, then order_op.perm_id dropped, then B10's marker for option
+    // brackets, then QB2's for exits on the option's own price, then DE7's clean-up); the market db at 2 (the option chain
+    // cache, Phase 3).
+    for (const auto& [file, version] : {std::pair{QString(store::kUserDbFile), 6}, std::pair{QString(store::kDemoMarketDbFile), 2}}) {
         auto db = store::Db::open(dir.path() + "/" + file, true);
         REQUIRE(db);
         CHECK(db->user_version() == version);
@@ -137,7 +143,7 @@ TEST_CASE("store schemas start at version 1 and leave the legacy files untouched
         CHECK(st.i64(0) == 1);
     }
     auto udb = store::Db::open(dir.path() + "/" + store::kUserDbFile, true);
-    for (const char* table : {"setting", "watchlist", "watch_item", "broker_contract", "order_op", "order_event", "order_current", "order_preview"}) {
+    for (const char* table : {"setting", "watchlist", "watch_item", "broker_contract", "order_op", "order_event", "order_event_state"}) {
         auto st = udb->prepare("SELECT count(*) FROM sqlite_master WHERE name = ?");
         st.bind(1, QString(table));
         REQUIRE(st.step());
@@ -145,6 +151,142 @@ TEST_CASE("store schemas start at version 1 and leave the legacy files untouched
     }
 }
 
+
+namespace {
+
+// Runs `act` once, the first time `db` finds the store locked, then lets it try again: another window's work at the very
+// moment this one waits for the lock.
+struct WhenBusy {
+    std::function<void()> act;
+    bool done{false};
+    WhenBusy(store::Db& db, std::function<void()> f) : act(std::move(f)) {
+        sqlite3_busy_handler(db.raw(), [](void* self, int) {
+            auto* w = static_cast<WhenBusy*>(self);
+            if (std::exchange(w->done, true)) return 0;
+            w->act();
+            return 1;
+        }, this);
+    }
+};
+
+int rows_of(store::Db& db, const QString& table) {
+    auto s = db.prepare("SELECT count(*) FROM " + table);
+    return s.step() ? int(s.i64(0)) : -1;
+}
+
+}  // namespace
+
+TEST_CASE("a store update is made whole or not at all", "[store][migrate]") {
+    QTemporaryDir dir;
+    const QString path = dir.path() + "/m.db";
+    const QString v1 = "CREATE TABLE a (x INTEGER, y INTEGER); INSERT INTO a VALUES (1, 2);";
+    const std::vector<QString> migrations = {v1, "ALTER TABLE a DROP COLUMN y; CREATE TABLE b (z INTEGER); INSERT INTO b VALUES (3);"};
+    {
+        auto db = store::Db::open(path);
+        REQUIRE(db);
+        REQUIRE(store::migrate(*db, {v1}));
+    }
+    auto mine = store::Db::open(path), other = store::Db::open(path);
+    REQUIRE((mine && other));
+    QString error;
+    int from = -1;
+    auto untouched = [&] { return mine->user_version() == 1 && rows_of(*mine, "a WHERE y = 2") == 1; };
+
+    SECTION("another program keeps the store locked") {
+        mine->exec("PRAGMA busy_timeout=20");
+        REQUIRE(other->exec("BEGIN IMMEDIATE"));
+        CHECK_FALSE(store::migrate(*mine, migrations, &error, &from));
+        CHECK(error.contains("another program is using it"));
+        REQUIRE(other->exec("ROLLBACK"));
+        CHECK(untouched());
+        CHECK(store::migrate(*mine, migrations, &error, &from));  // the next start
+        CHECK(from == 1);
+        CHECK(rows_of(*mine, "b") == 1);
+    }
+    SECTION("the lock is freed just after this one gave up on it") {
+        // Each statement would now succeed on its own.
+        sqlite3_busy_handler(mine->raw(), [](void* o, int) {
+            static_cast<store::Db*>(o)->exec("ROLLBACK");
+            return 0;
+        }, other.get());
+        REQUIRE(other->exec("BEGIN IMMEDIATE"));
+        CHECK_FALSE(store::migrate(*mine, migrations, &error, &from));
+        CHECK_FALSE(error.isEmpty());
+        CHECK(untouched());
+    }
+    SECTION("a statement fails part way") {
+        const std::vector<QString> broken = {v1, "ALTER TABLE a DROP COLUMN y; CREATE TABLE a (again INTEGER);"};
+        CHECK_FALSE(store::migrate(*mine, broken, &error, &from));
+        CHECK(error.contains("already exists"));
+        CHECK(untouched());
+        CHECK(store::migrate(*mine, migrations, &error, &from));
+    }
+    SECTION("another window makes the same update first") {
+        REQUIRE(other->exec("BEGIN IMMEDIATE"));
+        WhenBusy busy(*mine, [&] { REQUIRE(other->exec(migrations[1] + "PRAGMA user_version=2; COMMIT;")); });
+        CHECK(store::migrate(*mine, migrations, &error, &from));
+        CHECK(busy.done);
+        CHECK(from == 1);
+        CHECK(mine->user_version() == 2);
+        CHECK(rows_of(*mine, "b") == 1);  // once
+        CHECK_FALSE(QFileInfo::exists(path + ".bak-v1"));  // the copy is that window's to make, not one of the updated file
+    }
+    SECTION("a newer build updates it first") {
+        REQUIRE(other->exec("BEGIN IMMEDIATE"));
+        WhenBusy busy(*mine, [&] { REQUIRE(other->exec(migrations[1] + "CREATE TABLE c (n INTEGER); PRAGMA user_version=3; COMMIT;")); });
+        CHECK(store::migrate(*mine, migrations, &error, &from));
+        CHECK(busy.done);
+        CHECK(from == 3);  // newer than this build knows: what UserStore::newer_than_build goes by
+        CHECK(mine->user_version() == 3);
+    }
+}
+
+TEST_CASE("the copy made before a store update holds everything, also what another window has open", "[store][migrate]") {
+    QTemporaryDir dir;
+    const QString path = dir.path() + "/m.db";
+    const std::vector<QString> migrations = {"CREATE TABLE a (x INTEGER); INSERT INTO a VALUES (1);", "DROP TABLE a;"};
+    auto mine = store::Db::open(path);
+    REQUIRE(mine);
+    REQUIRE(store::migrate(*mine, {migrations[0]}));
+    // A window that is reading keeps later commits out of the main file: they are in the WAL alone.
+    auto other = store::Db::open(path);
+    REQUIRE((other && other->exec("BEGIN")));
+    REQUIRE(rows_of(*other, "a") == 1);
+    REQUIRE(mine->exec("INSERT INTO a VALUES (2)"));
+    QFile stale(path + ".bak-v1");  // one from an earlier try goes
+    REQUIRE(stale.open(QIODevice::WriteOnly));
+    stale.write("old");
+    stale.close();
+    REQUIRE(store::migrate(*mine, migrations));
+    CHECK(rows_of(*mine, "sqlite_master WHERE name = 'a'") == 0);
+    {
+        auto copy = store::Db::open(path + ".bak-v1", true);
+        REQUIRE(copy);
+        CHECK(copy->user_version() == 1);
+        CHECK(rows_of(*copy, "a") == 2);
+    }
+    CHECK(QDir(dir.path()).entryList({"*.part*"}).isEmpty());
+}
+
+TEST_CASE("a copy that can't replace an earlier one is kept, and the log names it", "[store][migrate]") {
+    QTemporaryDir dir;
+    const QString path = dir.path() + "/m.db";
+    const std::vector<QString> migrations = {"CREATE TABLE a (x INTEGER); INSERT INTO a VALUES (1);", "DROP TABLE a;"};
+    auto db = store::Db::open(path);
+    REQUIRE(db);
+    REQUIRE(store::migrate(*db, {migrations[0]}));
+    REQUIRE(QDir(dir.path()).mkpath("m.db.bak-v1/in-the-way"));  // neither removed nor replaced, on any platform
+    static QStringList logged;
+    logged.clear();
+    const auto before = qInstallMessageHandler([](QtMsgType, const QMessageLogContext&, const QString& m) { logged << m; });
+    const bool ok = store::migrate(*db, migrations);
+    qInstallMessageHandler(before);
+    REQUIRE(ok);
+    CHECK(logged.join('\n').contains("m.db.bak-v1.part"));
+    auto copy = store::Db::open(path + ".bak-v1.part", true);
+    REQUIRE(copy);
+    CHECK(rows_of(*copy, "a") == 1);
+}
 
 TEST_CASE("a watchlist row is kept by its symbol, without an instrument id", "[store]") {
     TempStores s;
@@ -160,20 +302,10 @@ TEST_CASE("a watchlist row is kept by its symbol, without an instrument id", "[s
     a.display_name = "Renamed";
     a.decimals = 2;
     s.user->update_watch_item(a);
-    // A row an older version wrote carries an id, which is left alone and never read.
-    s.user->writer().run([&](store::Db& db) {
-        auto q = db.prepare("INSERT INTO watch_item (list_id, instrument_id, symbol, position) VALUES (?1, 77, 'BBB', 9)");
-        q.bind(1, list).run();
-    });
     const auto items = s.user->watch_items(list);
-    REQUIRE(items.size() == 2);
+    REQUIRE(items.size() == 1);
     CHECK((items[0].id == a.id && items[0].list_id == list && items[0].symbol == "AAA" && items[0].display_name == "Renamed"));
     CHECK((items[0].decimals == 2 && items[0].position == 1 && items[0].config["alert"].toInt() == 5));
-    CHECK((items[1].symbol == "BBB" && items[1].position == 9));
-    std::lock_guard lock(s.user->mutex());
-    auto q = s.user->db().prepare("SELECT count(*) FROM watch_item WHERE instrument_id IS NULL AND symbol = 'AAA'");
-    REQUIRE(q.step());
-    CHECK(q.i64(0) == 1);
 }
 
 TEST_CASE("each series has its own identity: feeds and price bases never mix", "[store]") {
@@ -411,6 +543,85 @@ TEST_CASE("nothing in a range is stored as empty coverage and not asked for agai
     CHECK(src.calls == before);
 }
 
+
+namespace {
+
+// Another program holds the price cache: until just after the store's writer has given up on its transaction, so that each
+// statement alone would succeed.
+struct HeldCache {
+    std::unique_ptr<store::Db> other;
+    HeldCache(store::MarketStore& m, const QString& path) : other(store::Db::open(path)) {
+        REQUIRE(other);
+        m.writer().run([this](store::Db& db) {
+            sqlite3_busy_handler(db.raw(), [](void* o, int) {
+                static_cast<store::Db*>(o)->exec("ROLLBACK");
+                return 0;
+            }, other.get());
+        });
+    }
+    void hold() { REQUIRE(other->exec("BEGIN IMMEDIATE")); }
+};
+
+}  // namespace
+
+TEST_CASE("bars that couldn't be saved leave their range unfetched, so it is asked for again", "[history][store]") {
+    struct Src final : market::IHistoryProvider {
+        std::function<void()> before_answer;
+        int calls{0};
+        QString id() const override { return "test"; }
+        bool available() const override { return true; }
+        bool supports(SourceInterval) const override { return true; }
+        int max_range_days(SourceInterval) const override { return 100000; }
+        QString feed(const Instrument&) const override { return "test"; }
+        void fetch(const Instrument&, SourceInterval, Millis from, Millis to, int, std::function<void(market::FetchResult)> done) override {
+            ++calls;
+            market::FetchResult r;
+            for (Millis t = std::max(from, to - 10 * 86400000LL); t < to; t += 86400000LL) r.bars.push_back(bar(t, 1, 2, 0.5, 1.5));
+            if (before_answer) before_answer();
+            done(std::move(r));
+        }
+    } src;
+    HistRig rig;
+    HeldCache held(*rig.s.market, rig.s.market->path());
+    src.before_answer = [&] { held.hold(); };
+    const SeriesKey key{rig.in.id, Interval::D1, SessionMode::Regular};
+    store::SeriesId sid = 0;
+    {
+        history::HistoryService hist(*rig.s.market, rig.cal, rig.master, rig.hub);
+        hist.set_provider(&src);
+        QStringList failures;
+        QObject::connect(&hist, &history::HistoryService::fetch_failed, [&](SeriesKey, QString m) { failures << m; });
+        hist.open(key);
+        wait_for([&] { return !failures.isEmpty(); });
+        REQUIRE(failures.size() == 1);
+        CHECK(failures[0].contains("could not be saved"));
+        sid = hist.series_id(rig.in, SourceInterval::D1, false);
+        REQUIRE(sid);
+        CHECK(rig.s.market->bar_count(sid) == 0);
+        CHECK(rig.s.market->coverage(sid).isEmpty());
+    }
+    const int before = src.calls;
+    src.before_answer = nullptr;
+    history::HistoryService hist(*rig.s.market, rig.cal, rig.master, rig.hub);
+    hist.set_provider(&src);
+    hist.open(key);
+    wait_for([&] { return !rig.s.market->coverage(sid).isEmpty(); });
+    CHECK(src.calls > before);
+    CHECK(rig.s.market->bar_count(sid) > 0);
+}
+
+TEST_CASE("a corrected range is uncovered also when another program holds the price cache", "[store][history]") {
+    HistRig rig;
+    const store::SeriesSpec spec{rig.in.id, SourceInterval::M1, "sip", "trades", "extended", "split"};
+    const auto sid = rig.s.market->series(spec);
+    REQUIRE(sid);
+    rig.s.market->add_coverage(sid, 1000, 2000, store::CoverageStatus::Final);
+    REQUIRE(rig.s.market->coverage(sid).size() == 1);
+    HeldCache held(*rig.s.market, rig.s.market->path());
+    held.hold();
+    rig.s.market->clear_coverage(sid, 1000, 2000);
+    CHECK(rig.s.market->coverage(sid).isEmpty());
+}
 
 TEST_CASE("an unavailable resolution falls back to a coarser one and is remembered", "[history]") {
     HistRig rig;
@@ -984,12 +1195,14 @@ TEST_CASE("the user db's v3 migration drops order_op.perm_id and keeps the journ
     QTemporaryDir dir;
     const QString path = dir.path() + "/" + store::kUserDbFile;
     {
-        // A journal as v2 left it, reduced to the table the migration changes (synthetic rows).
+        // A journal as v2 left it, reduced to the tables the migrations change (synthetic rows).
         auto db = store::Db::open(path);
         REQUIRE(db);
         REQUIRE(db->exec("CREATE TABLE order_op (op_id TEXT PRIMARY KEY, kind TEXT NOT NULL, order_ref TEXT NOT NULL, "
                          "client_id INTEGER, broker_order_id TEXT, perm_id TEXT, created_at INTEGER NOT NULL);"
                          "INSERT INTO order_op VALUES ('op-1', 'place', 'ref-1', NULL, '12', NULL, 1);"
+                         "CREATE TABLE order_event (id INTEGER PRIMARY KEY, order_ref TEXT, state TEXT);"
+                         "CREATE TABLE watch_item (id INTEGER PRIMARY KEY, instrument_id INTEGER, symbol TEXT NOT NULL);"
                          "CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);"));
         db->set_user_version(2);
     }

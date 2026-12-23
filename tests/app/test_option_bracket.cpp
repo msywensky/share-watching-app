@@ -16,6 +16,8 @@
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QSpinBox>
 #include <QTimer>
 #include <QWheelEvent>
@@ -89,6 +91,7 @@ struct OptionRig {
     double und_bid{580.00}, und_ask{580.04}, und_last{580.02};
     QString und_provider{"demo"};
     QString und_quote_provider;  // the bid and ask's source when it isn't the last trade's
+    bool und_no_quote_source{false};  // no bid and ask came yet: they have no source
     QString und_feed;            // the symbol's feed status, when one was published
     InstrumentId und_quote_id{0};  // when set, the underlying's quote is found by this id only (a store's own id for it)
     bool und_delayed{false}, und_stream{true}, have_und{true};
@@ -115,7 +118,7 @@ struct OptionRig {
                 q.stream = und_stream;
                 q.delayed = und_delayed;
                 q.provider = und_provider;
-                q.quote_provider = und_quote_provider.isEmpty() ? und_provider : und_quote_provider;
+                q.quote_provider = und_no_quote_source ? QString() : und_quote_provider.isEmpty() ? und_provider : und_quote_provider;
                 q.feed = und_feed;
                 return q;
             }
@@ -425,6 +428,42 @@ TEST_CASE("an option bracket needs the underlying live from the broker that watc
     INFO(codes(list).toStdString());
     CHECK(has(list, "bracket.option.data", Issue::Refusal));
     CHECK_FALSE(has(list, "bracket.order", Issue::Pass));
+}
+
+TEST_CASE("missing live prices are said in short, and that the market is closed when it is", "[trading][bracket][option]") {
+    OptionRig o;
+    auto why = [&] {
+        for (const auto& i : o.issues(o.draft()))
+            if (i.code == "bracket.option.data") return i.text;
+        return QString();
+    };
+    const QString yet = "No live bid and ask for TESTU yet.", closed = "No live bid and ask for TESTU: the market is closed.";
+    SECTION("no quote at all") { o.have_und = false; }
+    SECTION("a quote without a bid and ask from anyone") { o.und_no_quote_source = true; }
+    SECTION("no bid") { o.und_bid = kNaN; }
+    if (!o.have_und || o.und_no_quote_source || std::isnan(o.und_bid)) {
+        CHECK(why() == yet);
+        o.rig.session = false;
+        CHECK(why() == closed);
+        o.rig.session_known = false;  // hours that aren't known say nothing about the market
+        CHECK(why() == yet);
+    }
+    SECTION("an old quote: the market is closed, or the reason") {
+        o.und_age = 10 * 60 * 1000;
+        CHECK(why().contains("older than"));
+        o.rig.session = false;
+        CHECK(why() == closed);
+    }
+    SECTION("no last trade") {
+        o.und_last = kNaN;
+        CHECK(why() == "No live last trade for TESTU yet.");
+    }
+    SECTION("another provider's data still names it and the setting") {
+        o.und_provider = "alpaca";
+        o.rig.session = false;
+        CHECK(why().contains("comes from alpaca"));
+        CHECK(why().contains("Settings"));
+    }
 }
 
 TEST_CASE("the live-data rule takes a streaming feed and a quote within the trading limit", "[trading][bracket][option]") {
@@ -1410,8 +1449,8 @@ TEST_CASE("a change to an option bracket on its own price keeps its prices in or
 
 TEST_CASE("QB2 moves the user store to version 5, so a build from before won't trade on its folder", "[trading][store][option]") {
     TradeRig rig;
-    CHECK(store::UserStore::known_version() == 5);
-    CHECK(rig.user->db().user_version() == 5);
+    CHECK(store::UserStore::known_version() >= 5);
+    CHECK(rig.user->db().user_version() == store::UserStore::known_version());
     // A folder B10 left at version 4 moves on, with its copy of the version before.
     const QString path = rig.dir.path() + "/user2.db";
     rig.svc.reset();
@@ -1421,13 +1460,14 @@ TEST_CASE("QB2 moves the user store to version 5, so a build from before won't t
     {
         auto db = store::Db::open(path);
         REQUIRE(db);
-        db->set_user_version(4);
+        REQUIRE(make_user_store_v5(*db));
+        db->set_user_version(4);  // v5 changed no table
     }
     rig.user = store::UserStore::open(path);
     REQUIRE(rig.user);
     CHECK_FALSE(rig.user->newer_than_build());
     CHECK(rig.user->opened_version() == 4);
-    CHECK(rig.user->db().user_version() == 5);
+    CHECK(rig.user->db().user_version() == store::UserStore::known_version());
     CHECK(QFileInfo::exists(path + ".bak-v4"));
     rig.make_service();
     // B10's build, which knows version 4, refuses trading on it: the newer-store test above shows how.
@@ -2312,4 +2352,48 @@ TEST_CASE("an option bracket draft on the underlying's chart, as a picture", "[.
     c.bars();
     (void)c.w->view()->grab();
     CHECK(c.w->grab().save(path));
+}
+
+TEST_CASE("the ticket grows with its texts and rows, and scrolls above its buttons on a short chart", "[ui][bracket][option]") {
+    OptionUi c;
+    c.w->resize(1000, 1000);
+    c.w->show();
+    c.option_ticket();
+    auto* t = c.ticket();
+    auto squeezed = [&] {
+        spin(50);
+        QStringList out;
+        for (auto* b : t->findChildren<QWidget*>())
+            if ((qobject_cast<QAbstractSpinBox*>(b) || qobject_cast<QComboBox*>(b)) && b->isVisible() && b->height() < b->sizeHint().height())
+                out << QString("%1 %2 of %3").arg(b->objectName()).arg(b->height()).arg(b->sizeHint().height());
+        for (auto* b : t->findChildren<QLabel*>())  // no text cut off
+            if (b->isVisible() && b->wordWrap() && b->height() < b->heightForWidth(b->width())) out << b->text().left(30);
+        return out.join(", ").toStdString();
+    };
+    auto* bar = t->findChild<QScrollArea*>()->verticalScrollBar();
+    CHECK(squeezed() == "");
+    const int live = t->height();
+    // After hours: the reason there is no estimate, then the limits' rows, their warning and "Type the exits' limits."
+    c.o.opt_age = 700000;
+    t->option_quote_moved();
+    CHECK(squeezed() == "");
+    CHECK(t->height() >= live);  // the buttons don't move up under the pointer
+    t->exit_type_box()->setCurrentIndex(t->exit_type_box()->findData(int(OrderType::Limit)));
+    CHECK(squeezed() == "");
+    CHECK(t->height() > live);
+    CHECK(bar->maximum() == 0);
+    // A chart too short for it: it stays inside, the buttons stay in view, and the rest scrolls at full size.
+    c.w->resize(1000, 420);
+    CHECK(squeezed() == "");
+    CHECK(t->geometry().bottom() < c.w->view()->height());
+    CHECK(bar->maximum() > 0);
+    CHECK(t->rect().contains(QRect(t->review_button()->mapTo(t, QPoint(0, 0)), t->review_button()->size())));
+    c.w->resize(1000, 1000);
+    CHECK(squeezed() == "");
+    CHECK(bar->maximum() == 0);
+    // The rows gone again, so is their room.
+    const int tall = t->height();
+    t->exit_type_box()->setCurrentIndex(t->exit_type_box()->findData(int(OrderType::Market)));
+    CHECK(squeezed() == "");
+    CHECK(t->height() < tall);
 }

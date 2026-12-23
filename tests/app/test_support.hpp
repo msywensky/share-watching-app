@@ -101,6 +101,21 @@ struct TempStores {
     std::unique_ptr<store::MarketStore> market = store::MarketStore::open(dir.path() + "/market.db");
     std::unique_ptr<store::UserStore> user = store::UserStore::open(dir.path() + "/user.db");
 };
+// Takes the user store's file back to version 5, as a build from before 0021's DE7 left it: the view, the preview table and the
+// watchlist's id that v6 drops, and no order_event_state index.
+inline bool make_user_store_v5(store::Db& db) {
+    const bool ok = db.exec(R"SQL(
+DROP INDEX order_event_state;
+ALTER TABLE watch_item ADD COLUMN instrument_id INTEGER;
+CREATE TABLE order_preview (id INTEGER PRIMARY KEY, payload_json TEXT, result_json TEXT, at INTEGER);
+CREATE VIEW order_current AS
+  SELECT o.order_ref,
+         (SELECT e.state FROM order_event e WHERE e.order_ref = o.order_ref AND e.state IS NOT NULL ORDER BY e.id DESC LIMIT 1) AS state
+  FROM order_op o GROUP BY o.order_ref;
+)SQL");
+    db.set_user_version(5);
+    return ok;
+}
 inline void spin(int ms) {
     QEventLoop loop;
     QTimer::singleShot(ms, &loop, &QEventLoop::quit);

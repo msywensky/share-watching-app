@@ -47,6 +47,7 @@ public:
     StoreWriter(Db& db, std::recursive_mutex& db_mutex);
     ~StoreWriter();  // finishes the queued jobs
     // Waits for the job's transaction; true if it committed (the order journal's intent-before-transmit needs to know).
+    // Waits for the commit. False: nothing of it is in the file (it doesn't run at all without a transaction).
     bool run(Job job);
     std::future<bool> submit(Job job);  // queues it; the answer is run's
     void post(Job job);
@@ -165,7 +166,9 @@ public:
     SeriesId series(const SeriesSpec& spec, bool create = true);  // 0 when absent and !create
     QVector<QPair<SeriesId, SeriesSpec>> series_of(InstrumentId instrument);
     // Final rows replace provisional ones; provisional rows never replace final ones.
-    void write_bars(SeriesId series, const QVector<BarRec>& bars);
+    // False: not saved (another program held the file too long). Their range must then not be recorded as covered, or it
+    // would never be asked for again.
+    bool write_bars(SeriesId series, const QVector<BarRec>& bars);
     void post_bars(SeriesId series, const QVector<BarRec>& bars);  // queued, doesn't wait (live minutes)
     // Several series in one transaction (e.g. each minute's final bars for all symbols).
     void write_bars_batch(const QVector<QPair<SeriesId, QVector<BarRec>>>& batch);
@@ -297,7 +300,7 @@ public:
     void put_broker_contracts(const QVector<BrokerContractRow>& rows);  // one transaction
     void clear_broker_contracts(const QString& broker);
 
-    // The order journal's tables (order_op, order_event, order_current; order_preview is no longer written, 0021 D7) are created
+    // The order journal's tables (order_op, order_event) are created
     // here; trading::OrderJournal (Phase 8) reads and appends through this connection.
     Db& db() { return *db_; }
     std::recursive_mutex& mutex() { return m_; }

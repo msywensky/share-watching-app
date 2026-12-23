@@ -98,9 +98,9 @@ a generation; payloads from an older one are dropped.
   is dispatched (fail closed); broker statuses, executions and commissions are appended to
   `order_event` (executions idempotent by `exec_id`, and a corrected execution replaces the one it
   corrects: `IbAccount` recognises IB's correction, whose id differs only after the last period,
-  and sets `Execution::corrects`; the journal follows the field); `order_current` derives the state;
-  previews went only to `order_preview` (amended by 0021 D7: they are shown and no longer stored). An order that can't be proven filled, cancelled or rejected
-  stays **Unknown** across restarts and is never resent automatically.
+  and sets `Execution::corrects`; the journal follows the field); an order's state is the replay of its events. (Amended by 0021 D7 and D8: the
+  `order_current` view and the stored previews, `order_preview`, are gone.) An order that can't be proven filled, cancelled
+  or rejected stays **Unknown** across restarts and is never resent automatically.
 - Order status comes from IB's order messages **and its errors** (201 rejected, 202 cancelled, 321
   Read-Only API, 1100 TWS cut off from IB). A delayed quote never satisfies the live market-order
   check, whether streamed or a snapshot, and a covered close needs positions loaded for the

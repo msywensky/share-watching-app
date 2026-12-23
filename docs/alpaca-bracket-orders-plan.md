@@ -244,8 +244,8 @@ holds, until it is done or hands off. This is the same conservative rule as B2.
   - Setting `broker_alpaca_option_bracket_stop`;
   - re-check the observations and note the commit.
 - **Downgrade guard** (0018, "Older builds"; the B9 handoff): the first app-target bracket bumps the user store's
-  `user_version`, through a no-schema migration in `src/store/stores.cpp`, its own bump even if QB2's (0020) came
-  first. From AB3 on, a build refuses trading on a store newer than it knows.
+  `user_version`, through a no-schema migration in `src/store/stores.cpp`, its own bump even though QB2's (0020, version 5)
+  and DE7's (0021, version 6) came first: it takes the next number. From AB3 on, a build refuses trading on a store newer than it knows.
 - `RUNTIME_MODEL.md` rows:
   - `ExitPlanEngine` (plans, derived stages, watch subscriptions, timers);
   - the new demand priority;

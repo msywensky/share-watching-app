@@ -699,6 +699,12 @@ std::optional<Issue> OrderService::account_refusal(const QString& broker_id, con
         return refuse("store.newer", tr("This data folder was last used by a newer version of the app, whose orders this version may "
                                         "not read in full. Placing and changing orders is off here: use the newer version. "
                                         "Cancelling still works."));
+    // An order that is still open may be missing here: it would be sent again, or left out of what a close may sell.
+    if (journal_unread_)
+        return refuse("journal.unread", tr("The app couldn't read all of its order record, so open orders may be missing here. Placing "
+                                           "and changing orders is off. Restart the app to try again. Until it can read the record, place, "
+                                           "change and close with the broker. Orders the app still shows as its own can be cancelled "
+                                           "here, any others only with the broker."));
     if (paper == market::PaperFlag::Live && !live_signed_off_)
         return refuse("account.live", tr("Live trading is not available yet: it needs the owner's sign-off after the paper run."));
     if (!account_enabled(broker_id, account))
@@ -1743,7 +1749,7 @@ QVector<Issue> OrderService::validate_bracket(const BracketDraft& d, const QSet<
     // The exits' own checks, named by their role. What the entry already said (the account, the broker) isn't said twice.
     // Only the codes about the account and the broker, which are the same for the three legs; a price or a ladder refusal of
     // an exit is its own.
-    static const QSet<QString> shared{"account.off", "account.unknown", "account.live", "account.missing", "store.newer", "broker.none", "broker.blocked",
+    static const QSet<QString> shared{"account.off", "account.unknown", "account.live", "account.missing", "store.newer", "journal.unread", "broker.none", "broker.blocked",
                                       "type", "tif", "options", "contract.unresolved", "contract.untradable", "contract.adjusted"};
     QSet<QString> said;
     for (const auto& i : out)
@@ -1818,13 +1824,19 @@ std::optional<double> OrderService::watched_price(const Instrument& in, const QS
         return std::nullopt;
     };
     if (!in.valid()) return no(tr("this symbol isn't in the current symbol list."));
+    // Nothing came yet, or not lately with the market closed: said in short. No setting is wrong, and only waiting helps.
+    const bool closed = env_.regular_session && env_.regular_session(in, now()) == std::optional<bool>(false);
+    auto none = [&](const QString& what) -> std::optional<double> {
+        if (why) *why = closed ? tr("No live %1 for %2: the market is closed.").arg(what, sym) : tr("No live %1 for %2 yet.").arg(what, sym);
+        return std::nullopt;
+    };
+    const QString bid_ask = tr("bid and ask"), last_trade = tr("last trade");
     const auto q = quote(in);
     // The bid and ask stream while a window asks for them: the ticket, Quick Trade (the option and its underlying), and a
     // chart while it draws the app's orders or a bracket being drawn. What the owner can change is where live data comes
     // from (Settings → Brokers, "Use for"), not which window is open.
-    if (!q)
-        return no(tr("there is no %1 quote yet. It must come from this broker: choose it for \"Live stocks\" in Settings → "
-                     "Brokers (\"Use for\"), then try again.").arg(sym));
+    if (!q || q->quote_provider.isEmpty()) return none(bid_ask);
+    if (method == market::TriggerMethod::Last && q->provider.isEmpty()) return none(last_trade);
     // The bid and ask from the broker, and for the last-trade method the last trade too: each has its own source.
     const QString& other = q->quote_provider != broker_id ? q->quote_provider
                            : method == market::TriggerMethod::Last && q->provider != broker_id ? q->provider
@@ -1832,7 +1844,7 @@ std::optional<double> OrderService::watched_price(const Instrument& in, const QS
     if (other != broker_id)
         return no(tr("its live data comes from %1, not from this broker. Choose this broker for \"Live stocks\" in Settings → "
                      "Brokers (\"Use for\"), then try again.")
-                      .arg(other.isEmpty() ? tr("another source") : other));
+                      .arg(other));
     if (q->delayed) return no(tr("this broker's data for it is delayed, so the exits could fire late, or never."));
     // The feed's own word for the symbol: anything but streaming (offline after a lost connection, off, a snapshot) means the
     // last quote is only what it was when the stream stopped.
@@ -1844,9 +1856,11 @@ std::optional<double> OrderService::watched_price(const Instrument& in, const QS
     const Millis max_age = Millis(limits_.market_quote_max_age_s) * 1000;
     const auto bid = market::price_for(*q, Side::Sell, market::Strictness::Strict, t, max_age);
     const auto ask = market::price_for(*q, Side::Buy, market::Strictness::Strict, t, max_age);
+    const bool missing = !market::valid_price(q->bid) || !market::valid_price(q->ask);
+    if (missing || (closed && q->stream && (!bid.price || !ask.price))) return none(bid_ask);
     if (!bid.price || !ask.price) return no((!bid.price ? bid.reason : ask.reason) + ".");
     if (method == market::TriggerMethod::Midpoint) return (*bid.price + *ask.price) / 2;
-    if (!market::valid_price(q->last)) return no(tr("it has no last trade yet."));
+    if (!market::valid_price(q->last)) return none(last_trade);
     return q->last;
 }
 
@@ -3065,9 +3079,10 @@ void OrderService::mark_resolved(const QString& order_ref) {
     changed(*o);
 }
 
-void OrderService::show_earlier() {
-    load_journal(false);
+bool OrderService::show_earlier() {
+    const bool whole = load_journal(false);
     Q_EMIT orders_changed();
+    return whole;
 }
 
 market::OrderRequest OrderService::current_request(market::OrderRequest r) const {
@@ -3090,19 +3105,36 @@ market::OrderRequest OrderService::current_request(market::OrderRequest r) const
     return r;
 }
 
-void OrderService::load_journal(bool startup) {
+bool OrderService::load_journal(bool startup) {
     // At startup this year's orders and the unfinished ones are read, all of them (decision A of the cleanup plan; the
     // portfolio's transactions are this year's executions, RUNTIME_MODEL.md D2). The Orders panel shows today's finished
     // orders unless "Show earlier orders" is on; show_earlier reads the earlier years too (DEF-03).
     const Millis since = startup ? start_of_year(now()) : 0;
     QSet<QString> in_memory;
     for (const auto& o : orders_) in_memory.insert(o.order_ref);
-    for (const auto& j : journal_.load(since)) {
+    bool failed = false;
+    const auto read = journal_.load(since, &failed);
+    if (failed && !startup) {
+        // Whether trading is on is the start read's to say (it reads every order that may be open). Nothing is added: an order whose events weren't
+        // read would show as one that may still be working.
+        qWarning().noquote() << "Orders: the earlier orders can't be read from the order journal";
+        return false;
+    }
+    if (failed) journal_not_read();
+    for (const auto& j : read) {
         if (in_memory.contains(j.order_ref)) continue;
         const TrackedOrder& added = add_order(from_journal(j));
         order_keys_.insert(added.order_ref, order_key(added));  // as read: its first echo from the broker is no change
     }
     schedule_executions_changed();  // the portfolio's transactions include what was read
+    return !failed;
+}
+
+void OrderService::journal_not_read() {
+    if (std::exchange(journal_unread_, true)) return;
+    qCritical().noquote() << "Orders: the order journal can't be read to its end - placing and changing orders is off (orders it could read can be cancelled)";
+    // Queued: a broker's report may be half applied here. The forms check again what they may send.
+    QMetaObject::invokeMethod(this, [this] { Q_EMIT accounts_changed(); }, Qt::QueuedConnection);
 }
 
 TrackedOrder* OrderService::restore(const QString& broker_id, const QString& order_ref) {
@@ -3111,9 +3143,11 @@ TrackedOrder* OrderService::restore(const QString& broker_id, const QString& ord
     // outside the app" (DEF-08). Once per order: if the journal doesn't have it, the outside order made from the report
     // carries the ref from then on.
     if (order_ref.isEmpty() || order_ref.startsWith("ext:") || find(order_ref)) return nullptr;
-    const auto found = journal_.load(0, order_ref);
-    if (found.isEmpty() || found.front().broker != broker_id) return nullptr;
-    TrackedOrder& added = add_order(from_journal(found.front()));
+    bool failed = false;
+    const auto found = journal_.load_order(order_ref, &failed);
+    if (failed) journal_not_read();
+    if (!found || found->broker != broker_id) return nullptr;
+    TrackedOrder& added = add_order(from_journal(*found));
     qInfo().noquote() << "Order" << order_ref << "read back from the journal: the broker reported it";
     changed(added);
     schedule_executions_changed();

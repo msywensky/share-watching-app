@@ -28,6 +28,7 @@
 class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
+class QGridLayout;
 class QLabel;
 class QPushButton;
 class QSpinBox;
@@ -158,6 +159,7 @@ class BracketTicket : public QFrame {
 public:
     BracketTicket(AppContext& ctx, const QString& broker, const QString& account, const Instrument& in, QWidget* parent = nullptr);
     ~BracketTicket() override;
+    static constexpr int kTop = 30;  // where the chart puts it, from its top
 
     // A new draft: side, entry type and price (NaN for market), the market now, the chart's ATR and the defaults.
     void start(market::Side side, market::OrderType entry_type, double entry, double market, std::optional<double> atr,
@@ -229,12 +231,18 @@ Q_SIGNALS:
     void discarded();                 // Discard or Esc
     void sent(QString bracket_id);    // the three were handed to the router
     void message(QString text);       // what happened, for the chart's status line
+    void resized();                   // the frame took another size: what stands below it moves
 
 protected:
+    bool eventFilter(QObject* o, QEvent* e) override;
+    void resizeEvent(QResizeEvent* e) override;
     void keyPressEvent(QKeyEvent* e) override;
 
 private:
     void build_ui();
+    // The frame as tall as its rows and texts need, up to the chart's height (then what is above the buttons scrolls). It only
+    // grows until `fresh` (other rows), so a text that changes with the quotes doesn't move the buttons to and fro.
+    void fit(bool fresh);
     void load_boxes();     // the plan into the boxes (without their signals)
     void read_boxes();     // the boxes into the plan
     void entry_moved(double before);
@@ -334,6 +342,10 @@ private:
     QLabel* tif_value_{nullptr};
     QLabel* held_note_{nullptr};
     QLabel* estimate_note_{nullptr};
+    QWidget* body_{nullptr};     // everything above the buttons, in a scroll area
+    QWidget* buttons_{nullptr};  // Discard and Review: always in view
+    QGridLayout* rows_{nullptr};
+    QSize body_size_;            // what the body took last (fit)
 };
 
 }  // namespace swa::ui

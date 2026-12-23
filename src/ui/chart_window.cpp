@@ -2791,6 +2791,7 @@ void ChartWindow::start_bracket(market::Side side, std::optional<double> price, 
     const auto atr = chart_atr(real_bars(view_), kBracketAtrLength, tzdata_dir);
     connect(t, &BracketTicket::changed, this, &ChartWindow::rebuild_orders);
     connect(t, &BracketTicket::discarded, this, &ChartWindow::discard_bracket);
+    connect(t, &BracketTicket::resized, this, &ChartWindow::refresh_card, Qt::QueuedConnection);  // the card stands below it
     connect(t, &BracketTicket::message, this, [this](const QString& text) { status_->setText(text); });
     connect(t, &BracketTicket::sent, this, [this](const QString& id) {
         // Its orders, so a refusal the router gives later (IB's last check at the write) is said here too (B8).
@@ -2801,8 +2802,7 @@ void ChartWindow::start_bracket(market::Side side, std::optional<double> price, 
         if (!orders_refresh_.isActive()) orders_refresh_.start();
     });
     t->start(side, type, price.value_or(kNaN), mkt, atr, BracketDefaults::load(ctx_.user));
-    t->adjustSize();
-    t->move(8, 30);
+    t->move(8, BracketTicket::kTop);
     t->show();
     t->raise();
     rebuild_orders();
