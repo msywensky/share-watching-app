@@ -1510,11 +1510,7 @@ void OrderService::preview(const market::OrderRequest& r, std::function<void(mar
         done(p);
         return;
     }
-    QPointer<OrderService> self(this);
-    b->router->preview(r, [self, r, done](market::OrderPreview p) {
-        if (self) self->journal_.record_preview(r, p, self->now());
-        done(p);
-    });
+    b->router->preview(r, std::move(done));  // shown in the ticket, never stored (0021 D7)
 }
 
 std::optional<Draft> OrderService::amend_draft(const QString& order_ref, double total_quantity, double limit_price, double stop_price,

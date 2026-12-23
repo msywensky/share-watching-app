@@ -146,6 +146,36 @@ TEST_CASE("store schemas start at version 1 and leave the legacy files untouched
 }
 
 
+TEST_CASE("a watchlist row is kept by its symbol, without an instrument id", "[store]") {
+    TempStores s;
+    const qint64 list = s.user->add_watchlist("Mine");
+    store::WatchItem a;
+    a.list_id = list;
+    a.symbol = "AAA";
+    a.display_name = "First";
+    a.decimals = 3;
+    a.config = QJsonObject{{"alert", 5}};
+    a.id = s.user->add_watch_item(a);
+    REQUIRE(a.id > 0);
+    a.display_name = "Renamed";
+    a.decimals = 2;
+    s.user->update_watch_item(a);
+    // A row an older version wrote carries an id, which is left alone and never read.
+    s.user->writer().run([&](store::Db& db) {
+        auto q = db.prepare("INSERT INTO watch_item (list_id, instrument_id, symbol, position) VALUES (?1, 77, 'BBB', 9)");
+        q.bind(1, list).run();
+    });
+    const auto items = s.user->watch_items(list);
+    REQUIRE(items.size() == 2);
+    CHECK((items[0].id == a.id && items[0].list_id == list && items[0].symbol == "AAA" && items[0].display_name == "Renamed"));
+    CHECK((items[0].decimals == 2 && items[0].position == 1 && items[0].config["alert"].toInt() == 5));
+    CHECK((items[1].symbol == "BBB" && items[1].position == 9));
+    std::lock_guard lock(s.user->mutex());
+    auto q = s.user->db().prepare("SELECT count(*) FROM watch_item WHERE instrument_id IS NULL AND symbol = 'AAA'");
+    REQUIRE(q.step());
+    CHECK(q.i64(0) == 1);
+}
+
 TEST_CASE("each series has its own identity: feeds and price bases never mix", "[store]") {
     TempStores s;
     Instrument in;
@@ -239,8 +269,6 @@ TEST_CASE("coverage is typed: same statuses merge, a different status splits a r
     CHECK((cov[4].from == 250 && cov[4].status == CS::Unavailable));
     s.market->clear_coverage(sid, 0, 1000);
     CHECK(s.market->coverage(sid).isEmpty());
-    s.market->set_earliest(sid, 42);
-    CHECK(s.market->earliest(sid) == 42);
 }
 
 

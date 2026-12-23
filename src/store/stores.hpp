@@ -176,11 +176,9 @@ public:
     void add_coverage(SeriesId series, Millis from, Millis to, CoverageStatus status);
     QVector<Coverage> coverage(SeriesId series);  // merged per status, ascending
     void clear_coverage(SeriesId series, Millis from, Millis to);
-    void set_earliest(SeriesId series, Millis t);  // availability bound (IB head timestamp, ...)
     // The instrument's first available trade time (IB head timestamp): ranges before it are never requested.
     void set_instrument_earliest(InstrumentId id, Millis t);
     std::optional<Millis> instrument_earliest(InstrumentId id);
-    std::optional<Millis> earliest(SeriesId series);
 
     // Calendar overrides ----------------------------------------------------
     void write_calendar_days(const QVector<CalendarDay>& days);
@@ -221,8 +219,7 @@ private:
 struct WatchItem {
     qint64 id{0};
     qint64 list_id{0};
-    InstrumentId instrument{0};
-    QString symbol;        // ticker or OCC symbol
+    QString symbol;        // ticker or OCC symbol: how a row finds its instrument (ids differ per market file)
     QString display_name;  // override
     int decimals{-1};
     int position{0};
@@ -300,7 +297,7 @@ public:
     void put_broker_contracts(const QVector<BrokerContractRow>& rows);  // one transaction
     void clear_broker_contracts(const QString& broker);
 
-    // The order journal's tables (order_op, order_event, order_current, order_preview) are created
+    // The order journal's tables (order_op, order_event, order_current; order_preview is no longer written, 0021 D7) are created
     // here; trading::OrderJournal (Phase 8) reads and appends through this connection.
     Db& db() { return *db_; }
     std::recursive_mutex& mutex() { return m_; }

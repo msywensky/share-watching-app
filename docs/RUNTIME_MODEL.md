@@ -258,7 +258,7 @@ where the last column names a table or a `Setting`. Each class's header names it
 
 - **Facts (verified).** `instrument.id` is `INTEGER PRIMARY KEY` in each `market-<provider>.db` (`stores.cpp:23`), so the
   same ticker can have a different id in each file. `user2.db` is shared by all providers.
-- **Watch items.** `watch_item` stores the symbol. `instrument_id` is not used as a key (orm observation 1). Rows load by
+- **Watch items.** `watch_item` stores the symbol; its `instrument_id` is neither written nor read (0021 DE6; orm observation 1). Rows load by
   `master->resolve(symbol)`.
 - **Positions.** `Position::symbol` is the app's own form, which `InstrumentMaster::resolve` (`src/market/market.hpp:147`)
   maps to an instrument. A position with no instrument (cash, futures, bonds) is shown with the broker's values only

@@ -587,12 +587,12 @@ void WatchlistPanel::reload() {
             store::WatchItem it;
             it.list_id = list_id_;
             it.symbol = s;
-            if (auto in = ctx_.master->resolve(s)) it.instrument = in->id;
-            else if (!ctx_.demo) {
+            if (!ctx_.master->resolve(s)) {
+                if (ctx_.demo) continue;
                 Instrument in;
                 in.code = s;
-                it.instrument = ctx_.master->ensure(in);
-            } else continue;
+                ctx_.master->ensure(in);
+            }
             ctx_.user->add_watch_item(it);
         }
     } else {
@@ -630,7 +630,6 @@ void WatchlistPanel::add_symbol(const Instrument& in) {
     store::WatchItem it;
     it.list_id = list_id_;
     it.symbol = in.symbol();
-    it.instrument = in.id;
     it.id = ctx_.user->add_watch_item(it);
     if (it.id <= 0) {
         QMessageBox::warning(this, "Watchlist", "Could not add " + in.symbol() + " to the watchlist (see the log for the database error).");

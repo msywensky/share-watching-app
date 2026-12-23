@@ -435,7 +435,8 @@ time. DE9 goes last: it touches every order.
 - `orm.json`: observation 8 records each item's fate. `session_regular`, `listing_source`, `delisted` and
   `series.earliest_t` are marked "drop with the next market-store migration"; `fetched_at` is marked "kept for
   debugging (D9)".
-- **Exit:** no code writes a column that nothing reads, except `instrument.fetched_at` (D9).
+- **Exit:** no code writes a column that nothing reads, except `instrument.fetched_at` (D9) and the columns kept as a record
+  (`orm.json` observation 8: the journal's record of what was confirmed and sent, and the times rows were saved).
 
 ### DE7. The journal's start-up read, and the user store's one migration (findings 10, 12)
 
