@@ -1,6 +1,7 @@
 # Plan: DRY and efficiency fixes (DE0 to DE9)
 
-Status: **proposed, 2026-12-23**, waiting for the owner's decisions D1 to D12. Written from the documentation review of
+Status: **accepted by the owner, 2026-12-23.** D2 to D8, D10 and D12 stand as recommended; the owner chose otherwise on
+D1 (the user's locale), D9 (keep `instrument.fetched_at`) and D11 (build the partial rebuild now). Written from the documentation review of
 2026-12-23 (PR #104), which checked `docs/data-model/orm.json` and `docs/RUNTIME_MODEL.md` against the code. Every
 finding below was confirmed in the code at `main` `e0ed137`. Line numbers are as of that commit and drift.
 Decisions go in [`decisions/0021-dry-and-efficiency.md`](decisions/0021-dry-and-efficiency.md).
@@ -139,7 +140,8 @@ thread (`worker_rows_`, `trade_history.hpp:204`); above, on a worker over a copy
 `trades::for_underlying` over all trades again (`chart_window.cpp:3192`).
 
 What is measured (0015, H3): at 50,000 rows the rebuild took 36 to 42 ms on the worker and about 1 ms of GUI time. Not
-measured: the charts' part, and a fill's whole cost with several charts open. This finding may need no code at all.
+measured: the charts' part, and a fill's whole cost with several charts open. The owner chose to build the partial
+rebuild without waiting for those numbers (D11).
 
 ### 10. The journal's start-up read
 
@@ -174,13 +176,13 @@ The cost grows with every event ever written. At the owner's volume (a few order
 | `OrderJournal::current`, `op_count` | only tests call them |
 | the journal's `instrument.id` in `payload_json` | written; a restore resolves the instrument by code and ignores it on purpose (§4.4(a)) |
 
-## Decisions for the owner
+## Decisions (owner, 2026-12-23)
 
-Recorded in 0021 once chosen. The recommendation is first.
+Recorded in 0021. "Not chosen" is the other option the owner was offered.
 
-| ID | Question | Recommendation | Alternative |
+| ID | Question | Decided | Not chosen |
 |---|---|---|---|
-| D1 | One number format for money, prices and quantities | **US English everywhere** (`QLocale(English, UnitedStates)`): "$" before USD amounts, the currency code before others, "−" (U+2212) for negatives, "+" only where the text is a change (P&L, a move). The app trades US markets in dollars, and most of the code already forces English. Supersedes decision B of the earlier cleanup plan, which was half carried out. | The user's locale everywhere, as decision B said. The trade history, portfolio and order service change. |
+| D1 | One number format for money, prices and quantities | **The user's locale everywhere** (`QLocale()`, which is the system's: no code sets a default). Digits, grouping, decimal mark and signs come from the locale; "$" marks USD amounts and the currency code marks others; "+" is added where the text is a change (P&L, a move). This is decision B of the earlier cleanup plan, carried through and extended from order text to all number text. Dates (month names) are not part of it. *Changed from the recommendation.* | US English everywhere. |
 | D2 | Inputs of the "≈" estimate | **Quick Trade's rule for both forms:** the option's and the underlying's mids, each only from a live, fresh two-sided quote; otherwise no estimate and the reason. The chart ticket's `underlying_now()` stays for drawing and judging levels. | Keep both rules and document the difference. |
 | D3 | The option bracket's confirmation | **One builder**, used by both forms; the countdown is the time the service has left. | Keep two, share the caution texts only. |
 | D4 | Where settings keys live | **One catalogue, `src/store/setting_keys.hpp`** (`swa_store`, so `main.cpp`, `swa_trading` and `swa_ui` can all use it): each key's name, type and default; keys built at run time (`broker_<id>_<field>`, `chart_button_<key>`) list their prefix. Area structs such as `BracketDefaults` stay and use it. | Keys stay with their owners; only the duplicated ones move to a shared header. |
@@ -188,9 +190,9 @@ Recorded in 0021 once chosen. The recommendation is first.
 | D6 | Column layouts | **Every table uses `ColumnChooser`.** An old saved layout is converted once, by name, and the old key removed. | Leave the three mechanisms; fix only the option chain's lost layout. |
 | D7 | `order_preview` | **Stop writing it and drop it.** A preview is shown in the ticket and not needed later. Amends 0009. | Keep it, pruned to 30 days. |
 | D8 | `order_current` | **Drop the view.** Nothing reads it, and it can contradict the app. Amends 0009. | Keep it, documented as "last reported status". |
-| D9 | Unused market-store columns | **Stop writing `instrument.fetched_at` now; drop the four instrument columns and `series.earliest_t` with the next market-store migration made for another reason.** A market migration copies the whole market cache to `market.db.bak-vN` first (`db.cpp:151-153`), which is too costly for this alone. | A market migration now. |
+| D9 | Unused market-store columns | **`instrument.fetched_at` stays and is still written, for debugging** (when the row was last fetched, read with an SQLite browser; no code reads it). **The others are never written** (`series.earliest_t`'s accessors are deleted; `session_regular`, `listing_source` and `delisted` have no writer) **and are dropped with the next market-store migration made for another reason**: a market migration copies the whole market cache to `market.db.bak-vN` first (`db.cpp:151-153`). *Changed from the recommendation, which also stopped writing `fetched_at`.* | Stop writing `fetched_at` too; or a market migration now. |
 | D10 | `OrderJournal::current` and `op_count` | **Keep them, labelled as test and diagnostic seams** in `journal.hpp`. `current` is the replay check the runtime model's tests use. | Move them into the test rig. |
-| D11 | The trade history after a fill | **Measure first.** Budget: a new fill costs at most 16 ms (one frame) of GUI-thread work, at 4,999 rows (the largest rebuild on the GUI thread) and at 50,000 rows with 9 charts open. Change code only if over. | Build the partial rebuild now. |
+| D11 | The trade history after a fill | **Build the partial rebuild now**, without a measurement gate: charts skip re-filtering when their underlying's trades didn't change, and the service recomputes only the groups a new fill touches, checked against a full rebuild by a test. Before-and-after numbers are recorded, not used as a gate. *Changed from the recommendation (measure first, change code only over a 16 ms budget).* | Measure first. |
 | D12 | One rule for order state | **One `apply` function in a new `src/trading/order_state.{hpp,cpp}`**, used by the live path and the replay, and gated by a restart-equivalence test and the owner's paper check. | Keep `fold_state` as the shared rule and only list the direct writes in `RUNTIME_MODEL.md`. |
 
 ## Phases
@@ -201,43 +203,55 @@ time. DE9 goes last: it touches every order.
 | Phase | Findings | Area | Implementer | Extra reviewer |
 |---|---|---|---|---|
 | DE0 | — | documents | — | — |
-| DE1 | 4, 5 | `swa_ui`, `swa_chart`, `swa_trading` (text) | ui-dev | — |
+| DE1 | 4, 5 | `swa_base` (new formatter), `swa_trading`, `swa_ui`, `swa_chart` | infra-dev (`swa_base`, `swa_trading`), then ui-dev | — |
 | DE2 | 1, 2, 3 | `swa_ui`, `swa_trading` (a constant) | ui-dev | trading-safety-reviewer |
 | DE3 | 6 | `swa_store`, `swa_ui`, `main.cpp` | infra-dev | — |
 | DE4 | 11 | `swa_store` | infra-dev | trading-safety-reviewer |
 | DE5 | 7 | `swa_ui` | ui-dev | — |
 | DE6 | 12 (code) | `swa_store`, `swa_trading` | infra-dev | — |
 | DE7 | 10, 12 (schema) | `swa_store`, `swa_trading` | infra-dev | trading-safety-reviewer |
-| DE8 | 9 | `swa_trades`, `swa_ui` | infra-dev | — |
+| DE8 | 9 | `swa_trades`, `swa_ui` (the chart window) | infra-dev, then ui-dev | — |
 | DE9 | 8 | `swa_trading` | infra-dev | trading-safety-reviewer |
 
 `code-reviewer` reviews every phase.
 
 ### DE0. Documents
 
-- This plan, decision record 0021 (proposed), the `STATUS.md` rows, and the plan's line in `CLAUDE.md` and `README.md`.
+- This plan, decision record 0021, the `STATUS.md` rows, and the plan's line in `CLAUDE.md` and `README.md`.
 - The `RUNTIME_MODEL.md` correction found by the review: the Orders dock reads `OrderService::orders()`, not
   `OrderJournal::current`.
-- **Exit:** the owner answers D1 to D12 (or accepts them as recommended); 0021 records the answers.
+- **Exit:** the owner's answers to D1 to D12 are recorded in 0021 and in this plan's decisions table. Done 2026-12-23.
 
 ### DE1. One formatting module (findings 4, 5)
 
-- **New `src/ui/format.{hpp,cpp}`**, namespace `swa::ui::fmt`, under D1's rule: `money`, `money_signed`, `price`,
-  `strike`, `quantity`, `age`, `plural`, `paper_badge`. The current `fmt` block in `order_form.hpp:34-38` moves into it.
+- **New `src/base/format.{hpp,cpp}`**, namespace `swa::fmt`, in `swa_base`, so the order service (`swa_trading`) and
+  the UI share one rule: `money`, `money_signed`, `price`, `strike`, `quantity`, `age`, `plural`. They format with
+  `QLocale()` (D1). The `fmt` block in `order_form.hpp:34-38` is replaced by it.
+- **UI-only text** that needs types above `swa_base` (`paper_badge` takes `market::PaperFlag` or `hub::BrokerPaper`)
+  goes in `src/ui/format.{hpp,cpp}`, built on the base functions.
 - **Price decimals:** one rule for the five price helpers (today: "4 under 1, else 2"; "2, up to 4 when needed"; "the
   decimals given"). Recommended: 2, up to 4 when the value has them; a caller that knows the tick size passes the
   decimals.
-- **The order service's text** (`order_service.cpp:38-39`) follows D1 too. `swa_trading` can't link `swa_ui`, so if D1
-  keeps English the two functions stay where they are with a comment naming the rule; if D1 picks the user's locale,
-  the shared formatter moves down to `swa_base` instead.
+- **The order service's text** (`money` and `qty_text`, `order_service.cpp:38-39`, which force English today) uses the
+  base functions, so its messages and the ticket agree.
 - Every copy in findings 4 and 5 is deleted; `wall_now()` becomes `base::now_ms()`.
-- **Tests:** a `[format]` test per function: negatives, zero, NaN ("—"), large values with grouping, sub-dollar prices,
-  strikes such as 182.5 and 0.125. Tests that compared formatted literals compare with the formatter instead.
-- **Behaviour:** the chart's order lines gain digit grouping; the minus sign is "−" everywhere; under D1 as recommended
-  the ticket's money follows US English on a non-US system.
-- **Exit:** no money, price, strike or clock helper is defined in a `.cpp` under `src/ui` or `src/chart` outside
-  `format.cpp`; suite green; `--screenshot` of a chart with order lines, the bracket ticket, Quick Trade and the trade
-  history page.
+- **Dates keep their format.** Month names (`round_trips.cpp:493`, `chart_trades.cpp:136`) are not part of D1.
+- **Tests:**
+  - a `[format]` test per function under two locales set with `QLocale::setDefault` (US English and German, restored
+    afterwards): negatives, zero, NaN ("—"), grouping, sub-dollar prices, strikes such as 182.5 and 0.125;
+  - tests that compared formatted literals compare with the formatter's output instead (decision B), so they pass
+    whatever locale a CI machine has.
+- **Behaviour:**
+  - on a US English system, the minus sign is the locale's "-" where the chart ticket, Quick Trade and the order lines
+    showed "−", and the chart's order lines gain digit grouping;
+  - on any other locale, every page follows it (the trade history, the portfolio, the order service's messages, the
+    charts' order and trade lines), not only the ticket.
+- **Exit:**
+  - no display number is formatted with `QLocale(QLocale::English)`, `en_us()` or `en()` under `src` (dates excepted);
+  - no money, price, strike or clock helper is defined outside the two format files;
+  - suite green;
+  - `--screenshot` of a chart with order lines, the bracket ticket, Quick Trade and the trade history page, once under
+    the system locale and once under a German one (`LC_ALL=de_DE.UTF-8` on Linux).
 
 ### DE2. One estimate, one confirmation (findings 1, 2, 3)
 
@@ -305,15 +319,17 @@ time. DE9 goes last: it touches every order.
 
 ### DE6. Unused storage, code only (finding 12)
 
-- `instrument.fetched_at`: `upsert_locked` stops writing it (D9).
-- `MarketStore::set_earliest` and `earliest` (series) are deleted.
+- `instrument.fetched_at` stays and `upsert_locked` still writes it, for debugging (D9). `orm.json` F38 says why.
+- `MarketStore::set_earliest` and `earliest` (series) are deleted, so nothing can write `series.earliest_t`.
+- `instrument.session_regular`, `listing_source` and `delisted`: no code change; nothing writes them.
 - `watch_item.instrument_id`: the code stops writing and reading it; the column goes in DE7's migration.
 - `order_preview` (D7): the journal stops writing it; the table goes in DE7's migration.
 - `OrderJournal::current` and `op_count` (D10): labelled as test and diagnostic seams in `journal.hpp`.
 - The journal's `instrument.id`: no change.
-- `orm.json`: observation 8 records each item's fate; the four instrument columns and `series.earliest_t` are marked
-  "drop with the next market-store migration".
-- **Exit:** no code writes a column that nothing reads, except those D9 leaves for the next market migration.
+- `orm.json`: observation 8 records each item's fate. `session_regular`, `listing_source`, `delisted` and
+  `series.earliest_t` are marked "drop with the next market-store migration"; `fetched_at` is marked "kept for
+  debugging (D9)".
+- **Exit:** no code writes a column that nothing reads, except `instrument.fetched_at` (D9).
 
 ### DE7. The journal's start-up read, and the user store's one migration (findings 10, 12)
 
@@ -338,20 +354,36 @@ time. DE9 goes last: it touches every order.
 - **Exit:** the start-up read meets the target set in step 1; trading-safety review (the journal is the order path's
   record).
 
-### DE8. The trade history after a fill: measure, then decide (finding 9)
+### DE8. The trade history's partial rebuild (finding 9)
 
-- Add to the hidden `[perf][trades]` test (`tests/app/test_trades_service.cpp:441`):
-  - one fill at 4,999 rows, with the rebuild on the GUI thread;
-  - one fill at 50,000 rows with 1, 4 and 9 charts' `for_underlying`;
-  - in each case, the GUI-thread time from the journal append to the last chart's layer update.
-- **Within D11's budget:** record the numbers in 0015 and 0021 and close the finding. No code change.
-- **Over budget, in this order:**
-  1. `apply` reports which underlyings' trades changed; a chart whose underlying didn't change keeps its layer and
-     skips `for_underlying`;
-  2. lower `worker_rows_`.
-- An incremental `normalise` is not in scope. Corrections, one fill under two exec ids, and estimated fees all reach
-  across rows, so it would need its own plan and an "incremental equals full" test.
-- **Exit:** the numbers are recorded and the budget is met.
+Built without a measurement gate (D11). The numbers are recorded before and after.
+
+1. **Baseline.** Add to the hidden `[perf][trades]` test (`tests/app/test_trades_service.cpp:441`):
+   - one fill at 4,999 rows, with the rebuild on the GUI thread;
+   - one fill at 50,000 rows with 1, 4 and 9 charts' `for_underlying`;
+   - in each case, the GUI-thread time from the journal append to the last chart's layer update.
+
+   The numbers before and after go in 0015 and 0021.
+2. **Charts skip unchanged underlyings.** `apply` reports the underlyings whose trades changed, by the charts' own rule
+   (`market::symbology::root_underlying`). A chart whose underlying isn't among them keeps its layer and doesn't call
+   `for_underlying` (`chart_window.cpp:3192`). Refresh, a settings change and a new lease still redraw every chart.
+3. **The service recomputes only what a fill touches.**
+   - New rows are grouped by broker and account. `normalise` runs again over each touched group's rows only. Its
+     cross-row rules (corrections, commissions joined by exec id, one fill under two exec ids) stay within one broker
+     and account. **Checked first:** if any rule reaches across accounts, the groups are by broker alone.
+   - `build_trades` runs again only for the (broker, account, symbol) groups whose fills changed. That is its own
+     grouping key (`round_trips.cpp:462`).
+   - The account list and the cached results are rebuilt from the merged groups.
+   - A full rebuild stays for the first build, Refresh, and a settings change (fee rates, the history start, the demo
+     switch). The worker rule applies to the rows being recomputed: a touched group of 5,000 rows or more goes to the
+     worker.
+- **Tests:**
+  - an equality test: seeded random batches of fills, corrections, late commissions and duplicate exec ids over several
+    brokers and accounts; after each batch the partial result equals a full rebuild (fills, trades, accounts, skips),
+    and the same over the synthetic history `--demo-trade-history` uses;
+  - a chart whose underlying had no new fill isn't re-filtered; one whose underlying had one is;
+  - the existing trade history and chart trades tests pass unchanged.
+- **Exit:** the equality test passes for 1,000 seeds; the numbers are recorded.
 
 ### DE9. One rule for order state (finding 8)
 
@@ -382,6 +414,8 @@ time. DE9 goes last: it touches every order.
 - **DE5: a user's layout lost in conversion.** Each old key has a conversion test, and the old key is removed only after
   the new one is saved.
 - **DE7: the migration.** Older builds refuse trading on the migrated store. Coordinate the version number with AB3.
+- **DE8: a partial result that differs from a full one.** The equality test gates the merge; Refresh still runs a full
+  rebuild.
 - **DE9: the order path.** The largest change in the plan. The equivalence test, the conformance suite, the safety
   review and the owner's paper check each gate the merge.
 
