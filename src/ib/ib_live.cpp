@@ -13,6 +13,7 @@
 #include "ib/ib_history.hpp"
 #include "ibproto/ib_errors.hpp"
 #include "market/symbology.hpp"
+#include "store/setting_keys.hpp"
 #include "store/stores.hpp"
 
 namespace swa::ib {
@@ -172,7 +173,7 @@ IbLiveProvider::IbLiveProvider(IbClient& client, IbContracts& contracts, hub::Da
     if (opts_.lines <= 0) opts_.lines = kDefaultLines;
     if (user_) {
         // A capacity learned from error 101 in an earlier session, for the same configured number of lines.
-        const QStringList p = user_->setting(kLearnedSetting).toString().split(':');
+        const QStringList p = store::get_setting(*user_, store::keys::ib_learned_lines).split(':');
         if (p.size() == 2 && p[0].toInt() == opts_.lines) {
             const int learned = p[1].toInt();
             if (learned >= kLearnFloor && learned < opts_.lines) persisted_capacity_ = learned;
@@ -1040,7 +1041,7 @@ void IbLiveProvider::persist_learned(int learned) {
         std::lock_guard l(m_);
         persisted_capacity_ = learned;
     }
-    if (user_) user_->set_setting(kLearnedSetting, QString("%1:%2").arg(opts_.lines).arg(learned));
+    if (user_) store::set_setting(*user_, store::keys::ib_learned_lines, QString("%1:%2").arg(opts_.lines).arg(learned));
     qInfo().noquote() << "IB: market data lines kept at" << learned << "(set the number in Settings → Brokers to try more)";
 }
 

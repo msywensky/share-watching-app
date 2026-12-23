@@ -142,3 +142,15 @@ it is journaled, whether the replay reproduces it, and whether it is transient o
   - **Review takes text typed and not yet committed,** and refuses text that isn't a value.
   - **"Quote now" says when the option's quote** is delayed, a snapshot or old. The ticket's note says when limits that weren't
     typed are from the last live quotes.
+
+## As built in DE3 (2026-12-23)
+
+- **The catalogue:** `src/store/setting_keys.hpp` has a `SettingKey<T>` per key (name, type, default and, where it has one, its
+  range), read with `store::get_setting` and written with `store::set_setting`. A key built at run time has its prefix there
+  and is built by its owner. No stored name or encoding changed, so no migration.
+- **A damaged value reads as the key's default,** everywhere. Most readers did this already; the plain ones read damaged text as
+  0 or on. It matters for the trading limits: a damaged `trading_max_contracts`, `trading_max_shares` or
+  `trading_max_notional` read as 0, which refused orders, and now reads as its default (10, 500, $10,000). A damaged
+  `trading_enabled` still reads as no account enabled.
+- **On and off** are read the same way for every switch (true, 1, on, yes; false, 0, off, no; else the default).
+- **`link_intervals`** and `ChartWindow::interval_chosen` are gone (O3). A row left in a store is ignored.

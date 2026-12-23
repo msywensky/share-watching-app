@@ -346,21 +346,21 @@ TEST_CASE("Settings → Trading's TP / SL fields: their defaults, and what falls
     CHECK(d.tp_pct == 50);
     CHECK(d.sl_pct == 25);
     CHECK(d.stop_type == OrderType::Stop);
-    s.user->set_setting(ui::kQuickTradeTpPctKey, 80);
-    s.user->set_setting(ui::kQuickTradeSlPctKey, 40);
-    s.user->set_setting(ui::kQuickTradeStopTypeKey, "stop_limit");
+    s.user->set_setting(store::keys::quick_trade_tp_pct.name, 80);
+    s.user->set_setting(store::keys::quick_trade_sl_pct.name, 40);
+    s.user->set_setting(store::keys::quick_trade_stop_type.name, "stop_limit");
     d = ui::QuickTradeTpslDefaults::load(s.user.get());
     CHECK(d.tp_pct == 80);
     CHECK(d.sl_pct == 40);
     CHECK(d.stop_type == OrderType::StopLimit);
-    s.user->set_setting(ui::kQuickTradeTpPctKey, 501);
-    s.user->set_setting(ui::kQuickTradeSlPctKey, 96);
-    s.user->set_setting(ui::kQuickTradeStopTypeKey, "trailing");
+    s.user->set_setting(store::keys::quick_trade_tp_pct.name, 501);
+    s.user->set_setting(store::keys::quick_trade_sl_pct.name, 96);
+    s.user->set_setting(store::keys::quick_trade_stop_type.name, "trailing");
     d = ui::QuickTradeTpslDefaults::load(s.user.get());
     CHECK(d.tp_pct == 50);
     CHECK(d.sl_pct == 25);
     CHECK(d.stop_type == OrderType::Stop);
-    s.user->set_setting(ui::kQuickTradeTpPctKey, "lots");
+    s.user->set_setting(store::keys::quick_trade_tp_pct.name, "lots");
     CHECK(ui::QuickTradeTpslDefaults::load(s.user.get()).tp_pct == 50);
 }
 
@@ -544,8 +544,8 @@ TEST_CASE("TP / SL builds the bracket its rows show, and the router gets exactly
         u.on(TpslBasis::Premium);
         CHECK(u.qt->bracket_draft().stop_type == OrderType::Stop);
         CHECK(u.qt->findChild<QLabel*>("qt_sl_cap")->toolTip().contains("a stop:"));
-        u.s.user->set_setting(ui::kQuickTradeStopTypeKey, "stop_limit");
-        u.s.user->set_setting(ui::kQuickTradeSlPctKey, 40);  // a starting level: kept until the next contract
+        u.s.user->set_setting(store::keys::quick_trade_stop_type.name, "stop_limit");
+        u.s.user->set_setting(store::keys::quick_trade_sl_pct.name, 40);  // a starting level: kept until the next contract
         u.ack_all();
         u.answer(true);
         u.qt->buy_button()->click();  // the new type brings its own warning: nothing is confirmed until it is read
@@ -566,7 +566,7 @@ TEST_CASE("TP / SL builds the bracket its rows show, and the router gets exactly
     }
     SECTION("a stop-limit from Settings → Trading, its limit the chart's saved ticks below the stop") {
         TpslUi u;
-        u.s.user->set_setting(ui::kQuickTradeStopTypeKey, "stop_limit");
+        u.s.user->set_setting(store::keys::quick_trade_stop_type.name, "stop_limit");
         u.s.user->set_setting("bracket_stop_limit_ticks", 2);
         u.load(u.call);
         u.on(TpslBasis::Premium);

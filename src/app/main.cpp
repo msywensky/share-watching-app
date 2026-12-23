@@ -36,6 +36,7 @@
 #include "options/options.hpp"
 #include "portfolio/portfolio.hpp"
 #include "scripting/scripting.hpp"
+#include "store/setting_keys.hpp"
 #include "store/stores.hpp"
 #include "trading/journal.hpp"
 #include "trading/order_service.hpp"
@@ -306,7 +307,7 @@ int main(int argc, char** argv) {
     // is on or with --ib). Positions are marked live from the stream while the Portfolio panel is shown.
     portfolio::BrokerPortfolioService broker_portfolio(hub, master);
     broker_portfolio.set_quotes(&quotes);
-    broker_portfolio.set_freshness_ms(user->setting("portfolio_mark_freshness_s", 15).toInt() * 1000);
+    broker_portfolio.set_freshness_ms(store::get_setting(*user, store::keys::portfolio_mark_freshness_s) * 1000);
     {
         QStringList hints;
         for (const auto& e : registry.entries())
@@ -350,7 +351,7 @@ int main(int argc, char** argv) {
         orders.set_env(env);
         QSettings signoff(base::Paths::data_dir() + "/trading.ini", QSettings::IniFormat);
         orders.set_live_signed_off(signoff.value("trading/live_signed_off", false).toBool());
-        orders.set_freshness_ms(user->setting("portfolio_mark_freshness_s", 15).toInt() * 1000);
+        orders.set_freshness_ms(store::get_setting(*user, store::keys::portfolio_mark_freshness_s) * 1000);
         for (auto& [id, inst] : instances)
             if (auto* r = inst->router()) {
                 orders.add_router(r);
@@ -461,9 +462,9 @@ int main(int argc, char** argv) {
     apply_trading_switches();
     qInfo().noquote() << "Broker accounts:"<< (account_ids.isEmpty() ? QString("none") : QStringList(account_ids.begin(), account_ids.end()).join(", "));
     // Symbols switched off in the Live symbols panel are remembered between sessions.
-    hub.publish(hub::LiveMutedTopic{}, user->setting("live_muted", QStringList()).toStringList());
+    hub.publish(hub::LiveMutedTopic{}, store::get_setting(*user, store::keys::live_muted));
     auto muted_saver = hub.subscribe(hub::LiveMutedTopic{}, &app, [&user](const QStringList& names) {
-        user->set_setting("live_muted", names);
+        store::set_setting(*user, store::keys::live_muted, names);
     });
 
     // Indicators: built-ins and user scripts share one pipeline (design decision 0001) -----
@@ -471,8 +472,9 @@ int main(int argc, char** argv) {
     scripting::ScriptRegistry scripts(base::Paths::builtin_indicators_dir(), base::Paths::scripts_dir(), *user, base::Paths::templates_dir());
     scripting::BuildService builds(base::Paths::sdk_dir(), base::Paths::builds_dir());
     if (!cli.isSet(prebuilt_opt))
-        builds.set_toolchain(scripting::ToolchainLocator::detect(user->setting("tool_cmake").toString(), user->setting("tool_ninja").toString(),
-                                                                 user->setting("tool_cxx").toString()));
+        builds.set_toolchain(scripting::ToolchainLocator::detect(store::get_setting(*user, store::keys::tool_cmake),
+                                                                 store::get_setting(*user, store::keys::tool_ninja),
+                                                                 store::get_setting(*user, store::keys::tool_cxx)));
     builds.set_parallel(std::max(2, QThread::idealThreadCount() / 2));
     builds.set_prebuilt_dir(base::Paths::prebuilt_plugins_dir());
     scripting::PluginManager plugins(*user, base::Paths::plugin_cache_dir(), {base::Paths::scripts_dir(), base::Paths::builds_dir()});
@@ -487,8 +489,8 @@ int main(int argc, char** argv) {
     // start-up and then daily.
     auto prune_cache = [&market_db, &user] {
         const qint64 now = QDateTime::currentMSecsSinceEpoch(), day = 86400000LL;
-        const int m1 = std::max(30, user->setting("retention_1m_days", 400).toInt());
-        const int m5 = std::max(30, user->setting("retention_5m_days", 1095).toInt());
+        const int m1 = store::get_setting(*user, store::keys::retention_1m_days);
+        const int m5 = store::get_setting(*user, store::keys::retention_5m_days);
         market_db->prune(SourceInterval::M1, now - m1 * day);
         market_db->prune(SourceInterval::M5, now - m5 * day);
         qInfo().noquote() << "Cache retention applied: 1-minute bars older than" << m1 << "days and 5-minute bars older than" << m5

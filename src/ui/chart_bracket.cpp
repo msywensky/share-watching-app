@@ -82,18 +82,21 @@ void on_retyped(QDoubleSpinBox* b, F take) {
 BracketDefaults BracketDefaults::load(store::UserStore* u) {
     BracketDefaults d;
     if (!u) return d;
-    bool ok = false;
-    const double s = u->setting(kBracketStopAtrKey, d.stop_atr).toDouble(&ok);
-    if (ok && std::isfinite(s) && s >= 0.1 && s <= 20) d.stop_atr = s;
-    const double t = u->setting(kBracketTargetAtrKey, d.target_atr).toDouble(&ok);
-    if (ok && std::isfinite(t) && t >= 0.1 && t <= 50) d.target_atr = t;
-    const int k = u->setting(kBracketStopLimitTicksKey, d.stop_limit_ticks).toInt(&ok);
-    if (ok && k >= 0 && k <= 100) d.stop_limit_ticks = k;
+    d.stop_atr = store::get_setting(*u, store::keys::bracket_stop_atr);
+    d.target_atr = store::get_setting(*u, store::keys::bracket_target_atr);
+    d.stop_limit_ticks = store::get_setting(*u, store::keys::bracket_stop_limit_ticks);
     // B10: an unknown method keeps the last trade; anything but a clear "off" keeps regular hours only (the safer choice).
-    if (const auto m = market::trigger_method_from_key(u->setting(kBracketTriggerMethodKey, "last").toString())) d.trigger_method = *m;
-    const QString rth = u->setting(kBracketTriggerRthKey, true).toString().trimmed().toLower();
-    d.trigger_rth = !(rth == "false" || rth == "0" || rth == "off" || rth == "no");
+    if (const auto m = market::trigger_method_from_key(store::get_setting(*u, store::keys::bracket_trigger_method))) d.trigger_method = *m;
+    d.trigger_rth = store::get_setting(*u, store::keys::bracket_trigger_rth);
     return d;
+}
+
+void BracketDefaults::save(store::UserStore& u) const {
+    store::set_setting(u, store::keys::bracket_stop_atr, stop_atr);
+    store::set_setting(u, store::keys::bracket_target_atr, target_atr);
+    store::set_setting(u, store::keys::bracket_stop_limit_ticks, stop_limit_ticks);
+    store::set_setting(u, store::keys::bracket_trigger_method, market::trigger_method_key(trigger_method));
+    store::set_setting(u, store::keys::bracket_trigger_rth, trigger_rth);
 }
 
 std::optional<double> chart_atr(const QVector<BarRec>& bars, int length, const QString& tzdata_dir) {

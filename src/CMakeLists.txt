@@ -66,7 +66,7 @@ endif()
 # L1
 swa_module(swa_hub SOURCES hub/hub.cpp hub/hub.hpp DEPS swa_base)
 # L2
-swa_module(swa_store SOURCES store/db.cpp store/stores.cpp store/db.hpp store/stores.hpp DEPS swa_base swa_sqlite3)
+swa_module(swa_store SOURCES store/db.cpp store/stores.cpp store/setting_keys.cpp store/db.hpp store/stores.hpp store/setting_keys.hpp DEPS swa_base swa_sqlite3)
 # L3 (calendars, master) and L3.5 (demo provider)
 swa_module(swa_market SOURCES market/market.cpp market/market.hpp market/providers.hpp
   market/broker.cpp market/broker.hpp market/symbology.cpp market/symbology.hpp

@@ -24,6 +24,7 @@
 
 #include "hub/hub.hpp"
 #include "market/broker.hpp"
+#include "store/setting_keys.hpp"
 #include "trading/journal.hpp"
 
 namespace swa::store {
@@ -197,12 +198,12 @@ class OrderService : public QObject {
 public:
     static constexpr Millis kConfirmationMs = 30000;  // how long a confirmation can be submitted
     struct Limits {
-        int max_contracts{10};
-        int max_shares{500};
-        double max_notional{10000};
+        int max_contracts{store::keys::trading_max_contracts.def};
+        int max_shares{store::keys::trading_max_shares.def};
+        double max_notional{store::keys::trading_max_notional.def};
         // How old the quote a LIVE market order is priced from may be (seconds, 1-15): its own limit, apart from the
         // display freshness (set_freshness_ms) that paper estimates and notices use.
-        int market_quote_max_age_s{5};
+        int market_quote_max_age_s{store::keys::trading_market_quote_max_age_s.def};
     };
     // Inputs from outside the order path; tests replace them.
     struct Env {

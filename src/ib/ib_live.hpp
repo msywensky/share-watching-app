@@ -98,7 +98,6 @@ public:
     static constexpr int kLearnFloor = 10;         // a learned capacity below this is never kept
     static constexpr int kChurnWindowMs = 1000;    // ... nor one learned within this long of a cancel
     static constexpr int kRestartBarsMs = 5000;    // a keepUpToDate stream that ended is restarted after this
-    static constexpr const char* kLearnedSetting = "ib_learned_lines";  // "<configured>:<learned>"
 
     struct Options {
         int lines{kDefaultLines};

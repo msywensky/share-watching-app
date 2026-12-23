@@ -23,6 +23,7 @@
 #include "hub/hub.hpp"
 #include "market/market.hpp"
 #include "market/providers.hpp"
+#include "store/setting_keys.hpp"
 #include "store/stores.hpp"
 
 namespace swa::options {
@@ -70,7 +71,7 @@ public:
     using Clock = std::function<Millis()>;
     static constexpr int kExpiryDebounceMs = 250;
     static constexpr int kRecentreHoldMs = 10000;  // the price must stay more than one strike away this long
-    static constexpr int kDefaultStrikes = 10;
+    static constexpr int kDefaultStrikes = store::keys::kDefaultChainStrikes;
 
     OptionChainService(hub::DataHub& hub, market::InstrumentMaster& master, market::MarketCalendar& calendar,
                        QObject* parent = nullptr, Clock clock = nullptr);

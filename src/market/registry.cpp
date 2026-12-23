@@ -106,14 +106,16 @@ QString BrokerRegistry::default_for(Feature f, store::UserStore& user, const QSt
 }
 
 QString BrokerRegistry::selected(Feature f, store::UserStore& user, const QString& fallback) const {
-    const QString chosen = user.setting("use_for_" + feature_key(f)).toString();
-    if (!chosen.isEmpty())
-        if (const auto* e = entry(chosen); e && e->provides(f)) return chosen;
+    const QString id = chosen(f, user);
+    if (!id.isEmpty())
+        if (const auto* e = entry(id); e && e->provides(f)) return id;
     return default_for(f, user, fallback);
 }
 
+QString BrokerRegistry::chosen(Feature f, store::UserStore& user) { return user.setting(use_for_name(f)).toString(); }
+
 void BrokerRegistry::set_selected(Feature f, store::UserStore& user, const QString& id) {
-    user.set_setting("use_for_" + feature_key(f), id);
+    user.set_setting(use_for_name(f), id);
 }
 
 // ================================================================ contract cache

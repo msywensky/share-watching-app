@@ -21,6 +21,7 @@
 #include "base/types.hpp"
 #include "chart/chart_types.hpp"
 #include "market/broker.hpp"
+#include "store/setting_keys.hpp"
 #include "trading/order_service.hpp"
 #include "ui/option_bracket_draft.hpp"
 
@@ -48,20 +49,16 @@ class BracketConfirmDialog;
 // Settings → Trading (decision 0018, "Starting target and stop"): the stop starts `stop_atr` × ATR(14) from the entry,
 // the target `target_atr` × ATR; a stop-limit's limit starts `stop_limit_ticks` ticks past its stop (0: at it). The
 // plan's keys and defaults (docs/bracket-orders-plan.md, "Store changes").
-inline constexpr const char* kBracketStopAtrKey = "bracket_stop_atr";
-inline constexpr const char* kBracketTargetAtrKey = "bracket_target_atr";
-inline constexpr const char* kBracketStopLimitTicksKey = "bracket_stop_limit_ticks";
 // B10: what an option bracket's exits watch (the last trade or the midpoint) and whether only in regular hours. The ticket
 // starts each bracket from these; the bracket's own choice is bound by its confirmation.
-inline constexpr const char* kBracketTriggerMethodKey = "bracket_trigger_method";  // "last" or "mid"
-inline constexpr const char* kBracketTriggerRthKey = "bracket_trigger_rth";        // true: regular hours only
 struct BracketDefaults {
-    double stop_atr{1.0};
-    double target_atr{2.0};
-    int stop_limit_ticks{10};
+    double stop_atr{store::keys::bracket_stop_atr.def};
+    double target_atr{store::keys::bracket_target_atr.def};
+    int stop_limit_ticks{store::keys::bracket_stop_limit_ticks.def};
     market::TriggerMethod trigger_method{market::TriggerMethod::Last};
-    bool trigger_rth{true};
+    bool trigger_rth{store::keys::bracket_trigger_rth.def};
     static BracketDefaults load(store::UserStore* u);  // out-of-range values fall back to the defaults
+    void save(store::UserStore& u) const;
 };
 inline constexpr int kBracketAtrLength = 14;
 

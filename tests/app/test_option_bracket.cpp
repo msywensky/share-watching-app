@@ -2168,8 +2168,8 @@ TEST_CASE("Settings → Trading keeps what option bracket exits watch", "[ui][br
     CHECK_FALSE(c.ticket()->plan().regular_hours_only);
     CHECK(has(c.ticket()->issues(), "bracket.option.hours", Issue::Notice));
     // A damaged value keeps the safer default.
-    c.s.user->set_setting(ui::kBracketTriggerMethodKey, "sometimes");
-    c.s.user->set_setting(ui::kBracketTriggerRthKey, "maybe");
+    c.s.user->set_setting(store::keys::bracket_trigger_method.name, "sometimes");
+    c.s.user->set_setting(store::keys::bracket_trigger_rth.name, "maybe");
     const auto e = ui::BracketDefaults::load(c.s.user.get());
     CHECK(e.trigger_method == TriggerMethod::Last);
     CHECK(e.trigger_rth);
@@ -2298,8 +2298,8 @@ TEST_CASE("an option bracket draft on the underlying's chart, as a picture", "[.
     const QString path = qEnvironmentVariable("SWA_OPTION_BRACKET_SHOT");
     if (path.isEmpty()) return;
     OptionUi c;
-    c.s.user->set_setting(ui::kBracketStopAtrKey, 0.3);
-    c.s.user->set_setting(ui::kBracketTargetAtrKey, 0.5);
+    c.s.user->set_setting(store::keys::bracket_stop_atr.name, 0.3);
+    c.s.user->set_setting(store::keys::bracket_target_atr.name, 0.5);
     c.w->resize(1100, 760);
     c.option_ticket(qEnvironmentVariable("SWA_OPTION_BRACKET_SIDE") == "put" ? Side::Sell : Side::Buy);
     REQUIRE(wait_until([&] { return c.ticket()->review_button()->isEnabled(); }, 3000));
