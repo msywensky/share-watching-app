@@ -13,7 +13,10 @@ added with the trade history's H8 at `84ace07`). Three routers implement `market
 `alpaca::trading::AlpacaOrderRouter`. Options use the same ticket and service; their ticket entry point (the Option Chain's
 right-click Buy…/Sell…) is not drawn. Quick Trade, the order form docked beside the Option Chain (decision 0017), is
 [§9](#9-journey-7-quick-trade-from-the-option-chain), added with its Q4. A bracket on the chart (decision 0018) is
-[§10](#10-journey-8-a-bracket-on-the-chart), added with its B8.
+[§10](#10-journey-8-a-bracket-on-the-chart), added with its B8; what an option bracket on the chart (B10) changes is
+[§10.3](#103-an-option-bracket-on-the-chart-b10). Quick Trade with TP / SL (decision 0020, QB3) is
+[§11](#11-journey-9-quick-trade-with-tp--sl), added on 2026-12-23 from `main` at `2b283e4`. §10.3 and §11 are step
+tables only, without a sequence diagram.
 
 **Method.** The code was read; nothing was run against a broker. Each node names a class, a method or a table in this repo.
 A step where the code and `RUNTIME_MODEL.md` disagreed at `64dd520` carries **RM-n**, listed with its resolution in
@@ -939,3 +942,32 @@ sequenceDiagram
 | K6 | × on a line | `ChartWindow::cancel_from_chart`: the entry's × cancels it (its exits go by the orphan rule, `cancel_orphans`); an exit's is refused while the entry may fill (`exit_cancel_refusal`, `ui::may_fill`: open, or Unknown even resolved), asked after it (`bracket.exit_alone`); where one cancel takes the group, asked with `bracket.cancel_all`. The Orders dock asks `bracket.exit_alone` in both cases, again if it changed meanwhile | GUI | as Journey 3's cancel |
 | K7 | Flatten (the card or the menu) | `ChartWindow::flatten_bracket`: `flatten_blocker` before and after the question (no order it can't cancel, such as an Unknown one; positions complete and as of the bracket's last fill; `available_without_exits` covers what the bracket holds), then `flatten_step` cancels each open order and waits for every order to be final (an Unknown one, resolved or not, counts as open) and for `positions_as_of`; then `AppContext::open_ticket`. It stops after 30 s with nothing sold | GUI | as Journey 3's cancel, per order; the close is Journey 1's |
 | K8 | A sale from the ticket under working exits | `OrderService::validate`: `close.over` beyond what is free ("Held for SPY's bracket exits: N."), the `bracket.exits` warning within it; after a change outside the app, `bracket_flag` ("Position N, exits for M"; or an exit gone while the entry may fill) under the stop loss's tag, else the take profit's, else the entry's | GUI | as Journey 1 |
+
+### 10.3 An option bracket on the chart (B10)
+
+The same steps as K1 to K8, on the underlying's chart, with these differences (decision 0018 "B10 as built"; plan B10).
+Only a broker that holds price conditions offers it (`BrokerCapabilities::conditional_exits`: IB).
+
+| Step | What changes | Code path | Thread | `user2.db` rows |
+|---|---|---|---|---|
+| K1 | The menu's "Buy option bracket · call" / "· put", or the ticket's Shares/Options toggle | `BracketTicket::options_offered` (conditions at the account's broker, an option chain), `set_option_mode`: the ticket's own `options::OptionChainService` over the app chain's provider (`load_expiries`: the first expiry after today; `load_strikes`: the strike nearest the underlying; `choose_contract`: a call for a buy, a put for a sell); `place_option_exits` sets the levels from ATR(14) around the underlying, on the stock tick grid (`market::snap_trigger`) | GUI | none |
+| K2 | The lines are the underlying's levels, each with its "≈" option price and P&L | `refresh_estimates` (`ui::option_iv`, `ui::option_estimate`: Black-Scholes at the option's IV now); `OrderService::validate_bracket` → `option_bracket_issues` (`bracket.option.*`: a buy to open at a limit or the market, exits on the option's own underlying, levels on the grid, in order and not yet reached) and `watched_price` (the underlying live from the broker that watches it) | GUI | none |
+| K4 | Place | `ui::option_bracket_draft` (`UnderlyingExits`) → `confirm_bracket` / `submit_bracket` as before; each exit's request carries its `trigger` and `exit_basis` "underlying"; `IbOrderRouter::dispatch_bracket` sends OPT legs with a price condition on each exit, none on the entry | GUI; feed thread for the write | as K4, with `trigger` and `exit_basis` in each exit's `payload_json` |
+| K5 | A dragged exit line moves only its level | `LineMove::trigger`, `OrderService::amend_draft`'s `trigger_level`; IB modifies the condition with the group it reports | GUI | as Journey 3's amend |
+
+## 11. Journey 9: Quick Trade with TP / SL
+
+Quick Trade's TP / SL switch turns BUY into an option bracket: the contract loaded from the chain bought to open, with a
+take profit and a stop loss on the option's own price (**Option price**, exit basis "premium") or waiting for the
+underlying's price (**Stock price**, exit basis "underlying", as §10.3). The three orders go through the bracket path of
+Journey 8 (K3, K4); SELL is off while TP / SL is on (decision 0020; plan `docs/quick-trade-tpsl-plan.md` QB3). Offered on
+IB (Option price on paper accounts only until the QB1 paper check) and on the demo broker (Option price); not on Alpaca.
+
+| Step | UI action | Code path | Thread | `user2.db` rows |
+|---|---|---|---|---|
+| T1 | Load a contract (Journey 7, Q1), turn TP / SL on, pick Option price or Stock price | `QuickTradePanel::set_tpsl`, `choose_basis`; `basis_offered` (the account's broker's `option_bracket_modes`; the underlying's contract looked up at the broker for Stock price); the switch and basis are saved with the chain window (`tpsl` in the workspace JSON) | GUI | none (the workspace on save) |
+| T2 | The TP and SL rows follow the entry | `follow_value` (Settings → Trading's `quick_trade_tp_pct` and `quick_trade_sl_pct` from the entry, read at the contract's load), `row_value`; a typed or stepped row stops following (`row_edited`); for Stock price the levels come from the option's price through `ui::option_level_for` (`market::bs::underlying_for_price`); the status line shows risk and reward (`risk_reward_text`) | GUI | none |
+| T3 | Switch the basis with levels set | `choose_basis` converts each row through one snapshot of the option's and the underlying's quotes, and back exactly while nothing changed (`kept_`); a basis that can't convert stays and says why | GUI | none |
+| T4 | BUY + TP/SL | `send_bracket`: `can_send`, `commit_typed`, `follow_price` (the price at the press), Settings → Trading read again (`QuickTradeTpslDefaults::load`: the stop type and trigger settings), `bracket_draft` → `ui::option_bracket_draft` (`PremiumExits` or `UnderlyingExits`) → `OrderService::confirm_bracket` → `BracketConfirmDialog` (cost, loss if filled at the stop, gain at the target, the session's close, the cautions); a change of account or contract closes it (`abandon_sending`) | GUI | none |
+| T5 | Place | the account and contract checked again, then `submit_bracket` (everything re-validated; for a live Premium bracket the stop is checked on the broker's own strict option quote, and the entry carries `premium_write_check` to the write) → Journey 8's K4; `last_bracket_refs_` keeps the three refs for a later `dispatch_failed` | GUI; the router's thread for the write | 3 × `order_op[place]` (`exit_basis` "premium" or "underlying" on each leg, `trigger` on Underlying exits); 3 × `order_event[local/submitting]` |
+| T6 | The bracket works | the held line on the panel shows the exits' hold; the chart draws the legs (Journey 8, K5 to K7); the Orders window offers "cancel only" for a group that doesn't fit together (`market::bracket_shape_problem`); on IB, cancelling one exit cancels the other, and the app says so before the cancel | GUI | as Journey 3 |

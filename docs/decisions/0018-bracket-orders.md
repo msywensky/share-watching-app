@@ -1,7 +1,8 @@
 # 0018: Bracket orders on the chart
 
-Status: proposed (2026-12-16). The owner answered the scoping questions on 2026-12-16; the plan and its open questions D1 to
-D8 await review. The plan and its phases B0 to B10 are in [`docs/bracket-orders-plan.md`](../bracket-orders-plan.md). The
+Status: accepted (2026-12-16, with the plan's merge in #82: D1 to D8 stand as recommended). B1 to B10 are built and merged
+(#83 to #98, 2026-12-17 to 2026-12-21); the owner's paper checks are open (`docs/STATUS.md`). Proposed 2026-12-16, after the
+owner answered the scoping questions that day. The plan and its phases B0 to B10 are in [`docs/bracket-orders-plan.md`](../bracket-orders-plan.md). The
 mockup is [`docs/mockups/bracket-orders.html`](../mockups/bracket-orders.html).
 
 ## Context

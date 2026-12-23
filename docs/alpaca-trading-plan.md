@@ -1,6 +1,6 @@
 # Plan: Alpaca stock and option trading
 
-Status: **proposed; phases A0 to A3 built** (see `STATUS.md` and 0013; the code review's findings are applied, see 0013 "Review fixes"). Phases A4 and A5 are not started. Owner decisions answered 2026-12-12 (see "Owner decisions"). Written 2026-12-12 and checked against Alpaca's public API documentation the same day. Phase A4 was
+Status: **proposed; phases A0 to A4 built** (A0 to A3 in #49, A4 in #63; see `STATUS.md` and 0013; the code review's findings are applied, see 0013 "Review fixes"). Phase A5 is not started. Owner decisions answered 2026-12-12 (see "Owner decisions"). Written 2026-12-12 and checked against Alpaca's public API documentation the same day. Phase A4 was
 reviewed against the code on 2026-12-14 (main at 4e44015). Findings from the review in [`alpaca-trading-plan-review.md`](alpaca-trading-plan-review.md) are applied where they were accepted. When a phase starts, its row in [`STATUS.md`](STATUS.md) changes in the same change. The few
 points the docs don't settle are listed under "Still open", and each is measured on paper before the phase that needs
 it.

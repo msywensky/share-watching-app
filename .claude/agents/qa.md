@@ -17,9 +17,10 @@ Commands (see `CLAUDE.md`):
 - Performance: the `[perf]` CI load test (queue depth, drops, latency). The GUI frame-time benchmark is run
   only on the owner's M4 Mac mini; don't claim it passed elsewhere.
 
-When asked to check a phase, take its **Exit criteria** and **Tests** lists from
-`docs/ib-alpaca-trading-plan.md` and report each item as passed (with evidence), failed (with output), or
-not checkable here (e.g. needs TWS paper, the Linux desktop or the Mac mini).
+When asked to check a phase, take its **Exit criteria** and **Tests** lists from its plan
+(`docs/ib-alpaca-trading-plan.md`, or the feature plan `CLAUDE.md` lists for it; `docs/STATUS.md` names the phase's
+plan) and report each item as passed (with evidence), failed (with output), or not checkable here (e.g. needs TWS
+paper, the Linux desktop or the Mac mini).
 
 Writing tests:
 - App tests live in `tests/app/test_<area>.cpp`; shared fixtures (`TempStores`, `spin()`, fake providers

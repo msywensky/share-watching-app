@@ -10,7 +10,11 @@ gained only the user store's version 3 (`order_op.perm_id` dropped, `stores.cpp:
 against `4f4a2e3` (`feat/chart-trades-c1`, on `main` at `fc200dc`) on 2026-12-15. The C2 rows (`trades::ChartTrades`, the
 recorded underlying on `trades::Fill`, the master's root rule and repair) were checked against `92b5936` (`feat/chart-trades-c2`, on
 `main` at `16f14ea`) on 2026-12-15. The C3 rows (`chart::TradeOverlay`, the chart's Trades layer, its lease and account, D12)
-were checked against `1e41b8e` (`feat/chart-trades-c3`, on `main` at `e1a15df`) on 2026-12-15.
+were checked against `1e41b8e` (`feat/chart-trades-c3`, on `main` at `e1a15df`) on 2026-12-15. The rows for the Quick
+Trade panel (0017), brackets B1 to B10 (0018) and TP / SL on Quick Trade QB2 and QB3 (0020) were written with each phase,
+against its branch. On 2026-12-23 (`main` at `2b283e4`) every class, member, function and file this document names was
+checked to exist in `src/`, and §2.2 (the market data, scheduling and scripting owners) was added. The `file:line` citations
+are as of the commits named and have drifted since: find a citation by its symbol name.
 
 **Method and limits.** The structs, containers, locks and thread hand-offs were found by search and then read at the cited
 lines. Nothing was run against a live broker, and not every `.cpp` was read in full. Claims are marked as one of:
@@ -141,6 +145,28 @@ changes it. The state after a restart must equal the state the running app had.
    after a late status") checks the replay against the app's state for a late status after a fill. It does not read the view.
 
 Items 1 and 2 are the consolidation work in §5.
+
+### 2.2 Market data, scheduling and scripting owners
+
+The table in §2 follows the order path and the panels that show it. These are the other long-lived owners of runtime
+state, from the market data pipeline (CLAUDE.md, "Data flow") to the indicator scripts. None of them is stored, except
+where the last column names a table or a `Setting`. Each class's header names its owner thread. Checked against `main` at
+`2b283e4` on 2026-12-23 (headers read; members as declared).
+
+| Runtime entity | Owning container | Owner thread | Read pattern | Stored |
+|---|---|---|---|---|
+| Live demand and grants | `app::LiveCoordinator` (`src/app/live.hpp`): `demand_` (the best demand per hub key: priority, channels, pinned), `granted_` (what the provider was last told, per instrument), `tracked_`, `chain_primed_` (chain rows not streaming, primed once), `muted_` (from `hub::LiveMutedTopic`), the 150 ms `batch_` timer and `generation_` | GUI thread | `ILiveProvider::apply(DemandDiff)` gets only what changed; `hub::LiveSymbolsTopic` (every symbol wanted live, who wants it, whether it streams) for the Live symbols panel and the chain | none; the muted names are `Setting` `live_muted` |
+| Stream capacity | `market::ResourceAllocator` (`src/market/live_alloc.hpp`), held by the coordinator: `state_` (Desired, Acknowledged or Suspended per instrument), `granted_`, `used_` (units per pool) | GUI thread | `allocate()` from the coordinator; `on_reconnect()` returns the granted set to re-request | none |
+| Snapshot rotation | `market::SnapshotRotator` (`src/market/live_alloc.hpp`), held by the coordinator: `entries_` (each overflow demand's last refresh, retry time, failures, pending flag), `refreshed_`, `target_age_`, `in_flight_`, its 1 s `timer_` | GUI thread | `ILiveProvider::snapshot()` in batches; chain demand is never rotated | none |
+| Provisional minutes | `history::LiveBarBuilder` (`src/history/history.hpp`): `current_` (the minute being built per instrument), `subs_` (one `TradeTopic` subscription per instrument), `generation_` | GUI thread (ordered, queued trade delivery) | `hub::LiveBarTopic` | completed minutes as provisional `bar` rows, through the market store's `StoreWriter` |
+| Option chain on show | `options::OptionChainService` (`src/options/options.hpp`): `underlying_`, `spec_`, `root_`, `strike_count_`, `contracts_`, `strikes_`, `centre_`, `rows_` and `row_of_` (the shown rows and each contract's row), `row_subs_`, `live_state_` (from `LiveSymbolsTopic`), `und_last_`, `spec_cache_` (expiries per underlying, for the day), `recentre_held_` | GUI thread | the chain panel's model; `Chain` and `ChainUnderlying` demand only while active | contracts through the market store (`upsert_chain`, `chain_fetch`, F12 to F14, F40) |
+| REST queue | `market::RequestScheduler` (`src/market/net.hpp`), one per REST provider (Alpaca's; IB's history through `IbTransport`, `src/ib/ib_history.cpp`): `queue_` by priority, `waiting_` (every caller waiting on a de-duplicated request), the token bucket (`tokens_`, `last_refill_`), `paused_until_` (after a 429 or a pacing refusal), `active_` | the scheduler's thread; `submit` may be called from any thread, `m_` guards the queue | `done` callbacks on the scheduler's thread | none |
+| IB pacing | `ib::IbPacer` (`src/ib/ib_pacer.hpp`), attached to IB's scheduler: `identical_` (last send per de-duplication key), `per_contract_`, `rolling_` (paced sends in the last 10 minutes) | the scheduler's thread, under the pacer's `m_` | the scheduler's admission rule and before-send hook | none |
+| IB outgoing messages | `market::MessageBucket` (`src/market/message_bucket.hpp`), `IbClient::bucket_`: `orders_` and `normal_` queues, `tokens_` (the message rate), `sent_` | feed thread | `push` (orders run `still_valid` when taken from the queue) and `push_block` (a bracket's three) | none; `clear()` on a lost connection, so nothing queued reaches the next one |
+| Feed threads | `market::FeedThread` (`src/market/live_alloc.hpp`): `context_` (the objects of one run), atomics `generation_`, `queued_`, `dropped_` | its own thread | `post` with a bounded queue | none |
+| Broker registry | `market::BrokerRegistry` (`src/market/registry.hpp`): `entries_` (one `BrokerEntry` per provider: settings fields, factory, Test connection) | GUI thread; filled once in `main.cpp`, read-only after | `entries()`, `providing(feature)`; `settings()` reads the `Setting` rows and the keychain | `Setting` `broker_<id>_<field>`, `use_for_<feature>`; secrets in the OS keychain (§2, "Secrets") |
+| Indicator scripts and builds | `scripting::ScriptRegistry` (`scripts_`: built-in and user scripts), `scripting::BuildService` (`queue_`, `active_`, `running_`: the CMake and Ninja processes, two at a time, modules cached by source hash), `scripting::PluginManager` (`modules_` and `paths_`: the loaded plugin per script id, from a shadow copy) (`src/scripting/scripting.hpp`) | GUI thread (build processes report through `QProcess` signals) | the script editor, the indicator catalogue, `IndicatorHost` | `script` (F25) and `trusted_plugin` (F23); the build cache is files in the data folder |
+| Indicator instances | `indicators::IndicatorHost` (`src/indicators/indicators.hpp`): `engine_` (the NTF `trading::Engine`), `studies_` (a `LayerStudy` per indicator instance on a layer), `by_handle_`, `bar_counts_` (bars at the last replay, to replay when history grows) | GUI thread | the chart's plots and the legend | none; each instance's inputs are saved with its layer (`Workspace`, `LayoutTemplate`) |
 
 ---
 
