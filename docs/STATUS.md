@@ -17,6 +17,8 @@ Where each phase of the IB and Alpaca rebuild stands, what is still open, and wh
   0020, which amends 0017's scope).
 - **DRY and efficiency fixes**, phases DE0 to DE9: [`dry-efficiency-plan.md`](dry-efficiency-plan.md) (decisions in
   0021, accepted 2026-12-23; it amends 0009).
+- **A chart in the watchlist**, phases W0 to W3: [`watchlist-chart-plan.md`](watchlist-chart-plan.md) (decisions in
+  0022, accepted 2026-12-23).
 - **Decisions** and deviations: [`decisions/`](decisions/) (0009 records the phase outcomes "as built").
 - **State** of each phase: this file. Update the row in the same change that changes the state.
 
@@ -93,11 +95,15 @@ checked against a live broker, unless the row says so.
 | DRY/efficiency DE2 | One "≈" estimate rule, one option bracket confirmation, one confirmation lifetime | Built; safety review done, its findings fixed | The owner's look at the chart ticket outside market hours | Stacked on DE1 |
 | DRY/efficiency DE3 | Settings keys in one catalogue | Built | — | Stacked on DE2 |
 | DRY/efficiency DE4 | Settings read from memory; display settings posted, trading settings still waited on | Not started | — | After DE3 |
-| DRY/efficiency DE5 | Every table's column layout through `ColumnChooser` | Not started | — | — |
+| DRY/efficiency DE5 | Every table's column layout through `ColumnChooser` | Not started | — | Before watchlist chart W2 (the watchlist's constructor; 0022) |
 | DRY/efficiency DE6 | Unused storage, code only (`instrument.fetched_at` kept, D9) | Not started | — | — |
 | DRY/efficiency DE7 | The journal's start-up read; the user store's migration (indexes, drops) | Not started | — | After DE6; version number shared with AB3 |
-| DRY/efficiency DE8 | The trade history's partial rebuild: charts skip unchanged underlyings; only touched groups recomputed | Not started | — | — |
+| DRY/efficiency DE8 | The trade history's partial rebuild: charts skip unchanged underlyings; only touched groups recomputed | Not started | — | After watchlist chart W1 (both in `chart_window.cpp`; 0022) |
 | DRY/efficiency DE9 | One rule for order state, with a restart-equivalence test | Not started | — | The owner's paper check on IB and Alpaca |
+| Watchlist chart W0 | The plan, decision record 0022 and the mockup (`docs/mockups/new-ui.html`, "Watchlist chart") | Accepted (owner, 2026-12-23): D1 to D9 answered, and D5a, D5b; mockup drawn | — | The owner reviews the mockup |
+| Watchlist chart W1 | The chart window's data and indicator code moved into `ui::ChartFeed` and `ui::ChartStudies`; no visible change (D1) | Not started | — | After W0. Before DE1, DE2 and DE8, never alongside them (all in `chart_window.cpp`) |
+| Watchlist chart W2 | The chart in the watchlist: splitter, Chart button, follows the selected row, the default setup's indicators (read-only, no triggers); never trades or brackets | Not started | — | After W1 and DE5; after DE1 if it can wait |
+| Watchlist chart W3 | Hardening, documents and the owner's check on IB and Alpaca | Not started | — | — |
 
 PR numbers are for `msywensky/share-watching-app`. Dates are the merge dates on `main`.
 
