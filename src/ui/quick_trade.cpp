@@ -99,7 +99,6 @@ private:
     }
 };
 
-constexpr Millis kConfirmMs = 30000;  // OrderService's confirmation lifetime
 
 // The trigger grid (market::snap_trigger) as a ladder for the Stock price boxes: 0.0001 under 1, else 0.01.
 const market::TickLadder& trigger_ladder() {
@@ -238,7 +237,7 @@ QuickTradePanel::QuickTradePanel(AppContext& ctx, QWidget* parent)
                        static_cast<QWidget*>(mode_box_), static_cast<QWidget*>(basis_box_), static_cast<QWidget*>(tp_box_),
                        static_cast<QWidget*>(sl_box_)}) {
         w->setFocusPolicy(Qt::StrongFocus);
-        w->installEventFilter(this);
+        wheel_only_with_focus(w);
     }
     for (auto* b : {buy_, sell_}) b->setFocusPolicy(Qt::TabFocus);
     // Tab order (Q4, QB3): the fields in reading order, then the buttons; the step buttons take no focus (the arrow keys
@@ -874,15 +873,6 @@ void QuickTradePanel::refresh() {
     fit_width();
 }
 
-bool QuickTradePanel::eventFilter(QObject* o, QEvent* e) {
-    if (e->type() == QEvent::Wheel)
-        if (auto* w = qobject_cast<QWidget*>(o); w && !w->hasFocus()) {
-            e->ignore();
-            return true;  // not focused: the wheel changes nothing
-        }
-    return QFrame::eventFilter(o, e);
-}
-
 void QuickTradePanel::revalidate() {
     buy_issues_.clear();
     sell_issues_.clear();
@@ -1478,38 +1468,9 @@ double QuickTradePanel::entry_ref() const {
 }
 
 QuickTradePanel::Snapshot QuickTradePanel::snapshot() const {
-    Snapshot s;
-    if (!loaded()) return s;
-    // Each mid only from a live two-sided quote, as a followed price (follow_problem): an estimate from a stale, delayed
-    // or snapshot quote would show levels and a loss the market no longer gives.
-    const Millis fresh = svc_ ? svc_->freshness_ms() : 15000;
-    auto mid_of = [fresh](const std::optional<market::MarketQuote>& q, QString* issue) {
-        if (!q) return kNaN;
-        if (const QString p = follow_problem(q, Follow::Mid, now_ms(), fresh); !p.isEmpty()) {
-            *issue = p.left(1).toLower() + p.mid(1);
-            return kNaN;
-        }
-        return (q->bid + q->ask) / 2;
-    };
-    if (svc_ && underlying_.valid()) s.und = mid_of(svc_->quote(underlying_), &s.und_issue);
-    s.mid = mid_of(form_->quote(), &s.mid_issue);
-    const Instrument& in = instrument();
-    if (ctx_.calendar && in.expiry.isValid())
-        s.years = std::max(ctx_.calendar->years_to_expiry(in.expiry, now_ms()), 1.0 / (365.0 * 24 * 60));
-    s.rate = hub::risk_free_rate(ctx_.hub ? ctx_.hub->last(hub::OptionModelTopic{}) : std::nullopt);
-    if (const auto iv = option_iv(s.und, in.strike, s.years, s.rate, in.right.toUpper() == QChar('C'), s.mid)) s.iv = *iv;
-    return s;
-}
-
-QString QuickTradePanel::snapshot_problem(const Snapshot& s) const {
-    const QString sym = underlying_.code.isEmpty() ? QString("the underlying") : underlying_.code;
-    if (!s.mid_issue.isEmpty()) return QString("No estimate for %1 from the option's quote: %2.").arg(sym, s.mid_issue);
-    if (!std::isfinite(s.mid)) return QString("No estimate for %1: no option quote.").arg(sym);
-    if (!s.und_issue.isEmpty()) return QString("No estimate for %1 from its quote: %2.").arg(sym, s.und_issue);
-    if (!std::isfinite(s.und)) return QString("No estimate for %1: no %1 quote.").arg(sym);
-    if (!std::isfinite(s.years)) return QString("No estimate for %1: no time to expiry.").arg(sym);
-    if (!s.ok()) return QString("No estimate for %1: the option's price gives no volatility.").arg(sym);
-    return {};
+    if (!loaded()) return {};
+    return option_estimate_inputs(ctx_, EstimateRule::Strict, instrument(), form_->quote(),
+                                  svc_ && underlying_.valid() ? svc_->quote(underlying_) : std::nullopt, now_ms());
 }
 
 double QuickTradePanel::follow_value(bool tp, const Snapshot& s) const {
@@ -1520,8 +1481,7 @@ double QuickTradePanel::follow_value(bool tp, const Snapshot& s) const {
     const double premium = premium_on_ladder(tp ? e * (1 + tpsl_defaults_.tp_pct / 100.0) : e * (1 - tpsl_defaults_.sl_pct / 100.0));
     if (basis_ == TpslBasis::Premium) return premium;
     if (!s.ok()) return kNaN;
-    const Instrument& in = instrument();
-    const auto level = option_level_for(premium, in.strike, s.years, s.rate, in.right.toUpper() == QChar('C'), s.iv);
+    const auto level = s.level_for(premium);
     return level ? market::snap_trigger(*level) : kNaN;
 }
 
@@ -1539,7 +1499,7 @@ QString QuickTradePanel::levels_problem() const {
     if (std::isfinite(row_value(true, s)) && std::isfinite(row_value(false, s))) return {};
     if (!(entry_ref() > 0)) return is_limit() ? QString("Enter a price for the take profit and stop loss to start from.")
                                               : QString("No ask for the take profit and stop loss to start from.");
-    if (basis_ == TpslBasis::Stock && !s.ok()) return snapshot_problem(s);
+    if (basis_ == TpslBasis::Stock && !s.ok()) return s.problem(underlying_.code);
     const QString sym = underlying_.code.isEmpty() ? QString("the underlying") : underlying_.code;
     return QString("No %1 level gives the option those prices. Type the levels.").arg(sym);
 }
@@ -1574,8 +1534,6 @@ bool QuickTradePanel::choose_basis(TpslBasis to) {
         return true;
     }
     const Snapshot s = snapshot();
-    const Instrument& in = instrument();
-    const bool call = in.right.toUpper() == QChar('C');
     Row ntp, nsl;
     // Switching back with nothing typed since and the same snapshot: the levels as they were, never drifted by rounding.
     if (kept_.valid && kept_.basis == to && tp_ == kept_.tp_after && sl_ == kept_.sl_after && kept_.und == s.und && kept_.mid == s.mid) {
@@ -1587,20 +1545,20 @@ bool QuickTradePanel::choose_basis(TpslBasis to) {
         // nothing typed there is nothing to convert: the basis changes, and following Stock price rows have no level (BUY
         // off, the line saying why) until the quotes are live.
         const bool convert = (tp_.typed && std::isfinite(tp_.value)) || (sl_.typed && std::isfinite(sl_.value));
-        if (convert && !s.ok()) return stay(snapshot_problem(s), true);
+        if (convert && !s.ok()) return stay(s.problem(underlying_.code), true);
         for (const bool tp : {true, false}) {
             const Row& from = tp ? tp_ : sl_;
             Row& out = tp ? ntp : nsl;
             if (!from.typed || !std::isfinite(from.value)) continue;
             out.typed = true;
             if (to == TpslBasis::Stock) {
-                const auto level = option_level_for(from.value, in.strike, s.years, s.rate, call, s.iv);
+                const auto level = s.level_for(from.value);
                 if (!level)
                     return stay(QString("No %1 level gives the option %2: the levels stay as they are.")
                                     .arg(underlying_.code, fmt::price(from.value)));
                 out.value = market::snap_trigger(*level);
             } else {
-                const double p = option_estimate(from.value, in.strike, s.years, s.rate, call, s.iv);
+                const double p = s.at(from.value);
                 if (!std::isfinite(p))
                     return stay(QString("No option price at %1 %2: the levels stay as they are.")
                                     .arg(underlying_.code, fmt::price(from.value)));
@@ -1739,7 +1697,7 @@ void QuickTradePanel::refresh_tpsl() {
         QLabel* note = tp ? tp_note_ : sl_note_;
         QString t;
         if (stock) {
-            const double est = std::isfinite(v) && s.ok() ? option_estimate(v, in.strike, s.years, s.rate, call, s.iv) : kNaN;
+            const double est = s.at(v);
             t = QString::fromUtf8("≈ ") + (std::isfinite(est) ? fmt::price(est, 2) : QString::fromUtf8("—"));
         } else if (const double e = entry_ref(); e > 0 && std::isfinite(v)) {
             const long pct = std::lround((v / e - 1) * 100);
@@ -1799,12 +1757,10 @@ QString QuickTradePanel::risk_reward_text() const {
     const double units = qty_->value() * form_->multiplier();
     const double e = entry_ref();
     const auto s = snapshot();
-    const Instrument& in = instrument();
-    const bool call = in.right.toUpper() == QChar('C');
     auto at = [&](bool tp) {
         const double v = row_value(tp, s);
         if (basis_ == TpslBasis::Premium) return v;
-        return std::isfinite(v) && s.ok() ? option_estimate(v, in.strike, s.years, s.rate, call, s.iv) : kNaN;
+        return s.at(v);
     };
     const double risk = std::isfinite(e) && units > 0 ? (e - at(false)) * units : kNaN;
     const double reward = std::isfinite(e) && units > 0 ? (at(true) - e) * units : kNaN;
@@ -1881,64 +1837,8 @@ void QuickTradePanel::send_bracket() {
     }
     // What is confirmed is what is sent: `c` is kept as it is.
     orders::BracketConfirmation shown = *c;
-    // The countdown ends when the service's confirmation does (on its clock), never after.
-    shown.expires_at = now_ms() + std::clamp<Millis>(c->expires_at - svc_->clock_now(), 0, kConfirmMs);
-    BracketConfirmDetails details;
-    details.broker_name = broker_name();
-    const auto& legs = c->legs;
-    const double units = legs[0].quantity * form_->multiplier();
-    const bool market_entry = legs[0].type == OrderType::Market;
-    const auto oq = form_->quote();
-    const double entry = market_entry ? (oq && market::valid_price(oq->ask) ? oq->ask : kNaN) : legs[0].limit_price;
-    const QString approx = market_entry ? QString::fromUtf8("≈ ") : QString();
-    if (std::isfinite(entry)) details.cost = approx + fmt::money(entry * units);
-    const Instrument& in = instrument();
-    const bool call = in.right.toUpper() == QChar('C');
-    const auto s = snapshot();
-    if (basis_ == TpslBasis::Premium) {
-        if (std::isfinite(entry)) {
-            details.max_loss = approx + fmt::money_signed((legs[2].stop_price - entry) * units);
-            details.gain = approx + fmt::money_signed((legs[1].limit_price - entry) * units);
-        }
-    } else if (std::isfinite(entry) && s.ok()) {
-        const auto& x = *d.option;
-        const double at_stop = option_estimate(x.stop_level, in.strike, s.years, s.rate, call, s.iv);
-        const double at_target = option_estimate(x.target_level, in.strike, s.years, s.rate, call, s.iv);
-        if (std::isfinite(at_stop))
-            details.max_loss = QString::fromUtf8("≈ ") + fmt::money_signed((at_stop - entry) * units) +
-                               QString(" (estimated, if it sells near %1 at the stop's level)").arg(fmt::price(at_stop, 2));
-        if (std::isfinite(at_target))
-            details.gain = QString::fromUtf8("≈ ") + fmt::money_signed((at_target - entry) * units) +
-                           QString(" (estimated, if it sells near %1 at the target's level)").arg(fmt::price(at_target, 2));
-    }
-    QStringList now;
-    if (oq && (std::isfinite(oq->bid) || std::isfinite(oq->ask)))
-        now << QString("option bid %1 · ask %2").arg(fmt::price(oq->bid), fmt::price(oq->ask));
-    if (std::isfinite(s.und)) now << QString("%1 %2").arg(underlying_.code, fmt::price(s.und));
-    details.quote_now = now.join(QString::fromUtf8(" · "));
-    for (const auto& i : issues)
-        if (i.level == Issue::Notice && ((i.code.endsWith("spread") && i.highlight) || i.code == "bracket.option.hours"))
-            details.cautions << i.text;
-    if (market_entry)
-        details.cautions << QString("A market entry buys at the option's ask when it arrives, whatever it is then (%1 now). With a wide "
-                                    "spread or in a fast market it can cost well above the mid.")
-                                .arg(std::isfinite(entry) ? fmt::price(entry) : QString("no ask"));
-    if (basis_ == TpslBasis::Premium) {
-        if (legs[2].type == OrderType::StopLimit)
-            details.cautions << "A stop-limit may not fill if the option's price gaps through its limit. The position then has no stop.";
-        else
-            details.cautions << QString("The stop becomes a market order once triggered, and sells at the option's bid: in a fast or "
-                                        "thin market well below %1.").arg(fmt::price(legs[2].stop_price));
-    } else {
-        details.cautions << QString("A market exit sells at the option's bid once %1 reaches its level. In a fast market the bid can be "
-                                    "far below the estimate.").arg(underlying_.code);
-        if (s.ok())
-            details.cautions << QString::fromUtf8("The ≈ prices are Black-Scholes estimates at IV %1: real fills move with volatility and decay.")
-                                    .arg(fmt::percent(s.iv));
-    }
-    const Millis at = clock ? clock() : now_ms();
-    if (const auto end = calendar_close(ctx_.calendar)(in, at)) details.session_close = end->text;
-    details.expires_today = in.expiry.isValid() && in.expiry == exchange_date(ctx_.calendar, in, at);
+    shown.expires_at = confirm_deadline(*svc_, c->expires_at);
+    const auto details = option_bracket_confirm_details(ctx_, *c, issues, underlying_, form_->quote(), snapshot(), {}, clock ? clock() : now_ms());
 
     const QString key = account_->currentData().toString() + "|" + QString::number(instrument().id);
     sending_key_ = key;

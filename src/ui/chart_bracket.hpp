@@ -10,6 +10,7 @@
 #include <QHash>
 #include <QPointer>
 #include <QSet>
+#include <QTimer>
 #include <QString>
 #include <QVector>
 
@@ -179,6 +180,7 @@ public:
     void set_line_price(const QString& ref, double price);
     // The market for the entry type: bracket_market over the order service's quote, else the form's; `chart_price` without one.
     std::function<double()> chart_price;
+    std::function<Millis()> clock;  // the chart window's; the wall clock when unset
     double market() const;                 // for the plan's side
     double market_for(market::Side side) const;
 
@@ -251,7 +253,10 @@ private:
     void load_expiries();                   // the chain's expiries into the box, the default chosen
     void load_strikes();                    // the chain's strikes for the expiry, the nearest chosen
     void choose_contract();                 // the call or put at the chosen strike and expiry, for the plan's side
+    OptionEstimateInputs estimate_inputs() const;  // the "≈" prices' inputs now, by the forms' rule: live quotes only (D2)
     void refresh_estimates();               // the "≈" prices, the exits' limits that follow them, the note
+    void show_estimate_note(const OptionEstimateInputs& s);
+    void estimate_tick();                   // each second: a quote grows old with no tick to say so
     void place_option_exits();              // the levels from the ATR around the underlying now
     void show_mode();                       // shares' or options' rows
     // A tick (the underlying's or the option's): the estimates' labels, and only the boxes whose price follows the quote (the
@@ -267,6 +272,9 @@ private:
     bool option_limit_chosen_{false};  // typed by hand: the mid no longer moves it
     bool target_limit_chosen_{false};  // typed by hand: the target's estimate no longer moves its limit
     bool stop_limit_chosen_{false};    // the same for the stop's
+    bool commit_typed();  // false: some text isn't a value the box takes
+    double target_limit_at_{kNaN}, stop_limit_at_{kNaN};  // the level each following limit was estimated at
+    QTimer estimate_timer_;
     bool chain_stale_{false};          // the chain changed while the confirmation was open: loaded again after it
     QString broker_, account_;
     Instrument in_;

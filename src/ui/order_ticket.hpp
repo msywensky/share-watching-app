@@ -80,7 +80,8 @@ public:
     // this price, adding digits only when the value needs them (10.035 shows "10.035"): the text never hides the value.
     QString textFromValue(double v) const override;
     // No value yet (the minimum) shows nothing: not 0.00, and not a special text such as a dash, beside which nothing
-    // typed is a number, so a click into the box couldn't type a level (Quick Trade's TP and SL rows).
+    // typed is a number, so a click into the box couldn't type a level (Quick Trade's TP and SL rows). An empty box is typed
+    // into, never stepped: a step from nothing would be a price of one tick.
     void set_blank_at_minimum(bool on);
     Q_SIGNAL void user_edited();  // typed into or stepped (arrows, keys, wheel), even if the value didn't change
     bool can_step(int dir) const { return stepEnabled() & (dir > 0 ? StepUpEnabled : StepDownEnabled); }  // for the ticket's arrows
@@ -94,6 +95,9 @@ private:
     market::TickLadder ladder_;
     bool blank_at_minimum_{false};
 };
+
+// The wheel changes `w` only while it has focus, so a scroll over a form never changes what it would send.
+void wheel_only_with_focus(QWidget* w);
 
 // What the confirmation shows beyond the order itself (the ticket fills it in).
 struct ConfirmDetails {

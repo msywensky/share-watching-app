@@ -9,6 +9,7 @@
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QLineEdit>
 #include <QLocale>
 #include <QPushButton>
 #include <QSpinBox>
@@ -56,13 +57,25 @@ using market::Side;
 
 namespace {
 
-constexpr Millis kConfirmMs = 30000;  // OrderService's confirmation lifetime
 
 double fallback_increment(double v) { return std::abs(v) < 1 ? 0.0001 : 0.01; }
 
 int decimals_for(double v) { return std::abs(v) < 1 ? 4 : 2; }
 
 QString r_text(double r) { return fmt::number(r, 1) + "R"; }
+
+// `take` also when what was typed is the value already there: valueChanged says nothing then, but it is the owner's now.
+constexpr const char* kRetyped = "swa_retyped";
+template <class F>
+void on_retyped(QDoubleSpinBox* b, F take) {
+    if (auto* e = b->findChild<QLineEdit*>())
+        QObject::connect(e, &QLineEdit::textEdited, b, [b](const QString& t) { b->setProperty(kRetyped, !t.isEmpty()); });
+    QObject::connect(b, &QDoubleSpinBox::editingFinished, b, [b, take] {
+        if (!b->property(kRetyped).toBool()) return;
+        b->setProperty(kRetyped, false);
+        take();
+    });
+}
 
 }  // namespace
 
@@ -390,6 +403,9 @@ BracketTicket::BracketTicket(AppContext& ctx, const QString& broker, const QStri
     });
     connect(option_core_, &OrderFormCore::contract_status_changed, this, &BracketTicket::revalidate);
     connect(option_core_, &OrderFormCore::quote_changed, this, &BracketTicket::option_quote_moved);
+    estimate_timer_.setInterval(1000);
+    connect(&estimate_timer_, &QTimer::timeout, this, &BracketTicket::estimate_tick);
+    estimate_timer_.start();
     if (svc_) {
         connect(svc_, &orders::OrderService::accounts_changed, this, &BracketTicket::revalidate);
         connect(svc_, &orders::OrderService::positions_changed, this, &BracketTicket::revalidate);
@@ -452,14 +468,21 @@ void BracketTicket::build_ui() {
         l->setStyleSheet(QString("color: %1;").arg(muted.name()));
         return l;
     };
-    auto price_box = [&](const char* name) {
-        auto* b = new QDoubleSpinBox(this);
+    auto set_up_box = [](QDoubleSpinBox* b, const char* name) {
         b->setObjectName(name);
         b->setRange(0, 1e7);
         b->setDecimals(2);
         b->setSingleStep(0.01);
         b->setKeyboardTracking(false);
         b->setFocusPolicy(Qt::ClickFocus);
+        return b;
+    };
+    auto price_box = [&](const char* name) { return set_up_box(new QDoubleSpinBox(this), name); };
+    // Empty, not 0.00, until there is an estimate or a typed limit.
+    auto exit_limit_box = [&](const char* name) {
+        auto* b = new LadderSpinBox(this);
+        set_up_box(b, name);
+        b->set_blank_at_minimum(true);
         return b;
     };
     int row = 0;
@@ -570,11 +593,11 @@ void BracketTicket::build_ui() {
     g->addWidget(exit_type_label_, row, 0);
     g->addWidget(exit_type_, row++, 1, 1, 2);
     target_exit_label_ = key("Take profit's limit");
-    target_exit_limit_ = price_box("bracket_target_exit_limit");
+    target_exit_limit_ = exit_limit_box("bracket_target_exit_limit");
     g->addWidget(target_exit_label_, row, 0);
     g->addWidget(target_exit_limit_, row++, 2);
     stop_exit_label_ = key("Stop loss's limit");
-    stop_exit_limit_ = price_box("bracket_stop_exit_limit");
+    stop_exit_limit_ = exit_limit_box("bracket_stop_exit_limit");
     g->addWidget(stop_exit_label_, row, 0);
     g->addWidget(stop_exit_limit_, row++, 2);
     tif_label_ = key("Time in force");
@@ -700,14 +723,16 @@ void BracketTicket::build_ui() {
         revalidate();
         Q_EMIT changed();
     });
-    connect(option_limit_, &QDoubleSpinBox::valueChanged, this, [this] {
+    auto take_option_limit = [this] {
         if (loading_ || sending() || !plan_.option || plan_.option_entry_type == OrderType::Market) return;
         plan_.option_limit = snap_price(option_limit_->value(), option_ladder());
         option_limit_chosen_ = true;  // typed: the mid no longer moves it
         load_boxes();
         revalidate();
         Q_EMIT changed();
-    });
+    };
+    connect(option_limit_, &QDoubleSpinBox::valueChanged, this, take_option_limit);
+    on_retyped(option_limit_, take_option_limit);
     connect(method_, &QComboBox::currentIndexChanged, this, [this] {
         if (loading_ || sending()) return;
         plan_.method = market::TriggerMethod(method_->currentData().toInt());
@@ -723,27 +748,33 @@ void BracketTicket::build_ui() {
     connect(exit_type_, &QComboBox::currentIndexChanged, this, [this] {
         if (loading_ || sending()) return;
         plan_.exit_type = OrderType(exit_type_->currentData().toInt());
-        target_limit_chosen_ = stop_limit_chosen_ = false;  // a limit starts at the estimate
+        // A limit starts at the estimate, or empty without one.
+        target_limit_chosen_ = stop_limit_chosen_ = false;
+        plan_.target_exit_limit = plan_.stop_exit_limit = kNaN;
         refresh_estimates();
         load_boxes();
         revalidate();
         Q_EMIT changed();
     });
-    // Each exit's limit on its own: typing one leaves the other following its estimate.
-    for (const bool target : {true, false})
-        connect(target ? target_exit_limit_ : stop_exit_limit_, &QDoubleSpinBox::valueChanged, this, [this, target] {
+    // Each exit's limit on its own: typing one leaves the other following its estimate. 0 is no limit: it follows again.
+    for (const bool target : {true, false}) {
+        auto take = [this, target] {
             if (loading_ || sending() || !plan_.option) return;
-            if (target) {
-                plan_.target_exit_limit = snap_price(target_exit_limit_->value(), option_ladder());
-                target_limit_chosen_ = true;
-            } else {
-                plan_.stop_exit_limit = snap_price(stop_exit_limit_->value(), option_ladder());
-                stop_limit_chosen_ = true;
-            }
+            const double v = (target ? target_exit_limit_ : stop_exit_limit_)->value();
+            (target ? target_limit_chosen_ : stop_limit_chosen_) = v > 0;
+            (target ? plan_.target_exit_limit : plan_.stop_exit_limit) = v > 0 ? snap_price(v, option_ladder()) : kNaN;
+            if (v > 0) show_estimate_note(estimate_inputs());  // it asks for the limits still to be typed
+            else refresh_estimates();
             load_boxes();
             revalidate();
             Q_EMIT changed();
-        });
+        };
+        connect(target ? target_exit_limit_ : stop_exit_limit_, &QDoubleSpinBox::valueChanged, this, take);
+        on_retyped(target ? target_exit_limit_ : stop_exit_limit_, take);
+    }
+    // The wheel over the ticket is a scroll of the chart's reader, never a new price or quantity.
+    for (auto* b : findChildren<QAbstractSpinBox*>()) wheel_only_with_focus(b);
+    for (auto* b : findChildren<QComboBox*>()) wheel_only_with_focus(b);
     connect(discard_, &QPushButton::clicked, this, [this] { Q_EMIT discarded(); });
     connect(review_, &QPushButton::clicked, this, &BracketTicket::review);
 }
@@ -1038,40 +1069,62 @@ void BracketTicket::load_quote_boxes() {
     refresh_summary();
 }
 
+OptionEstimateInputs BracketTicket::estimate_inputs() const {
+    if (!plan_.option || !plan_.contract.valid() || !svc_) return {};
+    return option_estimate_inputs(ctx_, EstimateRule::Strict, plan_.contract, svc_->quote(plan_.contract), svc_->quote(in_),
+                                  clock ? clock() : now_ms());
+}
+
 void BracketTicket::refresh_estimates() {
     plan_.target_estimate = plan_.stop_estimate = kNaN;
     iv_ = kNaN;
     if (!plan_.option) return;
-    std::optional<market::MarketQuote> q;
-    if (plan_.contract.valid()) {
-        q = svc_ ? svc_->quote(plan_.contract) : std::nullopt;
-        if (!q) q = option_core_->quote();
-    }
-    double mid = kNaN;
-    if (q && market::valid_price(q->bid) && market::valid_price(q->ask) && q->ask >= q->bid) mid = (q->bid + q->ask) / 2;
-    const Millis now = now_ms();
-    const double years = ctx_.calendar && plan_.contract.valid() ? std::max(ctx_.calendar->years_to_expiry(plan_.contract.expiry, now),
-                                                                            1.0 / (365.0 * 24 * 60))
-                                                                 : kNaN;
-    const double rate = hub::risk_free_rate(ctx_.hub ? ctx_.hub->last(hub::OptionModelTopic{}) : std::nullopt);
-    const bool call = plan_.contract.right == QChar('C');
-    if (const auto iv = option_iv(underlying_now(), plan_.contract.strike, years, rate, call, mid)) {
-        iv_ = *iv;
-        plan_.target_estimate = option_estimate(plan_.target, plan_.contract.strike, years, rate, call, iv_);
-        plan_.stop_estimate = option_estimate(plan_.stop, plan_.contract.strike, years, rate, call, iv_);
-    }
-    // Limit exits start at their estimates, on the option's ladder, until typed.
+    const auto s = estimate_inputs();
+    iv_ = s.iv;
+    plan_.target_estimate = s.at(plan_.target);
+    plan_.stop_estimate = s.at(plan_.stop);
+    // Limit exits start at their estimates, on the option's ladder, until typed. They are sent, so they only come from live
+    // quotes (decision 0021, O2): when the quotes stop being live the limit stays, unless its level then moves. It was for
+    // another level, so the box is empty until the quotes are live again or a limit is typed.
     if (plan_.exit_type == OrderType::Limit) {
-        if (!target_limit_chosen_ && std::isfinite(plan_.target_estimate))
-            plan_.target_exit_limit = snap_price(std::max(plan_.target_estimate, 0.01), option_ladder());
-        if (!stop_limit_chosen_ && std::isfinite(plan_.stop_estimate))
-            plan_.stop_exit_limit = snap_price(std::max(plan_.stop_estimate, 0.01), option_ladder());
+        auto follow = [this](QDoubleSpinBox* box, bool chosen, double estimate, double level, double& limit, double& estimated_at) {
+            if (chosen) return;
+            // An empty box about to be typed in stays empty, and so does the limit: they never disagree.
+            if (!std::isfinite(limit) && box->hasFocus()) return;
+            if (std::isfinite(estimate)) {
+                limit = snap_price(std::max(estimate, 0.01), option_ladder());
+                estimated_at = level;
+            } else if (std::isfinite(limit) && !(std::abs(level - estimated_at) < 1e-9)) {
+                limit = kNaN;
+            }
+        };
+        follow(target_exit_limit_, target_limit_chosen_, plan_.target_estimate, plan_.target, plan_.target_exit_limit, target_limit_at_);
+        follow(stop_exit_limit_, stop_limit_chosen_, plan_.stop_estimate, plan_.stop, plan_.stop_exit_limit, stop_limit_at_);
     }
-    estimate_note_->setText(std::isfinite(iv_)
-                                ? QString::fromUtf8("≈ option prices: Black-Scholes at IV %1, at today's time to expiry. Real fills move "
-                                                    "with IV and decay.")
-                                      .arg(fmt::percent(iv_))
-                                : QString::fromUtf8("≈ option prices need the option's bid and ask, and the underlying's price."));
+    show_estimate_note(s);
+}
+
+void BracketTicket::show_estimate_note(const OptionEstimateInputs& s) {
+    QString t;
+    if (s.ok())
+        t = QString::fromUtf8("≈ option prices: Black-Scholes at IV %1, at today's time to expiry. Real fills move with IV and decay.")
+                .arg(fmt::percent(s.iv));
+    else if (!plan_.contract.valid())
+        t = QString::fromUtf8("≈ option prices need the option's bid and ask, and the underlying's price.");
+    else
+        t = s.problem(in_.symbol());
+    if (plan_.exit_type == OrderType::Limit && (!std::isfinite(plan_.target_exit_limit) || !std::isfinite(plan_.stop_exit_limit)))
+        t += " Type the exits' limits.";
+    else if (plan_.exit_type == OrderType::Limit && !s.ok() && !(target_limit_chosen_ && stop_limit_chosen_))
+        t += " The limits you haven't typed are from the last live quotes.";
+    if (estimate_note_->text() != t) estimate_note_->setText(t);
+}
+
+void BracketTicket::estimate_tick() {
+    if (!plan_.option || !plan_.contract.valid() || sending()) return;
+    const auto s = estimate_inputs();
+    if (s.ok() != std::isfinite(iv_)) option_quote_moved();  // the quotes stopped being live, or are again
+    else if (!s.ok()) show_estimate_note(s);                 // the quote's age
 }
 
 orders::BracketDraft BracketTicket::draft() const {
@@ -1079,15 +1132,19 @@ orders::BracketDraft BracketTicket::draft() const {
 }
 
 void BracketTicket::quote_moved() {
-    // A market entry is drawn, and its risk counted, at the market now; an option bracket's entry at the underlying now.
+    // A market entry is drawn, and its risk counted, at the market now; an option bracket's entry at the underlying now. Its
+    // estimates are from the underlying's bid and ask, which move without a trade.
     if (!sending() && (plan_.entry_type == OrderType::Market || plan_.option)) {
         const double m = plan_.option ? underlying_now() : market();
-        if (std::isfinite(m) && std::abs(m - plan_.reference) > 1e-12) {
-            plan_.reference = m;
-            if (plan_.option) {
-                refresh_estimates();
-                load_quote_boxes();
-            }
+        bool moved = std::isfinite(m) && std::abs(m - plan_.reference) > 1e-12;
+        if (moved) plan_.reference = m;
+        if (plan_.option) {
+            const double before = iv_;
+            refresh_estimates();
+            load_quote_boxes();
+            moved |= std::isfinite(before) != std::isfinite(iv_) || std::abs(before - iv_) > 1e-12;
+        }
+        if (moved) {
             refresh_summary();
             Q_EMIT changed();
         }
@@ -1393,8 +1450,30 @@ void BracketTicket::abandon(const QString& why) {
     dialog_->reject();
 }
 
+bool BracketTicket::commit_typed() {
+    // Text typed and not yet committed (a button need not take the focus): taken now, or refused, never sent as the old value.
+    bool ok = true;
+    for (auto* b : findChildren<QAbstractSpinBox*>()) {
+        if (!b->isEnabled() || b->isHidden()) continue;
+        const auto* d = qobject_cast<QDoubleSpinBox*>(b);
+        if (!d || d->cleanText() != d->textFromValue(d->value())) {  // an empty box with no value is no edit
+            QString text = b->text();
+            int pos = 0;
+            ok = b->validate(text, pos) == QValidator::Acceptable && ok;
+            b->interpretText();
+        }
+        if (b->property(kRetyped).toBool()) Q_EMIT b->editingFinished();
+    }
+    return ok;
+}
+
 void BracketTicket::review() {
     if (!svc_ || dialog_) return;
+    if (!commit_typed()) {
+        status_->setText("A quantity, price or level as typed isn't valid, so nothing was sent. Check it and press again.");
+        return;
+    }
+    load_boxes();  // a box with focus isn't moved by the quotes: it shows what is confirmed
     QVector<orders::Issue> issues;
     const auto c = svc_->confirm_bracket(draft(), acks_, &issues);
     if (!c) {
@@ -1404,52 +1483,17 @@ void BracketTicket::review() {
     }
     // What is confirmed is what is sent: `c` is kept as it is; the ticket and the lines may not change it.
     orders::BracketConfirmation shown = *c;
-    shown.expires_at = now_ms() + kConfirmMs;
+    shown.expires_at = confirm_deadline(*svc_, c->expires_at);
     BracketConfirmDetails details;
-    details.broker_name = broker_;
-    if (ctx_.brokers)
-        if (const auto* e = ctx_.brokers->entry(broker_)) details.broker_name = e->name;
     const auto& legs = c->legs;
-    const double qty = legs[0].quantity;
     if (plan_.option) {
-        // B10: the option's cost at its limit (≈ at the ask for a market entry); the loss and gain only as estimates (the
-        // exits' prices aren't known).
-        const double units = qty * plan_.multiplier;
-        // A market entry is reckoned at the ask now: "≈" what it costs, and the loss and gain from there.
-        const bool market_entry = legs[0].type == OrderType::Market;
-        const auto oq = svc_->quote(plan_.contract);
-        const double limit = market_entry ? (oq && std::isfinite(oq->ask) && oq->ask > 0 ? oq->ask : plan_.option_ask) : legs[0].limit_price;
-        if (std::isfinite(limit)) details.cost = (market_entry ? QString::fromUtf8("≈ ") : QString()) + fmt::money(limit * units, in_.currency);
-        if (std::isfinite(plan_.stop_estimate) && std::isfinite(limit))
-            details.max_loss = QString::fromUtf8("≈ ") + fmt::money_signed((plan_.stop_estimate - limit) * units, in_.currency) +
-                               QString(" (estimated, if it sells near %1 at the stop's level)").arg(fmt::price(plan_.stop_estimate, 2));
-        if (std::isfinite(plan_.target_estimate) && std::isfinite(limit))
-            details.gain = QString::fromUtf8("≈ ") + fmt::money_signed((plan_.target_estimate - limit) * units, in_.currency) +
-                           QString(" (estimated, if it sells near %1 at the target's level)").arg(fmt::price(plan_.target_estimate, 2));
-        QStringList now;
-        if (oq && (std::isfinite(oq->bid) || std::isfinite(oq->ask)))
-            now << QString("option bid %1 · ask %2").arg(fmt::price(oq->bid), fmt::price(oq->ask));
-        if (std::isfinite(plan_.reference)) now << QString("%1 %2").arg(in_.symbol(), fmt::price(plan_.reference));
-        details.quote_now = now.join(QString::fromUtf8(" · "));
-        for (const auto& i : issues)
-            if (i.level == orders::Issue::Notice && ((i.code.endsWith("spread") && i.highlight) || i.code == "bracket.option.hours"))
-                details.cautions << i.text;
-        if (market_entry)
-            details.cautions << QString("A market entry buys at the option's ask when it arrives, whatever it is then (%1 now). With a wide "
-                                        "spread or in a fast market it can cost well above the mid.")
-                                    .arg(std::isfinite(limit) ? fmt::price(limit) : QString("no ask"));
-        if (plan_.exit_type == OrderType::Market)
-            details.cautions << QString("A market exit sells at the option's bid once %1 reaches its level. In a fast market the bid can be "
-                                        "far below the estimate.").arg(in_.symbol());
-        else
-            details.cautions << QString("A limit exit may not fill once %1 reaches its level. The position then has no exit.").arg(in_.symbol());
-        if (std::isfinite(iv_))
-            details.cautions << QString::fromUtf8("The ≈ prices are Black-Scholes estimates at IV %1: real fills move with volatility and decay.")
-                                    .arg(fmt::percent(iv_));
-        // QB3 (T6): when the exits end, from the calendar's close for the option today.
-        if (const auto end = calendar_close(ctx_.calendar)(plan_.contract, now_ms())) details.session_close = end->text;
-        details.expires_today = plan_.contract.expiry.isValid() && plan_.contract.expiry == exchange_date(ctx_.calendar, plan_.contract, now_ms());
+        details = option_bracket_confirm_details(ctx_, *c, issues, in_, svc_->quote(plan_.contract), estimate_inputs(), in_.currency,
+                                                 clock ? clock() : now_ms());
     } else {
+        details.broker_name = broker_;
+        if (ctx_.brokers)
+            if (const auto* e = ctx_.brokers->entry(broker_)) details.broker_name = e->name;
+        const double qty = legs[0].quantity;
         double entry = legs[0].type == OrderType::Market ? plan_.reference : legs[0].type == OrderType::Stop ? legs[0].stop_price : legs[0].limit_price;
         if (legs[0].type == OrderType::Market)
             if (const auto est = svc_->estimate_price(in_, legs[0].side)) entry = *est;

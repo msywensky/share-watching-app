@@ -195,6 +195,7 @@ struct TrackedOrder {
 class OrderService : public QObject {
     Q_OBJECT
 public:
+    static constexpr Millis kConfirmationMs = 30000;  // how long a confirmation can be submitted
     struct Limits {
         int max_contracts{10};
         int max_shares{500};

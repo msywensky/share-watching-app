@@ -58,6 +58,10 @@ double followed_price(const market::MarketQuote& q, Follow which, market::Side s
 // anything (docs/quick-trade-plan.md, "What a loaded contract follows").
 QString follow_problem(const std::optional<market::MarketQuote>& q, Follow which, Millis now, Millis fresh_ms);
 
+// When a confirmation dialog's countdown ends, on the wall clock: the time the service has left for the confirmation
+// (`expires_at` is on the service's clock), so the dialog never outlasts it (decision 0021, D3).
+Millis confirm_deadline(const orders::OrderService& svc, Millis expires_at);
+
 // ---- the account choice
 // The accounts a form lists and which one it picks (`keep_choice`: a rebuild after the accounts changed; false: a (re)open).
 // A reopen picks the requested account; if none was requested, the first enabled one; if one was requested and isn't listed,

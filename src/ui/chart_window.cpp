@@ -2315,22 +2315,12 @@ void ChartWindow::rebuild_orders() {
         for (const auto& e : expiring_brackets(svc->orders(), clock(), session_close))
             if (e.broker == broker && e.account == account) close_notices_.insert(e.bracket_id, e.text);
     env.notices = close_notices_;
-    // B10: ≈ an option exit's price at its level, from the option's IV now at the underlying's price now.
-    env.option_estimate = [this, svc](const Instrument& option, double level) -> double {
-        const auto oq = svc->quote(option);
-        if (!oq || !market::valid_price(oq->bid) || !market::valid_price(oq->ask) || oq->ask < oq->bid || !ctx_.calendar) return kNaN;
-        double under = kNaN;
-        if (const auto uq = svc->quote(in_)) {
-            if (market::valid_price(uq->last)) under = uq->last;
-            else if (market::valid_price(uq->bid) && market::valid_price(uq->ask) && uq->ask >= uq->bid) under = (uq->bid + uq->ask) / 2;
-        }
-        if (!std::isfinite(under)) under = chart_close(real_bars(view_));
-        const Millis now = clock ? clock() : QDateTime::currentMSecsSinceEpoch();
-        const double years = std::max(ctx_.calendar->years_to_expiry(option.expiry, now), 1.0 / (365.0 * 24 * 60));
-        const double rate = hub::risk_free_rate(ctx_.hub ? ctx_.hub->last(hub::OptionModelTopic{}) : std::nullopt);
-        const bool call = option.right == QChar('C');
-        const auto iv = option_iv(under, option.strike, years, rate, call, (oq->bid + oq->ask) / 2);
-        return iv ? option_estimate(level, option.strike, years, rate, call, *iv) : kNaN;
+    // B10: ≈ an option exit's price at its level, from the option's IV now at the underlying's price now. Display only, so a
+    // quiet option's older quote still counts (decision 0021, O1).
+    env.option_estimate = [this, svc](const Instrument& option, double level) {
+        return option_estimate_inputs(ctx_, EstimateRule::Display, option, svc->quote(option), svc->quote(in_), clock ? clock() : now_ms(),
+                                      chart_close(real_bars(view_)))
+            .at(level);
     };
     auto overlay = chart_orders(svc->orders(), in_.symbol(), broker, account, env);
     // The draft's dashed lines on top (B6).
@@ -3024,6 +3014,7 @@ void ChartWindow::start_bracket(market::Side side, std::optional<double> price, 
     auto* t = new BracketTicket(ctx_, key.section('/', 0, 0), key.section('/', 1), in_, view_);
     bracket_ticket_ = t;
     t->chart_price = [this] { return chart_close(real_bars(view_)); };
+    t->clock = [this] { return clock ? clock() : now_ms(); };
     const double mkt = t->market_for(side);
     // The type the menu showed, when it came from the menu: the draft opens as offered.
     const auto type = !price ? market::OrderType::Market : type_shown ? *type_shown : bracket_entry_type(side, *price, mkt);

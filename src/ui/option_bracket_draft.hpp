@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // swa_ui: what the two forms that place option brackets share (docs/quick-trade-tpsl-plan.md QB3, decision 0020): the
 // chart's bracket ticket (B10, exits on the underlying's price) and the option chain's Quick Trade panel (exits on the
-// underlying's price or on the option's own). The draft for the service, and the "≈" estimate of the option's price with
-// the underlying elsewhere. Pure: no widgets, no services.
+// underlying's price or on the option's own). The draft for the service, the "≈" estimate of the option's price with the
+// underlying elsewhere (the chart's order lines use it too), and what the confirmation says. No widgets.
 #pragma once
 
+#include <cmath>
 #include <optional>
 
 #include "base/types.hpp"
@@ -12,6 +13,9 @@
 #include "trading/order_service.hpp"
 
 namespace swa::ui {
+
+struct AppContext;
+struct BracketConfirmDetails;
 
 // ---- the "≈" option prices (B10, the plan's "Option brackets on IB")
 // The implied volatility of an option's mid with the underlying at `underlying`, `years` to expiry; nothing outside the
@@ -23,6 +27,37 @@ double option_estimate(double level, double strike, double years, double rate, b
 // The inverse (QB3): the underlying's level at which the option's ≈ price is `premium`, at the same IV and time; nothing
 // when no level gives it (market::bs::underlying_for_price) or without the inputs.
 std::optional<double> option_level_for(double premium, double strike, double years, double rate, bool call, double iv);
+
+// Which quotes an estimate may be made from (decision 0021, D2 and O1).
+enum class EstimateRule {
+    Strict,   // the forms: each mid only from a live, fresh two-sided quote (follow_problem). What they show leads to an order
+    Display,  // the chart's order lines: quotes of any age, none delayed, and only while the options market is open
+};
+// What an estimate is made from, taken together: the underlying's price, the option's mid, the time to expiry (at least a
+// minute), the rate, and the IV they give. A price that can't be used is NaN, and its issue says why when there was a quote.
+struct OptionEstimateInputs {
+    double und{kNaN}, mid{kNaN}, iv{kNaN}, years{kNaN}, rate{0}, strike{kNaN};
+    bool call{true};
+    QString und_issue, mid_issue;
+    bool ok() const { return std::isfinite(iv); }
+    double at(double level) const { return option_estimate(level, strike, years, rate, call, iv); }  // NaN without an IV
+    std::optional<double> level_for(double premium) const { return option_level_for(premium, strike, years, rate, call, iv); }
+    QString problem(const QString& underlying) const;  // why there is no estimate; empty when there is one
+};
+// `underlying_quote` nullopt: none. `chart_close`: Display's last resort for the underlying's price.
+OptionEstimateInputs option_estimate_inputs(const AppContext& ctx, EstimateRule rule, const Instrument& option,
+                                            const std::optional<market::MarketQuote>& option_quote,
+                                            const std::optional<market::MarketQuote>& underlying_quote, Millis now,
+                                            double chart_close = kNaN);
+
+// ---- the confirmation
+// What an option bracket's confirmation shows beyond its three orders, for either form and either basis: the cost, the loss
+// and gain at the exits, the quotes now, the cautions and today's close. Everything is read from the confirmation itself
+// (`c`, what will be sent) and from quotes taken now. `currency`: the underlying's (empty: dollars).
+BracketConfirmDetails option_bracket_confirm_details(const AppContext& ctx, const orders::BracketConfirmation& c,
+                                                     const QVector<orders::Issue>& issues, const Instrument& underlying,
+                                                     const std::optional<market::MarketQuote>& option_quote,
+                                                     const OptionEstimateInputs& estimate, const QString& currency, Millis now);
 
 // ---- the draft
 // The entry every option bracket has: the option bought to open, Day, at its limit or at the market.

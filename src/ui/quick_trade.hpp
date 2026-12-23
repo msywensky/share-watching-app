@@ -173,7 +173,6 @@ protected:
     void hideEvent(QHideEvent* e) override;
     void paintEvent(QPaintEvent* e) override;
     void changeEvent(QEvent* e) override;
-    bool eventFilter(QObject* o, QEvent* e) override;  // the wheel changes a field only while it has focus
     bool event(QEvent* e) override;                    // a row's content changed: fit_width
 
 private:
@@ -217,16 +216,9 @@ private:
             return typed == o.typed && (value == o.value || (!std::isfinite(value) && !std::isfinite(o.value)));
         }
     };
-    // What the conversion and the estimates are made from: the underlying's mid, the option's mid and the IV from them.
-    // The estimate's inputs, from live quotes only (the price-following rule): a stale, delayed or snapshot quote gives
-    // none, and says why in und_issue / mid_issue.
-    struct Snapshot {
-        double und{kNaN}, mid{kNaN}, iv{kNaN}, years{kNaN}, rate{0};
-        QString und_issue, mid_issue;
-        bool ok() const { return std::isfinite(iv); }
-    };
+    // What the conversion and the estimates are made from, by the strict rule: live quotes only.
+    using Snapshot = OptionEstimateInputs;
     Snapshot snapshot() const;
-    QString snapshot_problem(const Snapshot& s) const;
     double entry_ref() const;                 // the entry's price: the limit, or the ask for a market entry
     const market::TickLadder& option_ladder() const;
     double premium_on_ladder(double v) const;  // snapped to the option's ticks, never below one tick

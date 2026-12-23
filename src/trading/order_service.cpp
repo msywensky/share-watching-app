@@ -24,7 +24,6 @@ using market::Side;
 
 namespace {
 
-constexpr Millis kConfirmationMs = 30000;
 constexpr Millis kDuplicateMs = 5000;
 constexpr double kThroughPct = 0.05;
 constexpr double kWideSpreadPct = 0.10;
