@@ -19,7 +19,6 @@
 #include "ui/app_context.hpp"
 #include "ui/live_table_model.hpp"
 
-class QHeaderView;
 
 class QTableWidget;
 class QTableView;
@@ -32,6 +31,7 @@ class QTabWidget;
 
 namespace swa::ui {
 
+class ColumnChooser;
 class LinkButton;
 
 // Keeps a table's row height in step with its font (Settings -> Display).
@@ -47,10 +47,6 @@ enum class SymbolState { Unknown, Live, Snapshot, Closed };
 SymbolState symbol_state(AppContext& ctx, const Instrument& in);
 QIcon symbol_state_icon(SymbolState s);  // vector-drawn, so the same on every system
 QString symbol_state_tip(SymbolState s);
-
-// Columns of a panel table can be dragged to a new place. Their order and widths are remembered in
-// the user settings under `key` (none without a store); right-clicking the header offers "Reset column order".
-void remember_columns(QHeaderView* header, store::UserStore* user, const QString& key);
 
 // The watchlist's rows: a LiveTableModel (updates coalesced to 10 Hz).
 class WatchlistModel : public LiveTableModel {
@@ -77,8 +73,9 @@ public:
     QVariant data(const QModelIndex& idx, int role) const override;
     QVariant headerData(int section, Qt::Orientation o, int role) const override;
 
-    void set_columns(const QStringList& cols);
-    const QStringList& columns() const { return cols_; }
+    // Every column the watchlist can show, in the default order (the header hides those not chosen), and those shown at first.
+    static const QStringList& all_columns();
+    static QStringList default_columns();
     void set_decimals(int d) { decimals_ = d; }
     void set_flash(bool on) { flash_ = on; }
     void set_muted(const QStringList& m) { muted_ = m; }
@@ -96,7 +93,6 @@ public:
 private:
     AppContext& ctx_;
     std::vector<std::unique_ptr<Row>> rows_;
-    QStringList cols_;
     QStringList muted_;
     int decimals_{-1};
     bool flash_{true};
@@ -113,6 +109,7 @@ public:
     void restore(const QJsonObject& o);
     WatchlistModel* model() { return model_; }
     QTableView* view() { return table_; }
+    ColumnChooser* columns() const { return cols_; }
     // The symbol-link group symbols are sent to (0 = the last-focused chart).
     int link_group() const;
     void set_link_group(int g);
@@ -141,13 +138,10 @@ private:
     void settings_dialog();
     void context_menu(const QPoint& p);
     void persist_order();
-    // Column widths (owner request 2026-12-17): a width the user drags is kept by column name (Setting
-    // watchlist_widths); every other column fits its contents, and widens when a wider value comes in (the prices,
-    // and the status icon beside the symbol, arrive after the first fit). Nothing shrinks between full fits.
-    void show_columns(const QStringList& cols);  // a model reset: every width applied again
-    void fit_columns(bool grow_only);
+    // Column widths (owner request 2026-12-17): a width the user drags is kept (cols_, Setting watchlist_layout); every
+    // other column fits its contents, and widens when a wider value comes in (the prices, and the status icon beside the
+    // symbol, arrive after the first fit). Nothing shrinks between full fits.
     void fit_soon(bool full);
-    void save_widths();
     AppContext& ctx_;
     qint64 list_id_{0};
     WatchlistModel* model_;
@@ -158,11 +152,9 @@ private:
     bool live_on_{true};
     QTimer demand_timer_;
     hub::Subscription muted_sub_;
-    QHash<QString, int> widths_;  // the user's, by column name
-    QHash<QString, int> fitted_;  // ours, by column name, since the last full fit
-    bool sizing_{false};          // our own header changes: never taken as the user's widths
+    ColumnChooser* cols_{nullptr};
     bool fit_full_{false};
-    QTimer fit_timer_, widths_timer_;
+    QTimer fit_timer_;
 };
 
 struct TriggerEvent {
@@ -189,6 +181,7 @@ private:
     AppContext& ctx_;
     QLabel* summary_;
     class QTreeWidget* tree_;
+    ColumnChooser* cols_{nullptr};
     QVector<hub::LiveSymbol> rows_;
     QStringList muted_;
     QHash<InstrumentId, hub::FeedStatus> feeds_;

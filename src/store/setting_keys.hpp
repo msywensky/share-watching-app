@@ -79,20 +79,26 @@ inline const SettingKey<int> retention_5m_days{"retention_5m_days", 1095, [](int
 inline const SettingKey<QString> ib_learned_lines{"ib_learned_lines", ""};  // "<configured>:<learned>"
 
 // ---------------------------------------------------------------- tables
-inline const SettingKey<QStringList> watchlist_columns{"watchlist_columns", {"Symbol", "Last", "Chg", "Chg %", "Currency", "Status"}};
-inline const SettingKey<int> watchlist_decimals{"watchlist_decimals", -1};  // -1: automatic
-inline const SettingKey<bool> watchlist_flash{"watchlist_flash", true};
-inline const SettingKey<bool> watchlist_live{"watchlist_live", true};
-inline const SettingKey<QString> watchlist_widths{"watchlist_widths", ""};
-inline const SettingKey<QString> chain_columns{"chain_columns", ""};
-inline const SettingKey<QStringList> chain_fields{"chain_fields", {}};  // none: the default fields
-inline constexpr int kDefaultChainStrikes = 10;
-inline const SettingKey<int> chain_strikes{"chain_strikes", kDefaultChainStrikes};
-inline const SettingKey<QString> live_symbols_columns{"live_symbols_columns", ""};
-inline const SettingKey<QString> trigger_event_columns{"trigger_event_columns", ""};
+// Every table's columns: ui::ColumnChooser's JSON {order, hidden, widths}, by column name.
+inline const SettingKey<QString> watchlist_layout{"watchlist_layout", ""};
+inline const SettingKey<QString> chain_layout{"chain_layout", ""};
+inline const SettingKey<QString> live_symbols_layout{"live_symbols_layout", ""};
+inline const SettingKey<QString> trigger_events_layout{"trigger_events_layout", ""};
 inline const SettingKey<QString> portfolio_positions_layout{"portfolio_positions_layout", ""};
 inline const SettingKey<QString> orders_positions_layout{"orders_positions_layout", ""};
 inline const SettingKey<QString> portfolio_transactions_layout{"portfolio_transactions_layout", ""};
+// What the first four replaced (DE5): read once, converted, then removed.
+inline const SettingKey<QStringList> watchlist_columns{"watchlist_columns", {"Symbol", "Last", "Chg", "Chg %", "Currency", "Status"}};
+inline const SettingKey<QString> watchlist_widths{"watchlist_widths", ""};
+inline const SettingKey<QString> chain_columns{"chain_columns", ""};
+inline const SettingKey<QString> live_symbols_columns{"live_symbols_columns", ""};
+inline const SettingKey<QString> trigger_event_columns{"trigger_event_columns", ""};
+inline const SettingKey<int> watchlist_decimals{"watchlist_decimals", -1};  // -1: automatic
+inline const SettingKey<bool> watchlist_flash{"watchlist_flash", true};
+inline const SettingKey<bool> watchlist_live{"watchlist_live", true};
+inline const SettingKey<QStringList> chain_fields{"chain_fields", {}};  // none: the default fields
+inline constexpr int kDefaultChainStrikes = 10;
+inline const SettingKey<int> chain_strikes{"chain_strikes", kDefaultChainStrikes};
 inline const SettingKey<int> portfolio_mark_freshness_s{"portfolio_mark_freshness_s", 15, nullptr, kWaits};  // also how old an estimate's quote may be
 
 // ---------------------------------------------------------------- trading: the switches and limits (OrderService)
@@ -132,6 +138,7 @@ void for_each(F&& f) {
     f(watchlist_columns), f(watchlist_decimals), f(watchlist_flash), f(watchlist_live), f(watchlist_widths), f(chain_columns);
     f(chain_fields), f(chain_strikes), f(live_symbols_columns), f(trigger_event_columns), f(portfolio_positions_layout);
     f(orders_positions_layout), f(portfolio_transactions_layout), f(portfolio_mark_freshness_s);
+    f(watchlist_layout), f(chain_layout), f(live_symbols_layout), f(trigger_events_layout);
     f(trading_enabled), f(trading_accounts_seen), f(trading_max_contracts), f(trading_max_shares), f(trading_max_notional);
     f(trading_market_quote_max_age_s), f(trading_qty_buttons_shares), f(trading_qty_buttons_options);
     f(bracket_stop_atr), f(bracket_target_atr), f(bracket_stop_limit_ticks), f(bracket_trigger_method), f(bracket_trigger_rth);

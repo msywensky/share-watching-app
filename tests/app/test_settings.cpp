@@ -62,7 +62,7 @@ TEST_CASE("every settings key keeps its type, and reads as its default when it i
     keys::for_each(check);
     check(keys::chart_button("live"));
     check(keys::indicator_defaults("swa.ma"));
-    CHECK(names.size() == 51);
+    CHECK(names.size() == 55);
 }
 
 TEST_CASE("a settings value outside its key's range is clamped or the default, as the key says", "[settings][store]") {

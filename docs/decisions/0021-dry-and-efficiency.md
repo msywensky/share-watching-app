@@ -185,3 +185,23 @@ After the trading-safety review:
   commits can be lost with the power. That was so before, for the order journal too.
 - **Left to the owner:** with drag confirmation off, a limit dragged through the market asks first only when there is a price to
   compare with. Asking whenever there is none would be safer, and would ask often for quiet options.
+
+## As built in DE5 (2026-12-23)
+
+- **One mechanism:** the option chain, the watchlist, Live symbols and Trigger events use `ui::ColumnChooser`, as the
+  positions and transactions tables do. `remember_columns` and the watchlist's own layout code are gone. Every header now has
+  the same right-click menu; the watchlist's keeps "Fit columns to contents".
+- **The option chain's widths aren't the user's.** The plan expected them to be kept when the fields change, but the chain's
+  columns stretch across the window (so Strike stays in the middle) and can't be dragged wider. Its order is what is kept: a
+  field taken out and put back returns to its place. The mechanism itself keeps widths by name for columns that come and go
+  (tested on a model of its own).
+- **A column's own name** comes from the header role `kColumnNameRole` ("Call Bid", "Put Bid"), else its text.
+- **The watchlist's model holds every column** and the header hides those not chosen, as `ColumnChooser` expects. Showing Bid or
+  Ask from the header's menu asks for quotes at once.
+- **What counts as the user's width:** not one the program sets, nor that of a column that stretches, nor the one a column gets
+  back when it stops stretching.
+- **Conversion:** an old key is read on a header of its own, saved by name, then removed, when its table is first made. Default
+  and stretched widths aren't converted. An older build run afterwards starts from its defaults for these four tables, and what
+  it saves is not converted again.
+- **A closing tree deletes its header before its model,** whose last reset the chooser hears; it does nothing once the header is
+  gone (a crash found by the tests before this was merged).

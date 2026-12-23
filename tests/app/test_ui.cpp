@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SWA tests: chart view, chart window and UI. Synthetic fixtures only (P21).
 #include "test_support.hpp"
+#include "ui/column_chooser.hpp"
 #include <DockAreaTitleBar.h>
 #include <DockAreaWidget.h>
 #include <DockWidget.h>
@@ -948,9 +949,9 @@ TEST_CASE("panel columns can be dragged to a new place and keep it", "[ui][colum
         CHECK(h->sectionsMovable());
         h->moveSection(h->visualIndex(2), 0);
         // saved once dragging settles (400 ms debounce); wait for it rather than a fixed time
-        for (int i = 0; i < 150 && s.user->setting("live_symbols_columns").toString().isEmpty(); ++i) spin(20);
+        for (int i = 0; i < 150 && s.user->setting("live_symbols_layout").toString().isEmpty(); ++i) spin(20);
     }
-    CHECK_FALSE(s.user->setting("live_symbols_columns").toString().isEmpty());
+    CHECK_FALSE(s.user->setting("live_symbols_layout").toString().isEmpty());
     {
         ui::LiveSymbolsPanel p(ctx);
         auto* h = p.findChild<QTreeWidget*>()->header();
@@ -970,21 +971,15 @@ TEST_CASE("panel columns can be dragged to a new place and keep it", "[ui][colum
         REQUIRE(table);
         auto* h = table->horizontalHeader();
         CHECK(h->sectionsMovable());
-        const QStringList before = s.user->setting("watchlist_columns", QStringList{"Symbol", "Last", "Chg", "Chg %", "Currency", "Status"}).toStringList();
-        REQUIRE(before.size() >= 3);
-        h->moveSection(0, 2);  // Symbol to third place
-        spin(50);
-        const QStringList after = s.user->setting("watchlist_columns").toStringList();
-        REQUIRE(after.size() == before.size());
-        CHECK(after[0] == before[1]);
-        CHECK(after[1] == before[2]);
-        CHECK(after[2] == before[0]);
-        // The table is rebuilt in that order, with no section left out of place.
-        spin(20);
-        for (int i = 0; i < table->model()->columnCount(); ++i) {
-            CHECK(h->visualIndex(i) == i);
-            CHECK(table->model()->headerData(i, Qt::Horizontal).toString() == after[i]);
-        }
+        CHECK(w.columns()->shown() == QStringList{"Symbol", "Last", "Chg", "Chg %", "Currency", "Status"});
+        const int chg = int(ui::WatchlistModel::all_columns().indexOf("Chg"));
+        h->moveSection(0, h->visualIndex(chg));  // Symbol to third place
+        CHECK(w.columns()->shown() == QStringList{"Last", "Chg", "Symbol", "Chg %", "Currency", "Status"});
+        for (int i = 0; i < 150 && !s.user->has_setting("watchlist_layout"); ++i) spin(20);
+    }
+    {
+        ui::WatchlistPanel w(ctx);
+        CHECK(w.columns()->shown() == QStringList{"Last", "Chg", "Symbol", "Chg %", "Currency", "Status"});
     }
 }
 
@@ -1006,7 +1001,10 @@ TEST_CASE("the watchlist keeps the column widths the user drags and widens the o
     ctx.demo = false;
     for (const char* code : {"AAPL", "MSFT", "SPY", "QQQ"}) master.ensure(stock(0, code));
     s.user->set_setting("watchlist_columns", QStringList{"Symbol", "Last", "Chg", "Currency"});
-    auto saved_widths = [&s] { return QJsonDocument::fromJson(s.user->setting("watchlist_widths").toString().toUtf8()).object(); };
+    auto saved_widths = [&s] {
+        return QJsonDocument::fromJson(s.user->setting("watchlist_layout").toString().toUtf8()).object()["widths"].toObject();
+    };
+    const int symbol = int(ui::WatchlistModel::all_columns().indexOf("Symbol")), last = int(ui::WatchlistModel::all_columns().indexOf("Last"));
     {
         ui::WatchlistPanel w(ctx);
         auto* table = w.view();
@@ -1015,41 +1013,49 @@ TEST_CASE("the watchlist keeps the column widths the user drags and widens the o
         w.show();
         spin(20);
         // Fitted before any price, Last is as wide as its header; a wider price widens it.
-        const int last_before = h->sectionSize(1);
+        const int last_before = h->sectionSize(last);
         hub::QuoteSnapshot snap;
         snap.instrument = w.model()->rows()[0]->in.id;
         snap.last = 123456.78;
         snap.previous_close = 120000.0;
         w.model()->apply_snapshot(snap.instrument, snap);
-        for (int i = 0; i < 100 && h->sectionSize(1) <= last_before; ++i) spin(20);
-        CHECK(h->sectionSize(1) > last_before);
-        CHECK(h->sectionSize(1) >= static_cast<QAbstractItemView*>(table)->sizeHintForColumn(1));
+        for (int i = 0; i < 100 && h->sectionSize(last) <= last_before; ++i) spin(20);
+        CHECK(h->sectionSize(last) > last_before);
+        CHECK(h->sectionSize(last) >= static_cast<QAbstractItemView*>(table)->sizeHintForColumn(last));
         // Our own fitting is not a width the user chose: nothing is saved.
-        CHECK(s.user->setting("watchlist_widths").toString().isEmpty());
+        CHECK(saved_widths().isEmpty());
         // The user widens Symbol: saved, and a later value leaves it alone.
-        h->resizeSection(0, 260);
-        for (int i = 0; i < 100 && s.user->setting("watchlist_widths").toString().isEmpty(); ++i) spin(20);
+        h->resizeSection(symbol, 260);
+        for (int i = 0; i < 100 && saved_widths().isEmpty(); ++i) spin(20);
         CHECK(saved_widths().value("Symbol").toInt() == 260);
         snap.last = 9876543.21;
         w.model()->apply_snapshot(snap.instrument, snap);
         spin(700);
-        CHECK(h->sectionSize(0) == 260);
+        CHECK(h->sectionSize(symbol) == 260);
         // The last column stretches to the panel's edge: never saved as the user's width.
         w.resize(900, 300);
         spin(600);
         CHECK_FALSE(saved_widths().contains("Currency"));
-        // Moving a column rebuilds the table in the new order, at the same widths.
-        h->moveSection(h->visualIndex(0), 1);
-        spin(50);
-        REQUIRE(w.model()->columns().indexOf("Symbol") == 1);
-        CHECK(h->sectionSize(1) == 260);
+        // Moving a column keeps the widths.
+        h->moveSection(h->visualIndex(symbol), h->visualIndex(last));
+        spin(600);
+        CHECK(w.columns()->shown() == QStringList{"Last", "Symbol", "Chg", "Currency"});
+        CHECK(h->sectionSize(symbol) == 260);
+        CHECK(saved_widths().keys() == QStringList{"Symbol"});
+        // At the right edge it stretches, which isn't its width; moved back, it has its own again, and Currency its fit.
+        const int currency = int(ui::WatchlistModel::all_columns().indexOf("Currency"));
+        h->moveSection(h->visualIndex(symbol), h->visualIndex(currency));
+        spin(600);
+        CHECK(h->sectionSize(symbol) != 260);
+        h->moveSection(h->visualIndex(currency), h->visualIndex(symbol));
+        spin(600);
+        CHECK(h->sectionSize(symbol) == 260);
+        CHECK(saved_widths().keys() == QStringList{"Symbol"});
     }
     // The next start brings the width back; "Fit columns to contents" forgets it.
     {
         ui::WatchlistPanel w(ctx);
         auto* h = w.view()->horizontalHeader();
-        const int symbol = int(w.model()->columns().indexOf("Symbol"));
-        REQUIRE(symbol >= 0);
         CHECK(h->sectionSize(symbol) == 260);
         w.fit_columns_to_contents();
         CHECK(h->sectionSize(symbol) < 260);

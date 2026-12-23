@@ -30,6 +30,7 @@
 #include "options/options.hpp"
 #include "store/setting_keys.hpp"
 #include "store/stores.hpp"
+#include "ui/column_chooser.hpp"
 #include "ui/link_button.hpp"
 #include "ui/order_ticket.hpp"
 #include "ui/panels.hpp"
@@ -241,12 +242,12 @@ QVariant OptionChainModel::data(const QModelIndex& idx, int role) const {
 QVariant OptionChainModel::headerData(int section, Qt::Orientation o, int role) const {
     if (o != Qt::Horizontal) return {};
     if (section == strike_column()) {
-        if (role == Qt::DisplayRole) return QString("Strike");
+        if (role == Qt::DisplayRole || role == kColumnNameRole) return QString("Strike");
         return {};
     }
     const bool call = is_call_column(section);
     if (role == Qt::DisplayRole) return chain_field_name(field_at(section));
-    if (role == Qt::ToolTipRole) return QString("%1 %2").arg(call ? "Call" : "Put", chain_field_name(field_at(section)));
+    if (role == Qt::ToolTipRole || role == kColumnNameRole) return QString("%1 %2").arg(call ? "Call" : "Put", chain_field_name(field_at(section)));
     if (role == Qt::ForegroundRole) return call ? QColor(38, 166, 154) : QColor(239, 83, 80);
     return {};
 }
@@ -418,9 +419,13 @@ OptionChainPanel::OptionChainPanel(AppContext& ctx, QWidget* parent) : QWidget(p
         for (auto f : all_chain_fields())
             if (chain_field_name(f) == n) fields.push_back(f);
     apply_fields(fields.isEmpty() ? default_chain_fields() : fields);
-    // Columns are movable and their order remembered (a saved order for another column set is ignored:
-    // QHeaderView refuses a state with a different number of sections).
-    remember_columns(table_->horizontalHeader(), ctx_.user, store::keys::chain_columns.name);
+    // Columns are movable and their order is remembered, also for a field that is taken out and put back. Their widths
+    // aren't the user's: they stretch, so Strike stays in the middle.
+    convert_header_state(table_, ctx_.user, store::keys::chain_columns.name, store::keys::chain_layout.name);
+    ColumnChooser::Options columns;
+    columns.hiding = false;  // the Columns button chooses the fields
+    columns.columns_vary = true;
+    cols_ = new ColumnChooser(table_, ctx_.user, store::keys::chain_layout.name, columns);
     connect(columns_, &QToolButton::clicked, this, &OptionChainPanel::columns_menu);
 
     const int saved = store::get_setting(ctx_.user, store::keys::chain_strikes);

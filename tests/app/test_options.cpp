@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SWA tests: the option chain (docs/ib-alpaca-trading-plan.md, Phase 3). Synthetic fixtures only:
 // made-up tickers, strikes and quotes; the Alpaca JSON is hand-written in the documented shape.
+#include <QHeaderView>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QTableView>
 
 #include <DockAreaWidget.h>
@@ -15,6 +19,7 @@
 #include "options/options.hpp"
 #include "test_support.hpp"
 #include "ui/chart_prefs.hpp"
+#include "ui/column_chooser.hpp"
 #include "ui/link_button.hpp"
 #include "ui/option_chain.hpp"
 
@@ -574,6 +579,51 @@ struct ChainUi {
     }
 };
 }  // namespace
+
+TEST_CASE("the chain keeps the user's column order when its fields change, and converts an older version's", "[options][ui][columns]") {
+    ChainUi u;
+    {
+        // As an older version left it: stretched columns, the put Bid dragged to the front.
+        ui::OptionChainModel model(u.chain);
+        QTableView old;
+        old.setModel(&model);
+        old.horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+        old.horizontalHeader()->setFirstSectionMovable(true);
+        old.horizontalHeader()->moveSection(8, 0);
+        u.s.user->set_setting("chain_columns", QString::fromLatin1(old.horizontalHeader()->saveState().toBase64()));
+    }
+    ui::OptionChainPanel p(u.ctx);
+    p.resize(1200, 500);
+    p.show();
+    p.follow(u.aaa);
+    spin(80);
+    auto* h = p.view()->horizontalHeader();
+    auto order = [&] { return p.columns()->order(); };
+    CHECK_FALSE(u.s.user->has_setting("chain_columns"));
+    REQUIRE(order().size() == 15);
+    CHECK(order().mid(0, 2) == QStringList{"Put Bid", "Call Delta"});
+    CHECK(h->logicalIndex(0) == 8);
+    // Another field: the order stays.
+    auto fields = ui::default_chain_fields();
+    fields.push_back(ui::ChainField::Gamma);
+    p.model()->set_fields(fields);
+    CHECK(order().size() == 17);
+    CHECK(order().contains("Put Gamma"));
+    CHECK(order().indexOf("Put Bid") < order().indexOf("Call Delta"));
+    // Bid taken out and put back returns to its place.
+    fields.removeAll(ui::ChainField::Bid);
+    p.model()->set_fields(fields);
+    CHECK_FALSE(order().contains("Put Bid"));
+    p.model()->set_fields(ui::default_chain_fields());
+    spin(600);
+    CHECK(order().mid(0, 2) == QStringList{"Put Bid", "Call Delta"});
+    CHECK(order().indexOf("Call Bid") + 1 == order().indexOf("Strike"));
+    // The columns still stretch across the window: their widths are never saved.
+    const auto saved = QJsonDocument::fromJson(u.s.user->setting("chain_layout").toString().toUtf8()).object();
+    CHECK(saved["order"].toArray().size() >= 15);
+    CHECK(saved["widths"].toObject().isEmpty());
+    CHECK(h->length() >= h->viewport()->width() - 1);
+}
 
 TEST_CASE("the chain window shows calls, strike and puts, and marks counts beyond capacity", "[options][ui]") {
     ChainUi u;
