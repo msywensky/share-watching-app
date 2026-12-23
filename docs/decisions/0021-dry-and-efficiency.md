@@ -56,6 +56,29 @@ As recommended:
 - **D12:** one `apply` function in `src/trading/order_state.{hpp,cpp}`, gated by a restart-equivalence test and the
   owner's paper check.
 
+## Amended after the second review (2026-12-23)
+
+A second review ([`dry-efficiency-plan-review.md`](../dry-efficiency-plan-review.md)) was checked against the code, and the
+plan amended. The answers above stand. What matters for the decisions:
+- **D1:** counts and percentages are numbers, so they follow the locale; `format_price` and other C-locale display text do
+  too. Stored values, JSON, wire messages and OCC symbols never do. The formatter uses `QLocale()`, not
+  `QLocale::system()`: they are the same today, and a later "Language" setting (`QLocale::setDefault`) would then be
+  followed.
+- **D2 was described to the owner as a display change, and is more than that:** the chart ticket's limit exits start at the
+  estimate, and that limit is sent. There is also a third user of the estimate, the chart's order lines.
+- **D5:** `chart_order_drag_confirm` joins the writes that wait, for D5's own reason (a crash can't undo a safeguard).
+- **D11:** the groups `normalise` runs over are by broker, not by broker and account: its joins go by exec id alone.
+- **D12:** after a restart an order that isn't final is Unknown until the broker reports it, on purpose. The equivalence test
+  allows for that.
+
+The owner's answers to the three questions it raised (2026-12-23):
+- **O1, the "≈" on the chart's order lines: a looser rule than D2's.** They keep showing it, and hide it only when the data is
+  delayed or the options market is closed. It is display only, and D2's limit of a few seconds would hide good estimates of
+  quiet options.
+- **O2, the chart ticket's limit exits: D2's strict rule.** Without a live quote the limits aren't filled in and must be
+  typed, because they are sent.
+- **O3, `link_intervals`: deleted.** Nothing could ever switch it on.
+
 ## Consequences
 
 - One formatting module and one settings catalogue become the places new UI code takes these from. `code-reviewer`
@@ -73,9 +96,9 @@ As recommended:
 - **DE7:** the journal's start-up read at 1,000, 10,000 and 50,000 orders, before and after; whether the indexes earned
   their place.
 - **DE8:** a fill's GUI-thread time at 4,999 rows, and at 50,000 rows with 1, 4 and 9 charts, before and after the
-  partial rebuild.
+  partial rebuild, divided by step (`rebuild_env`, `normalise`, `build_trades`, `accounts`, the charts).
 
 ## DE9 audit (to fill in)
 
-Every write of `TrackedOrder::state` and of the fields `RUNTIME_MODEL.md` §2.1 lists: what triggers it, whether it is
-journaled, whether the replay reproduces it, and whether it is transient or persisted.
+Every write of `TrackedOrder::state`, of `JournalOrder::state` and of `TrackedOrder`'s 33 fields: what triggers it, whether
+it is journaled, whether the replay reproduces it, and whether it is transient or persisted.

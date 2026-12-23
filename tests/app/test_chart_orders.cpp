@@ -118,15 +118,16 @@ TEST_CASE("a bracket draws three lines: the entry in its side's colour, the targ
         CHECK_FALSE(l.outside);
         CHECK_FALSE(l.draft);
     }
-    // The entry fills: its line becomes the open-position line at the average fill (B7), the exits work as OCO, and their
-    // P&L is from the average fill.
+    // The entry fills: its line becomes the open-position line at the average fill (B7), the exits work and show no state, and
+    // their P&L is from the average fill.
     rig.broker->fill(rig.order(r.order_refs[0]).broker_order_id, 10, 9.80);
     REQUIRE(rig.spin_until([&] { return rig.order(r.order_refs[0]).state == OrderState::Filled; }));
     const auto f = lines_of(rig);
     REQUIRE(f.lines.size() == 3);
     CHECK(line_of(f, r.order_refs[0]) == nullptr);
     REQUIRE(line_of(f, "position:" + rig.order(r.order_refs[0]).request.bracket_id));
-    CHECK(line_of(f, r.order_refs[1])->state == QString::fromUtf8("WORKING · OCO"));
+    CHECK(line_of(f, r.order_refs[1])->state.isEmpty());
+    CHECK(line_of(f, r.order_refs[2])->state.isEmpty());
     CHECK(line_of(f, r.order_refs[1])->pnl.startsWith("+$6.00"));
     // The flag, when there is one, is under the stop loss's tag only.
     CHECK(line_of(f, r.order_refs[1])->flag.isEmpty());

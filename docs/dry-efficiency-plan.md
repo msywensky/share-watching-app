@@ -6,6 +6,10 @@ D1 (the user's locale), D9 (keep `instrument.fetched_at`) and D11 (build the par
 finding below was confirmed in the code at `main` `e0ed137`. Line numbers are as of that commit and drift.
 Decisions go in [`decisions/0021-dry-and-efficiency.md`](decisions/0021-dry-and-efficiency.md).
 
+Amended 2026-12-23 after a second review ([`dry-efficiency-plan-review.md`](dry-efficiency-plan-review.md)), each point
+checked in the code first. D1 to D12 stand. The amendments raised three questions, which the owner answered the same day:
+see [O1 to O3](#questions-from-the-second-review-owner-2026-12-23).
+
 The earlier [`trading-cleanup-plan.md`](trading-cleanup-plan.md) (2026-12-11) covered the Phase 8 order code. Several
 of its fixes have come apart since: helpers it merged were copied again in the later forms, and its decision B
 (the number format) was never carried through. This plan picks those up and adds what the bracket, Quick Trade and
@@ -17,10 +21,10 @@ When a phase starts, `STATUS.md` changes in the same change. One branch and one 
 
 | # | Finding | Kind | Phase |
 |---|---|---|---|
-| 1 | The "≈" option price is computed two ways, from different quotes | DRY, behaviour differs | DE2 |
+| 1 | The "≈" option price is computed in three places, by two rules | DRY, behaviour differs | DE2 |
 | 2 | The option bracket's confirmation is assembled twice | DRY, behaviour differs | DE2 |
 | 3 | The 30 s confirmation lifetime is defined four times | DRY | DE2 |
-| 4 | Money is formatted by seven helpers that disagree | DRY, behaviour differs | DE1 |
+| 4 | Money is formatted by twelve helpers that disagree | DRY, behaviour differs | DE1 |
 | 5 | Small helpers copied between UI files | DRY | DE1 |
 | 6 | Settings keys and defaults are string literals in several files | DRY | DE3 |
 | 7 | Table column layouts are saved three ways | DRY, behaviour differs | DE5 |
@@ -30,7 +34,7 @@ When a phase starts, `STATUS.md` changes in the same change. One branch and one 
 | 11 | Settings writes wait behind unrelated writes; every read is a query | Efficiency | DE4 |
 | 12 | Storage that nothing reads, and journal API only tests call | Unused | DE6, DE7 |
 
-### 1. The "≈" option price, two ways
+### 1. The "≈" option price, three places and two rules
 
 Both forms estimate an option's price at a level of the underlying with Black-Scholes (`ui::option_iv`,
 `ui::option_estimate`, `src/ui/option_bracket_draft.hpp:19-22`). They feed it different inputs:
@@ -43,8 +47,18 @@ Both forms estimate an option's price at a level of the underlying with Black-Sc
 | No usable quote | an estimate from whatever was there | no estimate, and the reason shown |
 
 QB3's review chose Quick Trade's rule on purpose (commit `fea2b42`): an estimate from a stale or delayed quote shows a loss
-the market no longer gives. The chart ticket still estimates from such quotes. Only the display is affected: the
-confirmation binds the levels, not the estimates.
+the market no longer gives. The chart ticket still estimates from such quotes.
+
+**The third place** is the chart's order lines: `ChartWindow::rebuild_orders` builds `env.option_estimate`
+(`chart_window.cpp:2317-2332`) with the chart ticket's rule, and `chart_orders.cpp:189` shows an option exit's "≈" price and
+P&L from it. Two facts matter for DE2:
+- nothing on the chart holds the option's quote. It is there only while something else holds it (the Portfolio, at the
+  lowest demand priority, once the position exists; the chain; a ticket);
+- the lines are rebuilt when an order changes and every 30 s (`close_clock_`), not when a quote moves.
+
+**The chart ticket's estimate is not display only.** With limit exits, each exit's limit price starts at its estimate and
+follows it until the user types one (`chart_bracket.cpp:1076-1082`), and the confirmation binds that limit. So today a
+stale quote can set the starting price of an exit that is then sent, although the box and the confirmation show it.
 
 ### 2. The option bracket's confirmation, twice
 
@@ -59,17 +73,21 @@ dialog's countdown at the time the order service has left
 `kConfirmationMs = 30000` is private to `order_service.cpp:26`. The UI copies it as `kConfirmMs` in `order_form.cpp:22`,
 `chart_bracket.cpp:60` and `quick_trade.cpp:115`. A change to the service's value leaves three countdowns wrong.
 
-### 4. Money, seven formatters
+### 4. Money, twelve formatters
 
 | Where | Locale | Grouping | Negative |
 |---|---|---|---|
 | `fmt::money`, `order_form.cpp:41` (the ticket) | the user's (`QLocale()`), currency string | yes | the locale's |
-| `money`, `panels.cpp:88` | the system's | yes | "-" |
+| `money`, `panels.cpp:88` (no currency sign) | the system's (`QLocale::system()`) | yes | the locale's |
 | `money`, `portfolio_panel.cpp:37` | English | yes | "-" |
 | `money_signed` and `money_plain`, `chart_bracket.cpp:66-75` | English | yes | "−" |
 | `money`, `chart_orders.cpp:32` | none (`QString::number`) | **no** | "−" |
 | `money`, `pnl_style.cpp:49` (trade history) | English | yes | "-" |
+| `money_abs`, `pnl_style.cpp:47` | English | yes | none (the magnitude) |
+| `money_short`, `pnl_style.cpp:54` | none for "$26.4K" and for amounts under $10, English for the rest | mixed | "-" |
 | `signed_money`, `quick_trade.cpp:123` | through `fmt::money`: the user's | yes | "−" |
+| `money0`, `order_ticket.cpp:58` | the user's | yes | the locale's, after the "$" |
+| `money`, `order_service.cpp:38` | English | yes | "-" |
 
 The order service's own text forces English (`money` and `qty_text`, `order_service.cpp:38-39`). The earlier cleanup
 plan's decision B said order text uses the system locale and the service stops forcing English; the ticket does, the
@@ -77,17 +95,24 @@ service doesn't. So one order shows its cost in the user's locale on the ticket 
 messages, and a loss can read −$1,234.50 on the bracket ticket, −$1234.50 on the chart's order line and -$1,234.50 on the
 trade history page.
 
+Other numbers split the same way: `format_price` (`base/types.cpp:104`, about 40 calls: the watchlist, the chart) uses the C
+locale; about 45 `QString::number(…, 'f', …)` calls in `swa_ui`, `swa_chart` and `swa_trading` use none; the volumes at
+`panels.cpp:327`, `:366` and `option_chain.cpp:179` use the system's; the percentage at `portfolio_panel.cpp:169` and
+`percent` and `count` in `pnl_style.cpp:73-80` use English or none.
+
 ### 5. Copied helpers
 
 | Helper | Copies |
 |---|---|
 | `wall_now()` | `chart_bracket.cpp:59`, `orders_panel.cpp:37`, `order_form.cpp:23`, `order_ticket.cpp:45`, `quick_trade.cpp:50`. `base::now_ms()` (`src/base/types.hpp:27`) is the same function; the earlier plan's 3a made it the one copy. |
-| strike text (3 decimals, trailing zeros trimmed) | `strike_text`, `option_chain.cpp:58` and `quick_trade.cpp:52`; `number_text`, `chart_trades.cpp:27`. Identical. |
-| price text | `orders_panel.cpp:39`, `pnl_style.cpp:82`, `portfolio_panel.cpp:43`, `order_form.cpp:28` (`fmt::price_text`), `chart_working.cpp:88`. Three different decimal rules. |
+| strike text (3 decimals, trailing zeros trimmed) | `strike_text`, `option_chain.cpp:58` and `quick_trade.cpp:52`; `number_text`, `chart_trades.cpp:27`; inline in `contract_label` (`round_trips.cpp:489`), `Instrument::display_name` (`base/types.cpp:127`) and `occ_display` (`symbology.cpp:51`). Identical. |
+| price text | `orders_panel.cpp:39`, `pnl_style.cpp:82`, `portfolio_panel.cpp:43`, `order_form.cpp:28` (`fmt::price_text`), `chart_working.cpp:88`. Three different decimal rules, and a fourth in `format_price` (`auto_decimals`, `base/types.cpp:94`). |
 | `plural` | `pnl_charts.cpp:25`, `trade_history_panel.cpp:73` |
-| `paper_badge` | `chart_trades.cpp:33`, `portfolio_panel.cpp:56` |
-| `age_text` | `order_form.cpp:33` (`fmt::age_text`), `portfolio_panel.cpp:64` |
-| `quantity` | `pnl_charts.cpp:27`, `portfolio_panel.cpp:51` |
+| `paper_badge` | `chart_trades.cpp:33` (`market::PaperFlag`; unknown gives no text), `portfolio_panel.cpp:56` (`hub::BrokerPaper`; unknown gives "UNKNOWN") |
+| `age_text` | `order_form.cpp:33` (`fmt::age_text`: a time and now; seconds, minutes, hours), `portfolio_panel.cpp:64` (a duration; no hours, so "120 min") |
+| a bare quantity | `qty` (`chart_orders.cpp:38`) and `qty_text` (`chart_working.cpp:387`), identical, 2 decimals; `quantity` (`portfolio_panel.cpp:51`), 4 decimals; `count` (`pnl_style.cpp:75`), up to 4, trimmed; `num` (`orders_panel.cpp:38`), `qty_text` (`order_service.cpp:39`) and inline calls in the ticket and Quick Trade, 10 or 12 significant digits |
+| contracts and shares ("2 contracts · 100 shares") | `quantity` (`pnl_charts.cpp:27`), `contracts_text` (`quick_trade.cpp:58`) |
+| `en_us()`, `en()` | `pnl_calendar.cpp:22`, `pnl_charts.cpp:20`, `trade_history_panel.cpp:68`, `pnl_style.cpp:15`. Used for dates too, which stay (D1). |
 
 ### 6. Settings keys
 
@@ -98,9 +123,18 @@ trade history page.
 | `build_on_save` (default true) | `dialogs.cpp:1413`, `:1474`; `script_editor.cpp:261`, `:314` |
 | `use_for_<feature>` | `BrokerRegistry` owns it (`registry.cpp:109`, `:116`); the Settings dialog builds the key itself (`dialogs.cpp:1100-1107`) |
 | `chain_strikes` | the fallback is `kDefaultStrikes` on one path and a literal `10` on another (`option_chain.cpp:429`) |
+| `theme` (default "dark") | `main_window.cpp:227`, `:496`, `:500`, `:685`; `dialogs.cpp:1272`, `:1470` |
+| `tool_cmake`, `tool_ninja`, `tool_cxx` | `main.cpp:474-475`; `dialogs.cpp:1403-1405`, `:1471-1473` |
 
-A typo in one copy splits a setting in two with no error. `BracketDefaults` (`chart_bracket.hpp:57`) and
-`QuickTradeTpslDefaults` (`quick_trade.hpp:48`) already show the better shape: one struct reads and writes its keys.
+A typo in one copy splits a setting in two with no error. `ChartPrefs` (`chart_prefs.hpp:27`) and `UiFont`
+(`ui_font.hpp`) already show the better shape: one `load` and one `save` beside the struct. `BracketDefaults`
+(`chart_bracket.hpp:57`) and `QuickTradeTpslDefaults` (`quick_trade.hpp:48`) are half of it: they only read, and
+`TradingPage::save` writes their keys (`dialogs.cpp:1720-1728`), through shared constants.
+
+`orm.json` F22 says it lists every key, but misses three: `retention_1m_days` and `retention_5m_days` (`main.cpp:490-491`,
+read only: no page writes them) and `indicator_defaults/<script_id>` (`chart_window.cpp:1952`, `:1975`). `link_intervals`
+(`main_window.cpp:723`) is read and has never had a writer, so its feature (charts in a link group sharing the interval)
+can't be switched on.
 
 ### 7. Column layouts, three ways
 
@@ -114,22 +148,30 @@ A typo in one copy splits a setting in two with no error. `BracketDefaults` (`ch
 column count changes. The option chain's column count follows its chosen fields (`option_chain.cpp:124`: two per field
 and the strike), so choosing different fields loses the saved widths and order.
 
+`ColumnChooser` can't take the option chain as it is: it finds a column by its header text, and the chain's call and put
+columns have the same text ("Bid" twice; only the tooltip and the colour differ, `option_chain.cpp:242-255`). It also reads
+the column names once, in its constructor, while the chain's columns change with `set_fields`.
+
 ### 8. Order state in more than one path
 
 `RUNTIME_MODEL.md` §2.1 records this as open: "One `apply(TrackedOrder&, event)` function, called by the live path and by
 the journal replay. **Not implemented.**" Today:
 - `fold_state` (`journal.cpp:43`) is called by the replay (`journal.cpp:477`) and twice by the live path
   (`order_service.cpp:2780`, `:2966`), each with its own surrounding code;
-- eleven other places assign a `TrackedOrder`'s `state` directly (`order_service.cpp`):
+- eleven places assign a `TrackedOrder`'s `state` (`order_service.cpp`), one of them (`:2967`) storing `fold_state`'s
+  result:
   - a new order: `:1368`, `:2216`;
   - `set_state`: `:2537`;
   - an order from outside the app: `:2752`, `:2923`;
   - the live path: `:2785`, `:2882`, `:2959`, `:2967`;
   - a restore from the journal: `:3143`, `:3146`;
-- `TrackedOrder` holds about 30 fields, several of which no event carries (§2.1 lists them).
+- the replay has a rule of its own beside `fold_state`: fills over a Rejected that only an error reported make the order
+  PartiallyFilled (`journal.cpp:514-517`). The live path does the same in its own code (`order_service.cpp:2955-2970`), but
+  can reach Filled;
+- `TrackedOrder` holds 33 fields (`order_service.hpp:144-193`), several of which no event carries (§2.1 lists them).
 
-Each local transition is journaled, so the replay covers it today. The risk is the next change: a new transition written
-in one path and not the other gives a different state after a restart.
+Each local transition appears to be journaled, so the replay covers it today; DE9's audit confirms it write by write. The
+risk is the next change: a new transition written in one path and not the other gives a different state after a restart.
 
 ### 9. The trade history after a fill
 
@@ -137,7 +179,8 @@ While the history is leased (the page, or any visible chart, whose Trades layer 
 the new rows and then recomputes everything: `normalise` and `build_trades` over every fill ever recorded
 (`TradeHistoryService::compute`, `trade_history.cpp:349`; `rebuild`, `:405`). Below 5,000 rows this runs on the GUI
 thread (`worker_rows_`, `trade_history.hpp:204`); above, on a worker over a copy of all rows. Each chart then calls
-`trades::for_underlying` over all trades again (`chart_window.cpp:3192`).
+`trades::for_underlying` again (`chart_window.cpp:3192`), which first builds a hash index over every fill, then scans every
+trade (`chart_trades.cpp:57-78`), even when the chart's symbol has no trades.
 
 What is measured (0015, H3): at 50,000 rows the rebuild took 36 to 42 ms on the worker and about 1 ms of GUI time. Not
 measured: the charts' part, and a fill's whole cost with several charts open. The owner chose to build the partial
@@ -158,8 +201,8 @@ The cost grows with every event ever written. At the owner's volume (a few order
 
 ### 11. Settings: reads and writes
 
-- `UserStore::setting` (`stores.cpp:780-788`) takes the store lock, runs a query and parses JSON on every read, from
-  about 120 call sites.
+- `UserStore::setting` (`stores.cpp:780-788`) takes the store lock, runs a query and parses JSON on every read. `src`
+  has 67 reads and 54 writes.
 - `UserStore::set_setting` (`:790-798`) uses `StoreWriter::run`, which waits for the commit of the writer's whole
   current batch (`:158-167`, `:179-199`). Saving a column width waits behind any queued journal writes.
 
@@ -195,6 +238,14 @@ Recorded in 0021. "Not chosen" is the other option the owner was offered.
 | D11 | The trade history after a fill | **Build the partial rebuild now**, without a measurement gate: charts skip re-filtering when their underlying's trades didn't change, and the service recomputes only the groups a new fill touches, checked against a full rebuild by a test. Before-and-after numbers are recorded, not used as a gate. *Changed from the recommendation (measure first, change code only over a 16 ms budget).* | Measure first. |
 | D12 | One rule for order state | **One `apply` function in a new `src/trading/order_state.{hpp,cpp}`**, used by the live path and the replay, and gated by a restart-equivalence test and the owner's paper check. | Keep `fold_state` as the shared rule and only list the direct writes in `RUNTIME_MODEL.md`. |
 
+### Questions from the second review (owner, 2026-12-23)
+
+| ID | Question | Decided | Phase |
+|---|---|---|---|
+| O1 | D2 names the two forms. Does its rule also apply to the "≈" on the chart's **order lines** (finding 1)? | **No, a looser rule.** The lines keep today's inputs and keep showing "≈"; it is hidden only when the option's or the underlying's data is delayed, or the options market is closed. A snapshot, or a quote more than a few seconds old, still counts: a quote's time moves only when the broker sends one, so D2's rule would hide good estimates of quiet options. Nothing is sent from a line's "≈". | DE2 |
+| O2 | D2 was put to the owner as a display change. It also decides where the chart ticket's **limit exits** start (finding 1): without a live quote, outside market hours for example, the two limit boxes no longer fill in and must be typed. Is that wanted? | **Yes, D2's strict rule**: a limit that will be sent shouldn't start from a stale price. | DE2 |
+| O3 | `link_intervals` has a reader and no writer (finding 6). Add a checkbox in Settings, or delete it? | **Delete it**, the reader and the code behind it: no page has ever offered it. | DE3 |
+
 ## Phases
 
 Order: text and helpers first (no order-path risk), then settings, then storage, then the order path. DE8 can run at any
@@ -203,7 +254,7 @@ time. DE9 goes last: it touches every order.
 | Phase | Findings | Area | Implementer | Extra reviewer |
 |---|---|---|---|---|
 | DE0 | — | documents | — | — |
-| DE1 | 4, 5 | `swa_base` (new formatter), `swa_trading`, `swa_ui`, `swa_chart` | infra-dev (`swa_base`, `swa_trading`), then ui-dev | — |
+| DE1 | 4, 5 | `swa_base` (new formatter), `swa_market`, `swa_trading`, `swa_trades` (strike text), `swa_ui`, `swa_chart` | infra-dev (below `swa_ui`), then ui-dev | — |
 | DE2 | 1, 2, 3 | `swa_ui`, `swa_trading` (a constant) | ui-dev | trading-safety-reviewer |
 | DE3 | 6 | `swa_store`, `swa_ui`, `main.cpp` | infra-dev | — |
 | DE4 | 11 | `swa_store` | infra-dev | trading-safety-reviewer |
@@ -225,30 +276,48 @@ time. DE9 goes last: it touches every order.
 ### DE1. One formatting module (findings 4, 5)
 
 - **New `src/base/format.{hpp,cpp}`**, namespace `swa::fmt`, in `swa_base`, so the order service (`swa_trading`) and
-  the UI share one rule: `money`, `money_signed`, `price`, `strike`, `quantity`, `age`, `plural`. They format with
-  `QLocale()` (D1). The `fmt` block in `order_form.hpp:34-38` is replaced by it.
+  the UI share one rule: `money`, `money_signed`, `money_short`, `price`, `strike`, `quantity`, `contracts_and_shares`,
+  `percent`, `age`, `plural`. They format with `QLocale()` (D1), never `QLocale::system()`, which ignores
+  `QLocale::setDefault`. The `fmt` block in `order_form.hpp:34-38` is replaced by it.
+- **`format_price`** (the C locale, about 40 calls) moves into it and follows the locale. So do the
+  `QString::number(…, 'f', …)` calls whose text is shown.
+- **Not touched: text a program reads.** Stored settings (`dialogs.cpp:1698`), JSON, wire messages and OCC symbols keep the C
+  locale.
 - **UI-only text** that needs types above `swa_base` (`paper_badge` takes `market::PaperFlag` or `hub::BrokerPaper`)
   goes in `src/ui/format.{hpp,cpp}`, built on the base functions.
 - **Price decimals:** one rule for the five price helpers (today: "4 under 1, else 2"; "2, up to 4 when needed"; "the
   decimals given"). Recommended: 2, up to 4 when the value has them; a caller that knows the tick size passes the
-  decimals.
+  decimals. The watchlist and the chart pass theirs, so their decimals don't change.
+- **Where the copies disagree, the one that stays:**
+  - `quantity`: whole when whole, else up to 4 decimals, trimmed (`count`'s rule). A caller that needs more passes the
+    decimals (the order service's messages, which show up to 12 digits today);
+  - `age`: takes a duration, with hours (the ticket's rule, so the Portfolio's "120 min" becomes "2 h"). No time still gives
+    no text in the ticket;
+  - `paper_badge`: one overload per enum and one set of words. The text for an unknown flag is the caller's: none on a chart
+    trade, "UNKNOWN" in the Portfolio, as today.
+- **Strikes** use `fmt::strike` in contract names too (`contract_label`, `display_name`, `occ_display`), after a check
+  that nothing compares or stores those names.
 - **The order service's text** (`money` and `qty_text`, `order_service.cpp:38-39`, which force English today) uses the
   base functions, so its messages and the ticket agree.
 - Every copy in findings 4 and 5 is deleted; `wall_now()` becomes `base::now_ms()`.
-- **Dates keep their format.** Month names (`round_trips.cpp:493`, `chart_trades.cpp:136`) are not part of D1.
+- **Dates keep their format.** Month names (`round_trips.cpp:493`, `chart_trades.cpp:136`) are not part of D1. Counts and
+  percentages are numbers, so they are. The trade history's `en_us()` stays for dates only, as one shared helper with a name
+  that says so.
 - **Tests:**
   - a `[format]` test per function under two locales set with `QLocale::setDefault` (US English and German, restored
     afterwards): negatives, zero, NaN ("—"), grouping, sub-dollar prices, strikes such as 182.5 and 0.125;
   - tests that compared formatted literals compare with the formatter's output instead (decision B), so they pass
-    whatever locale a CI machine has.
+    whatever locale a CI machine has. A green suite in one locale doesn't prove it: find them with a grep for number
+    literals in `tests/app`, then run the suite once with `LC_ALL=de_DE.UTF-8` on Linux.
 - **Behaviour:**
   - on a US English system, the minus sign is the locale's "-" where the chart ticket, Quick Trade and the order lines
     showed "−", and the chart's order lines gain digit grouping;
   - on any other locale, every page follows it (the trade history, the portfolio, the order service's messages, the
     charts' order and trade lines), not only the ticket.
 - **Exit:**
-  - no display number is formatted with `QLocale(QLocale::English)`, `en_us()` or `en()` under `src` (dates excepted);
-  - no money, price, strike or clock helper is defined outside the two format files;
+  - no display number is formatted with `QLocale(QLocale::English)`, `en_us()`, `en()`, `QLocale::c()`,
+    `QLocale::system()` or a bare `QString::number(…, 'f', …)` under `src` (dates and program-read text excepted);
+  - no money, price, quantity, strike or clock helper is defined outside the two format files;
   - suite green;
   - `--screenshot` of a chart with order lines, the bracket ticket, Quick Trade and the trade history page, once under
     the system locale and once under a German one (`LC_ALL=de_DE.UTF-8` on Linux).
@@ -258,8 +327,15 @@ time. DE9 goes last: it touches every order.
 - **The lifetime:** `OrderService::kConfirmationMs`, public in `order_service.hpp`; the three UI copies go.
 - **The estimate inputs:** `ui::option_estimate_inputs(...)` in `option_bracket_draft.{hpp,cpp}` returns the option
   mid, the underlying mid, the years (with today's one-minute floor), the rate, the IV, and the reason when one is
-  missing, under D2's rule. `QuickTradePanel::snapshot` and the chart ticket's estimate (`chart_bracket.cpp:1055-1074`)
-  both call it.
+  missing. It takes the rule to apply:
+  - **strict (D2):** `QuickTradePanel::snapshot` and the chart ticket's estimate (`chart_bracket.cpp:1055-1074`);
+  - **display (O1):** the order lines' (`chart_window.cpp:2317-2332`). Any two-sided option quote, and the underlying's last
+    trade, else its mid, else the chart's close, as today; none when either quote is delayed or the regular session is
+    closed (`MarketCalendar::is_open`; hours that aren't known count as open). The lines are still rebuilt on an order's
+    change and every 30 s.
+- **Limit exits on the chart ticket (O2):** a limit box starts from, and follows, an estimate only while D2's rule gives
+  one. When the quote stops being live, a value already there stays. With no estimate yet, the box is empty and the note says
+  why.
 - **The confirmation:** `ui::option_bracket_confirm_details(...)` fills `BracketConfirmDetails` for an option bracket:
   the cost, the loss and gain at each level, the quote now, the countdown (D3: the time the service has left), and the
   cautions for each basis (Stock price, and Quick Trade's Option price). The form adds only what is its own (the chart
@@ -268,6 +344,10 @@ time. DE9 goes last: it touches every order.
 - **Tests:**
   - the same draft and quotes give identical details from both forms;
   - a stale option quote: the chart ticket shows no "≈" and gives the reason (new behaviour under D2);
+  - limit exits with a stale quote: the boxes don't fill in, the bracket can't be sent until both are typed, and a typed
+    limit is kept when the quote comes back;
+  - an option exit's order line (O1) shows "≈" from a streaming quote, from a snapshot and from a quote a minute old; it
+    shows none from a delayed quote or with the market closed;
   - the countdown equals the service's time left, in both forms;
   - the existing B10 and QB3 confirmation tests pass, changed only where D2 changes what they see.
 - **Exit:** one definition of the lifetime; one function builds the estimate inputs and one the option bracket's
@@ -277,7 +357,12 @@ time. DE9 goes last: it touches every order.
 
 - **`src/store/setting_keys.hpp`** (D4): a `SettingKey<T>` per key with its name and default, and typed `get` and `set`
   over `UserStore`. Keys with a range keep their clamp next to the key (`trading_market_quote_max_age_s`: 1 to 15).
-- Every literal in finding 6, and every other key `orm.json` F22 lists, reads through the catalogue.
+- Every literal in finding 6, every other key `orm.json` F22 lists, and the three it misses read and write through the
+  catalogue. F22 gains those three.
+- `BracketDefaults` and `QuickTradeTpslDefaults` get a `save` beside their `load`, as `ChartPrefs` and `UiFont` have, and
+  `TradingPage::save` calls it.
+- `link_intervals` is deleted (O3): the read and the handler in `main_window.cpp:722-726`, `ChartWindow::interval_chosen`,
+  which nothing else uses, and the key in F22.
 - The Settings dialog reads and writes `use_for_<feature>` through `BrokerRegistry`, not by building the key.
 - `orm.json` F22 points to the catalogue for the list of keys and keeps the encoding and the notes.
 - **Tests:** every catalogue key round-trips its type and default; a malformed stored value reads as the default
@@ -287,9 +372,16 @@ time. DE9 goes last: it touches every order.
 ### DE4. Settings read from memory (finding 11)
 
 - `UserStore` reads the `setting` table once when it opens, into a map with its own mutex (not the database lock).
-  `setting()` reads the map.
-- `set_setting()` updates the map, then `post()`s the write, or `run()`s it for the keys D5 keeps waiting. The catalogue
-  (DE3) marks those keys.
+  `setting()` reads the map. The map holds each value as it reads back from its JSON, not the `QVariant` passed in, so a
+  read gives the same type before and after a restart.
+- `set_setting()` updates the map first, then `post()`s the write, or `run()`s it for the keys D5 keeps waiting. The
+  catalogue (DE3) marks those keys.
+- The posted job captures the key and the text **by value**. Today's lambda captures by reference (`stores.cpp:794`),
+  which is safe only because `run()` waits.
+- **One key joins D5's waiting list: `chart_order_drag_confirm`.** Off, a dragged line sends the modify without asking, so
+  losing a switch back to on would undo a safeguard. It follows D5's reason, and the list didn't name it.
+- `trade_history_start.*` stays posted: if a crash loses it, cleared fills show again and the user clears them again.
+  Nothing on the order path reads it.
 - The writer already drains its queue when the store closes (`StoreWriter::~StoreWriter`, `stores.cpp:149-155`); a test
   pins that.
 - `RUNTIME_MODEL.md`: the map is new runtime state (owner `UserStore`, any thread, its own mutex, persisted through
@@ -299,20 +391,34 @@ time. DE9 goes last: it touches every order.
   - a second store opened on the same file after the first closes sees every posted write;
   - `trading_enabled` is committed when `set_setting` returns (read through a second connection);
   - a `[.bench]` case: 1,000 reads, and a width save while a journal batch is queued, before and after.
-- **Exit:** no settings read reaches SQLite after the store opens; the D5 keys are durable when the call returns.
+- **Exit:** no settings read reaches SQLite after the store opens; the D5 keys are durable when the call returns. Both hold
+  per `UserStore`: a change made to the file by another process shows after a restart (`RUNTIME_MODEL.md` says so).
 
 ### DE5. One column layout mechanism (finding 7)
 
 - `ColumnChooser` works on any item view with a horizontal header, so the tree views (Live symbols, Trigger events) can
   use it. Today its constructor takes a `QTableView`.
+- **A column's name is its own, not its header text.** The model gives it through a header role, falling back to the header
+  text, so layouts already saved still read. The option chain gives "Call Bid", "Put Bid" and so on, and the menu and the
+  dialog show those names.
+- **Columns that change:** when the chain's fields change, `ColumnChooser` reads the names again and applies the saved order
+  and widths. It keeps the widths of fields that are not shown now, so a field taken out and put back returns as it was
+  (today `save` and `load` drop names the model doesn't have).
+- **Hiding a chain column:** the chain already chooses its columns with its own menu (`columns_menu`, `chain_fields`). Its
+  header menu offers order and reset only, so there is one way to hide a column.
+- **Sizes the program sets are not the user's.** `LiveSymbolsPanel::rebuild` fits its first three columns on every rebuild
+  (`panels.cpp:938`); it calls `refit()` instead (`fit_to_contents`), which leaves the user's widths alone.
 - The option chain, Live symbols, Trigger events and the watchlist move to it, each under a `<name>_layout` key.
 - **Conversion, once:** when the old key exists and the new one doesn't, the old state is restored through Qt (or the
   watchlist's two keys are read), then saved by name, and only then is the old key removed. A state Qt refuses is
-  dropped, as today.
+  dropped, as today. For Live symbols only the order and the last column's width are converted: the other widths came from
+  the automatic fit, and saved as the user's they would stop it for good.
 - `remember_columns` and the watchlist's own layout code are deleted.
 - **Tests:**
-  - converting each old key keeps the order and the widths;
-  - on the option chain, choosing another field keeps the other columns' widths;
+  - converting each old key keeps the order and the widths (Live symbols: as above);
+  - on the option chain, choosing another field keeps the other columns' widths, and "Call Bid" and "Put Bid" keep
+    different widths;
+  - a Live symbols rebuild saves no width, and keeps one the user dragged;
   - the watchlist test for kept column widths (owner request 2026-12-17) passes; `requirements-traceability.md` follows
     it if it moves.
 - **Exit:** one mechanism; the owner opens each table after upgrading and finds the layout kept.
@@ -347,8 +453,8 @@ time. DE9 goes last: it touches every order.
    and the migration leaves `user2.db.bak-vN`.
 
 - **Tests:** an `EXPLAIN QUERY PLAN` test against the bundled SQLite (3.54.1) shows that the start-up read doesn't scan
-  `order_event` whole; the restart tests (every loaded order's state after a restart equals the state before) pass; a
-  migration test from v5 (or AB3's version) keeps every journal row.
+  `order_event` whole; `load` returns the same orders, field by field, before and after the split and the indexes; the
+  existing restart tests pass; a migration test from v5 (or AB3's version) keeps every journal row.
 - **Documents:** `orm.json` (the indexes, the dropped table, view and column, observation 8), `RUNTIME_MODEL.md` §4.4(b)
   (the view is gone), and a note in 0009 that 0021 amends it.
 - **Exit:** the start-up read meets the target set in step 1; trading-safety review (the journal is the order path's
@@ -361,46 +467,71 @@ Built without a measurement gate (D11). The numbers are recorded before and afte
 1. **Baseline.** Add to the hidden `[perf][trades]` test (`tests/app/test_trades_service.cpp:441`):
    - one fill at 4,999 rows, with the rebuild on the GUI thread;
    - one fill at 50,000 rows with 1, 4 and 9 charts' `for_underlying`;
-   - in each case, the GUI-thread time from the journal append to the last chart's layer update.
+   - in each case, the GUI-thread time from the journal append to the last chart's layer update, and how it divides between
+     `rebuild_env`, `normalise`, `build_trades`, `accounts` and the charts.
 
    The numbers before and after go in 0015 and 0021.
 2. **Charts skip unchanged underlyings.** `apply` reports the underlyings whose trades changed, by the charts' own rule
    (`market::symbology::root_underlying`). A chart whose underlying isn't among them keeps its layer and doesn't call
    `for_underlying` (`chart_window.cpp:3192`). Refresh, a settings change and a new lease still redraw every chart.
+   - The skip is each chart's own. `changed()` still fires on every apply: the trade history page and the charts' order lines
+     (`chart_window.cpp:609`) listen to it too.
+   - The chart's key holds `applied_generation()` (`chart_window.cpp:3178`), which every rebuild changes; it takes a
+     generation per underlying instead.
+   - `for_underlying` stops indexing every fill: it looks up only the matching trades' legs. The fills are in id order, so a
+     binary search does.
 3. **The service recomputes only what a fill touches.**
-   - New rows are grouped by broker and account. `normalise` runs again over each touched group's rows only. Its
-     cross-row rules (corrections, commissions joined by exec id, one fill under two exec ids) stay within one broker
-     and account. **Checked first:** if any rule reaches across accounts, the groups are by broker alone.
+   - New rows are grouped **by broker**. `normalise` runs again over each touched broker's rows only. Corrections,
+     commissions and the recorded underlying are joined by exec id alone (`round_trips.cpp:52-71`), and nothing in the store
+     says that the two rows name the same account, so broker and account together is not a safe group. Rows whose broker
+     isn't known are a group of their own.
+   - The price of that: with one broker in use, `normalise` still reads every row, and the saving is in `build_trades` and
+     the charts. If the baseline shows `normalise` is most of the cost, say so in 0021 before narrowing the group.
+   - `rebuild_env` walks every row on the GUI thread, also when a worker does the rest (`trade_history.cpp:365`). It keeps
+     the brokers and accounts it has seen and looks only at new rows.
    - `build_trades` runs again only for the (broker, account, symbol) groups whose fills changed. That is its own
      grouping key (`round_trips.cpp:462`).
    - The account list and the cached results are rebuilt from the merged groups.
-   - A full rebuild stays for the first build, Refresh, and a settings change (fee rates, the history start, the demo
-     switch). The worker rule applies to the rows being recomputed: a touched group of 5,000 rows or more goes to the
-     worker.
+   - A full rebuild stays for the first build, Refresh, a settings change (fee rates, the history start, the demo
+     switch), a change to the symbol master (`on_instruments_changed`), the clock (`on_clock`: options expire at the close
+     with no new fill), and a lease taken while the result is stale. The worker rule applies to the rows being recomputed:
+     a touched group of 5,000 rows or more goes to the worker.
 - **Tests:**
   - an equality test: seeded random batches of fills, corrections, late commissions and duplicate exec ids over several
-    brokers and accounts; after each batch the partial result equals a full rebuild (fills, trades, accounts, skips),
-    and the same over the synthetic history `--demo-trade-history` uses;
+    brokers and accounts; after each batch the partial result equals a full rebuild (fills, trades, accounts, skips, and
+    their order, trades that close at the same time included), and the same over the synthetic history
+    `--demo-trade-history` uses. The seeds must include a correction and a commission recorded under another account than
+    their execution's, and rows with no broker;
+  - an option that expires with no new fill closes at the clock, after a partial rebuild too;
+  - a partial rebuild logs only new skips (`log_new_skips`);
   - a chart whose underlying had no new fill isn't re-filtered; one whose underlying had one is;
   - the existing trade history and chart trades tests pass unchanged.
-- **Exit:** the equality test passes for 1,000 seeds; the numbers are recorded.
+- **Exit:** the equality test passes for 1,000 seeds; the numbers are recorded. D11 sets no gate, but if the time at 4,999
+  rows (all on the GUI thread) hasn't fallen, 0021 says which part is left.
 
 ### DE9. One rule for order state (finding 8)
 
-1. **Audit, no code.** A table in 0021 of every write of `TrackedOrder::state` and of the fields §2.1 lists: what
-   triggers it, whether it is journaled, and whether the replay reproduces it. Each field is classed as transient
+1. **Audit, no code.** A table in 0021 of every write of `TrackedOrder::state`, of `JournalOrder::state`
+   (`journal.cpp:478`, `:515`) and of the 33 fields of `TrackedOrder`: what triggers it, whether it is journaled, and
+   whether the replay reproduces it. The replay's PartiallyFilled at `:515`, where the live path can say Filled, gets its own
+   row. Each field is classed as transient
    (rebuilt or reset on restart) or persisted.
 2. **The function.** `src/trading/order_state.{hpp,cpp}`: one `apply` that takes a broker update, an execution, a local
    transition (dispatch, ack timeout, cancel or amend request, reconcile) or a restore, and returns the new state and
    the event to journal. The live path and `OrderJournal::load` both call it; `fold_state` becomes its internal rule.
    (The earlier cleanup plan's Phase 6 proposed this file; `order_service.cpp` was never split.)
 3. **The equivalence test.** Seeded random sequences of updates, executions and local transitions through `TradeRig`;
-   then a fresh `OrderService` loads the journal; every order's state, filled quantity, average price, error flag and
-   executions must equal the live ones. It runs over the broker conformance suite's fakes too.
+   then a fresh `OrderService` loads the journal. It runs over the broker conformance suite's fakes too. What must be equal:
+   - for every order: the filled quantity, the average price and the executions;
+   - for an order in a final state: the state and the error flag;
+   - for any other order: the state is **Unknown** after the load, not the live one. That is deliberate (`from_journal`,
+     `order_service.cpp:3141-3158`): the app doesn't claim that an order still works until the broker says so. After a
+     reconcile with the same fake broker, its state equals the live one.
 
-- **Documents:** `RUNTIME_MODEL.md` §2.1's enforcement rule 1 is marked implemented, with the function's place.
+- **Documents:** `RUNTIME_MODEL.md` §2.1's enforcement rule 1 is marked implemented, with the function's place. Its rule "the
+  state after a restart must equal the state the running app had" gains the exception above, which the code already makes.
 - **Exit:**
-  - no assignment to `TrackedOrder::state` outside `order_state.cpp`;
+  - no assignment to `TrackedOrder::state` or `JournalOrder::state` outside `order_state.cpp`;
   - the equivalence test passes for 1,000 seeds;
   - trading-safety review;
   - the owner's paper check on IB and Alpaca: place, amend, cancel, a partial and a full fill, a bracket, and a restart
@@ -409,6 +540,8 @@ Built without a measurement gate (D11). The numbers are recorded before and afte
 ## Risks
 
 - **DE1 and DE2 change visible text.** Tests that compared literals change in the same commit. Screenshots go with the PR.
+- **DE2 changes where the chart ticket's limit exits start** (O2). With no live quote the boxes stay empty rather than
+  start from an old price.
 - **DE4: a posted write is lost if the app crashes before the commit.** D5 limits that to display settings. A
   switch-off or a limit is never posted.
 - **DE5: a user's layout lost in conversion.** Each old key has a conversion test, and the old key is removed only after
