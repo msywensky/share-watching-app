@@ -78,7 +78,7 @@ build\bin\swa_tests.exe --list-tests
   `portfolio`, `scripting`, `ui`, `alpaca`, `alpaca_trading`, `options`, `ibproto`, `ib`, `ib_data`, `ib_options`, `ib_account`,
   `ib_orders`, `ib_measure`, `trading`, `trading_fixes`, `stop_orders`, `brackets`, `trading_ui`, `trading_bench`,
   `broker_conformance`, `trades`, `trades_engine`, `trades_service`, `trades_ui`, `chart_trades`, `chart_orders`,
-  `chart_bracket`, `chart_working`, `option_bracket`, `quick_trade_tpsl`, `perf`), with `test_main.cpp` (entry point,
+  `chart_bracket`, `chart_working`, `chart_feed`, `option_bracket`, `quick_trade_tpsl`, `perf`), with `test_main.cpp` (entry point,
   offscreen `QApplication`; it pins the locale to US English, and `SWA_TEST_LOCALE=de_DE` runs the suite in another: only
   comparisons with US number text may then fail). The broker
   conformance suite is `tests/app/broker_conformance.hpp`: a new order router passes it over its own fake.

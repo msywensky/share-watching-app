@@ -91,18 +91,18 @@ checked against a live broker, unless the row says so.
 | Quick Trade TP/SL QB5 | The panel on Alpaca (option price through AB's app-target bracket) | Not started | — | Waits on AB0 accepted, AB3, AB4, and AB6's Orders dock rows, Send exits again there and the quit prompt; shares AB5's app-target confirmation; enabled under AB's gate |
 | Quick Trade TP/SL QB6 | Alpaca owner's paper check | Not started | — | Folded into AB7's session where it can be |
 | DRY/efficiency DE0 | The plan and decision record 0021; the runtime model's Orders dock sentence corrected | Accepted (owner, 2026-12-23): D1 to D12 answered | — | Merge #105 |
-| DRY/efficiency DE1 | One formatting module in `swa_base`, in the user's locale (D1); copied helpers removed | Built | The owner's look at the changed text (the bracket ticket, order lines, Quick Trade) | — |
-| DRY/efficiency DE2 | One "≈" estimate rule, one option bracket confirmation, one confirmation lifetime | Built; safety review done, its findings fixed | The owner's look at the chart ticket outside market hours | Merged (#109) |
-| DRY/efficiency DE3 | Settings keys in one catalogue | Built | — | Merged (#110) |
-| DRY/efficiency DE4 | Settings read from memory; display settings posted, trading settings still waited on | Built; safety review done, its findings fixed | — | — |
-| DRY/efficiency DE5 | Every table's column layout through `ColumnChooser` | Built | The owner's look at each table after upgrading: is the layout kept? | Stacked on DE4 (#111). Before watchlist chart W2 (the watchlist's constructor; 0022) |
+| DRY/efficiency DE1 | One formatting module in `swa_base`, in the user's locale (D1); copied helpers removed | Built; merged before watchlist chart W1 (owner, 2026-12-23) | #107, 2026-12-23 | The owner's look at the changed text (the bracket ticket, order lines, Quick Trade) |
+| DRY/efficiency DE2 | One "≈" estimate rule, one option bracket confirmation, one confirmation lifetime | Built; safety review done, its findings fixed; merged before watchlist chart W1 | #109, 2026-12-23 | The owner's look at the chart ticket outside market hours |
+| DRY/efficiency DE3 | Settings keys in one catalogue | Built | #110, 2026-12-23 | — |
+| DRY/efficiency DE4 | Settings read from memory; display settings posted, trading settings still waited on | Built; safety review done, its findings fixed | #111, 2026-12-23 | — |
+| DRY/efficiency DE5 | Every table's column layout through `ColumnChooser` | Built | — | The owner's look at each table after upgrading: is the layout kept? Before watchlist chart W2 (the watchlist's constructor; 0022) |
 | DRY/efficiency DE6 | Unused storage, code only (`instrument.fetched_at` kept, D9) | Not started | — | — |
 | DRY/efficiency DE7 | The journal's start-up read; the user store's migration (indexes, drops) | Not started | — | After DE6; version number shared with AB3 |
 | DRY/efficiency DE8 | The trade history's partial rebuild: charts skip unchanged underlyings; only touched groups recomputed | Not started | — | After watchlist chart W1 (both in `chart_window.cpp`; 0022) |
 | DRY/efficiency DE9 | One rule for order state, with a restart-equivalence test | Not started | — | The owner's paper check on IB and Alpaca |
-| Watchlist chart W0 | The plan, decision record 0022 and the mockup (`docs/mockups/new-ui.html`, "Watchlist chart") | Accepted (owner, 2026-12-23): D1 to D9 answered, and D5a, D5b; mockup drawn | — | The owner reviews the mockup |
-| Watchlist chart W1 | The chart window's data and indicator code moved into `ui::ChartFeed` and `ui::ChartStudies`; no visible change (D1) | Not started | — | After W0. Before DE1, DE2 and DE8, never alongside them (all in `chart_window.cpp`) |
-| Watchlist chart W2 | The chart in the watchlist: splitter, Chart button, follows the selected row, the default setup's indicators (read-only, no triggers); never trades or brackets | Not started | — | After W1 and DE5; after DE1 if it can wait |
+| Watchlist chart W0 | The plan, decision record 0022 and the mockup (`docs/mockups/new-ui.html`, "Watchlist chart") | Accepted (owner, 2026-12-23): D1 to D9 answered, and D5a, D5b; mockup approved (owner, 2026-12-23) | #108, 2026-12-23 | — |
+| Watchlist chart W1 | The chart window's data and indicator code moved into `ui::ChartFeed` and `ui::ChartStudies`; no visible change (D1) | Built on DE1 and DE2 (they merged first, owner 2026-12-23); code review done, its findings fixed; trading-safety review waived by the owner (2026-12-23) | — | Merge #112, before DE8 |
+| Watchlist chart W2 | The chart in the watchlist: splitter, Chart button, follows the selected row, the default setup's indicators (read-only, no triggers); never trades or brackets | Not started | — | After W1 and DE5 (DE1 has merged) |
 | Watchlist chart W3 | Hardening, documents and the owner's check on IB and Alpaca | Not started | — | — |
 
 PR numbers are for `msywensky/share-watching-app`. Dates are the merge dates on `main`.
