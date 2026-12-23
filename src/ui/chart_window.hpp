@@ -16,6 +16,8 @@
 #include "market/broker.hpp"
 #include "trades/trade_history.hpp"
 #include "ui/app_context.hpp"
+#include "ui/chart_feed.hpp"
+#include "ui/chart_studies.hpp"
 #include "ui/chart_working.hpp"
 #include "ui/dialogs.hpp"
 #include "ui/panels.hpp"
@@ -90,14 +92,14 @@ public:
     // a symbol switched off in the Live symbols panel is off in every window.
     void set_live(bool on);
     bool live() const { return live_on_; }
-    bool live_effective() const { return live_on_ && !muted_; }
+    bool live_effective() const { return live_on_ && !feed_->muted(); }
     bool load_pending() const { return load_pending_; }  // restored while hidden, history not loaded yet
     // The dock workspace the window lives in (MainWindow passes its dock manager). The window holds live demand while it
     // is visible in it, so it keeps streaming while the main window shows the Trade history view, and releases it in a
     // background tab or when closed. Without a workspace (tests, a window of its own) it is plain visibility.
     void set_workspace(QWidget* workspace);
     bool shown_in_workspace() const;
-    bool holds_live_demand() const { return live_demand_.active(); }
+    bool holds_live_demand() const { return feed_->holds_demand(); }
 
     QJsonObject state() const;
     void restore(const QJsonObject& o);
@@ -156,7 +158,7 @@ public:
 
     void undo();
     void redo();
-    QString study_uid(const QString& item_id) const { return id_ + ":" + item_id; }
+    QString study_uid(const QString& item_id) const { return studies_->uid(item_id); }
     AppContext& ctx() { return ctx_; }
     void scripts_reloaded(const QString& script_id);
 
@@ -254,12 +256,8 @@ protected:
 private:
     void build_toolbar(QWidget* bar);
     void open_series();
-    // keep_quote: the same instrument opens again at once (RTH/ETH, interval, chart settings), so the quote hold stays
-    // and its snapshot (previous close, latest price) isn't lost while the series reopens.
+    // keep_quote: see ChartFeed::close.
     void close_series(bool keep_quote = false);
-    // The quote's parts the view shows: the previous close (the legend's day's change) and the Pre/Post price tag (the
-    // latest price when the market calendar puts that trade in the pre-market or after-hours, else none).
-    void apply_quote(const hub::QuoteSnapshot& q);
     void attach_studies();
     void attach_study(const chart::LayerItem& it);
     void detach_studies();
@@ -275,15 +273,11 @@ private:
     QVector<PlotChoice> plot_choices(QVector<QPair<QString, QString>>* alerts) const;
     void update_badges();
     void update_live_demand();                    // (re)subscribes or releases this window's live demand
-    BarSeriesPtr shown(BarSeriesPtr s) const { return s; }
-    void update_empty_hint();  // tells an empty chart why it is empty (demo mode, no provider, error)
-    void on_series(const SeriesKey& k, bool revised);
+    void on_series(bool revised, bool recovered);  // the feed's series_changed
     void check_triggers();
     void choose_symbol();
     void chart_settings();
     void context_menu(QPoint pos, const QString& what);
-    SeriesKey key() const;
-    chart::StudyView study_view(const QString& item_id) const;
 
     AppContext& ctx_;
     QString id_;
@@ -291,9 +285,11 @@ private:
     Interval iv_{Interval::D1};
     SessionMode session_{SessionMode::Regular};
     int link_{0};
-    bool series_open_{false};
-    SeriesKey open_key_;
     chart::ChartView* view_;
+    // The series, quote, feed status, empty hint, live demand and repaints (ChartFeed), and the indicators' study ids
+    // (ChartStudies): the parts the watchlist's chart shares (decision 0022 D1).
+    ChartFeed* feed_;
+    ChartStudies* studies_;
     LayerManager* layers_panel_;
     QSplitter* split_;
     QLineEdit* symbol_;
@@ -313,33 +309,18 @@ private:
     QToolButton* layers_btn_;
     QToolButton* draw_btn_;
     QLabel* status_;
-    hub::Subscription live_demand_;
-    QPair<InstrumentId, int> demand_key_{0, 0};  // what live_demand_ asks for: kept while unchanged
     // The chart draws one of the app's orders, or a bracket being drawn: its live demand asks for the bid and ask too. A
     // drag is checked against them (an option exit's level against the underlying's quote from its broker, a live stop
     // against the market), and a chart's own demand is trades only.
     bool orders_need_quotes_{false};
     void set_orders_need_quotes(bool on);
     QPointer<QWidget> workspace_;
-    hub::Subscription feed_sub_;
-    // The legend's day's change and the Pre/Post price tag: the quote's previous close and latest price (QuoteService's
-    // hold, no demand of its own; the chart's live demand asks for trades and the session bar), held while the series is
-    // open.
-    history::QuoteWatch quote_hold_;
-    hub::Subscription quote_sub_;
-    hub::Subscription muted_sub_;
-    QStringList muted_names_;  // switched off in the Live symbols panel
     bool live_on_{true};
-    bool muted_{false};        // this window's symbol is switched off in the Live symbols panel
-    QString last_fetch_error_;
     // A window restored while hidden (a background tab) loads its history when first shown.
     bool defer_load_{false};
     // The symbol a restored window's saved view (a manual price range) belongs to; any other symbol rescales.
     InstrumentId view_for_{0};
     bool load_pending_{false};
-    QString feed_state_;
-    QTimer repaint_;
-    bool repaint_pending_{false};
     QVector<chart::LayerState> model_;  // the window's layers; view_->layers() is the flattened render list
     QHash<int, QString> active_;        // LayerKind -> layer receiving new items
     bool dirty_{false};                 // changed since the setup was loaded or saved

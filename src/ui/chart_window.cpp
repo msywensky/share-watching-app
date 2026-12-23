@@ -175,7 +175,6 @@ QString kind_icon(chart::LayerKind k) {
     return "other";
 }
 
-bool holds_items(chart::LayerKind k) { return k == chart::LayerKind::Indicator || k == chart::LayerKind::Trigger; }
 bool is_container(chart::LayerKind k) { return holds_items(k) || k == chart::LayerKind::Drawings; }
 
 QString drawing_label(const chart::Drawing& d) {
@@ -511,6 +510,9 @@ ChartWindow::ChartWindow(AppContext& ctx, const QString& id, QWidget* parent) : 
     v->addWidget(bar);
     split_ = new QSplitter(Qt::Horizontal, this);
     view_ = new chart::ChartView(split_);
+    feed_ = new ChartFeed(ctx_, view_, this);
+    feed_->header_title = [this] { return header_title(); };
+    studies_ = new ChartStudies(ctx_.indicators, id_, view_, this);
     layers_panel_ = new LayerManager(this, split_);
     split_->addWidget(view_);
     split_->addWidget(layers_panel_);
@@ -518,7 +520,7 @@ ChartWindow::ChartWindow(AppContext& ctx, const QString& id, QWidget* parent) : 
     layers_panel_->hide();
     v->addWidget(split_, 1);
     view_->installEventFilter(this);
-    view_->set_study_lookup([this](const QString& item) { return study_view(item); });
+    view_->set_study_lookup([this](const QString& item) { return studies_->view(item); });
     factory_setup();
     apply_layers(false);
     if (ctx_.user) {
@@ -531,28 +533,17 @@ ChartWindow::ChartWindow(AppContext& ctx, const QString& id, QWidget* parent) : 
         session_btn_->setEnabled(interval_intraday(iv_));
         apply_chart_prefs(prefs);
     }
-    if (ctx_.hub)
-        muted_sub_ = ctx_.hub->subscribe(hub::LiveMutedTopic{}, this, [this](const QStringList& names) {
-            muted_names_ = names;
-            const bool m = in_.valid() && names.contains(in_.symbol());
-            if (m == muted_) return;
-            muted_ = m;
-            update_live_demand();
-            if (series_open_) view_->set_series(shown(ctx_.history->snapshot(open_key_)), true);
-            update_badges();
-        });
+    connect(feed_, &ChartFeed::muted_changed, this, [this] {
+        update_live_demand();
+        update_badges();
+    });
+    connect(feed_, &ChartFeed::feed_state_changed, this, &ChartWindow::update_badges);
     // The badge follows the market opening and closing.
     auto* market_clock = new QTimer(this);
     market_clock->setInterval(30000);
     connect(market_clock, &QTimer::timeout, this, &ChartWindow::update_badges);
     market_clock->start();
-    repaint_.setSingleShot(true);
-    repaint_.setInterval(33);  // charts repaint at most ~30 Hz (design §4.4)
-    connect(&repaint_, &QTimer::timeout, this, [this] {
-        if (series_open_) view_->set_series(shown(ctx_.history->snapshot(open_key_)), true);
-        view_->invalidate();
-        check_triggers();
-    });
+    connect(feed_, &ChartFeed::repainted, this, &ChartWindow::check_triggers);
     // Trades (0016 C3): the account shared by every chart, the service's changes, and the Portfolio panel's rows for the
     // cards of open trades (their mark and unrealised P&L), at most once a second.
     if (ctx_.user) trades_account_ = ctx_.user->setting("chart_trades_account", QString()).toString();
@@ -687,25 +678,11 @@ ChartWindow::ChartWindow(AppContext& ctx, const QString& id, QWidget* parent) : 
         connect(ctx_.portfolio, &portfolio::BrokerPortfolioService::positions_changed, this, open_cards);
         connect(ctx_.portfolio, &portfolio::BrokerPortfolioService::row_changed, this, open_cards);
     }
-    connect(ctx_.history, &history::HistoryService::series_updated, this, &ChartWindow::on_series);
-    connect(ctx_.history, &history::HistoryService::series_live, this, [this](const SeriesKey& k) {
-        if (series_open_ && k == open_key_ && !repaint_.isActive()) repaint_.start();
-    });
-    connect(ctx_.history, &history::HistoryService::fetch_failed, this, [this](const SeriesKey& k, const QString& msg) {
-        if (!series_open_ || !(k == open_key_)) return;
-        status_->setText("⚠ " + msg);
-        last_fetch_error_ = msg;
-        update_empty_hint();
-    });
-    connect(ctx_.indicators, &indicators::IndicatorHost::outputs_changed, this, [this](const QString& uid) {
-        if (uid.startsWith(id_ + ":") && !repaint_.isActive()) repaint_.start();
-    });
-    connect(ctx_.indicators, &indicators::IndicatorHost::status_changed, this, [this](const QString& uid) {
-        if (uid.startsWith(id_ + ":")) view_->invalidate();
-    });
-    connect(view_, &chart::ChartView::needs_backfill, this, [this] {
-        if (series_open_) ctx_.history->extend_back(open_key_);
-    });
+    connect(feed_, &ChartFeed::series_changed, this, &ChartWindow::on_series);
+    connect(feed_, &ChartFeed::fetch_failed, this, [this](const QString& msg) { status_->setText("⚠ " + msg); });
+    connect(studies_, &ChartStudies::outputs_changed, feed_, &ChartFeed::request_repaint);
+    connect(studies_, &ChartStudies::status_changed, view_, [this] { view_->invalidate(); });
+    connect(view_, &chart::ChartView::needs_backfill, feed_, &ChartFeed::extend_back);
     connect(view_, &chart::ChartView::drawing_created, this, [this](chart::Drawing d) {
         if (d.tool == chart::DrawTool::Text) {
             bool ok = false;
@@ -743,9 +720,8 @@ ChartWindow::ChartWindow(AppContext& ctx, const QString& id, QWidget* parent) : 
         QTimer::singleShot(0, this, [this, id] { remove_item(id); });  // undo brings it back
     });
     // Saved input values the script no longer declares are dropped from the item as well.
-    connect(ctx_.indicators, &indicators::IndicatorHost::inputs_pruned, this, [this](const QString& uid, const QJsonObject& kept) {
-        if (!uid.startsWith(id_ + ":")) return;
-        if (auto* x = item(uid.mid(id_.size() + 1))) {
+    connect(studies_, &ChartStudies::inputs_pruned, this, [this](const QString& item_id, const QJsonObject& kept) {
+        if (auto* x = item(item_id)) {
             x->inputs = kept;
             apply_layers(false);
         }
@@ -930,10 +906,7 @@ void ChartWindow::apply_chart_prefs(const ChartPrefs& p) {
     show_name_ = p.show_name;
     session_button_shown_ = p.button_shown("session");
     view_->set_show_outside_hours(p.show_outside_hours);
-    if (in_.valid() && series_open_) {
-        auto snap = ctx_.history->snapshot(open_key_);
-        view_->set_header(header_title(), in_.currency, iv_, snap && last_real(snap->bars) ? auto_decimals(last_real(snap->bars)->c) : 2);
-    }
+    if (in_.valid()) feed_->refresh_header();
     update_badges();
 }
 
@@ -965,48 +938,7 @@ void ChartWindow::set_link_group(int g) {
     Q_EMIT state_changed();
 }
 
-SeriesKey ChartWindow::key() const {
-    return SeriesKey{in_.id, iv_, interval_intraday(iv_) ? session_ : SessionMode::Regular};
-}
-
-void ChartWindow::close_series(bool keep_quote) {
-    if (series_open_) ctx_.history->close(open_key_);
-    series_open_ = false;
-    quote_sub_.reset();
-    if (!keep_quote) quote_hold_.release();  // else open_series takes a new hold before this one goes
-    view_->set_previous_close({}, kNaN);
-    view_->set_extended_price({});
-}
-
-void ChartWindow::apply_quote(const hub::QuoteSnapshot& q) {
-    const QDate session = q.time > 0 && ctx_.calendar ? ctx_.calendar->trading_date(in_.exchange, q.time) : QDate();
-    view_->set_previous_close(session, q.previous_close);
-    chart::ExtendedPrice e;
-    if (ctx_.calendar && std::isfinite(q.last) && q.time > 0) {
-        // By the time of the last trade, not the clock: Friday's after-hours price stays until Monday's first trade.
-        const auto phase = ctx_.calendar->session_phase(in_.exchange, q.time);
-        if (phase == market::SessionPhase::PreMarket || phase == market::SessionPhase::AfterHours) {
-            e.phase = phase == market::SessionPhase::PreMarket ? chart::ExtendedPhase::Pre : chart::ExtendedPhase::Post;
-            e.price = q.last;
-            e.time = q.time;
-            e.on_chart = interval_intraday(iv_) && session_ == SessionMode::Extended;
-        }
-    }
-    view_->set_extended_price(e);
-}
-
-void ChartWindow::update_empty_hint() {
-    // Why an empty chart is empty, in the order the causes are checked.
-    QString hint;
-    if (in_.valid() && ctx_.demo && !in_.synthetic)
-        hint = "Demo mode has data for the demo symbols only (DEMO1, DEMO2, DEMOETF). Real prices come from "
-               "Interactive Brokers or Alpaca, which later versions connect.";
-    else if (in_.valid() && !ctx_.demo && !(ctx_.history && ctx_.history->provider()))
-        hint = "No data provider is connected, so only prices already in the cache are shown.";
-    else if (!last_fetch_error_.isEmpty())
-        hint = "Prices could not be loaded: " + last_fetch_error_;
-    view_->set_empty_hint(hint);
-}
+void ChartWindow::close_series(bool keep_quote) { feed_->close(keep_quote); }
 
 void ChartWindow::open_series() {
     if (!in_.valid()) return;
@@ -1015,39 +947,10 @@ void ChartWindow::open_series() {
         Q_EMIT title_changed(title());
         return;
     }
-    last_fetch_error_.clear();
-    update_empty_hint();
-    open_key_ = key();
-    series_open_ = true;
-    muted_ = muted_names_.contains(in_.symbol());
-    auto snap = ctx_.history->open(open_key_);
-    view_->set_series(shown(snap), false);
-    view_->set_header(header_title(), in_.currency, iv_,
-                      snap && last_real(snap->bars) ? auto_decimals(last_real(snap->bars)->c) : 2);
+    feed_->open(in_, iv_, session_);
     view_->set_drawings_read_only(false, {});
-    view_->set_price_converter(nullptr);
-    // The legend's day's change: trading dates from the market calendar, and the quote's previous close (what the
-    // watchlist's Chg % uses) for the session of its latest price.
-    if (ctx_.calendar)
-        view_->set_trading_date([cal = ctx_.calendar, ex = in_.exchange](Millis t) { return cal->trading_date(ex, t); });
-    else
-        view_->set_trading_date(nullptr);
-    view_->set_previous_close({}, kNaN);
-    view_->set_extended_price({});
-    if (ctx_.hub && ctx_.quotes) {
-        quote_hold_ = ctx_.quotes->hold(in_);
-        quote_sub_ = ctx_.hub->subscribe(hub::SnapshotTopic{in_.id}, this, [this](const hub::QuoteSnapshot& q) { apply_quote(q); },
-                                         hub::Throttle::latest(250));
-        // A quote already held (another window's, or this one's before RTH/ETH or the interval changed) shows at once.
-        if (const auto q = ctx_.quotes->snapshot(in_.id)) apply_quote(*q);
-    }
-    setProperty("swaLiveUser", "Chart: " + title());  // named in the Live symbols panel
+    feed_->set_live_user("Chart: " + title());  // named in the Live symbols panel
     update_live_demand();
-    feed_sub_ = ctx_.hub->subscribe(hub::FeedStatusTopic{in_.id}, this, [this](const hub::FeedStatus& f) {
-        feed_state_ = f.state == "live" ? QString("Live") : f.state == "snapshot" ? QString("Snapshots")
-                      : f.state == "demo" ? QString("Demo feed") : f.state == "off" ? QString() : f.state;
-        update_badges();
-    });
     update_badges();
     Q_EMIT title_changed(title());
 }
@@ -1065,19 +968,8 @@ bool ChartWindow::shown_in_workspace() const {
 }
 
 void ChartWindow::update_live_demand() {
-    if (!ctx_.hub || !in_.valid() || !live_effective() || !shown_in_workspace()) {
-        live_demand_.reset();  // off, switched off in Live symbols, or hidden: no demand
-        demand_key_ = {0, 0};
-        return;
-    }
-    // Chart windows have priority Chart (design §5.3); intraday charts also want finished minute bars.
-    const int channels = hub::TradesChannel | hub::SessionBarChannel | (interval_intraday(iv_) ? hub::FinalBarsChannel : 0) |
-                         (orders_need_quotes_ ? hub::QuotesChannel : 0);
-    // An unchanged demand keeps its subscription, so showing and hiding the Trade history view doesn't drop and re-add it.
-    if (live_demand_.active() && demand_key_ == qMakePair(in_.id, channels)) return;
-    live_demand_ = ctx_.hub->subscribe(hub::TradeTopic{in_.id}, this, [](const hub::TradeEvent&) {}, hub::Throttle::latest(1000),
-                                       hub::ChartDemand, channels);
-    demand_key_ = qMakePair(in_.id, channels);
+    // Off, switched off in Live symbols, or hidden: no demand. A chart drawing orders asks for the bid and ask too.
+    feed_->update_demand(in_, iv_, live_effective() && shown_in_workspace(), orders_need_quotes_ ? hub::QuotesChannel : 0);
 }
 
 void ChartWindow::showEvent(QShowEvent* e) {
@@ -1114,21 +1006,13 @@ void ChartWindow::set_live(bool on) {
     live_btn_->setText(on ? "Live" : "Live off");
     live_btn_->blockSignals(false);
     update_live_demand();
-    if (series_open_) view_->set_series(shown(ctx_.history->snapshot(open_key_)), true);
+    feed_->refresh();
     update_badges();
     Q_EMIT state_changed();
 }
 
 void ChartWindow::update_badges() {
-    QStringList b;
-    if (in_.synthetic) b << "DEMO DATA (synthetic)";
-    // The market state comes first: a live stream slot says nothing about whether anything trades.
-    const bool closed = in_.valid() && !in_.synthetic && ctx_.calendar &&
-                        !ctx_.calendar->is_open(in_.exchange, QDateTime::currentMSecsSinceEpoch(), session_).value_or(true);
-    if (closed) b << "Market closed";
-    else if (!live_on_) b << "Live off";
-    else if (muted_) b << "Live off (Live symbols)";
-    else if (!feed_state_.isEmpty()) b << feed_state_;
+    QStringList b = feed_->badges(in_, session_, live_on_);
     const auto t = view_->config().type;
     if (t == chart::ChartType::HeikinAshi || t == chart::ChartType::Renko || t == chart::ChartType::Kagi)
         b << chart::chart_type_name(t) + ": synthetic" + (t == chart::ChartType::Renko ? QString(" (box %1)").arg(fmt::price(view_->renko_box(), -1)) : QString());
@@ -1167,7 +1051,7 @@ bool ChartWindow::set_instrument(const Instrument& sent, bool load_setup) {
         if (!u) return false;
         in = *u;
     }
-    if (in.id == in_.id && (series_open_ || load_pending_)) return true;  // already showing it (or loading when shown)
+    if (in.id == in_.id && (feed_->is_open() || load_pending_)) return true;  // already showing it (or loading when shown)
     if (load_setup && !confirm_discard(in)) {
         symbol_->setText(in_.symbol());
         return false;
@@ -1193,7 +1077,7 @@ bool ChartWindow::set_instrument(const Instrument& sent, bool load_setup) {
 }
 
 void ChartWindow::set_interval(Interval iv) {
-    if (iv == iv_ && (series_open_ || load_pending_)) return;
+    if (iv == iv_ && (feed_->is_open() || load_pending_)) return;
     // A price range set by hand fits the old interval's bars (a 1-minute range clips daily bars).
     if (iv != iv_) view_->auto_scale_all();
     iv_ = iv;
@@ -1213,20 +1097,11 @@ void ChartWindow::go_to_time(Millis t) { view_->go_to_time(t); }
 
 void ChartWindow::set_theme(const chart::Theme& t) { view_->set_theme(t); }
 
-void ChartWindow::on_series(const SeriesKey& k, bool revised) {
-    if (!series_open_ || !(k == open_key_)) return;
-    auto snap = ctx_.history->snapshot(k);
-    view_->set_series(shown(snap), true);
-    if (!last_fetch_error_.isEmpty() && snap && last_real(snap->bars)) {  // loaded after all (e.g. the provider connected)
-        last_fetch_error_.clear();
-        update_empty_hint();
-        update_badges();  // puts the status line back
-    }
-    if (snap && !snap->bars.isEmpty())
-    {
-        view_->set_header(header_title(), in_.currency, iv_, auto_decimals(last_real(snap->bars) ? last_real(snap->bars)->c : 1.0));
-        if (view_->price_decimals() != orders_decimals_) rebuild_orders();  // the lines' prices are written in them
-    }
+void ChartWindow::on_series(bool revised, bool recovered) {
+    // The feed has shown the new bars and the header's decimals.
+    if (recovered) update_badges();  // loaded after a fetch error: puts the status line back
+    const auto snap = feed_->snapshot();
+    if (snap && !snap->bars.isEmpty() && view_->price_decimals() != orders_decimals_) rebuild_orders();  // the lines' prices are written in them
     if (revised) status_->setText("revised data received — indicators replayed");
     if (view_->config().type == chart::ChartType::Renko) attach_studies();  // keep the study bricks equal to the chart's
     check_triggers();
@@ -1326,39 +1201,8 @@ void ChartWindow::set_dirty(bool d) {
 }
 
 void ChartWindow::apply_layers(bool reattach, bool refresh_panel) {
-    // Flatten the layers for the view: each indicator or trigger becomes one render entry that takes
-    // its layer's visibility, z-order, opacity and lock. Everything shares the window's axes.
-    QVector<chart::LayerState> r;
-    for (const auto& l : model_) {
-        if (holds_items(l.kind)) {
-            for (int k = 0; k < l.items.size(); ++k) {
-                const auto& it = l.items[k];
-                chart::LayerState e;
-                e.id = it.id;
-                e.kind = l.kind;
-                e.name = it.name;
-                e.icon = it.icon;
-                e.visible = l.visible && it.visible;
-                e.z = l.z * 64 + k;
-                e.opacity = l.opacity;
-                e.locked = l.locked;
-                e.pane = it.pane;
-                if (it.is_fill()) {  // a fill lives in its centre line's pane
-                    if (const auto* c = item(it.config["fill"].toObject()["centre"].toObject()["item"].toString())) e.pane = c->pane;
-                }
-                e.style = it.style;
-                e.inputs = it.inputs;
-                e.script = it.script;
-                e.config = it.config;
-                r.push_back(e);
-            }
-        } else {
-            chart::LayerState e = l;
-            e.items.clear();
-            e.z = l.z * 64;
-            r.push_back(e);
-        }
-    }
+    // Everything shares the window's axes.
+    const QVector<chart::LayerState> r = flatten_layers(model_);
     // Keep the drawing target valid (it may have been deleted).
     for (auto kind : {chart::LayerKind::Indicator, chart::LayerKind::Trigger, chart::LayerKind::Drawings}) {
         const auto* a = layer(active_layer(kind));
@@ -1400,48 +1244,7 @@ QJsonArray ChartWindow::layers_json(bool with_drawings) const {
 }
 
 void ChartWindow::load_layers_json(const QJsonArray& a) {
-    model_.clear();
-    auto& ds = view_->drawings();
-    ds.clear();
-    for (const auto& v : a) {
-        const QJsonObject o = v.toObject();
-        auto l = chart::LayerState::from_json(o);
-        if (l.id.isEmpty()) l.id = chart::new_uid("lyr");
-        if (holds_items(l.kind) && !o.contains("items") && (o.contains("script") || o.contains("config"))) {
-            // Earlier format: one indicator or trigger per layer. It becomes a layer holding that item
-            // (the item keeps the old id, so trigger rules that refer to it still work).
-            auto it = chart::LayerItem::from_json(QJsonObject{{"id", l.id},
-                                                              {"name", l.name},
-                                                              {"icon", l.icon},
-                                                              {"pane", o["pane"].toInt()},
-                                                              {"script", o["script"]},
-                                                              {"inputs", o["inputs"]},
-                                                              {"style", o["style"]},
-                                                              {"config", o["config"]}});
-            l.id = chart::new_uid("lyr");
-            l.pane = 0;
-            l.style = {};
-            l.config = {};  // the item's, not the layer's
-            l.items = {it};
-        }
-        if (l.kind == chart::LayerKind::Drawings)
-            for (const auto& dv : o["drawings"].toArray()) {
-                auto d = chart::Drawing::from_json(dv.toObject());
-                d.layer = l.id;
-                ds.push_back(d);
-            }
-        model_.push_back(l);
-    }
-    bool has_chart = false;
-    for (const auto& l : model_) has_chart |= l.kind == chart::LayerKind::Chart;
-    if (!has_chart) {
-        chart::LayerState c;
-        c.id = "chart";
-        c.kind = chart::LayerKind::Chart;
-        c.name = "Chart";
-        c.icon = "chart";
-        model_.prepend(c);
-    }
+    model_ = read_layers(a, &view_->drawings());
     // Exactly one Trades layer (0016 O5): layers saved before it existed get it, shown and with the defaults.
     bool has_trades = false;
     for (int i = 0; i < model_.size(); ++i) {
@@ -1543,60 +1346,17 @@ void ChartWindow::load_default_setup() {
 }
 
 // ---------------------------------------------------------------- studies
-chart::StudyView ChartWindow::study_view(const QString& item_id) const {
-    chart::StudyView sv;
-    const auto* s = ctx_.indicators->study(study_uid(item_id));
-    if (!s) return sv;
-    sv.model = &s->model;
-    sv.desc = s->has_descriptor ? &s->descriptor : nullptr;
-    sv.notices = s->notices;
-    for (const auto& d : s->model.diagnostics) sv.notices << QString::fromStdString(d.message);
-    if (s->suspended) sv.notices << s->suspended_reason;
-    sv.error = s->error;
-    sv.suspended = s->suspended;
-    sv.running = s->state == trading::RunState::Running;
-    return sv;
-}
-
-void ChartWindow::attach_study(const chart::LayerItem& it) {
-    if (it.script.isEmpty() || !in_.valid()) return;
-    indicators::StudyContext c;
-    c.instrument = in_;
-    c.interval = iv_;
-    c.session = interval_intraday(iv_) ? session_ : SessionMode::Regular;
-    const auto t = view_->config().type;
-    if (t == chart::ChartType::Renko) {
-        c.transform = indicators::Transform::Renko;
-        c.transform_param = view_->renko_box();
-    } else if (t == chart::ChartType::Kagi) {
-        c.transform = indicators::Transform::Kagi;
-        c.transform_param = view_->config().kagi_pct;
-    } else if (t == chart::ChartType::HeikinAshi && view_->config().indicators_on_chart_data) {
-        c.transform = indicators::Transform::HeikinAshi;
-    }
-    ctx_.indicators->attach(study_uid(it.id), it.script, c, QString::fromUtf8(QJsonDocument(it.inputs).toJson(QJsonDocument::Compact)));
-}
+void ChartWindow::attach_study(const chart::LayerItem& it) { studies_->attach(it, in_, iv_, session_); }
 
 void ChartWindow::attach_studies() {
     if (load_pending_) return;  // attached when the window is first shown
-    for (const auto& l : model_)
-        if (l.kind == chart::LayerKind::Indicator)
-            for (const auto& it : l.items) attach_study(it);
+    studies_->attach_all(model_, in_, iv_, session_);
     view_->invalidate();
 }
 
-void ChartWindow::detach_studies() {
-    for (const auto& l : model_)
-        if (l.kind == chart::LayerKind::Indicator)
-            for (const auto& it : l.items) ctx_.indicators->detach(study_uid(it.id));
-}
+void ChartWindow::detach_studies() { studies_->detach_all(model_); }
 
-void ChartWindow::scripts_reloaded(const QString& script_id) {
-    for (const auto& l : model_)
-        if (l.kind == chart::LayerKind::Indicator)
-            for (const auto& it : l.items)
-                if (it.script == script_id) attach_study(it);
-}
+void ChartWindow::scripts_reloaded(const QString& script_id) { studies_->reattach(model_, script_id, in_, iv_, session_); }
 
 void ChartWindow::undo() {
     if (undo_.isEmpty()) return;
@@ -2179,9 +1939,7 @@ void ChartWindow::context_menu(QPoint pos, const QString& what) {
         if (ok) go_to_time(QDateTime(QDate::fromString(s, Qt::ISODate), QTime(12, 0)).toMSecsSinceEpoch());
     });
     m.addAction("Chart settings…", [this] { chart_settings(); });
-    m.addAction("Reload data", [this] {
-        if (series_open_) ctx_.history->reload(open_key_);
-    });
+    m.addAction("Reload data", [this] { feed_->reload(); });
     m.exec(pos);
 }
 
