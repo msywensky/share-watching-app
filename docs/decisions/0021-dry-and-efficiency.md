@@ -120,6 +120,10 @@ The owner's answers to the three questions it raised (2026-12-23):
 Every write of `TrackedOrder::state`, of `JournalOrder::state` and of `TrackedOrder`'s 33 fields: what triggers it, whether
 it is journaled, whether the replay reproduces it, and whether it is transient or persisted.
 
+To decide there, from DE7's second review: an order that an error rejected and that then filled replays as partially filled
+even when its fills cover the whole quantity, so it shows as Unknown at every start until it is marked resolved. The replay
+could say Filled then.
+
 ## As built in DE1 (2026-12-23)
 
 - `swa::fmt` is in `src/base/format.{hpp,cpp}`. Beyond the planned functions it has `number`, `number_signed` and `decimal`
@@ -254,11 +258,18 @@ After the trading-safety review:
 - **The same for order intents:** when the writer gets no transaction, a write whose caller waits for the answer doesn't run. An
   intent reported as not recorded (so nothing was sent) could be in the file and come back at the next start as an order that
   may have been sent. Queued writes (fills, statuses) are still tried one by one.
+- **The price cache has the same writer,** so its waiting writes are skipped too: bars that couldn't be saved leave their range
+  uncovered, the chart says so, and the range is asked for again at the next load. Clearing a corrected minute's coverage is a
+  queued write, which is still tried.
 - **A newer build that updates the store first counts:** the version check (`store.newer`) sees the version the file has then.
 - **The copy from before an update is SQLite's own backup,** made under the lock: it holds what other windows still have in the
   WAL, and is never one of a store already updated. An earlier copy goes only once the new one is whole. If it can't be made, the
-  update goes on and the log says so.
+  update goes on and the log says so; if an earlier copy is in use, the new one keeps its `.part` name and the log gives it.
 - **A journal that can't be read to its end refuses placing and changing orders** (`journal.unread`) until a start reads it
-  whole; cancelling still works. Before, a damaged file looked like a journal without those orders.
-- **The start-up read keeps an old order that an error rejected and that then filled** (the replay counts it as working), and an
+  whole. A read that breaks off is tried once more first. An order the app could read can still be cancelled; one it couldn't
+  comes back from the broker as an order from outside the app, which can only be cancelled with the broker. Before, a damaged
+  file looked like a journal without those orders. "Show earlier orders" failing changes nothing about trading: the start's
+  read has every order that may be open. It adds no order then, and the panel says so.
+- **The start-up read keeps an old order that an error rejected and that then filled** (the replay counts it as working:
+  the start now reads every rejected order that has an execution and lets the replay decide), and an
   event without a ref, which the app never writes, no longer hides the open orders of earlier years.

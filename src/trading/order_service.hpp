@@ -352,8 +352,8 @@ public:
     std::optional<double> estimate_price(const Instrument& in, market::Side side) const;
 
     // The finished orders from before this year stay in the journal at a restart; this reads them in (the Orders panel's
-    // "Show earlier orders"). Orders already in memory are not changed.
-    void show_earlier();
+    // "Show earlier orders"). Orders already in memory are not changed. False: they can't be read, and none were added.
+    bool show_earlier();
 
 Q_SIGNALS:
     void orders_changed();
@@ -391,7 +391,7 @@ private:
     TrackedOrder* match_exit(const QString& broker_id, const market::OrderDetails& d);
     TrackedOrder* match(const QString& broker, const QString& order_ref, const QString& broker_order_id, const QString& perm_ref,
                         const QString& account, const QString& client_id);
-    void load_journal(bool startup);
+    bool load_journal(bool startup);  // false: not read whole
     void journal_not_read();  // a read of the journal broke off: see journal_unread_
     // The order as its journal events fold to it, as a restart reads it in.
     TrackedOrder from_journal(const JournalOrder& j) const;
@@ -480,8 +480,8 @@ private:
     int freshness_ms_{15000};
     int ack_timeout_ms_{10000};
     bool live_signed_off_{false};
-    // A read of the journal broke off in this run (a damaged file), so orders may be missing here: places and amends are
-    // refused (journal.unread) until a later start reads it whole.
+    // The start's read of the journal broke off, or the one of an order the broker reported (a damaged file), so open orders
+    // may be missing here: places and amends are refused (journal.unread) until a later start reads it whole.
     bool journal_unread_{false};
     std::function<bool(CrashPoint)> crash_;
     QHash<QString, bool> enabled_;           // broker/account -> trading on

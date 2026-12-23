@@ -149,7 +149,9 @@ namespace {
 
 // A whole copy of the store at `path`, what is still in its WAL included, through SQLite's backup: copying the file alone
 // misses commits another open window keeps in the WAL. A copy that is there already goes only once the new one is whole.
-bool copy_store(const QString& path, const QString& to) {
+// Returns the copy's path: `to`, or its .part name when an earlier copy can't be replaced (another program has it open);
+// empty when there is no whole copy.
+QString copy_store(const QString& path, const QString& to) {
     const QString part = to + ".part";
     QFile::remove(part);
     sqlite3 *src = nullptr, *dst = nullptr;
@@ -165,10 +167,10 @@ bool copy_store(const QString& path, const QString& to) {
     sqlite3_close_v2(src);
     if (!ok) {
         QFile::remove(part);
-        return false;
+        return {};
     }
     QFile::remove(to);
-    return QFile::rename(part, to);
+    return QFile::rename(part, to) ? to : part;
 }
 
 }  // namespace
@@ -195,7 +197,9 @@ bool migrate(Db& db, const std::vector<QString>& migrations, QString* error, int
             // The lock is held, so the copy is of exactly this version.
             copied = true;
             const QString bak = db.path() + ".bak-v" + QString::number(v);
-            if (!copy_store(db.path(), bak)) qWarning() << "no copy of the store from before the update:" << bak;
+            const QString copy = copy_store(db.path(), bak);
+            if (copy.isEmpty()) qWarning() << "no copy of the store from before the update:" << bak;
+            else if (copy != bak) qWarning() << "the copy of the store from before the update is" << copy << "- an earlier one is in use:" << bak;
         }
         if (!db.exec(migrations[static_cast<std::size_t>(v)], error)) return false;
         if (!db.set_user_version(v + 1) || !tx.commit()) return fail("its update could not be saved");

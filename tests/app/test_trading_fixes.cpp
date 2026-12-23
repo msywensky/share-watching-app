@@ -825,6 +825,14 @@ TEST_CASE("a journal that can't be read to its end says so", "[store][journal]")
         CHECK(order.has_value() != expected);
     };
     all_failed(false);
+    const auto whole = journal.load(year_start).size();
+    // One read that breaks off is tried again, and says nothing.
+    int breaks = 1;
+    sqlite3_progress_handler(user->db().raw(), 20, [](void* n) { return *static_cast<int*>(n) > 0 ? (*static_cast<int*>(n))-- : 0; }, &breaks);
+    bool once = true;
+    CHECK(journal.load(year_start, &once).size() == whole);
+    CHECK(breaks == 0);
+    CHECK_FALSE(once);
     // SQLite breaks each statement off after its first few steps, as it does on a damaged page.
     sqlite3_progress_handler(user->db().raw(), 20, [](void*) { return 1; }, nullptr);
     all_failed(true);
@@ -835,7 +843,7 @@ TEST_CASE("a journal that can't be read to its end says so", "[store][journal]")
     all_failed(true);
 }
 
-TEST_CASE("an order record that can't be read keeps placing and changing orders off, and cancelling on", "[trading][journal]") {
+TEST_CASE("an order record that can't be read keeps placing and changing orders off, not cancelling the ones it could", "[trading][journal]") {
     TradeRig rig;
     const auto placed = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.90));
     REQUIRE(placed.sent);
@@ -846,11 +854,16 @@ TEST_CASE("an order record that can't be read keeps placing and changing orders 
         const auto no = rig.svc->place_refusal("demo", "DEMO001");
         return no && no->code == "journal.unread";
     };
+    // The order the app read stays its own, and can be cancelled. The one it couldn't read comes back with the broker's report
+    // as one from outside the app, which can't be cancelled here (the message says so).
+    bool read = true;
     SECTION("at the start") {
         REQUIRE(rig.user->db().exec("ALTER TABLE order_event RENAME TO gone"));
         rig.restart();
         REQUIRE(rig.spin_until([&] { return !rig.svc->place_refusal("demo", "DEMO001") || refused(); }));
         CHECK(refused());
+        REQUIRE(rig.spin_until([&] { return rig.svc->order(placed.order_ref) != nullptr; }));
+        read = false;
     }
     SECTION("when the broker reports an order that isn't in memory") {
         REQUIRE(rig.user->db().exec("ALTER TABLE order_op RENAME TO gone"));
@@ -861,19 +874,40 @@ TEST_CASE("an order record that can't be read keeps placing and changing orders 
         publish(rig, u);
         CHECK(refused());
         CHECK(told > 0);  // the forms check again
+        REQUIRE(rig.user->db().exec("ALTER TABLE gone RENAME TO order_op"));  // only that read failed: a cancel can be recorded
+        CHECK(refused());                                                     // until a start reads it whole
     }
     CHECK(has(rig.issues(rig.place(TradeRig::stock(), Side::Buy, 5, 9.80)), "journal.unread", Issue::Refusal));
     const auto amend = rig.svc->amend_draft(placed.order_ref, 12, 9.85);
     REQUIRE(amend);
     const auto issues = rig.svc->validate(*amend);
     INFO(codes(issues).toStdString());
-    // At the start the order itself couldn't be read: the broker's report made it one from outside the app, never changed here.
-    CHECK(has(issues, rig.order(placed.order_ref).app_owned ? "journal.unread" : "order.outside", Issue::Refusal));
+    REQUIRE(rig.order(placed.order_ref).app_owned == read);
+    CHECK(has(issues, read ? "journal.unread" : "order.outside", Issue::Refusal));
     swa::orders::Draft cancel;
     cancel.kind = market::OrderOp::Cancel;
     cancel.target_ref = placed.order_ref;
     cancel.request = rig.order(placed.order_ref).request;
     CHECK_FALSE(has(rig.svc->validate(cancel), "journal.unread", Issue::Refusal));
+    CHECK(has(rig.svc->validate(cancel), "order.outside", Issue::Refusal) == !read);
+    CHECK(rig.svc->cancel(placed.order_ref).sent == read);
+}
+
+TEST_CASE("earlier orders that can't be read leave trading on, and none are shown half read", "[trading][journal]") {
+    TradeRig rig;
+    const Millis last_year = QDateTime(QDate(QDate::currentDate().year() - 1, 6, 1), QTime(12, 0)).toMSecsSinceEpoch();
+    write_order(*rig.journal, "old-final", last_year, OrderState::Cancelled);
+    rig.journal->flush();
+    rig.restart();
+    REQUIRE_FALSE(rig.svc->place_refusal("demo", "DEMO001"));
+    REQUIRE(rig.user->db().exec("ALTER TABLE order_event RENAME TO gone"));
+    CHECK_FALSE(rig.svc->show_earlier());
+    CHECK(rig.svc->order("old-final") == nullptr);  // without its events it would show as one that may still be working
+    CHECK_FALSE(rig.svc->place_refusal("demo", "DEMO001"));
+    REQUIRE(rig.user->db().exec("ALTER TABLE gone RENAME TO order_event"));
+    CHECK(rig.svc->show_earlier());
+    REQUIRE(rig.svc->order("old-final"));
+    CHECK(rig.svc->order("old-final")->state == OrderState::Cancelled);
 }
 
 TEST_CASE("the start-up read keeps an old order whose fill outranks an error, whatever else the events hold", "[trading][journal]") {
@@ -882,6 +916,27 @@ TEST_CASE("the start-up read keeps an old order whose fill outranks an error, wh
     orders::OrderJournal journal(*user);
     write_mixed_history(journal);
     const Millis year_start = QDateTime(QDate(2027, 1, 1), QTime(0, 0)).toMSecsSinceEpoch();
+    // Rejected by an error, then by a status, then a fill: the error said it first, so the fill still outranks it.
+    const Millis old = QDateTime(QDate(2026, 6, 1), QTime(12, 0)).toMSecsSinceEpoch();
+    write_order(journal, "old-twice", old, std::nullopt);
+    for (const char* source : {"error", "order_status"}) {
+        market::OrderUpdate u;
+        u.handle = {"demo", "old-twice", "7"};
+        u.state = OrderState::Rejected;
+        u.source = source;
+        u.time = old + 1;
+        journal.append_update("old-twice", u);
+    }
+    market::Execution x;
+    x.order_ref = "old-twice";
+    x.exec_id = "twice-1";
+    x.qty = 4;
+    x.price = 10;
+    x.time = old + 2;
+    journal.append_execution("old-twice", x);
+    journal.flush();
+    REQUIRE(journal.load_order("old-twice"));
+    REQUIRE(journal.load_order("old-twice")->state == OrderState::PartiallyFilled);
     auto refs = [&] {
         QStringList out;
         for (const auto& o : journal.load(year_start)) out << o.order_ref;
@@ -889,6 +944,7 @@ TEST_CASE("the start-up read keeps an old order whose fill outranks an error, wh
     };
     const auto before = refs();
     CHECK(before.contains("old-error"));          // rejected by an error alone, then filled: the replay says partially filled
+    CHECK(before.contains("old-twice"));
     CHECK_FALSE(before.contains("old-refused"));  // rejected by an error alone, and nothing else
     // A final event with no ref, which only an edit from outside can make, hides no order.
     REQUIRE(user->db().exec("INSERT INTO order_event (order_ref, source, state) VALUES (NULL, 'order_status', 'filled')"));

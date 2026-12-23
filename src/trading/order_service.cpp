@@ -702,8 +702,9 @@ std::optional<Issue> OrderService::account_refusal(const QString& broker_id, con
     // An order that is still open may be missing here: it would be sent again, or left out of what a close may sell.
     if (journal_unread_)
         return refuse("journal.unread", tr("The app couldn't read all of its order record, so open orders may be missing here. Placing "
-                                           "and changing orders is off until it reads the record at a start. Check your orders with the "
-                                           "broker. Cancelling still works."));
+                                           "and changing orders is off. Restart the app to try again. Until it can read the record, place, "
+                                           "change and close with the broker. Orders the app still shows as its own can be cancelled "
+                                           "here, any others only with the broker."));
     if (paper == market::PaperFlag::Live && !live_signed_off_)
         return refuse("account.live", tr("Live trading is not available yet: it needs the owner's sign-off after the paper run."));
     if (!account_enabled(broker_id, account))
@@ -3070,9 +3071,10 @@ void OrderService::mark_resolved(const QString& order_ref) {
     changed(*o);
 }
 
-void OrderService::show_earlier() {
-    load_journal(false);
+bool OrderService::show_earlier() {
+    const bool whole = load_journal(false);
     Q_EMIT orders_changed();
+    return whole;
 }
 
 market::OrderRequest OrderService::current_request(market::OrderRequest r) const {
@@ -3095,7 +3097,7 @@ market::OrderRequest OrderService::current_request(market::OrderRequest r) const
     return r;
 }
 
-void OrderService::load_journal(bool startup) {
+bool OrderService::load_journal(bool startup) {
     // At startup this year's orders and the unfinished ones are read, all of them (decision A of the cleanup plan; the
     // portfolio's transactions are this year's executions, RUNTIME_MODEL.md D2). The Orders panel shows today's finished
     // orders unless "Show earlier orders" is on; show_earlier reads the earlier years too (DEF-03).
@@ -3104,6 +3106,12 @@ void OrderService::load_journal(bool startup) {
     for (const auto& o : orders_) in_memory.insert(o.order_ref);
     bool failed = false;
     const auto read = journal_.load(since, &failed);
+    if (failed && !startup) {
+        // Whether trading is on is the start read's to say (it reads every order that may be open). Nothing is added: an order whose events weren't
+        // read would show as one that may still be working.
+        qWarning().noquote() << "Orders: the earlier orders can't be read from the order journal";
+        return false;
+    }
     if (failed) journal_not_read();
     for (const auto& j : read) {
         if (in_memory.contains(j.order_ref)) continue;
@@ -3111,11 +3119,12 @@ void OrderService::load_journal(bool startup) {
         order_keys_.insert(added.order_ref, order_key(added));  // as read: its first echo from the broker is no change
     }
     schedule_executions_changed();  // the portfolio's transactions include what was read
+    return !failed;
 }
 
 void OrderService::journal_not_read() {
     if (std::exchange(journal_unread_, true)) return;
-    qCritical().noquote() << "Orders: the order journal can't be read to its end - placing and changing orders is off (cancels still work)";
+    qCritical().noquote() << "Orders: the order journal can't be read to its end - placing and changing orders is off (orders it could read can be cancelled)";
     // Queued: a broker's report may be half applied here. The forms check again what they may send.
     QMetaObject::invokeMethod(this, [this] { Q_EMIT accounts_changed(); }, Qt::QueuedConnection);
 }

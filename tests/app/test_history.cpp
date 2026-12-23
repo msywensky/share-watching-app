@@ -268,6 +268,26 @@ TEST_CASE("the copy made before a store update holds everything, also what anoth
     CHECK(QDir(dir.path()).entryList({"*.part*"}).isEmpty());
 }
 
+TEST_CASE("a copy that can't replace an earlier one is kept, and the log names it", "[store][migrate]") {
+    QTemporaryDir dir;
+    const QString path = dir.path() + "/m.db";
+    const std::vector<QString> migrations = {"CREATE TABLE a (x INTEGER); INSERT INTO a VALUES (1);", "DROP TABLE a;"};
+    auto db = store::Db::open(path);
+    REQUIRE(db);
+    REQUIRE(store::migrate(*db, {migrations[0]}));
+    REQUIRE(QDir(dir.path()).mkpath("m.db.bak-v1/in-the-way"));  // neither removed nor replaced, on any platform
+    static QStringList logged;
+    logged.clear();
+    const auto before = qInstallMessageHandler([](QtMsgType, const QMessageLogContext&, const QString& m) { logged << m; });
+    const bool ok = store::migrate(*db, migrations);
+    qInstallMessageHandler(before);
+    REQUIRE(ok);
+    CHECK(logged.join('\n').contains("m.db.bak-v1.part"));
+    auto copy = store::Db::open(path + ".bak-v1.part", true);
+    REQUIRE(copy);
+    CHECK(rows_of(*copy, "a") == 1);
+}
+
 TEST_CASE("a watchlist row is kept by its symbol, without an instrument id", "[store]") {
     TempStores s;
     const qint64 list = s.user->add_watchlist("Mine");
@@ -523,6 +543,85 @@ TEST_CASE("nothing in a range is stored as empty coverage and not asked for agai
     CHECK(src.calls == before);
 }
 
+
+namespace {
+
+// Another program holds the price cache: until just after the store's writer has given up on its transaction, so that each
+// statement alone would succeed.
+struct HeldCache {
+    std::unique_ptr<store::Db> other;
+    HeldCache(store::MarketStore& m, const QString& path) : other(store::Db::open(path)) {
+        REQUIRE(other);
+        m.writer().run([this](store::Db& db) {
+            sqlite3_busy_handler(db.raw(), [](void* o, int) {
+                static_cast<store::Db*>(o)->exec("ROLLBACK");
+                return 0;
+            }, other.get());
+        });
+    }
+    void hold() { REQUIRE(other->exec("BEGIN IMMEDIATE")); }
+};
+
+}  // namespace
+
+TEST_CASE("bars that couldn't be saved leave their range unfetched, so it is asked for again", "[history][store]") {
+    struct Src final : market::IHistoryProvider {
+        std::function<void()> before_answer;
+        int calls{0};
+        QString id() const override { return "test"; }
+        bool available() const override { return true; }
+        bool supports(SourceInterval) const override { return true; }
+        int max_range_days(SourceInterval) const override { return 100000; }
+        QString feed(const Instrument&) const override { return "test"; }
+        void fetch(const Instrument&, SourceInterval, Millis from, Millis to, int, std::function<void(market::FetchResult)> done) override {
+            ++calls;
+            market::FetchResult r;
+            for (Millis t = std::max(from, to - 10 * 86400000LL); t < to; t += 86400000LL) r.bars.push_back(bar(t, 1, 2, 0.5, 1.5));
+            if (before_answer) before_answer();
+            done(std::move(r));
+        }
+    } src;
+    HistRig rig;
+    HeldCache held(*rig.s.market, rig.s.market->path());
+    src.before_answer = [&] { held.hold(); };
+    const SeriesKey key{rig.in.id, Interval::D1, SessionMode::Regular};
+    store::SeriesId sid = 0;
+    {
+        history::HistoryService hist(*rig.s.market, rig.cal, rig.master, rig.hub);
+        hist.set_provider(&src);
+        QStringList failures;
+        QObject::connect(&hist, &history::HistoryService::fetch_failed, [&](SeriesKey, QString m) { failures << m; });
+        hist.open(key);
+        wait_for([&] { return !failures.isEmpty(); });
+        REQUIRE(failures.size() == 1);
+        CHECK(failures[0].contains("could not be saved"));
+        sid = hist.series_id(rig.in, SourceInterval::D1, false);
+        REQUIRE(sid);
+        CHECK(rig.s.market->bar_count(sid) == 0);
+        CHECK(rig.s.market->coverage(sid).isEmpty());
+    }
+    const int before = src.calls;
+    src.before_answer = nullptr;
+    history::HistoryService hist(*rig.s.market, rig.cal, rig.master, rig.hub);
+    hist.set_provider(&src);
+    hist.open(key);
+    wait_for([&] { return !rig.s.market->coverage(sid).isEmpty(); });
+    CHECK(src.calls > before);
+    CHECK(rig.s.market->bar_count(sid) > 0);
+}
+
+TEST_CASE("a corrected range is uncovered also when another program holds the price cache", "[store][history]") {
+    HistRig rig;
+    const store::SeriesSpec spec{rig.in.id, SourceInterval::M1, "sip", "trades", "extended", "split"};
+    const auto sid = rig.s.market->series(spec);
+    REQUIRE(sid);
+    rig.s.market->add_coverage(sid, 1000, 2000, store::CoverageStatus::Final);
+    REQUIRE(rig.s.market->coverage(sid).size() == 1);
+    HeldCache held(*rig.s.market, rig.s.market->path());
+    held.hold();
+    rig.s.market->clear_coverage(sid, 1000, 2000);
+    CHECK(rig.s.market->coverage(sid).isEmpty());
+}
 
 TEST_CASE("an unavailable resolution falls back to a coarser one and is remembered", "[history]") {
     HistRig rig;

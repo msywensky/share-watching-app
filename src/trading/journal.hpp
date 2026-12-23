@@ -138,8 +138,8 @@ public:
                           const std::optional<UnderlyingMark>& underlying = std::nullopt);
 
     // The orders to read: every order that is not yet final, and every order placed since `since`. A final order placed
-    // before `since` stays in the journal; load(0) reads every order. `failed`, when given, is set to whether the read broke
-    // off (a damaged file): orders or events may then be missing from what is returned, so nothing may be sent on it.
+    // before `since` stays in the journal; load(0) reads every order. A read that breaks off is
+    // tried once more. `failed`, when given, is set to whether that one did too (a damaged file): orders or events may then be missing from what is returned, so nothing may be sent on it.
     QVector<JournalOrder> load(Millis since = 0, bool* failed = nullptr);
     // One order, by the same replay, through the ref indexes: its cost doesn't grow with the journal. None: no op names it.
     // (A replaced order's last_op_id is its own last op here; load(), which reads the replacement too, gives that one.)

@@ -73,7 +73,8 @@ set by a decision, the decision is named. The data model and runtime terms are d
   `user_version` than the build knows (`UserStore::newer_than_build`), so an older build never re-sends an order whose
   payload it can't read. Cancelling still works (decision 0018, B10).
 - **Order record not read (`journal.unread`).** The refusal of placing and changing orders when a read of the order journal
-  broke off (a damaged file), because an open order may be missing from the app. Cancelling still works (decision 0021, DE7).
+  broke off (a damaged file), because an open order may be missing from the app. Orders the app could read can still be
+  cancelled; any others only with the broker (decision 0021, DE7).
 
 ## Brackets and conditional orders
 

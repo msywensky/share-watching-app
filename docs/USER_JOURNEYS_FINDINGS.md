@@ -378,9 +378,9 @@ comes from its events.
 store lock on the GUI thread, after a blocking flush (`journal.cpp:284-398`). `load_journal` then drops each finished order
 older than 3 days (`order_service.cpp:1329-1331`). The `kept` filter decides "final" with a `MAX(id) … GROUP BY order_ref`
 over all of `order_event`. It runs once per statement, twice per load (`journal.cpp:290-294`, `:300`, `:329-330`). It uses
-the last reported state (`order_current`'s rule), not `fold_state`. That only reads more than needed: whenever the last
-state event is final, the fold is final too. (One case was the other way round: a rejection only an error reported, with a
-fill that outranks it. The start left such an order from an earlier year out until 0021's DE7.) Put the 3-day rule into the SQL `since` for finished orders, and compute the
+the last reported state (`order_current`'s rule), not `fold_state`. That mostly reads more than
+needed. It read too little for a rejection that an error reported first, with a fill that outranks it: the start left such an
+order from an earlier year out until 0021's DE7. Put the 3-day rule into the SQL `since` for finished orders, and compute the
 final set once. DEF-03 decides what the portfolio needs.
 
 ### PERF-05 The Orders panel recounts everything on each change

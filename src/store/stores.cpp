@@ -526,9 +526,10 @@ void MarketStore::write_bars_locked(Db& db, SeriesId series, const QVector<BarRe
     }
 }
 
-void MarketStore::write_bars(SeriesId series, const QVector<BarRec>& bars) {
-    if (bars.isEmpty() || !series) return;
-    writer_->run([&](Db& db) { write_bars_locked(db, series, bars); });
+bool MarketStore::write_bars(SeriesId series, const QVector<BarRec>& bars) {
+    if (bars.isEmpty()) return true;
+    if (!series) return false;
+    return writer_->run([&](Db& db) { write_bars_locked(db, series, bars); });
 }
 
 void MarketStore::post_bars(SeriesId series, const QVector<BarRec>& bars) {
@@ -664,10 +665,13 @@ QVector<Coverage> MarketStore::coverage(SeriesId series) {
 }
 
 void MarketStore::clear_coverage(SeriesId series, Millis from, Millis to) {
-    writer_->run([&](Db& db) {
+    // Posted, then waited for: a posted job is still tried when the writer gets no transaction. Skipped, a corrected minute
+    // would count as covered and keep its old bar.
+    writer_->post([series, from, to](Db& db) {
         auto s = db.prepare("DELETE FROM coverage WHERE series_id = ?1 AND from_t >= ?2 AND to_t <= ?3");
         s.bind(1, series).bind(2, from).bind(3, to).run();
     });
+    writer_->flush();
 }
 
 void MarketStore::set_instrument_earliest(InstrumentId id, Millis t) {
