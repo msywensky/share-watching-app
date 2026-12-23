@@ -15,6 +15,8 @@ Where each phase of the IB and Alpaca rebuild stands, what is still open, and wh
   [`alpaca-bracket-orders-plan.md`](alpaca-bracket-orders-plan.md) (decisions in 0019, which amends 0018's scope).
 - **TP / SL on Quick Trade**, phases QB0 to QB6: [`quick-trade-tpsl-plan.md`](quick-trade-tpsl-plan.md) (decisions in
   0020, which amends 0017's scope).
+- **DRY and efficiency fixes**, phases DE0 to DE9: [`dry-efficiency-plan.md`](dry-efficiency-plan.md) (decisions in
+  0021, proposed; it would amend 0009).
 - **Decisions** and deviations: [`decisions/`](decisions/) (0009 records the phase outcomes "as built").
 - **State** of each phase: this file. Update the row in the same change that changes the state.
 
@@ -86,6 +88,16 @@ checked against a live broker, unless the row says so.
 | Quick Trade TP/SL QB4 | IB polish and the owner's paper check | Not started | — | — |
 | Quick Trade TP/SL QB5 | The panel on Alpaca (option price through AB's app-target bracket) | Not started | — | Waits on AB0 accepted, AB3, AB4, and AB6's Orders dock rows, Send exits again there and the quit prompt; shares AB5's app-target confirmation; enabled under AB's gate |
 | Quick Trade TP/SL QB6 | Alpaca owner's paper check | Not started | — | Folded into AB7's session where it can be |
+| DRY/efficiency DE0 | The plan and decision record 0021 (proposed); the runtime model's Orders dock sentence corrected | Proposed | — | The owner's answers to D1 to D12 |
+| DRY/efficiency DE1 | One formatting module (money, prices, strikes, quantities); copied helpers removed | Not started | — | Waits on D1 |
+| DRY/efficiency DE2 | One "≈" estimate rule, one option bracket confirmation, one confirmation lifetime | Not started | — | Waits on D2, D3; after DE1 |
+| DRY/efficiency DE3 | Settings keys in one catalogue | Not started | — | Waits on D4 |
+| DRY/efficiency DE4 | Settings read from memory; display settings posted, trading settings still waited on | Not started | — | Waits on D5; after DE3 |
+| DRY/efficiency DE5 | Every table's column layout through `ColumnChooser` | Not started | — | Waits on D6 |
+| DRY/efficiency DE6 | Unused storage, code only | Not started | — | Waits on D7 to D10 |
+| DRY/efficiency DE7 | The journal's start-up read; the user store's migration (indexes, drops) | Not started | — | After DE6; version number shared with AB3 |
+| DRY/efficiency DE8 | The trade history after a fill: measure, change only if over budget | Not started | — | Waits on D11 |
+| DRY/efficiency DE9 | One rule for order state, with a restart-equivalence test | Not started | — | Waits on D12; the owner's paper check on IB and Alpaca |
 
 PR numbers are for `msywensky/share-watching-app`. Dates are the merge dates on `main`.
 
