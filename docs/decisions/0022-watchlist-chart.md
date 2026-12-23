@@ -63,6 +63,8 @@ The others follow the recommendations:
 Reviewed against [`dry-efficiency-plan.md`](../dry-efficiency-plan.md) on 2026-12-23. No decision of either plan changes.
 - **Order:** W1 before DE1, DE2 and DE8 (all in `chart_window.cpp`), never alongside them; DE5 before W2 (the watchlist's
   constructor); W2 after DE1 if it can wait. DE3, DE4, DE6 and DE7 can run alongside W1.
+  As it went: DE1 and DE2 were finished first and the owner merged them before W1 (2026-12-23); W1 was rebased onto
+  them, with its screenshots taken against that `main`. DE8 still follows W1.
 - **W2 takes three of 0021's points:** the default setup is kept in memory, never read on a row change (finding 11); the
   saved row is found by its symbol, not `WatchItem::instrument` (finding 12, DE6 and DE7); new number text goes through
   `swa::fmt` (finding 4, DE1).
