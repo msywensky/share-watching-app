@@ -1824,13 +1824,19 @@ std::optional<double> OrderService::watched_price(const Instrument& in, const QS
         return std::nullopt;
     };
     if (!in.valid()) return no(tr("this symbol isn't in the current symbol list."));
+    // Nothing came yet, or not lately with the market closed: said in short. No setting is wrong, and only waiting helps.
+    const bool closed = env_.regular_session && env_.regular_session(in, now()) == std::optional<bool>(false);
+    auto none = [&](const QString& what) -> std::optional<double> {
+        if (why) *why = closed ? tr("No live %1 for %2: the market is closed.").arg(what, sym) : tr("No live %1 for %2 yet.").arg(what, sym);
+        return std::nullopt;
+    };
+    const QString bid_ask = tr("bid and ask"), last_trade = tr("last trade");
     const auto q = quote(in);
     // The bid and ask stream while a window asks for them: the ticket, Quick Trade (the option and its underlying), and a
     // chart while it draws the app's orders or a bracket being drawn. What the owner can change is where live data comes
     // from (Settings → Brokers, "Use for"), not which window is open.
-    if (!q)
-        return no(tr("there is no %1 quote yet. It must come from this broker: choose it for \"Live stocks\" in Settings → "
-                     "Brokers (\"Use for\"), then try again.").arg(sym));
+    if (!q || q->quote_provider.isEmpty()) return none(bid_ask);
+    if (method == market::TriggerMethod::Last && q->provider.isEmpty()) return none(last_trade);
     // The bid and ask from the broker, and for the last-trade method the last trade too: each has its own source.
     const QString& other = q->quote_provider != broker_id ? q->quote_provider
                            : method == market::TriggerMethod::Last && q->provider != broker_id ? q->provider
@@ -1838,7 +1844,7 @@ std::optional<double> OrderService::watched_price(const Instrument& in, const QS
     if (other != broker_id)
         return no(tr("its live data comes from %1, not from this broker. Choose this broker for \"Live stocks\" in Settings → "
                      "Brokers (\"Use for\"), then try again.")
-                      .arg(other.isEmpty() ? tr("another source") : other));
+                      .arg(other));
     if (q->delayed) return no(tr("this broker's data for it is delayed, so the exits could fire late, or never."));
     // The feed's own word for the symbol: anything but streaming (offline after a lost connection, off, a snapshot) means the
     // last quote is only what it was when the stream stopped.
@@ -1850,9 +1856,11 @@ std::optional<double> OrderService::watched_price(const Instrument& in, const QS
     const Millis max_age = Millis(limits_.market_quote_max_age_s) * 1000;
     const auto bid = market::price_for(*q, Side::Sell, market::Strictness::Strict, t, max_age);
     const auto ask = market::price_for(*q, Side::Buy, market::Strictness::Strict, t, max_age);
+    const bool missing = !market::valid_price(q->bid) || !market::valid_price(q->ask);
+    if (missing || (closed && q->stream && (!bid.price || !ask.price))) return none(bid_ask);
     if (!bid.price || !ask.price) return no((!bid.price ? bid.reason : ask.reason) + ".");
     if (method == market::TriggerMethod::Midpoint) return (*bid.price + *ask.price) / 2;
-    if (!market::valid_price(q->last)) return no(tr("it has no last trade yet."));
+    if (!market::valid_price(q->last)) return none(last_trade);
     return q->last;
 }
 

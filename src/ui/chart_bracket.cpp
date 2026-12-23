@@ -12,6 +12,8 @@
 #include <QLineEdit>
 #include <QLocale>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QSpinBox>
 #include <QStandardItemModel>
 #include <QVBoxLayout>
@@ -426,8 +428,23 @@ void BracketTicket::build_ui() {
     const auto tones = order_tones(palette());
     const QColor win = palette().color(QPalette::Window), text = palette().color(QPalette::WindowText);
     const QColor muted = mix_colour(win, text, 0.62);
-    auto* v = new QVBoxLayout(this);
-    v->setContentsMargins(10, 8, 10, 8);
+    auto* frame = new QVBoxLayout(this);
+    frame->setContentsMargins(0, 0, 0, 0);
+    frame->setSpacing(0);
+    auto* scroll = new QScrollArea(this);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setWidgetResizable(true);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setFocusPolicy(Qt::NoFocus);
+    body_ = new QWidget(scroll);
+    scroll->setWidget(body_);
+    body_->setAutoFillBackground(false);
+    scroll->viewport()->setAutoFillBackground(false);
+    frame->addWidget(scroll, 1);
+    body_->installEventFilter(this);
+    if (parentWidget()) parentWidget()->installEventFilter(this);
+    auto* v = new QVBoxLayout(body_);
+    v->setContentsMargins(10, 8, 10, 0);
     v->setSpacing(6);
     account_label_ = new QLabel(this);
     account_label_->setObjectName("bracket_account");
@@ -463,7 +480,7 @@ void BracketTicket::build_ui() {
     buy_->setStyleSheet(QString("QPushButton:checked { background: %1; color: white; font-weight: bold; }").arg(tones.buy.name()));
     sell_->setStyleSheet(QString("QPushButton:checked { background: %1; color: white; font-weight: bold; }").arg(tones.sell.name()));
     v->addLayout(sides);
-    auto* g = new QGridLayout();
+    auto* g = rows_ = new QGridLayout();
     g->setHorizontalSpacing(8);
     g->setVerticalSpacing(4);
     auto key = [&](const QString& t) {
@@ -611,18 +628,15 @@ void BracketTicket::build_ui() {
     risk_ = new QLabel(this);
     risk_->setObjectName("bracket_summary");
     risk_->setWordWrap(true);
-    risk_->setMaximumWidth(320);
     v->addWidget(risk_);
     // B10: who holds the exits, and what "≈" means.
     held_note_ = new QLabel(this);
     held_note_->setObjectName("bracket_held_note");
     held_note_->setWordWrap(true);
-    held_note_->setMaximumWidth(320);
     v->addWidget(held_note_);
     estimate_note_ = new QLabel(this);
     estimate_note_->setObjectName("bracket_estimate_note");
     estimate_note_->setWordWrap(true);
-    estimate_note_->setMaximumWidth(320);
     estimate_note_->setStyleSheet(QString("color: %1;").arg(muted.name()));
     v->addWidget(estimate_note_);
     acks_layout_ = new QVBoxLayout();
@@ -630,14 +644,15 @@ void BracketTicket::build_ui() {
     status_ = new QLabel(this);
     status_->setObjectName("bracket_status");
     status_->setWordWrap(true);
-    status_->setMaximumWidth(320);
     v->addWidget(status_);
     auto* hint = new QLabel("Drag a line to move a price. Esc discards the draft.", this);
     hint->setStyleSheet(QString("color: %1;").arg(muted.name()));
     hint->setWordWrap(true);
-    hint->setMaximumWidth(320);
     v->addWidget(hint);
-    auto* buttons = new QHBoxLayout();
+    v->addStretch(1);  // room left by a text that got shorter
+    buttons_ = new QWidget(this);
+    auto* buttons = new QHBoxLayout(buttons_);
+    buttons->setContentsMargins(10, 6, 10, 8);
     discard_ = new QPushButton("Discard", this);
     discard_->setObjectName("bracket_discard");
     review_ = new QPushButton(QString::fromUtf8("Review 3 orders…"), this);
@@ -646,7 +661,7 @@ void BracketTicket::build_ui() {
     buttons->addWidget(discard_);
     buttons->addStretch(1);
     buttons->addWidget(review_);
-    v->addLayout(buttons);
+    frame->addWidget(buttons_);
 
     connect(shares_, &QPushButton::toggled, this, [this](bool on) {
         if (!loading_ && on) set_option_mode(false);
@@ -757,6 +772,7 @@ void BracketTicket::build_ui() {
         refresh_estimates();
         load_boxes();
         revalidate();
+        fit(true);  // the limits' rows came or went
         Q_EMIT changed();
     });
     // Each exit's limit on its own: typing one leaves the other following its estimate. 0 is no limit: it follows again.
@@ -925,12 +941,38 @@ void BracketTicket::show_mode() {
     if (opt)
         held_note_->setText(QString("<b>Held by %1.</b> Conditional sell orders, linked so one cancels the other. They work with this "
                                     "app closed.").arg(broker_name.toHtmlEscaped()));
+    fit(true);
+}
+
+void BracketTicket::fit(bool fresh) {
+    auto* l = body_->layout();
     // The rows just shown or hidden count before the frame takes its size (else the grid is squeezed into the old height).
-    if (layout()) {
-        layout()->invalidate();
-        layout()->activate();
+    if (fresh) {
+        l->invalidate();
+        l->activate();
     }
-    adjustSize();
+    const QSize last = fresh ? QSize(0, 0) : body_size_;
+    // As wide as the rows; the texts wrap at that width. (A text with a narrower limit of its own would wrap to more lines than
+    // the layout counts, and be cut off or squeeze the rows.)
+    const auto m = l->contentsMargins();
+    const int content = std::max({rows_->sizeHint().width(), account_label_->sizeHint().width(), 300});
+    const int w = std::max(content + m.left() + m.right(), last.width());
+    body_size_ = QSize(w, std::max(l->hasHeightForWidth() ? l->totalHeightForWidth(w) : l->totalSizeHint().height(), last.height()));
+    const int needed = body_size_.height() + buttons_->sizeHint().height() + 2 * frameWidth();
+    const int room = parentWidget() ? std::max(parentWidget()->height() - kTop - 8, 160) : needed;
+    const int bar = needed > room ? style()->pixelMetric(QStyle::PM_ScrollBarExtent, nullptr, this) : 0;
+    resize(w + bar + 2 * frameWidth(), std::min(needed, room));
+}
+
+bool BracketTicket::eventFilter(QObject* o, QEvent* e) {
+    // A text or a row changed, or the chart's height.
+    if ((o == body_ && e->type() == QEvent::LayoutRequest) || (o == parentWidget() && e->type() == QEvent::Resize)) fit(false);
+    return QFrame::eventFilter(o, e);
+}
+
+void BracketTicket::resizeEvent(QResizeEvent* e) {
+    QFrame::resizeEvent(e);
+    Q_EMIT resized();
 }
 
 void BracketTicket::place_option_exits() {
@@ -1408,10 +1450,9 @@ void BracketTicket::revalidate() {
         b->setChecked(acks_.contains(i.code));
         auto* text = new QLabel(i.text, b);
         text->setWordWrap(true);
-        text->setMaximumWidth(300);
         text->setStyleSheet(QString("color: %1;").arg(order_tones(palette()).warn.name()));
         acks_layout_->addWidget(text);
-        text->setParent(this);
+        text->setParent(body_);
         connect(b, &QObject::destroyed, text, &QObject::deleteLater);
         connect(b, &QCheckBox::toggled, this, [this, code = i.code](bool on) {
             if (on) acks_.insert(code);
