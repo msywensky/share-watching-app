@@ -206,3 +206,15 @@ After the trading-safety review:
   it saves is not converted again.
 - **A closing tree deletes its header before its model,** whose last reset the chooser hears; it does nothing once the header is
   gone (a crash found by the tests before this was merged).
+
+## As built in DE6 (2026-12-23)
+
+- **Previews aren't stored** (D7): `OrderJournal::record_preview` is gone and the ticket shows the broker's answer as before.
+  The table, with what older versions wrote, goes in DE7.
+- **A watchlist row has no instrument id:** `store::WatchItem::instrument` is gone; rows were always found by symbol.
+- **`MarketStore::set_earliest` and `earliest` (series) are gone** (D9). The instrument's own bound, which IB uses, stays.
+- **`OrderJournal::current` and `op_count`** are labelled as for tests and diagnosis (D10).
+- **More columns are written and never read** than the plan listed, found by checking every column. They are kept as a record:
+  on `order_op`, the profile, connection generation, payload hash and acknowledgements; on `order_event`, the broker's reported
+  filled, average and remaining; and the times plugins, workspaces, layouts and scripts were saved. The plan's exit criterion
+  now says so, and `orm.json` observation 8 lists them.

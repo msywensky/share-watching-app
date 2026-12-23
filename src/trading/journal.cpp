@@ -359,25 +359,6 @@ void OrderJournal::append_execution(const QString& order_ref, const market::Exec
     });
 }
 
-void OrderJournal::record_preview(const market::OrderRequest& r, const market::OrderPreview& p, Millis now) {
-    QJsonObject res;
-    res["ok"] = p.ok;
-    if (p.init_margin_change) res["init_margin_change"] = *p.init_margin_change;
-    if (p.maint_margin_change) res["maint_margin_change"] = *p.maint_margin_change;
-    if (p.equity_with_loan) res["equity_with_loan"] = *p.equity_with_loan;
-    if (p.commission_min) res["commission_min"] = *p.commission_min;
-    if (p.commission_max) res["commission_max"] = *p.commission_max;
-    res["currency"] = p.currency;
-    res["warning"] = p.warning;
-    res["message"] = p.message;
-    const QString payload = text_of(request_to_json(r));
-    const QString result = text_of(res);
-    user_.writer().post([=](store::Db& db) {
-        auto s = db.prepare("INSERT INTO order_preview (payload_json, result_json, at) VALUES (?1, ?2, ?3)");
-        s.bind(1, payload).bind(2, result).bind(3, now).run();
-    });
-}
-
 QVector<JournalOrder> OrderJournal::load(Millis since, const QString& order_ref) {
     flush();
     std::lock_guard lock(user_.mutex());

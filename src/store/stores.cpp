@@ -657,13 +657,6 @@ void MarketStore::clear_coverage(SeriesId series, Millis from, Millis to) {
     });
 }
 
-void MarketStore::set_earliest(SeriesId series, Millis t) {
-    writer_->run([&](Db& db) {
-        auto s = db.prepare("UPDATE series SET earliest_t = ?2 WHERE id = ?1");
-        s.bind(1, series).bind(2, t).run();
-    });
-}
-
 void MarketStore::set_instrument_earliest(InstrumentId id, Millis t) {
     writer_->run([&](Db& db) {
         auto s = db.prepare("UPDATE instrument SET earliest_t = ?2 WHERE id = ?1");
@@ -675,14 +668,6 @@ std::optional<Millis> MarketStore::instrument_earliest(InstrumentId id) {
     std::lock_guard lock(m_);
     auto s = db_->prepare("SELECT earliest_t FROM instrument WHERE id = ?1");
     s.bind(1, id);
-    if (!s.step() || s.is_null(0)) return std::nullopt;
-    return s.i64(0);
-}
-
-std::optional<Millis> MarketStore::earliest(SeriesId series) {
-    std::lock_guard lock(m_);
-    auto s = db_->prepare("SELECT earliest_t FROM series WHERE id = ?1");
-    s.bind(1, series);
     if (!s.step() || s.is_null(0)) return std::nullopt;
     return s.i64(0);
 }
@@ -911,21 +896,21 @@ qint64 UserStore::add_watchlist(const QString& name) {
 QVector<WatchItem> UserStore::watch_items(qint64 list_id) {
     std::lock_guard lock(m_);
     QVector<WatchItem> out;
-    auto s = db_->prepare("SELECT id, list_id, instrument_id, symbol, display_name, decimals, position, config FROM watch_item "
+    auto s = db_->prepare("SELECT id, list_id, symbol, display_name, decimals, position, config FROM watch_item "
                           "WHERE list_id = ?1 ORDER BY position, id");
     s.bind(1, list_id);
     while (s.step())
-        out.push_back({s.i64(0), s.i64(1), s.i64(2), s.text(3), s.text(4), static_cast<int>(s.i64(5)),
-                       static_cast<int>(s.i64(6)), json_obj(s.text(7))});
+        out.push_back({s.i64(0), s.i64(1), s.text(2), s.text(3), static_cast<int>(s.i64(4)),
+                       static_cast<int>(s.i64(5)), json_obj(s.text(6))});
     return out;
 }
 
 qint64 UserStore::add_watch_item(const WatchItem& i) {
     qint64 id = 0;
     writer_->run([&](Db& db) {
-        auto s = db.prepare("INSERT INTO watch_item (list_id, instrument_id, symbol, display_name, decimals, position, config) "
-                            "VALUES (?1, ?2, ?3, ?4, ?5, (SELECT COALESCE(MAX(position), 0) + 1 FROM watch_item WHERE list_id = ?1), ?6)");
-        s.bind(1, i.list_id).bind(2, i.instrument).bind(3, i.symbol).bind(4, i.display_name).bind(5, qint64(i.decimals)).bind(6, json_text(i.config));
+        auto s = db.prepare("INSERT INTO watch_item (list_id, symbol, display_name, decimals, position, config) "
+                            "VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(position), 0) + 1 FROM watch_item WHERE list_id = ?1), ?5)");
+        s.bind(1, i.list_id).bind(2, i.symbol).bind(3, i.display_name).bind(4, qint64(i.decimals)).bind(5, json_text(i.config));
         if (s.run()) id = db.last_insert_id();
     });
     return id;
@@ -933,8 +918,8 @@ qint64 UserStore::add_watch_item(const WatchItem& i) {
 
 void UserStore::update_watch_item(const WatchItem& i) {
     writer_->run([&](Db& db) {
-        auto s = db.prepare("UPDATE watch_item SET instrument_id = ?2, symbol = ?3, display_name = ?4, decimals = ?5, config = ?6 WHERE id = ?1");
-        s.bind(1, i.id).bind(2, i.instrument).bind(3, i.symbol).bind(4, i.display_name).bind(5, qint64(i.decimals)).bind(6, json_text(i.config));
+        auto s = db.prepare("UPDATE watch_item SET symbol = ?2, display_name = ?3, decimals = ?4, config = ?5 WHERE id = ?1");
+        s.bind(1, i.id).bind(2, i.symbol).bind(3, i.display_name).bind(4, qint64(i.decimals)).bind(5, json_text(i.config));
         s.run();
     });
 }

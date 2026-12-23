@@ -880,6 +880,21 @@ TEST_CASE("a preview needs everything an order does before anything goes on the 
     }
 }
 
+TEST_CASE("a preview is shown and never stored", "[trading][preview]") {
+    TradeRig rig;
+    bool ok = false;
+    rig.svc->preview(rig.request(TradeRig::stock(), Side::Buy, 10, 9.00), [&](market::OrderPreview p) { ok = p.ok; });
+    REQUIRE(ok);
+    rig.journal->flush();
+    std::lock_guard lock(rig.user->mutex());
+    for (const char* table : {"order_preview", "order_op", "order_event"}) {
+        INFO(table);
+        auto s = rig.user->db().prepare(QString("SELECT count(*) FROM %1").arg(table));
+        REQUIRE(s.step());
+        CHECK(s.i64(0) == 0);
+    }
+}
+
 TEST_CASE("an outside order's row follows every update's details", "[trading][outside]") {
     TradeRig rig;
     market::OrderUpdate u;
