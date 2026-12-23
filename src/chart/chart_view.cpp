@@ -2666,10 +2666,14 @@ void ChartView::render_overlay(QPainter& p) {
     int badges_left = width() - axis_w_ - 8;
     for (const auto& badge : badges_) badges_left -= QFontMetrics(font()).horizontalAdvance(badge) + 12 + 6;
     const int text_limit = badges_left - 4;
-    QString head = title_ + "  ·  " + interval_name(interval_);
-    head = QFontMetrics(bold).elidedText(head, Qt::ElideRight, std::max(0, text_limit - 8));
-    p.drawText(QPointF(8, y), head);
-    int hx = 8 + QFontMetrics(bold).horizontalAdvance(head) + 10;
+    // No title (the watchlist's chart, whose own header names the symbol and interval): the values start the line.
+    int hx = 8;
+    if (!title_.isEmpty()) {
+        QString head = title_ + "  ·  " + interval_name(interval_);
+        head = QFontMetrics(bold).elidedText(head, Qt::ElideRight, std::max(0, text_limit - 8));
+        p.drawText(QPointF(8, y), head);
+        hx += QFontMetrics(bold).horizontalAdvance(head) + 10;
+    }
     p.setFont(font());
     const auto fit = [&](const QString& t) { return QFontMetrics(font()).elidedText(t, Qt::ElideRight, std::max(0, text_limit - hx)); };
     if (idx >= 0 && idx < bars_.size() && is_placeholder(bars_[idx])) {
@@ -2784,11 +2788,13 @@ void ChartView::render_overlay(QPainter& p) {
         row.text = QRect(4, ly - fm.ascent() - 1, text_right - 4 + 4, fm.height() + 2);
         const int s = fm.height();
         const int bx = int(x) + 8, by = ly - fm.ascent();
-        row.eye = QRect(bx, by, s, s);
-        row.gear = QRect(bx + s + 4, by, s, s);
-        row.close = QRect(bx + 2 * (s + 4), by, s, s);
+        if (!legend_ro_) {  // a read-only legend has no buttons: their rectangles stay empty, so nothing hits them
+            row.eye = QRect(bx, by, s, s);
+            row.gear = QRect(bx + s + 4, by, s, s);
+            row.close = QRect(bx + 2 * (s + 4), by, s, s);
+        }
         const QRect whole = row.text.united(row.close).adjusted(0, -1, 4, 1);
-        if (mouse_in_ && whole.contains(mouse_)) {
+        if (!legend_ro_ && mouse_in_ && whole.contains(mouse_)) {
             // Buttons on hover.
             p.setPen(Qt::NoPen);
             QColor bg = theme_.label_bg;
@@ -2916,10 +2922,12 @@ QString ChartView::input_summary(const tc::StudyDescriptor& desc, const QJsonObj
 }
 
 QPair<QString, ChartView::LegendPart> ChartView::legend_at(const QPoint& pt) const {
+    // A button's rectangle is empty on a read-only legend: never padded into a hit at the corner.
+    const auto hit = [&](const QRect& b) { return !b.isEmpty() && b.adjusted(-2, -2, 2, 2).contains(pt); };
     for (const auto& r : legend_rows_) {
-        if (r.eye.adjusted(-2, -2, 2, 2).contains(pt)) return {r.item, LegendPart::Eye};
-        if (r.gear.adjusted(-2, -2, 2, 2).contains(pt)) return {r.item, LegendPart::Settings};
-        if (r.close.adjusted(-2, -2, 2, 2).contains(pt)) return {r.item, LegendPart::Remove};
+        if (hit(r.eye)) return {r.item, LegendPart::Eye};
+        if (hit(r.gear)) return {r.item, LegendPart::Settings};
+        if (hit(r.close)) return {r.item, LegendPart::Remove};
         if (r.text.contains(pt)) return {r.item, LegendPart::Text};
     }
     return {QString(), LegendPart::None};
@@ -3369,6 +3377,12 @@ void ChartView::mouseReleaseEvent(QMouseEvent* e) {
     if (tool_ == DrawTool::None) setCursor(Qt::ArrowCursor);
 }
 
+void ChartView::set_legend_read_only(bool on) {
+    if (on == legend_ro_) return;
+    legend_ro_ = on;
+    invalidate();
+}
+
 void ChartView::mouseDoubleClickEvent(QMouseEvent* e) {
     // A double click on an order's tag does nothing more: not the settings of whatever is under it.
     if (const auto part = order_at(e->pos()).part; part != OrderPart::None && part != OrderPart::Line) return;
@@ -3384,7 +3398,8 @@ void ChartView::mouseDoubleClickEvent(QMouseEvent* e) {
         Q_EMIT drawing_edit_requested(hit);
         return;
     }
-    // An indicator's settings: double-click its legend row or one of its plotted lines.
+    // An indicator's settings: double-click its legend row or one of its plotted lines (never on a read-only legend).
+    if (legend_ro_) return;
     const auto [item, part] = legend_at(e->pos());
     if (part == LegendPart::Text) {
         Q_EMIT item_settings_requested(item);

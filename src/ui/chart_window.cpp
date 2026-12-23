@@ -1342,6 +1342,7 @@ void ChartWindow::save_symbol_setup() {
 void ChartWindow::save_default_setup() {
     ctx_.user->save_layout_template(QString(), setup(false));
     status_->setText("Saved as the default setup (used for symbols without their own; drawings are not included)");
+    Q_EMIT default_setup_saved();  // the watchlist's chart follows it at once (decision 0022 D5b)
 }
 
 void ChartWindow::load_default_setup() {

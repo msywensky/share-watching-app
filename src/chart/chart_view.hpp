@@ -67,6 +67,7 @@ public:
     using StudyLookup = std::function<StudyView(const QString& layer)>;
     void set_study_lookup(StudyLookup f) { lookup_ = std::move(f); }
     void set_theme(const Theme& t);
+    const Theme& theme() const { return theme_; }
     // Settings -> Display: whether the chart says how many source bars outside its session it hides.
     void set_show_outside_hours(bool on);
     bool show_outside_hours() const { return show_outside_hours_; }
@@ -77,6 +78,7 @@ public:
     const QVector<BarRec>& display_bars() const { return bars_; }
     void set_config(const ChartConfig& c);
     const ChartConfig& config() const { return cfg_; }
+    // An empty title draws no "title · interval" head: the values start the line.
     void set_header(const QString& title, const QString& currency_label, Interval iv, int decimals);
     const QString& header_title() const { return title_; }
     const QStringList& badges() const { return badges_; }
@@ -159,6 +161,10 @@ public:
     // An indicator's main input values for its legend, as commercial apps show them after the name
     // (e.g. "14 close" for an EMA): numbers, sources and option choices outside style-like groups.
     static QString input_summary(const trading::chart::StudyDescriptor& desc, const QJsonObject& inputs);
+    // A read-only legend (the watchlist's chart, decision 0022 D5b): each indicator's name and values, with no eye, gear or ×
+    // drawn or hit, and no settings request from a double-click on the legend or a plotted line. Chart windows never set it.
+    void set_legend_read_only(bool on);
+    bool legend_read_only() const { return legend_ro_; }
     // Legend hit areas, for tests and the window: the item under a point, and which part.
     enum class LegendPart { None, Text, Eye, Settings, Remove };
     QPair<QString, LegendPart> legend_at(const QPoint& p) const;
@@ -347,6 +353,7 @@ private:
     QVector<Drawing> drawings_;
     QString drawing_target_;
     bool drawings_ro_{false};
+    bool legend_ro_{false};
     QString drawings_ro_reason_;
     std::function<double(Millis, double)> convert_;
     std::function<QDate(Millis)> trading_date_;  // set_trading_date

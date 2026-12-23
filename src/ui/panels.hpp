@@ -28,14 +28,18 @@ class QTreeWidget;
 class QLineEdit;
 class QVBoxLayout;
 class QTabWidget;
+class QSplitter;
 
 namespace swa::ui {
 
 class ColumnChooser;
 class LinkButton;
+class WatchlistChart;
 
 // Keeps a table's row height in step with its font (Settings -> Display).
 void follow_font_row_height(QTableView* t);
+// The row height follow_font_row_height gives a table in font f.
+int font_row_height(const QFont& f);
 
 
 // A symbol's state now, shown as an icon at the start of every symbol in the Watchlist, Live symbols
@@ -122,9 +126,21 @@ public:
     void update_demand();
     // The header menu's "Fit columns to contents": forgets the widths the user set.
     void fit_columns_to_contents();
+    // The chart below the table (watchlist chart plan W2, decision 0022): the Chart button (D9), off until switched on. It
+    // shows the current row, 250 ms after it stops changing (D2); switched on with no row selected, the saved symbol's
+    // row is selected, else the first.
+    WatchlistChart* chart() const { return chart_; }
+    QToolButton* chart_button() const { return chart_btn_; }
+    QSplitter* splitter() const { return split_; }
+    void set_chart_on(bool on);
+    bool chart_on() const;
+    int chart_height() const { return chart_height_; }  // the height the chart keeps (D8); 0 until first switched on
+    static constexpr int kChartRowDelayMs = 250;
 
 Q_SIGNALS:
     void open_symbol(swa::Instrument in, bool new_window);
+    // Something saved with the workspace changed (the chart's button, height, interval, type, Volume or symbol).
+    void state_changed();
 
 protected:
     void showEvent(QShowEvent* e) override;
@@ -142,6 +158,16 @@ private:
     // other column fits its contents, and widens when a wider value comes in (the prices, and the status icon beside the
     // symbol, arrive after the first fit). Nothing shrinks between full fits.
     void fit_soon(bool full);
+    void apply_chart_on(bool on, bool restoring = false);
+    // The current row's symbol in the chart (an option row: its underlying), or none.
+    void show_current_row();
+    // A row for the chart: `prefer_saved` (a restore) takes the saved symbol's row first, else the current row, else the
+    // saved symbol's, else the first.
+    void select_row_for_chart(bool prefer_saved);
+    // The chart keeps its height (D8): the table takes a resize; neither side collapses (the table keeps its header and
+    // two rows, the chart 120 px). The first time it is switched on it takes 40%.
+    void apply_chart_height();
+    int table_min_height() const;
     AppContext& ctx_;
     qint64 list_id_{0};
     WatchlistModel* model_;
@@ -155,6 +181,12 @@ private:
     ColumnChooser* cols_{nullptr};
     bool fit_full_{false};
     QTimer fit_timer_;
+    QSplitter* split_{nullptr};
+    WatchlistChart* chart_{nullptr};
+    QToolButton* chart_btn_{nullptr};
+    QTimer row_timer_;      // D2: the chart follows the current row once it stops changing
+    int chart_height_{0};
+    QString chart_symbol_;  // the row the chart shows, by its symbol (never WatchItem::instrument; DE6, DE7)
 };
 
 struct TriggerEvent {
