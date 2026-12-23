@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ui/pnl_charts.hpp"
 
+#include "base/format.hpp"
+
 #include <QEvent>
 #include <QHelpEvent>
 #include <QLocale>
@@ -17,21 +19,7 @@ namespace swa::ui {
 
 namespace {
 
-const QLocale& en_us() {
-    static const QLocale l(QLocale::English, QLocale::UnitedStates);
-    return l;
-}
-
-QString plural(int n, const char* one, const char* many) { return QString("%1 %2").arg(en_us().toString(n), n == 1 ? one : many); }
-
-QString quantity(double contracts, double shares) {
-    QStringList parts;
-    if (contracts > 0) parts << count(contracts) + (std::abs(contracts - 1) < 1e-9 ? " contract" : " contracts");
-    if (shares > 0) parts << count(shares) + (std::abs(shares - 1) < 1e-9 ? " share" : " shares");
-    return parts.join(QString::fromUtf8(" · "));
-}
-
-QString win_text(const std::optional<double>& rate) { return (rate ? percent(*rate, 0) : QString::fromUtf8("—")) + " win"; }
+QString win_text(const std::optional<double>& rate) { return (rate ? fmt::percent(*rate, 0) : QString::fromUtf8("—")) + " win"; }
 
 QColor faded(QColor c, double alpha) {
     c.setAlphaF(alpha);
@@ -122,9 +110,9 @@ void CumulativeChart::set_data(QVector<trades::CurvePoint> points, const QDate& 
         setAccessibleDescription("No closed trades");
     } else {
         setAccessibleDescription(QString("Cumulative P&L from %1 to %2: %3 over %4; highest %5, lowest %6")
-                                     .arg(en_us().toString(from_, "MMM d"), en_us().toString(to_, "MMM d, yyyy"),
-                                          money(points_.back().total), plural(points_.size(), "day", "days"), money(hi),
-                                          money(lo)));
+                                     .arg(fmt::english_dates().toString(from_, "MMM d"), fmt::english_dates().toString(to_, "MMM d, yyyy"),
+                                          fmt::money_signed(points_.back().total), fmt::plural(points_.size(), "day", "days"), fmt::money_signed(hi),
+                                          fmt::money_signed(lo)));
     }
     update();
 }
@@ -132,7 +120,7 @@ void CumulativeChart::set_data(QVector<trades::CurvePoint> points, const QDate& 
 CumulativeChart::Frame CumulativeChart::frame() const {
     const QFontMetricsF fm(small_font());
     double label_w = 0;
-    for (double t : axis_.ticks) label_w = std::max(label_w, fm.horizontalAdvance(money_short(t)));
+    for (double t : axis_.ticks) label_w = std::max(label_w, fm.horizontalAdvance(fmt::money_short(t)));
     const QRectF r = QRectF(rect()).adjusted(label_w + 10, fm.height() / 2 + 4, -10, -(fm.height() + 8));
     return {r.width() > 1 && r.height() > 1 ? r : QRectF(rect().center(), QSizeF(1, 1))};
 }
@@ -171,7 +159,7 @@ QVector<QPair<QDate, QString>> CumulativeChart::x_ticks() const {
         }
     } else {
         for (QDate m(from_.year(), from_.month(), 1); m <= to_; m = m.addMonths(1))
-            if (m >= from_) out.push_back({m, en_us().toString(m, "MMM")});
+            if (m >= from_) out.push_back({m, fmt::english_dates().toString(m, "MMM")});
     }
     return out;
 }
@@ -192,7 +180,7 @@ QString CumulativeChart::tooltip_at(const QPoint& pos) const {
         if (std::abs(pts[i].x() - pos.x()) < std::abs(pts[best].x() - pos.x())) best = i;
     const auto& p = points_[best];
     return QString("%1\nDay %2 (%3)\nTotal %4")
-        .arg(en_us().toString(p.date, "ddd d MMM yyyy"), money(p.day), plural(p.trades, "trade", "trades"), money(p.total));
+        .arg(fmt::english_dates().toString(p.date, "ddd d MMM yyyy"), fmt::money_signed(p.day), fmt::plural(p.trades, "trade", "trades"), fmt::money_signed(p.total));
 }
 
 void CumulativeChart::paintEvent(QPaintEvent*) {
@@ -209,7 +197,7 @@ void CumulativeChart::paintEvent(QPaintEvent*) {
         p.setPen(QPen(faded(style_.muted, 0.25), 1));
         p.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y));
         p.setPen(style_.muted);
-        p.drawText(QRectF(0, y - fm.height() / 2, plot.left() - 6, fm.height()), Qt::AlignRight | Qt::AlignVCenter, money_short(t));
+        p.drawText(QRectF(0, y - fm.height() / 2, plot.left() - 6, fm.height()), Qt::AlignRight | Qt::AlignVCenter, fmt::money_short(t));
     }
     // The date ticks, skipping a label that would overlap the one before.
     double last_right = -1e9;
@@ -274,12 +262,12 @@ void CallsPutsChart::set_data(const trades::CallsPuts& cp, bool options_shown) {
     update();
 }
 
-QString CallsPutsChart::pnl_label(int right) const { return money_short(row(right).net); }
+QString CallsPutsChart::pnl_label(int right) const { return fmt::money_short(row(right).net); }
 QString CallsPutsChart::rate_label(int right) const { return win_text(row(right).win_rate); }
 QString CallsPutsChart::caption(int right) const {
     const auto& r = row(right);
-    QString t = QString(right == 0 ? "Calls" : "Puts") + QString::fromUtf8(" · ") + plural(r.trades, "trade", "trades");
-    if (r.contracts > 0) t += QString::fromUtf8(" · ") + quantity(r.contracts, 0);
+    QString t = QString(right == 0 ? "Calls" : "Puts") + QString::fromUtf8(" · ") + fmt::plural(r.trades, "trade", "trades");
+    if (r.contracts > 0) t += QString::fromUtf8(" · ") + fmt::contracts_and_shares(r.contracts, 0);
     return t;
 }
 
@@ -317,7 +305,7 @@ QString CallsPutsChart::tooltip_at(const QPoint& pos) const {
     for (int i = 0; i < 2; ++i) {
         if (!l.block[i].contains(pos)) continue;
         const auto& r = row(i);
-        return QString("%1\nNet %2\n%3 (%4W / %5L)").arg(caption(i), money(r.net), rate_label(i)).arg(r.wins).arg(r.losses);
+        return QString("%1\nNet %2\n%3 (%4W / %5L)").arg(caption(i), fmt::money_signed(r.net), rate_label(i)).arg(r.wins).arg(r.losses);
     }
     return {};
 }
@@ -381,7 +369,7 @@ void TickerChart::set_data(QVector<trades::TickerRow> rows, const QString& selec
     axis_ = nice_axis(lo, hi, 3, 1.0);
     empty_ = rows_.isEmpty() ? QString("No closed trades") : QString();
     QStringList desc;
-    for (int i = 0; i < shown(); ++i) desc << QString("%1 %2, %3").arg(rows_[i].underlying, money(rows_[i].net), detail(i));
+    for (int i = 0; i < shown(); ++i) desc << QString("%1 %2, %3").arg(rows_[i].underlying, fmt::money_signed(rows_[i].net), detail(i));
     if (!more_text().isEmpty()) desc << more_text();
     setAccessibleDescription(rows_.isEmpty() ? empty_ : desc.join("; "));
     updateGeometry();
@@ -407,7 +395,7 @@ QString TickerChart::more_text() const {
 
 QString TickerChart::detail(int i) const {
     const auto& r = rows_[i];
-    const QString q = quantity(r.contracts, r.shares);
+    const QString q = fmt::contracts_and_shares(r.contracts, r.shares);
     return win_text(r.win_rate) + (q.isEmpty() ? QString() : QString::fromUtf8(" · ") + q);
 }
 
@@ -432,7 +420,7 @@ TickerChart::Layout TickerChart::layout() const {
     bool any_loss = false, any_gain = false;
     double vw_loss = 0, vw_gain = 0;
     for (int i = 0; i < shown(); ++i) {
-        const double w = sm.horizontalAdvance(money_short(rows_[i].net)) + 6;
+        const double w = sm.horizontalAdvance(fmt::money_short(rows_[i].net)) + 6;
         (rows_[i].net < 0 ? any_loss : any_gain) = true;
         (rows_[i].net < 0 ? vw_loss : vw_gain) = std::max(rows_[i].net < 0 ? vw_loss : vw_gain, w);
     }
@@ -466,14 +454,14 @@ QString TickerChart::tooltip_at(const QPoint& pos) const {
     if (i < shown()) {
         const auto& r = rows_[i];
         return QString("%1: %2\n%3 (%4W / %5L)\n%6")
-            .arg(r.underlying, money(r.net), plural(r.trades, "trade", "trades"))
+            .arg(r.underlying, fmt::money_signed(r.net), fmt::plural(r.trades, "trade", "trades"))
             .arg(r.wins)
             .arg(r.losses)
             .arg(detail(i));
     }
     if (i == shown() && !more_text().isEmpty()) {
         QStringList rest;
-        for (int k = shown(); k < rows_.size() && rest.size() < 15; ++k) rest << rows_[k].underlying + " " + money(rows_[k].net);
+        for (int k = shown(); k < rows_.size() && rest.size() < 15; ++k) rest << rows_[k].underlying + " " + fmt::money_signed(rows_[k].net);
         if (const int left = int(rows_.size()) - shown() - int(rest.size()); left > 0) rest << QString::fromUtf8("… and %1 more").arg(left);
         return rest.join("\n");
     }
@@ -505,7 +493,7 @@ void TickerChart::paintEvent(QPaintEvent*) {
         const QColor c = style_.color(r.net);
         p.fillRect(rects[i], c);
         p.setFont(sf);
-        const QString v = money_short(r.net);
+        const QString v = fmt::money_short(r.net);
         const double w = sm.horizontalAdvance(v);
         const bool left = r.net < 0;
         p.setPen(c);

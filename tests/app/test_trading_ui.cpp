@@ -1182,10 +1182,10 @@ TEST_CASE("the header shows the last price and only its age, and marks an old qu
     TradeUi u;
     u.open(ui::TicketRequest::Side::Buy, 1);
     CHECK(u.ticket->contract_label()->text() == "AAA");
-    CHECK(u.ticket->price_label()->text() == "10.03");  // the test quote's last: (bid + ask) / 2
+    CHECK(u.ticket->price_label()->text() == "10.025");  // the test quote's last: (bid + ask) / 2
     CHECK(u.ticket->age_label()->text().startsWith("Last · "));
     CHECK(u.ticket->bid_value()->text() == "10.00");
-    CHECK(u.ticket->mid_value()->text() == "10.03");
+    CHECK(u.ticket->mid_value()->text() == "10.025");
     CHECK(u.ticket->ask_value()->text() == "10.05");
     CHECK(u.ticket->quote_label()->text().contains("test"));
     CHECK(u.ticket->price_label()->toolTip().isEmpty());
@@ -3062,9 +3062,9 @@ TEST_CASE("Quick Trade values a held contract at the bid for a Market order", "[
     REQUIRE(ask);
     REQUIRE(bid);
     REQUIRE(*ask != Catch::Approx(*bid));
-    CHECK(qt->cost_label()->text() == ui::fmt::money(*ask * 100));  // nothing held: a cost, at the ask
+    CHECK(qt->cost_label()->text() == fmt::money(*ask * 100));  // nothing held: a cost, at the ask
     c.hold(5);
-    REQUIRE(wait_for([&] { return qt->cost_label()->text() == ui::fmt::money(*bid * 100); }, 3000));  // held: a value, at the bid
+    REQUIRE(wait_for([&] { return qt->cost_label()->text() == fmt::money(*bid * 100); }, 3000));  // held: a value, at the bid
 }
 
 // The second of the three checks: SELL was on until a moment ago and the panel hasn't looked again yet (the hub delivers
@@ -3170,7 +3170,9 @@ TEST_CASE("Quick Trade's sell nets pending, Unknown and late-filled sells throug
         CHECK(c.available() == 3);
     }
     SECTION("an unresolved Unknown sell for 2") {
-        c.u.svc->set_ack_timeout_ms(200);
+        // The router must write the order within most of this wait, which starts before the journal's commit: 200 ms was too
+        // short for a slow disk.
+        c.u.svc->set_ack_timeout_ms(1500);
         demo::DemoBroker::Faults f;
         f.drop_acks = true;  // sent, never reported
         c.u.broker->set_faults(f);

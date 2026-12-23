@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ui/dialogs.hpp"
 
+#include "base/format.hpp"
+
 #include "portfolio/portfolio.hpp"
 
 #include <QCheckBox>
@@ -179,7 +181,7 @@ void SymbolSearchDialog::update_preview() {
     QString text = in.symbol() + " — " + in.name;
     const qint64 sid = ctx_.history ? ctx_.history->series_id(in, SourceInterval::D1, false) : 0;
     if (auto b = sid ? ctx_.market->last_bar(sid) : std::nullopt)
-        text += QString("   last close %1 %2 (%3)").arg(format_price(b->c, -1), in.currency,
+        text += QString("   last close %1 %2 (%3)").arg(fmt::price(b->c, -1), in.currency,
                                                         QDateTime::fromMSecsSinceEpoch(b->t).date().toString(Qt::ISODate));
     else text += "   (no stored price yet)";
     if (in.synthetic) text += "   [synthetic demo instrument]";
@@ -1419,12 +1421,12 @@ SettingsDialog::SettingsDialog(AppContext& ctx, QWidget* parent) : QDialog(paren
     storage_ = new QLabel(st);
     storage_->setText(QString("Data folder: %1\nmarket cache: %2 MB")
                           .arg(base::Paths::data_dir())
-                          .arg(ctx_.market->file_size() / 1048576.0, 0, 'f', 1));
+                          .arg(fmt::number(ctx_.market->file_size() / 1048576.0, 1)));
     sf->addRow(storage_);
     auto* vacuum = new QPushButton("Compact the market cache (VACUUM)", st);
     connect(vacuum, &QPushButton::clicked, this, [this] {
         ctx_.market->vacuum();
-        storage_->setText(QString("Data folder: %1\nmarket cache: %2 MB").arg(base::Paths::data_dir()).arg(ctx_.market->file_size() / 1048576.0, 0, 'f', 1));
+        storage_->setText(QString("Data folder: %1\nmarket cache: %2 MB").arg(base::Paths::data_dir()).arg(fmt::number(ctx_.market->file_size() / 1048576.0, 1)));
     });
     sf->addRow(vacuum);
     sf->addRow(new QLabel("Privacy: no telemetry. Network traffic goes only to the data providers and brokers you connect. Logs are local and redact keys.", st));
@@ -1774,7 +1776,7 @@ DataBrowserDialog::DataBrowserDialog(AppContext& ctx, QWidget* parent) : QDialog
     usage_ = new QTableWidget(0, 2, this);
     usage_->setHorizontalHeaderLabels({"Instrument", "Stored bars"});
     usage_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
-    v->addWidget(new QLabel(QString("Storage: %1 MB").arg(ctx_.market->file_size() / 1048576.0, 0, 'f', 1), this));
+    v->addWidget(new QLabel(QString("Storage: %1 MB").arg(fmt::number(ctx_.market->file_size() / 1048576.0, 1)), this));
     v->addWidget(usage_, 1);
     for (const auto& u : ctx_.market->usage()) {
         const int r = usage_->rowCount();

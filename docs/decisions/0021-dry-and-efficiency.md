@@ -102,3 +102,19 @@ The owner's answers to the three questions it raised (2026-12-23):
 
 Every write of `TrackedOrder::state`, of `JournalOrder::state` and of `TrackedOrder`'s 33 fields: what triggers it, whether
 it is journaled, whether the replay reproduces it, and whether it is transient or persisted.
+
+## As built in DE1 (2026-12-23)
+
+- `swa::fmt` is in `src/base/format.{hpp,cpp}`. Beyond the planned functions it has `number`, `number_signed` and `decimal`
+  (greeks, volumes, percentages), `plain` (the C locale, for the chart's draw log) and `english_dates`.
+- **Money's place follows the locale too:** "$1,985.00" in English, "1.985,00 $" in German.
+- **Order text never rounds a quantity:** tickets, confirmations, the Orders panel, Quick Trade and the order service's
+  messages pass `fmt::kShareDecimals` (9). The duplicate-order key keeps the C locale.
+- **`paper_badge` is one function, not two:** `market::PaperFlag` is an alias of `hub::BrokerPaper`.
+- **The tests keep their literals.** The plan had them compare with the formatter's own output, which can't catch a wrong
+  formatter. Instead `test_main.cpp` pins US English, so every machine gives the same text, and `SWA_TEST_LOCALE=de_DE`
+  runs the suite in German. What failed there was US text in a comparison, or US text typed into a German number box
+  ("103.5" reads as 1035, which is how Qt's box already worked): nothing in the app reads its own display text back.
+- **Visible in US English:** "-" where the chart ticket, Quick Trade and the order lines had "−"; digit grouping in the
+  chart's prices and order lines; a quote's last or mid shows up to 4 decimals (10.025, not 10.03), and so do the order
+  prices; a strike has one form everywhere (the Portfolio's "200.00" is "200"); "2 h", not "120 min", in the Portfolio.

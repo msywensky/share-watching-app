@@ -230,7 +230,7 @@ TEST_CASE("a draft's lines are dashed, with the P&L and R at each exit", "[chart
     CHECK(lines[1].pnl == QString::fromUtf8("+$40.00 · 2.0R"));
     CHECK(lines[1].colour == chart::TradeColourRole::Win);
     CHECK(lines[2].text == "SL SELL STP 100 9.80");
-    CHECK(lines[2].pnl == QString::fromUtf8("−$20.00 · −1.0R"));
+    CHECK(lines[2].pnl == QString::fromUtf8("-$20.00 · -1.0R"));
     CHECK(lines[2].colour == chart::TradeColourRole::Loss);
     // A market entry is drawn at the market when the draft started.
     p.entry_type = OrderType::Market;

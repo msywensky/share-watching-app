@@ -446,7 +446,7 @@ TEST_CASE("the Portfolio panel shows the broker's positions and summary, the Ord
     const int rc = 1;
     CHECK(m->cell_text(rc, "Type") == "Call");
     CHECK(m->cell_text(rc, "Expiry") == "2026-12-18");
-    CHECK(m->cell_text(rc, "Strike") == "200.00");
+    CHECK(m->cell_text(rc, "Strike") == "200");
     CHECK(m->cell_text(rc, "Avg cost") == "1.2345");
     CHECK(m->cell_text(rc, "Mkt value") == QString::fromUtf8("\xE2\x80\x94"));
     CHECK(m->cell_text(2, "Qty") == "-5");

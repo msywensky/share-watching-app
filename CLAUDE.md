@@ -74,12 +74,13 @@ build\bin\swa_tests.exe "coverage subtraction and range splitting"      # one te
 build\bin\swa_tests.exe --list-tests
 ```
 
-- App tests are split by area: `tests/app/test_<area>.cpp` (`base`, `market`, `history`, `live`,
+- App tests are split by area: `tests/app/test_<area>.cpp` (`base`, `format`, `market`, `history`, `live`,
   `portfolio`, `scripting`, `ui`, `alpaca`, `alpaca_trading`, `options`, `ibproto`, `ib`, `ib_data`, `ib_options`, `ib_account`,
   `ib_orders`, `ib_measure`, `trading`, `trading_fixes`, `stop_orders`, `brackets`, `trading_ui`, `trading_bench`,
   `broker_conformance`, `trades`, `trades_engine`, `trades_service`, `trades_ui`, `chart_trades`, `chart_orders`,
   `chart_bracket`, `chart_working`, `option_bracket`, `quick_trade_tpsl`, `perf`), with `test_main.cpp` (entry point,
-  offscreen `QApplication`). The broker
+  offscreen `QApplication`; it pins the locale to US English, and `SWA_TEST_LOCALE=de_DE` runs the suite in another: only
+  comparisons with US number text may then fail). The broker
   conformance suite is `tests/app/broker_conformance.hpp`: a new order router passes it over its own fake.
   Sentence-style names and `[tag]`s. Shared fixtures are in `tests/app/test_support.hpp` (namespace
   `swa_test`, inline): `TempStores` (temp SQLite stores), `spin(ms)` (pump the Qt event loop), scripted
@@ -183,6 +184,8 @@ drop any that the change resolves. Note the commit it was checked against in `so
 
 - SWA targets compile with `QT_NO_KEYWORDS`: write `Q_SIGNALS`, `Q_SLOTS`, `Q_EMIT` (NTF uses
   `trading::signals`).
+- Numbers shown to the user go through `swa::fmt` (`base/format.hpp`: money, prices, strikes, quantities, percentages, ages; the
+  user's locale). Text a program reads (stored settings, JSON, wire messages, keys, logs) stays in the C locale. Dates stay English.
 - `SecretStore` uses Windows Credential Manager; on other platforms it is session-memory only.
 - Dependencies must be permissively licensed; Qt and ADS are linked dynamically (LGPL). Record new
   third-party components in `THIRD_PARTY_NOTICES.md`. Write code from public documentation only (see the

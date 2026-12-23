@@ -130,7 +130,7 @@ private:
 struct BracketConfirmDetails {
     QString broker_name;
     QString cost;       // at the entry: "$1,000.00", or empty
-    QString max_loss;   // at the stop: "−$30.00"
+    QString max_loss;   // at the stop: "-$30.00"
     QString gain;       // at the target: "+$50.00"
     QString quote_now;  // as a single order's
     QStringList cautions;

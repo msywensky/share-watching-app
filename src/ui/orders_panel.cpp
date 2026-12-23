@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ui/orders_panel.hpp"
 
+#include "base/format.hpp"
+
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDateTime>
@@ -34,11 +36,9 @@ using market::OrderState;
 
 namespace {
 
-Millis wall_now() { return QDateTime::currentMSecsSinceEpoch(); }
-QString num(double v) { return std::isfinite(v) ? QLocale().toString(v, 'g', 10) : QString(); }
-QString price(double v) {
+QString price_or_blank(double v) {
     if (!std::isfinite(v) || v == 0) return {};
-    return QString::number(v, 'f', std::fabs(v) < 1 ? 4 : 2);
+    return fmt::price(v);
 }
 QString key_of(const orders::TrackedOrder& o) { return o.broker + "/" + o.account; }
 
@@ -87,7 +87,7 @@ bool OrdersModel::in_tab(const orders::TrackedOrder& o, Tab tab, const Day& toda
 std::array<int, 4> OrdersModel::counts(const QString& account_key) const {
     std::array<int, 4> n{0, 0, 0, 0};
     if (!svc_) return n;
-    const Day today = Day::of(wall_now());
+    const Day today = Day::of(now_ms());
     for (const auto& o : svc_->orders()) {
         if (!account_key.isEmpty() && key_of(o) != account_key) continue;
         for (int t = 0; t < 4; ++t) n[t] += in_tab(o, Tab(t), today, earlier_);
@@ -111,7 +111,7 @@ void OrdersModel::rebuild() {
     beginResetModel();
     refs_.clear();
     if (svc_) {
-        const Day today = Day::of(wall_now());
+        const Day today = Day::of(now_ms());
         std::vector<const orders::TrackedOrder*> list;
         for (const auto& o : svc_->orders())
             if ((account_.isEmpty() || key_of(o) == account_) && in_tab(o, tab_, today, earlier_)) list.push_back(&o);
@@ -124,7 +124,7 @@ void OrdersModel::rebuild() {
 void OrdersModel::on_order_changed(const QString& ref) {
     const auto it = std::find(refs_.begin(), refs_.end(), ref);
     const auto* o = svc_ ? svc_->order(ref) : nullptr;
-    const bool belongs = o && (account_.isEmpty() || key_of(*o) == account_) && in_tab(*o, tab_, Day::of(wall_now()), earlier_);
+    const bool belongs = o && (account_.isEmpty() || key_of(*o) == account_) && in_tab(*o, tab_, Day::of(now_ms()), earlier_);
     if (it == refs_.end() || !belongs) {
         if ((it == refs_.end()) != !belongs) rebuild();  // joined or left this tab
         return;
@@ -144,15 +144,15 @@ QString OrdersModel::cell_text(int row, const QString& col) const {
     if (col == "Time") {
         const Millis when = o->created ? o->created : o->updated;
         const auto t = QDateTime::fromMSecsSinceEpoch(when);
-        return Day::of(wall_now()).contains(when) ? t.toString("HH:mm:ss") : t.toString("d MMM HH:mm");
+        return Day::of(now_ms()).contains(when) ? t.toString("HH:mm:ss") : t.toString("d MMM HH:mm");
     }
     if (col == "Account") return base::mask_account(o->account);
     if (col == "Symbol") return r.instrument.code.isEmpty() ? r.instrument.display_name() : r.instrument.display_name();
     if (col == "Side") return r.side == market::Side::Sell ? "Sell" : "Buy";
-    if (col == "Qty") return num(r.quantity);
+    if (col == "Qty") return fmt::quantity(r.quantity, fmt::kShareDecimals);
     // A stop type shows its stop with the type ("STP 582.50", "STP LMT 582.50"): the Limit column keeps the limit (B1).
-    if (col == "Type") return market::has_stop(r.type) ? market::order_type_code(r.type) + " " + price(r.stop_price) : market::order_type_code(r.type);
-    if (col == "Limit") return market::has_limit(r.type) ? price(r.limit_price) : QString();
+    if (col == "Type") return market::has_stop(r.type) ? market::order_type_code(r.type) + " " + price_or_blank(r.stop_price) : market::order_type_code(r.type);
+    if (col == "Limit") return market::has_limit(r.type) ? price_or_blank(r.limit_price) : QString();
     if (col == "Status") {
         QString s = market::order_state_name(o->state);
         if (o->state == OrderState::Unknown && o->resolved) s += " (resolved)";
@@ -161,11 +161,11 @@ QString OrdersModel::cell_text(int row, const QString& col) const {
         if (!r.bracket_id.isEmpty() && o->working() && svc_ && !svc_->bracket_problem(r.bracket_id).isEmpty()) s += " · cancel only";
         return s;
     }
-    if (col == "Filled") return o->filled() > 0 ? num(o->filled()) : QString();
-    if (col == "Avg fill") return o->filled() > 0 ? price(o->avg_fill()) : QString();
+    if (col == "Filled") return o->filled() > 0 ? fmt::quantity(o->filled(), fmt::kShareDecimals) : QString();
+    if (col == "Avg fill") return o->filled() > 0 ? price_or_blank(o->avg_fill()) : QString();
     if (col == "Commission") {
         const auto c = o->commission();
-        return c ? QString::number(*c, 'f', 2) : QString();
+        return c ? fmt::number(*c, 2) : QString();
     }
     if (col == "Source") return o->app_owned ? "this app" : "outside the app";
     return {};

@@ -404,6 +404,8 @@ TEST_CASE("IB account subscriptions are made again after a reconnect and cancell
     REQUIRE(wait_for([&] { return rig.count("61") == 2 && rig.count("62") == 2 && rig.count("7") == 2; }, 6000));
     REQUIRE(wait_for([&] { return rig.positions.size() == 6; }));
     CHECK(rig.count("92") == 4);  // P&L for both accounts again
+    // The per-position P&L is asked for after the positions arrive: stopping before then would leave nothing to cancel.
+    REQUIRE(wait_for([&] { return rig.account->pnl_single_subscriptions() >= 5; }));
 
     const QByteArray summary_req = rig.last("62").value(2);
     rig.account->stop();

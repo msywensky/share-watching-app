@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ui/chart_orders.hpp"
 
+#include "base/format.hpp"
+
 #include <QSet>
 
 #include <algorithm>
@@ -26,20 +28,12 @@ double line_price(const market::OrderRequest& r) {
 // An option's short name on its underlying's chart: "585C".
 QString short_option(const Instrument& in) {
     if (!in.is_option() || !std::isfinite(in.strike)) return in.code;
-    return QString::number(in.strike, 'f', std::abs(in.strike - std::round(in.strike)) < 1e-9 ? 0 : 2) + in.right;
+    return fmt::strike(in.strike) + in.right;
 }
-
-QString money(double v, const QString& currency) {
-    const QString n = QString::number(std::abs(v), 'f', 2);
-    const QString unit = currency.isEmpty() || currency == "USD" ? QString("$") : currency + " ";
-    return (v < 0 ? QString::fromUtf8("−") : QString("+")) + unit + n;
-}
-
-QString qty(double q) { return QString::number(q, 'f', std::abs(q - std::round(q)) < 1e-9 ? 0 : 2); }
 
 QString was_label(BracketRole role, double price, int decimals) {
     const QString what = role == BracketRole::Entry ? "entry" : role == BracketRole::TakeProfit ? "target" : role == BracketRole::StopLoss ? "stop" : "price";
-    return "old " + what + " " + QString::number(price, 'f', decimals);
+    return "old " + what + " " + fmt::price(price, decimals);
 }
 
 }  // namespace
@@ -155,23 +149,23 @@ chart::OrderOverlay chart_orders(const std::deque<TrackedOrder>& all, const QStr
                              : l.role == chart::OrderLineRole::StopLoss   ? "SL "
                                                                           : "";
         const double filled = o.filled();
-        QString amount = qty(r.quantity);
-        if (filled > 1e-9 && filled < r.quantity) amount = qty(r.quantity - filled) + " of " + qty(r.quantity);
-        QString at = QString::number(price, 'f', env.decimals);
+        QString amount = fmt::quantity(r.quantity);
+        if (filled > 1e-9 && filled < r.quantity) amount = fmt::quantity(r.quantity - filled) + " of " + fmt::quantity(r.quantity);
+        QString at = fmt::price(price, env.decimals);
         if (drawn_at_trigger(r)) {
             // B10: "TP SPY ≥ 585.50 → SELL 2 585C MKT": the level it waits for, then the order it becomes.
             market::PriceTrigger t = *r.trigger;
             t.price = price;
             l.text = role + market::trigger_text(t, env.decimals) + QString::fromUtf8(" → ") + (l.buy ? "BUY " : "SELL ") + amount + " " +
                      short_option(r.instrument) + " " + market::order_type_code(r.type) +
-                     (market::has_limit(r.type) && std::isfinite(r.limit_price) ? " " + QString::number(r.limit_price, 'f', 2) : QString());
+                     (market::has_limit(r.type) && std::isfinite(r.limit_price) ? " " + fmt::price(r.limit_price) : QString());
         } else if (r.type == market::OrderType::StopLimit && std::isfinite(r.limit_price)) {
             // A dragged stop-limit's limit moves with its stop.
             const double limit = !moving(o)                          ? r.limit_price
                                  : std::isfinite(env.moving_limit)     ? env.moving_limit
                                  : std::isfinite(line_price(r))        ? r.limit_price + (price - line_price(r))
                                                                        : r.limit_price;
-            at += " / " + QString::number(limit, 'f', env.decimals);
+            at += " / " + fmt::price(limit, env.decimals);
         }
         if (!drawn_at_trigger(r)) l.text = role + (l.buy ? "BUY " : "SELL ") + market::order_type_code(r.type) + " " + amount + " " + at;
         // The state: HELD, none for an exit working once the entry has fills (the normal case), else the order's own; a
@@ -192,8 +186,8 @@ chart::OrderOverlay chart_orders(const std::deque<TrackedOrder>& all, const QStr
             const double from = f.entry_filled > 1e-9 ? f.entry_cost / f.entry_filled : er.limit_price;
             const double mult = r.contract.multiplier > 0 ? r.contract.multiplier : r.instrument.multiplier > 0 ? r.instrument.multiplier : 100;
             if (std::isfinite(est)) {
-                l.pnl = QString::fromUtf8("≈ ") + QString::number(est, 'f', 2);
-                if (std::isfinite(from)) l.pnl += QString::fromUtf8(" · ≈ ") + money((est - from) * (r.quantity - filled) * mult, env.currency);
+                l.pnl = QString::fromUtf8("≈ ") + fmt::price(est, 2);
+                if (std::isfinite(from)) l.pnl += QString::fromUtf8(" · ≈ ") + fmt::money_signed((est - from) * (r.quantity - filled) * mult, env.currency);
             }
         } else if (exit && entry && env.leg) {
             const double from = f.entry_filled > 1e-9 ? f.entry_cost / f.entry_filled : level(*entry);
@@ -201,9 +195,9 @@ chart::OrderOverlay chart_orders(const std::deque<TrackedOrder>& all, const QStr
             if (std::isfinite(from)) {
                 const double dir = entry->request.side == market::Side::Buy ? 1.0 : -1.0;
                 const double per = (price - from) * dir;
-                l.pnl = money(per * (r.quantity - filled), env.currency);
+                l.pnl = fmt::money_signed(per * (r.quantity - filled), env.currency);
                 const double risk = sl ? std::abs(from - level(*sl)) : NAN;
-                if (std::isfinite(risk) && risk > 1e-9) l.pnl += QString::fromUtf8(" · ") + QString::number(per / risk, 'f', 1).replace('-', QString::fromUtf8("−")) + "R";
+                if (std::isfinite(risk) && risk > 1e-9) l.pnl += QString::fromUtf8(" · ") + fmt::number(per / risk, 1) + "R";
             }
         }
         if (l.outside) {
@@ -245,7 +239,7 @@ chart::OrderOverlay chart_orders(const std::deque<TrackedOrder>& all, const QStr
         l.buy = f.entry_buy;
         l.price = f.entry_cost / f.entry_filled;
         const double held = std::max(0.0, f.entry_filled - f.exits_filled);
-        l.text = QString(f.entry_buy ? "BOUGHT " : "SOLD ") + qty(held) + " @ " + QString::number(l.price, 'f', env.decimals);
+        l.text = QString(f.entry_buy ? "BOUGHT " : "SOLD ") + fmt::quantity(held) + " @ " + fmt::price(l.price, env.decimals);
         l.state = "OPEN";
         positions.push_back(l);
     }

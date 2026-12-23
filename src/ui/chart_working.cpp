@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ui/chart_working.hpp"
 
+#include "base/format.hpp"
+
 #include <QCheckBox>
 #include <QDateTime>
 #include <QHBoxLayout>
@@ -85,7 +87,6 @@ QString role_noun(const market::OrderRequest& r) {
     }
     return QString(r.side == market::Side::Buy ? "buy " : "sell ") + (r.type == OrderType::Limit ? "limit" : market::has_stop(r.type) ? "stop" : "order");
 }
-QString price_text(double v, int decimals) { return QString::number(v, 'f', decimals); }
 }  // namespace
 
 QString move_question(const market::OrderRequest& r, const LineMove& m, int decimals) {
@@ -94,8 +95,8 @@ QString move_question(const market::OrderRequest& r, const LineMove& m, int deci
         t.price = m.line;
         return "Move the " + role_noun(r) + " to <b>" + market::trigger_text(t, decimals).toHtmlEscaped() + "</b>?";
     }
-    QString q = "Move the " + role_noun(r) + " to <b>" + price_text(m.line, decimals) + "</b>";
-    if (r.type == OrderType::StopLimit && std::isfinite(m.limit)) q += " (limit " + price_text(m.limit, decimals) + ")";
+    QString q = "Move the " + role_noun(r) + " to <b>" + fmt::price(m.line, decimals) + "</b>";
+    if (r.type == OrderType::StopLimit && std::isfinite(m.limit)) q += " (limit " + fmt::price(m.limit, decimals) + ")";
     return q + "?";
 }
 
@@ -384,8 +385,6 @@ BracketCard::BracketCard(QWidget* parent) : QFrame(parent) {
 }
 
 namespace {
-QString qty_text(double q) { return QString::number(q, 'f', std::abs(q - std::round(q)) < 1e-9 ? 0 : 2); }
-
 // A leg's state as the card says it: held, working, filled, cancelled, …
 QString leg_state(const orders::OrderService& svc, const TrackedOrder& o) {
     if (svc.held(o)) return "held";
@@ -422,15 +421,15 @@ bool BracketCard::refresh(const orders::OrderService& svc, int decimals, const Q
     };
     const bool buy = pos.side == market::Side::Buy;
     if (bought) {
-        QString at = qty_text(pos.entry_filled) + " @ " + price_text(pos.average(), decimals);
+        QString at = fmt::quantity(pos.entry_filled) + " @ " + fmt::price(pos.average(), decimals);
         if (pos.last_fill > 0)
             at += QString::fromUtf8(" · ") + (time_text ? time_text(pos.last_fill) : QDateTime::fromMSecsSinceEpoch(pos.last_fill).toString("HH:mm"));
         row(buy ? "Bought" : "Sold", at);
     }
     if (entry_open) {
-        QString t = price_text(line_price(e->request), decimals) + QString::fromUtf8(" · ") + leg_state(svc, *e);
+        QString t = fmt::price(line_price(e->request), decimals) + QString::fromUtf8(" · ") + leg_state(svc, *e);
         if (std::isnan(line_price(e->request))) t = "market · " + leg_state(svc, *e);
-        if (bought) t = qty_text(e->remaining()) + " more at " + t;
+        if (bought) t = fmt::quantity(e->remaining()) + " more at " + t;
         row("Entry", t);
     }
     auto exit_row = [&](const QString& k, const TrackedOrder* o) {
@@ -438,13 +437,13 @@ bool BracketCard::refresh(const orders::OrderService& svc, int decimals, const Q
         // B10: an option's exit by the level it waits for ("SPY ≥ 585.50") and the order it becomes.
         const auto& tr = o->request.trigger;
         const QString becomes = QString::fromUtf8("→ ") + market::order_type_code(o->request.type) +
-                                (market::has_limit(o->request.type) ? " " + price_text(o->request.limit_price, 2) : QString());
+                                (market::has_limit(o->request.type) ? " " + fmt::price(o->request.limit_price, 2) : QString());
         // A condition the app can't name any more (changed in TWS to another contract) is said as such, never as a level.
         QString t = drawn_at_trigger(o->request) ? market::trigger_text(*tr, decimals).toHtmlEscaped() + " " + becomes
                     : tr                         ? "a condition set in TWS " + becomes
-                                                 : price_text(line_price(o->request), decimals);
+                                                 : fmt::price(line_price(o->request), decimals);
         if (o->order_ref == moving_ref && std::isfinite(moving_to))
-            t += QString::fromUtf8(" → ") + price_text(moving_to, decimals) + QString::fromUtf8(" · not sent");
+            t += QString::fromUtf8(" → ") + fmt::price(moving_to, decimals) + QString::fromUtf8(" · not sent");
         else
             t += QString::fromUtf8(" · ") + leg_state(svc, *o);
         row(k, t);
@@ -470,7 +469,7 @@ bool BracketCard::refresh(const orders::OrderService& svc, int decimals, const Q
                                              "the Orders panel first."
                                            : "Cancel both exits. The position stays open with no exit.");
     // Flatten what the bracket holds (D5): its exits (and an entry still working) are cancelled first.
-    flatten_->setText("Flatten " + qty_text(pos.held()));
+    flatten_->setText("Flatten " + fmt::quantity(pos.held()));
     flatten_->setEnabled(pos.held() > 1e-9 && !flattening);
     flatten_->setToolTip("Cancel the bracket's orders, wait until the broker reports them done, then review an order that closes "
                          "what the bracket holds. Nothing is sold until you place it.");

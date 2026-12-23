@@ -40,6 +40,7 @@
 #include "alpaca/alpaca_providers.hpp"
 #include "app/live.hpp"
 #include "base/base.hpp"
+#include "base/format.hpp"
 #include "chart/chart_types.hpp"
 #include "chart/chart_view.hpp"
 #include "demo/demo.hpp"

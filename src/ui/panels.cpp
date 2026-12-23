@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ui/panels.hpp"
+
+#include "base/format.hpp"
 #include "ui/link_button.hpp"
 
 #include <QCheckBox>
@@ -85,7 +87,6 @@ QTableWidgetItem* cell(const QString& s, bool right = false) {
     if (right) it->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
     return it;
 }
-QString money(double v, int dec = 2) { return std::isfinite(v) ? QLocale::system().toString(v, 'f', dec) : QStringLiteral("—"); }
 }  // namespace
 
 // ================================================================ symbol state icons
@@ -317,16 +318,16 @@ QString WatchlistModel::cell_text(int r, const QString& col) const {
         const int odec = dec >= 0 ? dec : 2;
         const double olast = v(o.last), oprev = v(o.previous_close), ochg = olast - oprev;
         if (col == "Description") return row.in.name.isEmpty() ? row.in.display_name() : row.in.name;
-        if (col == "Last") return format_price(olast, odec);
-        if (col == "Bid") return format_price(v(o.bid), odec);
-        if (col == "Ask") return format_price(v(o.ask), odec);
-        if (col == "Chg") return std::isfinite(ochg) ? (ochg >= 0 ? "+" : "") + format_price(ochg, odec) : QStringLiteral("—");
+        if (col == "Last") return fmt::price(olast, odec);
+        if (col == "Bid") return fmt::price(v(o.bid), odec);
+        if (col == "Ask") return fmt::price(v(o.ask), odec);
+        if (col == "Chg") return fmt::number_signed(ochg, odec < 0 ? auto_decimals(ochg) : odec);
         if (col == "Chg %")
-            return std::isfinite(ochg) && oprev != 0 ? QString("%1%2%").arg(ochg >= 0 ? "+" : "").arg(100 * ochg / oprev, 0, 'f', 2)
+            return std::isfinite(ochg) && oprev != 0 ? fmt::number_signed(100 * ochg / oprev, 2) + "%"
                                                      : QStringLiteral("—");
-        if (col == "Volume") return o.volume.valid() ? QLocale::system().toString(o.volume.value, 'f', 0) : QStringLiteral("—");
-        if (col == "IV") return o.iv.valid() ? QString("%1%").arg(o.iv.value * 100, 0, 'f', 1) : QStringLiteral("—");
-        if (col == "Delta") return o.delta.valid() ? QString::number(o.delta.value, 'f', 3) : QStringLiteral("—");
+        if (col == "Volume") return o.volume.valid() ? fmt::number(o.volume.value, 0) : QStringLiteral("—");
+        if (col == "IV") return o.iv.valid() ? fmt::percent(o.iv.value) : QStringLiteral("—");
+        if (col == "Delta") return o.delta.valid() ? fmt::number(o.delta.value, 3) : QStringLiteral("—");
         if (col == "Currency") return row.in.currency;
         if (col == "Status") return status_text(row);
         if (col == "Updated") {
@@ -352,19 +353,19 @@ QString WatchlistModel::cell_text(int r, const QString& col) const {
         return s.source;
     }
     if (col == "Description") return row.in.name;
-    if (col == "Last") return format_price(last, dec);
-    if (col == "Chg") return std::isfinite(chg) ? (chg >= 0 ? "+" : "") + format_price(chg, dec) : QStringLiteral("—");
-    if (col == "Chg %") return std::isfinite(pct) ? QString("%1%2%").arg(pct >= 0 ? "+" : "").arg(pct, 0, 'f', 2) : QStringLiteral("—");
-    if (col == "Bid") return format_price(s.bid, dec);
-    if (col == "Ask") return format_price(s.ask, dec);
+    if (col == "Last") return fmt::price(last, dec);
+    if (col == "Chg") return fmt::number_signed(chg, dec < 0 ? auto_decimals(chg) : dec);
+    if (col == "Chg %") return std::isfinite(pct) ? fmt::number_signed(pct, 2) + "%" : QStringLiteral("—");
+    if (col == "Bid") return fmt::price(s.bid, dec);
+    if (col == "Ask") return fmt::price(s.ask, dec);
     if (col == "Currency") return row.in.currency;
     if (col == "Status") return status_text(row);
     if (col == "Updated") return s.time ? QDateTime::fromMSecsSinceEpoch(s.time).toString("HH:mm:ss") : QString();
-    if (col == "Open") return format_price(s.open, dec);
-    if (col == "High") return format_price(s.high, dec);
-    if (col == "Low") return format_price(s.low, dec);
-    if (col == "Volume") return std::isfinite(s.volume) ? QLocale::system().toString(s.volume, 'f', 0) : QStringLiteral("—");
-    if (col == "Prev close") return format_price(s.previous_close, dec);
+    if (col == "Open") return fmt::price(s.open, dec);
+    if (col == "High") return fmt::price(s.high, dec);
+    if (col == "Low") return fmt::price(s.low, dec);
+    if (col == "Volume") return fmt::number(s.volume, 0);
+    if (col == "Prev close") return fmt::price(s.previous_close, dec);
     return {};
 }
 

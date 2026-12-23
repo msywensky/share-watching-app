@@ -69,7 +69,9 @@ struct TradeRig {
         journal = std::make_unique<swa::orders::OrderJournal>(*user);
         svc = std::make_unique<swa::orders::OrderService>(hub, *journal, user.get());
         svc->set_env(make_env());
-        svc->set_ack_timeout_ms(200);
+        // The router must write an op within most of this wait, which starts before the journal's commit: 200 ms was too short
+        // for a slow disk (CI). A test that waits for Unknown waits this long.
+        svc->set_ack_timeout_ms(1500);
         svc->add_router(broker.get());
     }
     swa::orders::OrderService::Env make_env() {
@@ -160,7 +162,7 @@ struct TradeRig {
         return *o;
     }
     template <class F>
-    bool spin_until(F done, int ms = 1000) {
+    bool spin_until(F done, int ms = 5000) {
         for (int i = 0; i < ms / 10 && !done(); ++i) spin(10);
         return done();
     }

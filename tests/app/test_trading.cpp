@@ -599,7 +599,7 @@ TEST_CASE("only an update carrying the amend's details acknowledges an amend", "
         CHECK(rig.order(r.order_ref).request.limit_price == 9.50);
     }
     SECTION("a status that doesn't resolve the amend leaves the wait for the acknowledgement running") {
-        rig.svc->set_ack_timeout_ms(200);
+        rig.svc->set_ack_timeout_ms(1500);  // long enough for a slow machine to check PendingReplace before it ends
         // Re-arm with the short wait: a fresh amend, after the first one is refused.
         publish(rig, [&] {
             auto e = update_for(rig, r.order_ref, OrderState::Rejected, "error");
@@ -610,7 +610,7 @@ TEST_CASE("only an update carrying the amend's details acknowledges an amend", "
         REQUIRE(rig.send(*rig.svc->amend_draft(r.order_ref, 13, 9.60)).sent);
         publish(rig, update_for(rig, r.order_ref, OrderState::Working));  // from before the amend
         CHECK(rig.order(r.order_ref).state == OrderState::PendingReplace);
-        rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Unknown; });
+        rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Unknown; }, 5000);
         CHECK(rig.order(r.order_ref).state == OrderState::Unknown);  // the timer was not stopped by the status
     }
 }

@@ -656,9 +656,9 @@ TEST_CASE("a stock fill's tick is at its price and its triangle is outside the w
     const QStringList marks = v.paint("trade mark");
     REQUIRE(marks.size() == 2);
     CHECK(marks[0].contains("triangle filled buy below off 8"));
-    CHECK(marks[0].endsWith(" tick " + format_price(low + 0.5, 2)));
+    CHECK(marks[0].endsWith(" tick " + fmt::plain(low + 0.5, 2)));
     CHECK(marks[1].contains("triangle hollow sell above off 8"));
-    CHECK(marks[1].endsWith(" tick " + format_price(high - 0.25, 2)));
+    CHECK(marks[1].endsWith(" tick " + fmt::plain(high - 0.25, 2)));
     const QImage img = v.v.grab().toImage();
     const QColor buy = v.v.trade_colour(TradeColourRole::Buy);
     // The buy's triangle: below the low, 8 px clear of the wick (its apex), filled with the buy colour.
@@ -773,7 +773,7 @@ TEST_CASE("a badge shows the trade's net and hold, the same as the trade history
     REQUIRE(t.closed.size() == 1);
     REQUIRE(o.badges.size() == 1);
     CHECK(o.badges[0].text == QString::fromUtf8("+$587.00 · 40m"));  // CV4
-    CHECK(o.badges[0].text == ui::money(t.closed[0].net) + QString::fromUtf8(" · ") + trades::hold_label(t.closed[0].hold()));
+    CHECK(o.badges[0].text == fmt::money_signed(t.closed[0].net) + QString::fromUtf8(" · ") + trades::hold_label(t.closed[0].hold()));
     CHECK(o.badges[0].mark == 3);  // beside F4, the last closing fill
     CHECK(o.badges[0].role == TradeColourRole::Win);
     CHECK(o.trades[0].card.figures.join(' ').contains(QString::fromUtf8("Net +$587.00")));
@@ -820,7 +820,7 @@ TEST_CASE("an open stock trade draws a line to the right edge and an axis tag, a
     CHECK(rings == 1);
     v.v.set_trade_overlay(o);
     CHECK(v.summary() == "trades marks 4 links 1 badges 0 open 2");
-    CHECK(v.last.contains("trade axis tag " + format_price((50 * 100.2 + 100 * 100.4) / 150, 2)));
+    CHECK(v.last.contains("trade axis tag " + fmt::plain((50 * 100.2 + 100 * 100.4) / 150, 2)));
     int ring_lines = 0;
     for (const auto& l : v.last) ring_lines += l.startsWith("trade mark") && l.contains(" diamond ") && l.contains(" ring");
     CHECK(ring_lines == 1);

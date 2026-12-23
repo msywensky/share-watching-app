@@ -137,8 +137,7 @@ inline size_t qHash(const SeriesKey& k, size_t seed = 0) {
     return ::qHash(k.str(), seed);
 }
 
-QString format_price(double v, int decimals);
-int auto_decimals(double price);
+int auto_decimals(double price);  // how many decimals a price of this size is shown with
 
 }  // namespace swa
 

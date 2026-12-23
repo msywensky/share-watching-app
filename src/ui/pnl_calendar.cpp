@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ui/pnl_calendar.hpp"
 
+#include "base/format.hpp"
+
 #include <QApplication>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -19,12 +21,7 @@ namespace swa::ui {
 
 namespace {
 
-const QLocale& en_us() {
-    static const QLocale l(QLocale::English, QLocale::UnitedStates);
-    return l;
-}
-
-QString trades_text(int n) { return n == 1 ? QString("1 trade") : QString("%1 trades").arg(n); }
+QString trades_text(int n) { return fmt::plural(n, "trade", "trades"); }
 
 bool scratch(double net) { return std::abs(net) < 0.005; }
 
@@ -80,14 +77,14 @@ QVariant PnlCalendarModel::data(const QModelIndex& idx, int role) const {
     const auto& row = grid_.rows[idx.row()];
     if (idx.column() == kWeekColumn) {
         switch (role) {
-            case Qt::DisplayRole: return row.trades > 0 ? money(row.total) : QString();
+            case Qt::DisplayRole: return row.trades > 0 ? fmt::money_signed(row.total) : QString();
             case Qt::AccessibleTextRole:
                 return row.trades > 0 ? QString("Week of %1: %2, %3")
-                                            .arg(en_us().toString(row.monday, "MMMM d"), money(row.total), trades_text(row.trades))
-                                      : QString("Week of %1: no trades").arg(en_us().toString(row.monday, "MMMM d"));
+                                            .arg(fmt::english_dates().toString(row.monday, "MMMM d"), fmt::money_signed(row.total), trades_text(row.trades))
+                                      : QString("Week of %1: no trades").arg(fmt::english_dates().toString(row.monday, "MMMM d"));
             case Qt::ToolTipRole:
                 return row.trades > 0 ? QString("Week of %1: %2 · list the week's trades")
-                                            .arg(en_us().toString(row.monday, "MMM d"), trades_text(row.trades))
+                                            .arg(fmt::english_dates().toString(row.monday, "MMM d"), trades_text(row.trades))
                                       : QVariant();
             case DateRole: return row.monday;
             case NetRole: return row.total;
@@ -104,14 +101,14 @@ QVariant PnlCalendarModel::data(const QModelIndex& idx, int role) const {
             if (!cell.in_month) return QString();
             QStringList lines{QString::number(cell.date.day())};
             if (cell.holiday) lines << "Holiday";
-            else if (cell.trades > 0) lines << money(cell.net) << trades_text(cell.trades);
+            else if (cell.trades > 0) lines << fmt::money_signed(cell.net) << trades_text(cell.trades);
             return lines.join('\n');
         }
         case Qt::AccessibleTextRole: {
             if (!cell.in_month) return QString();
-            QString t = en_us().toString(cell.date, "dddd, MMMM d");
+            QString t = fmt::english_dates().toString(cell.date, "dddd, MMMM d");
             if (cell.holiday) return t + ": holiday, " + *cell.holiday;
-            return cell.trades > 0 ? t + ": " + money(cell.net) + ", " + trades_text(cell.trades) : t + ": no trades";
+            return cell.trades > 0 ? t + ": " + fmt::money_signed(cell.net) + ", " + trades_text(cell.trades) : t + ": no trades";
         }
         case Qt::ToolTipRole: return cell.in_month && cell.holiday ? QVariant(*cell.holiday) : QVariant();
         case Qt::BackgroundRole:
@@ -165,7 +162,7 @@ void PnlCalendarDelegate::paint(QPainter* p, const QStyleOptionViewItem& opt, co
             p->setPen(st.color(net));
             const int h = fmb.height() + fms.height();
             QRect line(r.left(), r.center().y() - h / 2, r.width(), fmb.height());
-            p->drawText(line, Qt::AlignCenter, money(net));
+            p->drawText(line, Qt::AlignCenter, fmt::money_signed(net));
             p->setFont(small);
             p->setPen(st.muted);
             p->drawText(line.translated(0, fmb.height()), Qt::AlignCenter, trades == 1 ? "1 trade" : QString("%1 trades").arg(trades));
@@ -185,7 +182,7 @@ void PnlCalendarDelegate::paint(QPainter* p, const QStyleOptionViewItem& opt, co
         } else if (trades > 0) {
             p->setFont(bold);
             p->setPen(st.color(net));
-            p->drawText(QRect(r.left(), y, r.width(), fmb.height()), Qt::AlignCenter, money(net));
+            p->drawText(QRect(r.left(), y, r.width(), fmb.height()), Qt::AlignCenter, fmt::money_signed(net));
             y += fmb.height();
             p->setFont(small);
             p->setPen(st.muted);
@@ -290,7 +287,7 @@ void PnlCalendar::changeEvent(QEvent* e) {
 }
 
 void PnlCalendar::set_month(trades::MonthGrid g, bool can_prev, bool can_next) {
-    const QString name = g.month > 0 ? en_us().toString(QDate(g.year, g.month, 1), "MMMM yyyy") : QString();
+    const QString name = g.month > 0 ? fmt::english_dates().toString(QDate(g.year, g.month, 1), "MMMM yyyy") : QString();
     title_->setText(name.isEmpty() ? QString("P&L calendar") : QString::fromUtf8("P&L calendar — ") + name);
     month_->setText(name);
     prev_->setEnabled(can_prev);
@@ -309,10 +306,10 @@ void PnlCalendar::set_style(const PnlStyle& s) {
 
 QString PnlCalendar::summary_text(const trades::MonthGrid& g) {
     if (g.month <= 0) return {};
-    const QString name = en_us().toString(QDate(g.year, g.month, 1), "MMMM yyyy");
-    const QString ratio = g.win_ratio ? percent(*g.win_ratio) : QString::fromUtf8("—");
+    const QString name = fmt::english_dates().toString(QDate(g.year, g.month, 1), "MMMM yyyy");
+    const QString ratio = g.win_ratio ? fmt::percent(*g.win_ratio) : QString::fromUtf8("—");
     return QString("%1 summary: Net P&L %2 | %3 green %4 / %5 red %6 | Win ratio %7")
-        .arg(name, money(g.net))
+        .arg(name, fmt::money_signed(g.net))
         .arg(g.green)
         .arg(g.green == 1 ? "day" : "days")
         .arg(g.red)
@@ -327,9 +324,9 @@ void PnlCalendar::update_summary() {
     }
     // The same text, with the net in its colour.
     const QString plain = summary_text(g).toHtmlEscaped();
-    const QString net = money(g.net).toHtmlEscaped();
+    const QString net = fmt::money_signed(g.net).toHtmlEscaped();
     QString html = plain;
-    html.replace(net, coloured(money(g.net), g.net, model_->style()));
+    html.replace(net, coloured(fmt::money_signed(g.net), g.net, model_->style()));
     summary_->setText(html);
     summary_->setAccessibleName(summary_text(g));
 }

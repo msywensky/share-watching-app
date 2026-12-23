@@ -1066,19 +1066,19 @@ TEST_CASE("nice ticks cover the range and include zero", "[trades][ui]") {
 }
 
 TEST_CASE("money axis labels are compact", "[trades][ui]") {
-    CHECK(ui::money_short(10000) == "+$10K");
-    CHECK(ui::money_short(-2500) == "-$2.5K");
-    CHECK(ui::money_short(0) == "$0");
-    CHECK(ui::money_short(26400) == "+$26.4K");
-    CHECK(ui::money_short(264000) == "+$264K");
-    CHECK(ui::money_short(-1200000) == "-$1.2M");
-    CHECK(ui::money_short(850) == "+$850");
-    CHECK(ui::money_short(-1.65) == "-$1.65");  // cents below $10
-    CHECK(ui::money_short(2) == "+$2");
+    CHECK(fmt::money_short(10000) == "+$10K");
+    CHECK(fmt::money_short(-2500) == "-$2.5K");
+    CHECK(fmt::money_short(0) == "$0");
+    CHECK(fmt::money_short(26400) == "+$26.4K");
+    CHECK(fmt::money_short(264000) == "+$264K");
+    CHECK(fmt::money_short(-1200000) == "-$1.2M");
+    CHECK(fmt::money_short(850) == "+$850");
+    CHECK(fmt::money_short(-1.65) == "-$1.65");  // cents below $10
+    CHECK(fmt::money_short(2) == "+$2");
     // A range of cents: money axes step by $1 at least, so no two ticks read the same.
     for (const auto& axis : {ui::nice_axis(0, 1.4, 5, 1.0), ui::nice_axis(-1.65, 0, 5, 1.0), ui::nice_axis(0, 0.3, 5, 1.0)}) {
         QStringList labels;
-        for (double t : axis.ticks) labels << ui::money_short(t);
+        for (double t : axis.ticks) labels << fmt::money_short(t);
         CHECK(labels.removeDuplicates() == 0);
     }
     CHECK(ui::nice_axis(-1.65, 0, 5, 1.0).ticks == QVector<double>{-2, -1, 0});

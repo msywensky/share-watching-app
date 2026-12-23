@@ -430,7 +430,7 @@ TEST_CASE("TP / SL builds the bracket its rows show, and the router gets exactly
         CHECK(u.qt->tp_level() == Approx(6.30));  // +50 % of 4.20, on the option's ticks
         CHECK(u.qt->sl_level() == Approx(3.15));  // −25 %
         CHECK(u.qt->tp_note()->text() == "+50%");
-        CHECK(u.qt->sl_note()->text() == QString::fromUtf8("−25%"));
+        CHECK(u.qt->sl_note()->text() == QString::fromUtf8("-25%"));
         CHECK(u.qt->tp_box()->text() == "6.30");
         const auto d = u.qt->bracket_draft();
         CHECK(d.exit_basis == market::ExitBasis::Premium);
@@ -442,7 +442,7 @@ TEST_CASE("TP / SL builds the bracket its rows show, and the router gets exactly
         CHECK(d.stop_price == Approx(3.15));
         u.ack_all();
         INFO(u.codes().join(", ").toStdString());
-        CHECK(u.qt->status_text() == QString("Risk %1 · Reward %2").arg(ui::fmt::money(210), ui::fmt::money(420)));
+        CHECK(u.qt->status_text() == QString("Risk %1 · Reward %2").arg(fmt::money(210), fmt::money(420)));
         REQUIRE(u.qt->buy_button()->isEnabled());
         u.answer(true);
         u.qt->buy_button()->click();
@@ -846,7 +846,7 @@ TEST_CASE("switching the basis converts the levels through the estimate, and bac
             CHECK(u.qt->tp_level() == Approx(market::snap_trigger(m.level_for(6.50))));
             CHECK(u.qt->sl_level() == Approx(market::snap_trigger(m.level_for(3.40))));
             CHECK(market::on_trigger_grid(u.qt->tp_level()));
-            CHECK(u.qt->tp_note()->text() == QString::fromUtf8("≈ ") + ui::fmt::price_text(m.premium_at(u.qt->tp_level())));
+            CHECK(u.qt->tp_note()->text() == QString::fromUtf8("≈ ") + fmt::price(m.premium_at(u.qt->tp_level()), 2));
             // Back, nothing typed, the same quotes: exactly as typed, no drift from rounding.
             REQUIRE(u.qt->choose_basis(TpslBasis::Premium));
             CHECK(u.qt->tp_level() == 6.50);
@@ -1283,14 +1283,14 @@ TEST_CASE("TP / SL's risk and reward: the multiplier, a market entry at the ask,
     u.load(u.call);
     u.qt->quantity_box()->setValue(3);
     u.on(TpslBasis::Premium);
-    CHECK(u.qt->risk_reward_text() == QString("Risk %1 · Reward %2").arg(ui::fmt::money(315), ui::fmt::money(630)));
+    CHECK(u.qt->risk_reward_text() == QString("Risk %1 · Reward %2").arg(fmt::money(315), fmt::money(630)));
     TpslUi::type(u.qt->tp_box(), 6.30);
     TpslUi::type(u.qt->sl_box(), 3.15);
     u.qt->market_button()->click();
     u.opt_bid = 4.25;
     u.opt_ask = 4.40;  // a market entry is reckoned at the ask now, not the box's 4.20
     u.qt->set_tpsl(true);
-    CHECK(u.qt->risk_reward_text() == QString::fromUtf8("≈ Risk %1 · ≈ Reward %2").arg(ui::fmt::money(375), ui::fmt::money(570)));
+    CHECK(u.qt->risk_reward_text() == QString::fromUtf8("≈ Risk %1 · ≈ Reward %2").arg(fmt::money(375), fmt::money(570)));
     u.qt->limit_button()->click();
     REQUIRE(u.qt->choose_basis(TpslBasis::Stock));
     u.have_opt = false;  // no estimate for the levels' option prices
@@ -1334,7 +1334,7 @@ TEST_CASE("the bracket's confirmation names the loss if the stop fills there, an
         spin(50);
         INFO(shown.toStdString());
         CHECK(shown.contains("the exits end at today's close (13:00 ET)"));
-        CHECK(shown.contains(QString::fromUtf8("−") + ui::fmt::money(105)));  // (3.15 − 4.20) × 100
+        CHECK(shown.contains(fmt::money_signed(-105)));  // (3.15 − 4.20) × 100
     }
 }
 
