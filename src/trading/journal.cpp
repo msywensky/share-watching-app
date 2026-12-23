@@ -359,25 +359,22 @@ void OrderJournal::append_execution(const QString& order_ref, const market::Exec
     });
 }
 
-QVector<JournalOrder> OrderJournal::load(Millis since, const QString& order_ref) {
-    flush();
-    std::lock_guard lock(user_.mutex());
-    auto& db = user_.db();
-    // ?1 = since (0: no restriction). Kept: an order with no state or a state that is not final, or placed since `since`.
-    // "Final" is the last state-bearing event's state (what order_current shows), found with one pass over the events, in
-    // the op statement only: the event statement reads the events of the orders that statement kept (PERF-04).
-    const QString kept =
-        "(?1 <= 0 OR order_ref NOT IN (SELECT e.order_ref FROM order_event e "
-        "WHERE e.id IN (SELECT MAX(id) FROM order_event WHERE state IS NOT NULL GROUP BY order_ref) "
-        "AND e.state IN ('filled', 'cancelled', 'rejected', 'replaced')) "
-        "OR order_ref IN (SELECT order_ref FROM order_op WHERE created_at >= ?1))";
+namespace {
+
+// The ops of the orders `which` keeps, oldest first.
+QString op_read_sql(const QString& which) {
+    return "SELECT order_ref, kind, replaces_ref, broker, account, paper, broker_order_id, payload_json, created_at, dispatched_at, "
+           "op_id, client_id FROM order_op WHERE " + which + " ORDER BY created_at, rowid";
+}
+
+// The orders `ops` reads, with the events `which_events` keeps folded in (`bind_events` binds its parameter, given the
+// refs read). The one replay behind the start-up read and the one-order read. The caller holds the store's lock.
+QVector<JournalOrder> replay(store::Db& db, store::Stmt ops, const QString& which_events,
+                             const std::function<void(store::Stmt&, const QVector<QString>&)>& bind_events) {
     std::map<QString, JournalOrder> orders;
     QVector<QString> order;  // first-seen order
     {
-        auto s = db.prepare(
-            "SELECT order_ref, kind, replaces_ref, broker, account, paper, broker_order_id, payload_json, created_at, dispatched_at, "
-            "op_id, client_id FROM order_op WHERE " + kept + " AND (?2 = '' OR order_ref = ?2) ORDER BY created_at, rowid");
-        s.bind(1, since).bind(2, order_ref);
+        auto& s = ops;
         while (s.step()) {
             const QString ref = s.text(0);
             auto [it, fresh] = orders.try_emplace(ref);
@@ -409,21 +406,10 @@ QVector<JournalOrder> OrderJournal::load(Millis since, const QString& order_ref)
         }
     }
     {
-        // The events of the orders read above: one order by its ref, every app order's for an unrestricted load (an outside
-        // order has no op), else the kept refs as one JSON array (index order_event_ref).
-        const QString which = !order_ref.isEmpty() ? QString("order_ref = ?1")
-                              : since <= 0         ? QString("order_ref IN (SELECT order_ref FROM order_op)")
-                                                   : QString("order_ref IN (SELECT value FROM json_each(?1))");
         auto s = db.prepare(
             "SELECT order_ref, source, state, broker_status, exec_id, qty, price, commission, at, raw_json, broker_order_id, "
-            "perm_ref, corrects, account FROM order_event WHERE " + which + " ORDER BY id");
-        if (!order_ref.isEmpty()) {
-            s.bind(1, order_ref);
-        } else if (since > 0) {
-            QJsonArray refs;
-            for (const auto& ref : order) refs.append(ref);
-            s.bind(1, QString::fromUtf8(QJsonDocument(refs).toJson(QJsonDocument::Compact)));
-        }
+            "perm_ref, corrects, account FROM order_event WHERE " + which_events + " ORDER BY id");
+        bind_events(s, order);
         std::map<QString, std::map<QString, market::Execution>> execs;
         std::map<QString, std::map<QString, double>> commissions;
         QSet<QString> corrected;
@@ -503,16 +489,56 @@ QVector<JournalOrder> OrderJournal::load(Millis since, const QString& order_ref)
     return out;
 }
 
+}  // namespace
+
+QString startup_read_sql() {
+    // ?1 = since. Kept: an order with no state or a state that is not final, or placed since then. "Final" is the last
+    // state-bearing event's state, found with one pass over the index that holds those events alone (order_event_state).
+    // Only the ops are chosen here: the events are then read for the orders this kept (PERF-04).
+    return op_read_sql("order_ref NOT IN (SELECT e.order_ref FROM order_event e "
+                       "WHERE e.id IN (SELECT MAX(id) FROM order_event WHERE state IS NOT NULL GROUP BY order_ref) "
+                       "AND e.state IN ('filled', 'cancelled', 'rejected', 'replaced')) "
+                       "OR order_ref IN (SELECT order_ref FROM order_op WHERE created_at >= ?1)");
+}
+
+QString one_order_read_sql() { return op_read_sql("order_ref = ?1"); }
+
+QVector<JournalOrder> OrderJournal::load(Millis since) {
+    flush();
+    std::lock_guard lock(user_.mutex());
+    auto& db = user_.db();
+    if (since <= 0)  // every app order's events (an outside order has no op)
+        return replay(db, db.prepare(op_read_sql("1")), "order_ref IN (SELECT order_ref FROM order_op)", [](store::Stmt&, const QVector<QString>&) {});
+    auto ops = db.prepare(startup_read_sql());
+    ops.bind(1, since);
+    return replay(db, std::move(ops), "order_ref IN (SELECT value FROM json_each(?1))", [](store::Stmt& s, const QVector<QString>& kept) {
+        QJsonArray refs;
+        for (const auto& ref : kept) refs.append(ref);
+        s.bind(1, QString::fromUtf8(QJsonDocument(refs).toJson(QJsonDocument::Compact)));
+    });
+}
+
+std::optional<JournalOrder> OrderJournal::load_order(const QString& order_ref) {
+    flush();
+    std::lock_guard lock(user_.mutex());
+    auto& db = user_.db();
+    auto ops = db.prepare(one_order_read_sql());
+    ops.bind(1, order_ref);
+    const auto found = replay(db, std::move(ops), "order_ref = ?1", [&](store::Stmt& s, const QVector<QString>&) { s.bind(1, order_ref); });
+    if (found.isEmpty()) return std::nullopt;
+    return found.front();
+}
+
 std::optional<OrderJournal::Current> OrderJournal::current(const QString& order_ref) {
-    // The same replay as load(), for this order alone: the state is the fold of its events, not order_current's last status.
-    const auto orders = load(0, order_ref);
-    if (orders.isEmpty()) return std::nullopt;
-    const JournalOrder& j = orders.first();
+    // The same replay as load(), for this order alone: the state is the fold of its events, not the last status reported.
+    const auto found = load_order(order_ref);
+    if (!found) return std::nullopt;
+    const JournalOrder& j = *found;
     Current c;
     c.state = j.state ? market::order_state_key(*j.state) : QString();
     c.broker_status = j.broker_status;
     c.filled = j.filled;
-    c.avg_fill = j.filled > 0 ? j.avg_fill : kNaN;  // no fill, no average (what order_current showed)
+    c.avg_fill = j.filled > 0 ? j.avg_fill : kNaN;  // no fill, no average
     return c;
 }
 

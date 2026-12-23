@@ -1410,8 +1410,8 @@ TEST_CASE("a change to an option bracket on its own price keeps its prices in or
 
 TEST_CASE("QB2 moves the user store to version 5, so a build from before won't trade on its folder", "[trading][store][option]") {
     TradeRig rig;
-    CHECK(store::UserStore::known_version() == 5);
-    CHECK(rig.user->db().user_version() == 5);
+    CHECK(store::UserStore::known_version() >= 5);
+    CHECK(rig.user->db().user_version() == store::UserStore::known_version());
     // A folder B10 left at version 4 moves on, with its copy of the version before.
     const QString path = rig.dir.path() + "/user2.db";
     rig.svc.reset();
@@ -1421,13 +1421,14 @@ TEST_CASE("QB2 moves the user store to version 5, so a build from before won't t
     {
         auto db = store::Db::open(path);
         REQUIRE(db);
-        db->set_user_version(4);
+        REQUIRE(make_user_store_v5(*db));
+        db->set_user_version(4);  // v5 changed no table
     }
     rig.user = store::UserStore::open(path);
     REQUIRE(rig.user);
     CHECK_FALSE(rig.user->newer_than_build());
     CHECK(rig.user->opened_version() == 4);
-    CHECK(rig.user->db().user_version() == 5);
+    CHECK(rig.user->db().user_version() == store::UserStore::known_version());
     CHECK(QFileInfo::exists(path + ".bak-v4"));
     rig.make_service();
     // B10's build, which knows version 4, refuses trading on it: the newer-store test above shows how.

@@ -122,9 +122,10 @@ TEST_CASE("store schemas start at version 1 and leave the legacy files untouched
         REQUIRE(f.open(QIODevice::ReadOnly));
         CHECK(f.readAll() == before[name]);
     }
-    // The user db is at version 5 (the order journal: Phase 8, then order_op.perm_id dropped, then B10's marker for option
-    // brackets, then QB2's for exits on the option's own price); the market db at 2 (the option chain cache, Phase 3).
-    for (const auto& [file, version] : {std::pair{QString(store::kUserDbFile), 5}, std::pair{QString(store::kDemoMarketDbFile), 2}}) {
+    // The user db is at version 6 (the order journal: Phase 8, then order_op.perm_id dropped, then B10's marker for option
+    // brackets, then QB2's for exits on the option's own price, then DE7's clean-up); the market db at 2 (the option chain
+    // cache, Phase 3).
+    for (const auto& [file, version] : {std::pair{QString(store::kUserDbFile), 6}, std::pair{QString(store::kDemoMarketDbFile), 2}}) {
         auto db = store::Db::open(dir.path() + "/" + file, true);
         REQUIRE(db);
         CHECK(db->user_version() == version);
@@ -137,7 +138,7 @@ TEST_CASE("store schemas start at version 1 and leave the legacy files untouched
         CHECK(st.i64(0) == 1);
     }
     auto udb = store::Db::open(dir.path() + "/" + store::kUserDbFile, true);
-    for (const char* table : {"setting", "watchlist", "watch_item", "broker_contract", "order_op", "order_event", "order_current", "order_preview"}) {
+    for (const char* table : {"setting", "watchlist", "watch_item", "broker_contract", "order_op", "order_event", "order_event_state"}) {
         auto st = udb->prepare("SELECT count(*) FROM sqlite_master WHERE name = ?");
         st.bind(1, QString(table));
         REQUIRE(st.step());
@@ -160,20 +161,10 @@ TEST_CASE("a watchlist row is kept by its symbol, without an instrument id", "[s
     a.display_name = "Renamed";
     a.decimals = 2;
     s.user->update_watch_item(a);
-    // A row an older version wrote carries an id, which is left alone and never read.
-    s.user->writer().run([&](store::Db& db) {
-        auto q = db.prepare("INSERT INTO watch_item (list_id, instrument_id, symbol, position) VALUES (?1, 77, 'BBB', 9)");
-        q.bind(1, list).run();
-    });
     const auto items = s.user->watch_items(list);
-    REQUIRE(items.size() == 2);
+    REQUIRE(items.size() == 1);
     CHECK((items[0].id == a.id && items[0].list_id == list && items[0].symbol == "AAA" && items[0].display_name == "Renamed"));
     CHECK((items[0].decimals == 2 && items[0].position == 1 && items[0].config["alert"].toInt() == 5));
-    CHECK((items[1].symbol == "BBB" && items[1].position == 9));
-    std::lock_guard lock(s.user->mutex());
-    auto q = s.user->db().prepare("SELECT count(*) FROM watch_item WHERE instrument_id IS NULL AND symbol = 'AAA'");
-    REQUIRE(q.step());
-    CHECK(q.i64(0) == 1);
 }
 
 TEST_CASE("each series has its own identity: feeds and price bases never mix", "[store]") {
@@ -984,12 +975,14 @@ TEST_CASE("the user db's v3 migration drops order_op.perm_id and keeps the journ
     QTemporaryDir dir;
     const QString path = dir.path() + "/" + store::kUserDbFile;
     {
-        // A journal as v2 left it, reduced to the table the migration changes (synthetic rows).
+        // A journal as v2 left it, reduced to the tables the migrations change (synthetic rows).
         auto db = store::Db::open(path);
         REQUIRE(db);
         REQUIRE(db->exec("CREATE TABLE order_op (op_id TEXT PRIMARY KEY, kind TEXT NOT NULL, order_ref TEXT NOT NULL, "
                          "client_id INTEGER, broker_order_id TEXT, perm_id TEXT, created_at INTEGER NOT NULL);"
                          "INSERT INTO order_op VALUES ('op-1', 'place', 'ref-1', NULL, '12', NULL, 1);"
+                         "CREATE TABLE order_event (id INTEGER PRIMARY KEY, order_ref TEXT, state TEXT);"
+                         "CREATE TABLE watch_item (id INTEGER PRIMARY KEY, instrument_id INTEGER, symbol TEXT NOT NULL);"
                          "CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);"));
         db->set_user_version(2);
     }

@@ -128,6 +128,15 @@ SELECT 1;
     // lost its condition; this one refuses trading on a file newer than it knows. AB3's app-target brackets bump it again.
     R"SQL(
 SELECT 1;
+)SQL",
+    // v6 (decision 0021, DE7): what nothing reads goes (the order_current view, which showed the last status reported and
+    // not the order's state; stored previews; the watchlist's instrument id, which belongs to one market file), and the
+    // index the start-up read finds each order's last state through. No order_op or order_event row changes.
+    R"SQL(
+DROP VIEW IF EXISTS order_current;
+DROP TABLE IF EXISTS order_preview;
+ALTER TABLE watch_item DROP COLUMN instrument_id;
+CREATE INDEX order_event_state ON order_event(order_ref, id) WHERE state IS NOT NULL;
 )SQL"};
 
 

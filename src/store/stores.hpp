@@ -297,7 +297,7 @@ public:
     void put_broker_contracts(const QVector<BrokerContractRow>& rows);  // one transaction
     void clear_broker_contracts(const QString& broker);
 
-    // The order journal's tables (order_op, order_event, order_current; order_preview is no longer written, 0021 D7) are created
+    // The order journal's tables (order_op, order_event) are created
     // here; trading::OrderJournal (Phase 8) reads and appends through this connection.
     Db& db() { return *db_; }
     std::recursive_mutex& mutex() { return m_; }

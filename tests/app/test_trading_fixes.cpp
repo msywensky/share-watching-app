@@ -6,6 +6,8 @@
 
 #include "trading_rig.hpp"
 
+#include <thread>
+
 #include "ui/orders_panel.hpp"
 
 using namespace swa;
@@ -597,8 +599,224 @@ TEST_CASE("the journal's restart read skips a final order from before the year; 
     // The events come with the orders kept (read by their refs, PERF-04): each order's state is its events' fold.
     for (const auto& o : journal.load(year_start)) CHECK(o.state == (o.order_ref == "new-final" ? OrderState::Cancelled : OrderState::Working));
     for (const auto& o : journal.load()) CHECK(o.state == (o.order_ref == "old-open" ? OrderState::Working : OrderState::Cancelled));
-    REQUIRE(journal.load(0, "old-final").size() == 1);
-    CHECK(journal.load(0, "old-final").front().state == OrderState::Cancelled);
+    REQUIRE(journal.load_order("old-final"));
+    CHECK(journal.load_order("old-final")->state == OrderState::Cancelled);
+    CHECK_FALSE(journal.load_order("no-such-order"));
+    CHECK_FALSE(journal.load_order(""));
+}
+
+namespace {
+
+// Every field of an order read from the journal, as text.
+QString all_fields(const orders::JournalOrder& o, bool with_last_op = true) {
+    auto n = [](double v) { return QString::number(v, 'g', 17); };
+    QStringList f{o.order_ref, o.replaces_ref, o.broker, o.account, orders::paper_name(o.paper),
+                  QString::fromUtf8(QJsonDocument(orders::request_to_json(o.request)).toJson(QJsonDocument::Compact)), n(o.max_quantity),
+                  o.state ? market::order_state_key(*o.state) : "none", QString::number(o.state_from_error), o.broker_status, o.message,
+                  n(o.filled), n(o.avg_fill), n(o.commission), QString::number(o.has_commission), o.broker_order_id, o.perm_ref, o.client_id,
+                  o.last_op_kind, with_last_op ? o.last_op_id : QString(), QString::number(o.last_op_dispatched),
+                  QString::number(o.created_at), QString::number(o.updated_at)};
+    for (const auto& x : o.executions)
+        f << x.exec_id << x.order_ref << x.symbol << x.account << x.corrects << n(x.qty) << n(x.price) << QString::number(x.time)
+          << QString::number(int(x.side)) << (x.commission ? n(*x.commission) : "none");
+    if (o.reported) f << QString::number(int(o.reported->type)) << n(o.reported->quantity) << n(o.reported->limit_price) << n(o.reported->stop_price);
+    return f.join('|');
+}
+
+// Orders of every kind the start-up read chooses between, from last year (2026) and this one.
+void write_mixed_history(orders::OrderJournal& j) {
+    const Millis old = QDateTime(QDate(2026, 6, 1), QTime(12, 0)).toMSecsSinceEpoch();
+    const Millis now = QDateTime(QDate(2027, 1, 15), QTime(12, 0)).toMSecsSinceEpoch();
+    auto event = [&](const QString& ref, std::optional<OrderState> st, const QString& source, Millis at, const QString& message = {}) {
+        market::OrderUpdate u;
+        u.handle = {"demo", ref, "7"};
+        if (st) u.state = *st;
+        u.source = source;
+        u.message = message;
+        u.account = "DEMO1";
+        u.app_owned = true;
+        u.time = at;
+        j.append_update(ref, u);
+    };
+    auto fill = [&](const QString& ref, const QString& id, double qty, double px, Millis at, const QString& corrects = {}) {
+        market::Execution x;
+        x.order_ref = ref;
+        x.exec_id = id;
+        x.symbol = "AAA";
+        x.account = "DEMO1";
+        x.qty = qty;
+        x.price = px;
+        x.time = at;
+        x.corrects = corrects;
+        j.append_execution(ref, x);
+        x.commission = 1.25;
+        j.append_execution(ref, x);
+    };
+    write_order(j, "old-cancelled", old, OrderState::Cancelled);
+    write_order(j, "old-open", old + 10, std::nullopt);
+    write_order(j, "old-late", old + 20, OrderState::Filled);  // filled, then a late Working: the last state isn't final
+    event("old-late", OrderState::Working, "order_status", old + 25);
+    write_order(j, "old-error", old + 30, OrderState::Rejected);  // an error's rejection, then its fill
+    event("old-error", OrderState::Rejected, "error", old + 32, "201");
+    fill("old-error", "e1", 4, 10.5, old + 33);
+    write_order(j, "old-corrected", old + 40, std::nullopt);
+    fill("old-corrected", "c1", 6, 10, old + 42);
+    fill("old-corrected", "c2", 5, 10.25, old + 43, "c1");
+    event("old-corrected", OrderState::Filled, "order_status", old + 44);
+    write_order(j, "new-final", now, OrderState::Cancelled);
+    write_order(j, "new-open", now + 10, std::nullopt);
+    fill("new-open", "n1", 1, 9.75, now + 12);
+    event("ext:demo:99", OrderState::Working, "order_status", now + 20);  // from outside the app: never read
+    // An op the app stopped after: no event at all.
+    market::OrderOp op;
+    op.op_id = "op-silent";
+    op.kind = market::OrderOp::Place;
+    op.account = "DEMO1";
+    op.request.broker = "demo";
+    op.request.order_ref = "old-silent";
+    op.request.quantity = 3;
+    j.record_op(op, old + 50, {});
+    j.flush();
+}
+
+QStringList plan_of(store::UserStore& user, const QString& sql) {
+    std::lock_guard lock(user.mutex());
+    QStringList out;
+    auto s = user.db().prepare("EXPLAIN QUERY PLAN " + sql);
+    while (s.step()) out << s.text(3);
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("the start-up read and the one-order read give the same orders, with or without the index", "[trading][journal]") {
+    QTemporaryDir dir;
+    auto user = store::UserStore::open(dir.path() + "/user.db");
+    orders::OrderJournal journal(*user);
+    write_mixed_history(journal);
+    const Millis year_start = QDateTime(QDate(2027, 1, 1), QTime(0, 0)).toMSecsSinceEpoch();
+    auto fields = [](const QVector<orders::JournalOrder>& loaded) {
+        QStringList out;
+        for (const auto& o : loaded) out << all_fields(o);
+        return out;
+    };
+    const auto everything = journal.load(), restart = journal.load(year_start);
+    CHECK(everything.size() == 8);
+    QStringList refs;
+    for (const auto& o : restart) refs << o.order_ref;
+    // Everything but last year's orders whose last state is final, oldest first. The error's rejection is a final last
+    // state: its fill came as an execution, which carries none.
+    CHECK(refs == QStringList{"old-open", "old-late", "old-silent", "new-final", "new-open"});
+    for (const auto& o : everything) {
+        INFO(o.order_ref.toStdString());
+        const auto one = journal.load_order(o.order_ref);
+        REQUIRE(one);
+        CHECK(all_fields(*one) == all_fields(o));
+    }
+    CHECK_FALSE(journal.load_order("ext:demo:99"));
+    // The index only makes it faster.
+    REQUIRE(user->db().exec("DROP INDEX order_event_state"));
+    CHECK(fields(journal.load()) == fields(everything));
+    CHECK(fields(journal.load(year_start)) == fields(restart));
+}
+
+TEST_CASE("the start-up read finds last states through their own index, and one order through its ref", "[trading][journal]") {
+    QTemporaryDir dir;
+    auto user = store::UserStore::open(dir.path() + "/user.db");
+    const auto startup = plan_of(*user, orders::startup_read_sql());
+    const auto one = plan_of(*user, orders::one_order_read_sql());
+    INFO(startup.join("\n").toStdString() << "\n--\n" << one.join("\n").toStdString());
+    CHECK(startup.contains("SCAN order_event USING INDEX order_event_state"));
+    CHECK(startup.filter("SCAN order_event").size() == 1);
+    CHECK(startup.filter("SCAN e").isEmpty());
+    CHECK(one.contains("SEARCH order_op USING INDEX order_op_ref (order_ref=?)"));
+    CHECK(one.filter("SCAN").isEmpty());
+}
+
+TEST_CASE("the user store's v6 migration keeps every journal row and drops what nothing reads", "[store][journal]") {
+    QTemporaryDir dir;
+    const QString path = dir.path() + "/user2.db";
+    auto rows = [](store::Db& db, const QString& table) {
+        QStringList out;
+        auto columns = db.prepare(QString("SELECT group_concat('quote(' || name || ')', ' || ''|'' || ') FROM pragma_table_info('%1')").arg(table));
+        REQUIRE(columns.step());
+        auto s = db.prepare(QString("SELECT %1 FROM %2 ORDER BY rowid").arg(columns.text(0), table));
+        while (s.step()) out << s.text(0);
+        return out;
+    };
+    auto exists = [](store::Db& db, const QString& name) {
+        auto s = db.prepare("SELECT count(*) FROM sqlite_master WHERE name = ?1");
+        s.bind(1, name);
+        return s.step() && s.i64(0) == 1;
+    };
+    QStringList ops, events;
+    qint64 list = 0;
+    {
+        auto user = store::UserStore::open(path);
+        orders::OrderJournal journal(*user);
+        write_mixed_history(journal);
+        list = user->add_watchlist("Mine");
+        for (const char* symbol : {"AAA", "BBB"}) {
+            store::WatchItem it;
+            it.list_id = list;
+            it.symbol = symbol;
+            it.decimals = 3;
+            REQUIRE(user->add_watch_item(it) > 0);
+        }
+    }
+    {
+        auto db = store::Db::open(path);
+        REQUIRE(db);
+        REQUIRE(make_user_store_v5(*db));
+        REQUIRE(db->exec("UPDATE watch_item SET instrument_id = 77; INSERT INTO order_preview (payload_json, at) VALUES ('{}', 1);"));
+        ops = rows(*db, "order_op");
+        events = rows(*db, "order_event");
+        REQUIRE(ops.size() == 8);
+        REQUIRE(events.size() > 15);
+    }
+    auto user = store::UserStore::open(path);
+    REQUIRE(user);
+    CHECK(user->opened_version() == 5);
+    CHECK_FALSE(user->newer_than_build());
+    CHECK(user->db().user_version() == store::UserStore::known_version());
+    CHECK(rows(user->db(), "order_op") == ops);
+    CHECK(rows(user->db(), "order_event") == events);
+    CHECK_FALSE(exists(user->db(), "order_preview"));
+    CHECK_FALSE(exists(user->db(), "order_current"));
+    CHECK(exists(user->db(), "order_event_state"));
+    const auto items = user->watch_items(list);
+    REQUIRE(items.size() == 2);
+    CHECK((items[0].symbol == "AAA" && items[1].symbol == "BBB" && items[1].decimals == 3));
+    // The copy from before holds everything, the dropped table too.
+    auto before = store::Db::open(path + ".bak-v5", true);
+    REQUIRE(before);
+    CHECK(before->user_version() == 5);
+    CHECK(rows(*before, "order_op") == ops);
+    CHECK(rows(*before, "order_event") == events);
+    CHECK(exists(*before, "order_preview"));
+}
+
+TEST_CASE("two windows that update the user store at once both open it", "[store][journal]") {
+    QTemporaryDir dir;
+    const QString path = dir.path() + "/user2.db";
+    REQUIRE(store::UserStore::open(path));
+    {
+        auto db = store::Db::open(path);
+        REQUIRE(db);
+        REQUIRE(make_user_store_v5(*db));
+    }
+    // The other window holds the write lock while this one starts to migrate, and finishes the same step first.
+    auto other = store::Db::open(path);
+    REQUIRE(other);
+    REQUIRE(other->exec("BEGIN IMMEDIATE"));
+    std::unique_ptr<store::UserStore> mine;
+    std::thread t([&] { mine = store::UserStore::open(path); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(other->exec("DROP VIEW order_current; DROP TABLE order_preview; ALTER TABLE watch_item DROP COLUMN instrument_id;"
+                      "CREATE INDEX order_event_state ON order_event(order_ref, id) WHERE state IS NOT NULL; PRAGMA user_version=6; COMMIT;"));
+    t.join();
+    REQUIRE(mine);
+    CHECK(mine->db().user_version() == store::UserStore::known_version());
 }
 
 TEST_CASE("a restart leaves a finished order from an earlier year in the journal; show_earlier reads it in", "[trading][journal]") {

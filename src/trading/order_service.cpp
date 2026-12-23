@@ -3111,9 +3111,9 @@ TrackedOrder* OrderService::restore(const QString& broker_id, const QString& ord
     // outside the app" (DEF-08). Once per order: if the journal doesn't have it, the outside order made from the report
     // carries the ref from then on.
     if (order_ref.isEmpty() || order_ref.startsWith("ext:") || find(order_ref)) return nullptr;
-    const auto found = journal_.load(0, order_ref);
-    if (found.isEmpty() || found.front().broker != broker_id) return nullptr;
-    TrackedOrder& added = add_order(from_journal(found.front()));
+    const auto found = journal_.load_order(order_ref);
+    if (!found || found->broker != broker_id) return nullptr;
+    TrackedOrder& added = add_order(from_journal(*found));
     qInfo().noquote() << "Order" << order_ref << "read back from the journal: the broker reported it";
     changed(added);
     schedule_executions_changed();

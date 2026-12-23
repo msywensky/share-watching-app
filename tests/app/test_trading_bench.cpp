@@ -4,6 +4,9 @@
 // and read the printed timings (they are the baseline for Phases 4 and 5; not a pass/fail test). Synthetic only.
 #include "test_support.hpp"
 
+#include <QUuid>
+
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 
@@ -121,13 +124,17 @@ TEST_CASE("the order path's costs with a year of synthetic orders (baseline)", "
 
 namespace {
 
+// A ref as the app makes them, a UUID, but the same at every run. Its order says nothing about when the order was placed,
+// which is what a read through the ref indexes costs: with "ref-1", "ref-2" an order's rows lie side by side.
+QString uuid_ref(int i) { return QUuid::createUuidV5(QUuid("6ba7b810-9dad-11d1-80b4-00c04fd430c8"), QString::number(i)).toString(QUuid::WithoutBraces); }
+
 // `n` orders placed in 2025 and cancelled (finished in an earlier year), then 1,000 open orders from this year.
 void fill_history(orders::OrderJournal& journal, int n) {
     const Millis last_year = QDateTime(QDate(2025, 6, 1), QTime(12, 0)).toMSecsSinceEpoch();
     const Millis now = QDateTime::currentMSecsSinceEpoch();
     for (int i = 0; i < n + 1000; ++i) {
         const bool old = i < n;
-        const QString ref = QString("ref-%1").arg(i);
+        const QString ref = uuid_ref(i);
         const Millis t = old ? last_year + Millis(i) * 1000 : now - 3600000 + Millis(i);
         market::OrderOp op;
         op.op_id = QString("op-%1").arg(i);
@@ -165,7 +172,7 @@ void fill_history(orders::OrderJournal& journal, int n) {
 }  // namespace
 
 TEST_CASE("a restart with a year of finished history reads this year's orders, not the earlier finished ones (Phase 4)", "[.bench]") {
-    for (const int n : {10000, 50000}) {
+    for (const int n : {1000, 10000, 50000}) {
         QTemporaryDir dir;
         auto user = store::UserStore::open(dir.path() + "/user.db");
         hub::DataHub hub;
@@ -180,6 +187,27 @@ TEST_CASE("a restart with a year of finished history reads this year's orders, n
         t0 = std::chrono::steady_clock::now();
         const auto everything = journal.load();
         const double all_ms = ms_since(t0);
+
+        t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 100; ++i) REQUIRE(journal.load_order(uuid_ref(i * 7)));
+        const double one_ms = ms_since(t0) / 100;
+        // The same start-up read with and without the index 0021's DE7 added, in turn; the median of five.
+        std::vector<double> with, without;
+        auto timed = [&](std::vector<double>& into) {
+            const auto t = std::chrono::steady_clock::now();
+            REQUIRE(journal.load(year_start).size() == restart_read.size());
+            into.push_back(ms_since(t));
+        };
+        for (int i = 0; i < 5; ++i) {
+            timed(with);
+            REQUIRE(user->db().exec("DROP INDEX order_event_state"));
+            timed(without);
+            REQUIRE(user->db().exec("CREATE INDEX order_event_state ON order_event(order_ref, id) WHERE state IS NOT NULL"));
+        }
+        std::sort(with.begin(), with.end());
+        std::sort(without.begin(), without.end());
+        std::printf("[bench] history n=%d: one order %.3f ms; restart read without order_event_state %.1f ms, with it %.1f ms\n", n, one_ms,
+                    without[2], with[2]);
 
         t0 = std::chrono::steady_clock::now();
         auto svc = std::make_unique<orders::OrderService>(hub, journal, user.get());

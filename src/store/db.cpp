@@ -153,10 +153,11 @@ bool migrate(Db& db, const std::vector<QString>& migrations, QString* error, int
         db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
         const QString bak = db.path() + ".bak-v" + QString::number(from);
         QFile::remove(bak);
-        QFile::copy(db.path(), bak);
+        if (!QFile::copy(db.path(), bak)) qWarning() << "no copy of the store from before the update:" << bak;
     }
     for (int v = from; v < static_cast<int>(migrations.size()); ++v) {
         Transaction tx(db);
+        if (db.user_version() > v) continue;  // another window of the app made this step while this one waited for the lock
         if (!db.exec(migrations[static_cast<std::size_t>(v)], error)) return false;
         db.set_user_version(v + 1);
         if (!tx.commit()) return false;

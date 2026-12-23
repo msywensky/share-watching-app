@@ -320,7 +320,7 @@ flowchart LR
 |---|---|---|---|---|
 | Account lost from the login | `rebuild_accounts` (`order_ticket.cpp:300-325`), `ticket.account.gone` (`:586-591`) | Ticket; the draft is never moved to another account | GUI | none |
 | Account and broker (`broker.none`, `broker.blocked`, `account.missing`, `account.unknown`, `account.live`, `account.off`) | `OrderService::account_refusal` (`order_service.cpp:393-418`) | Ticket issue list; `account.off` links to Settings → Trading (`order_ticket.cpp:666`) | GUI | none |
-| Live sign-off | `trading.ini` (`main.cpp:324-325`) → `account.live` (`order_service.cpp:410-411`); Settings → Trading greys the box (`dialogs.cpp:1493`) | Ticket; Settings → Trading | GUI | none. The sign-off is outside SQLite (`orm.json` observation 7). `setting.trading_enabled` cannot be switched on for that account (`dialogs.cpp:1545`) |
+| Live sign-off | `trading.ini` (`main.cpp:324-325`) → `account.live` (`order_service.cpp:410-411`); Settings → Trading greys the box (`dialogs.cpp:1493`) | Ticket; Settings → Trading | GUI | none. The sign-off is outside SQLite (`orm.json`, "Live sign-off is outside the model"). `setting.trading_enabled` cannot be switched on for that account (`dialogs.cpp:1545`) |
 | Contract and size | `validate_order` (`order_service.cpp:492-513`) | Ticket | GUI | none |
 | Price, session, quote | `validate_order` (`order_service.cpp:518-546`) | Ticket | GUI | none |
 | Covered close and limits | `available_to_close` (`order_service.cpp:338-362`), `validate_order` (`:548-579`); limits from `setting.trading_max_*` (`:147-156`) | Ticket | GUI | none |
