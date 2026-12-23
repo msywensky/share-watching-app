@@ -1701,6 +1701,7 @@ TEST_CASE("the fills read takes every page, not only the first hundred", "[alpac
     REQUIRE(swa_test::conformance::wait([&] { return r.has_value(); }, 6000));
     CHECK(r->ok);
     CHECK(rig.book.fill_reads - reads_before == 3);  // 100 + 100 + 50
+    swa_test::conformance::wait([&] { return rec.execs.size() >= 250; });  // they are delivered after the answer
     CHECK(rec.execs.size() == 250);
 }
 
