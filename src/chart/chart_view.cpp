@@ -19,6 +19,7 @@
 #include <cmath>
 #include <numeric>
 
+#include "base/format.hpp"
 #include "history/transforms.hpp"
 
 namespace swa::chart {
@@ -135,7 +136,7 @@ void ChartView::update_axis_width() {
     }
     if (std::isfinite(lo) && std::isfinite(hi)) {
         const double pad = (hi - lo) * 0.1;
-        for (double v : {hi + pad, lo - pad, lo}) widest = std::max(widest, advance(format_price(v, decimals_)));
+        for (double v : {hi + pad, lo - pad, lo}) widest = std::max(widest, advance(fmt::price(v, decimals_)));
     }
     axis_w_ = widest + 14;
 }
@@ -1062,7 +1063,7 @@ void ChartView::render_chart_layer(QPainter& p, const Pane& pane, const LayerSta
         p.setPen(QPen(extended_colour(), 1, Qt::DotLine));
         const double y = y_of(pane, ev);
         p.drawLine(QPointF(pane.plot.left(), y), QPointF(pane.plot.right(), y));
-        push_log("extended line " + format_price(ev, decimals_));
+        push_log("extended line " + fmt::plain(ev, decimals_));
     }
 }
 
@@ -1562,7 +1563,7 @@ void ChartView::render_drawing(QPainter& p, const Pane& pane, const Drawing& d, 
             break;
         case DrawTool::HorizontalLine:
             p.drawLine(QPointF(r.left(), pts[0].y()), QPointF(r.right(), pts[0].y()));
-            p.drawText(QPointF(r.right() - 70, pts[0].y() - 3), format_price(d.anchors[0].price, decimals_));
+            p.drawText(QPointF(r.right() - 70, pts[0].y() - 3), fmt::price(d.anchors[0].price, decimals_));
             break;
         case DrawTool::HorizontalRay:
             p.drawLine(pts[0], QPointF(r.right(), pts[0].y()));
@@ -1621,7 +1622,7 @@ void ChartView::render_drawing(QPainter& p, const Pane& pane, const Drawing& d, 
                     p.setPen(QPen(lv.color, d.width, pen_style(d.line_style)));
                     p.drawLine(QPointF(xl, y), QPointF(xr, y));
                     p.drawText(QPointF(xl + 4, y - 3),
-                               QString("%1  (%2)").arg(lv.value, 0, 'f', 3).arg(format_price(price_of(lv.value), decimals_)));
+                               QString("%1  (%2)").arg(fmt::number(lv.value, 3), fmt::price(price_of(lv.value), decimals_)));
                 }
                 p.setPen(QPen(d.color, 1, Qt::DashLine));
                 p.drawLine(pts[0], pts[1]);
@@ -1659,7 +1660,7 @@ void ChartView::render_drawing(QPainter& p, const Pane& pane, const Drawing& d, 
                 const double pct = d.anchors[0].price != 0 ? 100.0 * dp / d.anchors[0].price : NAN;
                 const int bars = int(std::round(index_at(pts[1].x()) - index_at(pts[0].x())));
                 p.drawText(box.adjusted(4, 4, -4, -4), Qt::AlignCenter,
-                           QString("%1 (%2%)\n%3 bars").arg(format_price(dp, decimals_)).arg(pct, 0, 'f', 2).arg(bars));
+                           QString("%1 (%2%)\n%3 bars").arg(fmt::price(dp, decimals_)).arg(fmt::number(pct, 2)).arg(bars));
             }
             break;
         case DrawTool::None: break;
@@ -1882,7 +1883,7 @@ void ChartView::render_order_lines(QPainter& p, const Pane& pane) {
                     p.drawText(tr, Qt::AlignCenter, l.was_text);
                     p.setFont(font());
                 }
-                push_log(QString("order ghost %1 %2").arg(l.order_ref.left(8), format_price(l.was, decimals_)));
+                push_log(QString("order ghost %1 %2").arg(l.order_ref.left(8), fmt::plain(l.was, decimals_)));
             }
         }
         order_axis_tags_.push_back({y, i});
@@ -1890,7 +1891,7 @@ void ChartView::render_order_lines(QPainter& p, const Pane& pane) {
         push_log(QString("order line %1 role %2 %3 %4%5%6%7")
                      .arg(l.order_ref.left(8))
                      .arg(int(l.role))
-                     .arg(format_price(l.price, decimals_))
+                     .arg(fmt::plain(l.price, decimals_))
                      .arg(l.outside ? "outside" : "app")
                      .arg(l.draft ? " draft" : "")
                      .arg(l.grip ? " grip" : "")
@@ -2143,7 +2144,7 @@ void ChartView::render_trades_layer(QPainter& p, const Pane& pane, const LayerSt
                                .arg(mg.above ? "above" : "below")
                                .arg(mg.off)
                                .arg(c.name());
-            if (!m.option && std::isfinite(m.price)) line += " tick " + format_price(m.price, decimals_);
+            if (!m.option && std::isfinite(m.price)) line += " tick " + fmt::plain(m.price, decimals_);
             if (m.ring) line += " ring";
             if (mg.outside) line += " outside";
             push_log(line);
@@ -2529,8 +2530,8 @@ void ChartView::render_y_axis(QPainter& p, const Pane& pane) {
         for (double v = std::ceil(pane.vmin / step) * step; v <= pane.vmax; v += step) {
             const double y = y_of(pane, v);
             if (y < pane.plot.top() + 6 || y > pane.plot.bottom() - 6) continue;
-            QString label = format_price(v, dec);
-            if (pane.id != 0 && std::fabs(v) >= 1e6) label = QString::number(v / 1e6, 'f', 1) + "M";
+            QString label = fmt::price(v, dec);
+            if (pane.id != 0 && std::fabs(v) >= 1e6) label = fmt::number(v / 1e6, 1) + "M";
             p.drawText(QRectF(pane.axis.left() + 4, y - line_h_ / 2.0, axis_w_ - 6, line_h_), Qt::AlignLeft | Qt::AlignVCenter, label);
         }
     }
@@ -2540,8 +2541,8 @@ void ChartView::render_y_axis(QPainter& p, const Pane& pane) {
             const QRectF r(pane.axis.left(), ty - line_h_ / 2.0 - 1, axis_w_, line_h_ + 2);
             p.fillRect(r, trade_colour(TradeColourRole::Open));
             p.setPen(Qt::black);
-            p.drawText(r.adjusted(4, 0, -2, 0), Qt::AlignLeft | Qt::AlignVCenter, format_price(price, decimals_));
-            push_log("trade axis tag " + format_price(price, decimals_));
+            p.drawText(r.adjusted(4, 0, -2, 0), Qt::AlignLeft | Qt::AlignVCenter, fmt::price(price, decimals_));
+            push_log("trade axis tag " + fmt::plain(price, decimals_));
         }
     // Order lines' axis tags (B5), in each line's colour.
     if (pane.id == 0)
@@ -2553,8 +2554,8 @@ void ChartView::render_y_axis(QPainter& p, const Pane& pane) {
             if (l.outside) c.setAlpha(110);
             p.fillRect(r, c);
             p.setPen(theme_.dark ? QColor(16, 18, 22) : QColor(Qt::white));
-            p.drawText(r.adjusted(4, 0, -2, 0), Qt::AlignLeft | Qt::AlignVCenter, format_price(order_axis_prices_[k], decimals_));
-            push_log("order axis tag " + format_price(order_axis_prices_[k], decimals_));
+            p.drawText(r.adjusted(4, 0, -2, 0), Qt::AlignLeft | Qt::AlignVCenter, fmt::price(order_axis_prices_[k], decimals_));
+            push_log("order axis tag " + fmt::plain(order_axis_prices_[k], decimals_));
         }
     const double ev = extended_value();
     const bool ext_tag = pane.id == 0 && last_real(bars_) && std::isfinite(ev) && chart_visible();
@@ -2565,8 +2566,8 @@ void ChartView::render_y_axis(QPainter& p, const Pane& pane) {
         const QColor c = last.c >= last.o ? cfg_.up : cfg_.down;
         p.fillRect(QRectF(pane.axis.left(), y - line_h_ / 2.0 - 1, axis_w_, line_h_ + 2), c);
         p.setPen(Qt::white);
-        p.drawText(QRectF(pane.axis.left() + 4, y - line_h_ / 2.0 - 1, axis_w_ - 6, line_h_ + 2), Qt::AlignLeft | Qt::AlignVCenter, format_price(last.c, decimals_));
-        push_log("last price tag " + format_price(last.c, decimals_));
+        p.drawText(QRectF(pane.axis.left() + 4, y - line_h_ / 2.0 - 1, axis_w_ - 6, line_h_ + 2), Qt::AlignLeft | Qt::AlignVCenter, fmt::price(last.c, decimals_));
+        push_log("last price tag " + fmt::plain(last.c, decimals_));
     }
     // The Pre/Post price: an orange tag with its Pre or Post tab just inside the plot, drawn last as the newest price.
     if (ext_tag) {
@@ -2584,11 +2585,11 @@ void ChartView::render_y_axis(QPainter& p, const Pane& pane) {
             p.fillPath(tab, c);
             p.fillRect(r, c);
             p.setPen(Qt::black);
-            p.drawText(r.adjusted(4, 0, -2, 0), Qt::AlignLeft | Qt::AlignVCenter, format_price(ev, decimals_));
+            p.drawText(r.adjusted(4, 0, -2, 0), Qt::AlignLeft | Qt::AlignVCenter, fmt::price(ev, decimals_));
             p.setFont(f);
             p.drawText(QRectF(r.left() - tw, r.top(), tw, r.height()), Qt::AlignCenter, word);
             p.setFont(font());
-            push_log(QString("extended tag %1 %2%3").arg(word, format_price(ev, decimals_), ext_.on_chart ? " on chart" : ""));
+            push_log(QString("extended tag %1 %2%3").arg(word, fmt::plain(ev, decimals_), ext_.on_chart ? " on chart" : ""));
         }
     }
     if (pane.id == 0 && !currency_label_.isEmpty()) {
@@ -2680,17 +2681,17 @@ void ChartView::render_overlay(QPainter& p) {
         const auto& b = bars_[idx];
         // The day's change (since the previous session's close) at this bar, ahead of the OHLC values.
         if (double pct = day_change(idx); std::isfinite(pct)) {
-            pct = std::round(pct * 100.0) / 100.0;  // as shown, so -0.001 % reads +0.00 %, not −0.00 %
-            const QString change = QString("%1%2%").arg(pct >= 0 ? "+" : "−").arg(std::abs(pct), 0, 'f', 2);
+            pct = std::round(pct * 100.0) / 100.0;  // as shown, so -0.001 % reads +0.00 %, not -0.00 %
+            const QString change = fmt::number_signed(pct, 2) + "%";
             p.setPen(pct >= 0 ? cfg_.up : cfg_.down);
             p.drawText(QPointF(hx, y), fit(change));
             hx += QFontMetrics(font()).horizontalAdvance(change) + 10;
         }
         const QColor c = b.c >= b.o ? cfg_.up : cfg_.down;
         p.setPen(c);
-        QString ohlc = QString("O %1  H %2  L %3  C %4").arg(format_price(b.o, decimals_), format_price(b.h, decimals_),
-                                                               format_price(b.l, decimals_), format_price(b.c, decimals_));
-        if (std::isfinite(b.v)) ohlc += QString("  V %1").arg(QLocale::c().toString(b.v, 'f', 0));
+        QString ohlc = QString("O %1  H %2  L %3  C %4").arg(fmt::price(b.o, decimals_), fmt::price(b.h, decimals_),
+                                                               fmt::price(b.l, decimals_), fmt::price(b.c, decimals_));
+        if (std::isfinite(b.v)) ohlc += QString("  V %1").arg(fmt::number(b.v, 0));
         // Bars built from the live feed: the stream carries only part of the market's trades, so
         // their volume may differ from the provider's history bars.
         const bool live_bar = series_ && time_axis_ && !series_->tail.isEmpty() && idx >= series_->count() - series_->tail.size();
@@ -2764,7 +2765,7 @@ void ChartView::render_overlay(QPainter& p) {
                 QColor c(o["color"].toString());
                 if (!c.isValid()) c = qc(pd.color);
                 c.setAlpha(255);
-                put("  " + (std::isfinite(v) ? format_price(v, pn->id == 0 ? decimals_ : 2) : QStringLiteral("—")), c);
+                put("  " + (std::isfinite(v) ? fmt::price(v, pn->id == 0 ? decimals_ : 2) : QStringLiteral("—")), c);
             }
         }
         QString tail;
@@ -2842,7 +2843,7 @@ void ChartView::render_overlay(QPainter& p) {
         p.fillRect(QRectF(width() - axis_w_, mouse_.y() - line_h_ / 2.0 - 1, axis_w_, line_h_ + 2), theme_.label_bg);
         p.setPen(Qt::white);
         p.drawText(QRectF(width() - axis_w_ + 4, mouse_.y() - line_h_ / 2.0 - 1, axis_w_ - 6, line_h_ + 2), Qt::AlignLeft | Qt::AlignVCenter,
-                   format_price(v, pn->id == 0 ? decimals_ : 2));
+                   fmt::price(v, pn->id == 0 ? decimals_ : 2));
     }
     if (idx >= 0 && idx < times_.size()) {
         const QString tl = fmt_time(times_[idx], interval_, true);
@@ -2865,13 +2866,13 @@ void ChartView::render_bracket_ghost(QPainter& p) {
     const QColor c = trade_colour(TradeColourRole::Buy);
     p.setPen(QPen(c, 1.5, Qt::DashLine));
     p.drawLine(QPointF(main->plot.left(), mouse_.y()), QPointF(main->plot.right(), mouse_.y()));
-    const QString text = "Bracket " + format_price(*v, decimals_);
+    const QString text = "Bracket " + fmt::price(*v, decimals_);
     const double w = QFontMetricsF(font()).horizontalAdvance(text) + 12;
     const QRectF r(main->plot.right() - w - 4, mouse_.y() - line_h_ - 4, w, line_h_ + 2);
     p.fillRect(r, c);
     p.setPen(Qt::white);
     p.drawText(r, Qt::AlignCenter, text);
-    overlay_log_ << "bracket ghost " + format_price(*v, decimals_);
+    overlay_log_ << "bracket ghost " + fmt::plain(*v, decimals_);
 }
 
 QString ChartView::input_summary(const tc::StudyDescriptor& desc, const QJsonObject& inputs) {
@@ -2892,7 +2893,7 @@ QString ChartView::input_summary(const tc::StudyDescriptor& desc, const QJsonObj
             if (in.key == "offset" && n == 0) continue;  // a zero offset says nothing
             text = QString::number(n);
         } else if (type == "float") {
-            text = QString::number(v.isDouble() ? v.toDouble() : in.default_value.get<double>(), 'g', 6);
+            text = fmt::decimal(v.isDouble() ? v.toDouble() : in.default_value.get<double>(), 0, 6);
         } else {
             const QString k = v.isString() ? v.toString() : QString::fromStdString(in.default_value.get<std::string>());
             if (type == "enum" && (k == "none" || k == "off")) {  // switched off: nothing to show

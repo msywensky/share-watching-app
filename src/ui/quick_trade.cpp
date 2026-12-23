@@ -47,19 +47,6 @@ using orders::Issue;
 
 namespace {
 
-Millis wall_now() { return QDateTime::currentMSecsSinceEpoch(); }
-
-QString strike_text(double k) {
-    QString s = QString::number(k, 'f', 3);
-    while (s.contains('.') && (s.endsWith('0') || s.endsWith('.'))) s.chop(1);
-    return s;
-}
-
-QString contracts_text(double n) {
-    const QString q = QLocale().toString(n, 'g', 10);
-    return std::fabs(n - 1) < 1e-9 ? q + " contract" : q + " contracts";
-}
-
 // The chain's call and put colours (option_chain.cpp), so the panel names the side as the chain colours it.
 const QColor kCallColour(38, 166, 154), kPutColour(239, 83, 80);
 
@@ -119,8 +106,6 @@ const market::TickLadder& trigger_ladder() {
     static const market::TickLadder l{{{0.0, 0.0001}, {1.0, 0.01}}};
     return l;
 }
-
-QString signed_money(double v) { return (v < 0 ? QString::fromUtf8("−") : QString("+")) + fmt::money(std::fabs(v)); }
 
 // Which row a refusal is about (the box that turns red): 1 the take profit, 2 the stop loss, 3 both, 0 neither.
 int fault_rows(const QString& code) {
@@ -724,7 +709,7 @@ void QuickTradePanel::load(const Instrument& in, Follow mode) {
         const QString root = in.option_root.isEmpty() ? in.code : in.option_root;
         const bool call = in.right.toUpper() == QChar('C');
         contract_->setText(QString("%1 %2 <span style='color:%3'>%4</span>")
-                               .arg(root.toHtmlEscaped(), strike_text(in.strike), (call ? kCallColour : kPutColour).name(),
+                               .arg(root.toHtmlEscaped(), fmt::strike(in.strike), (call ? kCallColour : kPutColour).name(),
                                     call ? "CALL" : "PUT"));
         contract_->setToolTip(in.display_name());
         if (isVisible()) {
@@ -817,7 +802,7 @@ void QuickTradePanel::follow_price() {
 bool QuickTradePanel::price_live() const {
     if (!following_ || !is_limit()) return true;
     const Millis fresh = svc_ ? svc_->freshness_ms() : 15000;
-    return follow_problem(form_->quote(), mode_, wall_now(), fresh).isEmpty();
+    return follow_problem(form_->quote(), mode_, now_ms(), fresh).isEmpty();
 }
 
 void QuickTradePanel::field_changed() {
@@ -992,7 +977,7 @@ bool QuickTradePanel::can_send(Side side, QString* why) const {
     }
     if (is_limit() && following_) {
         const Millis fresh = svc_->freshness_ms();
-        if (const QString p = follow_problem(form_->quote(), mode_, wall_now(), fresh); !p.isEmpty()) return say(p + ": the price isn't live.");
+        if (const QString p = follow_problem(form_->quote(), mode_, now_ms(), fresh); !p.isEmpty()) return say(p + ": the price isn't live.");
     }
     if (side == Side::Sell)
         if (const QString p = sell_problem(qty_->value()); !p.isEmpty()) return say(p);
@@ -1041,7 +1026,7 @@ QString QuickTradePanel::sell_problem(double qty, bool* quiet) const {
     // 3. Whole contracts, within what isn't already in sell orders (working, pending, Unknown, or filled after the list).
     const double held = *pos;
     const double available = std::floor(svc_->available_to_close(b, a, sym) + 1e-9);
-    const auto n = [](double v) { return QLocale().toString(v, 'g', 10); };
+    const auto n = [](double v) { return fmt::quantity(v, fmt::kShareDecimals); };
     if (!(qty > 0)) return hush("Sell is off: enter a quantity.");
     if (qty > held + 1e-9) return QString("Sell is off: qty %1 is more than the %2 you hold.").arg(n(qty), n(held));
     if (qty > available + 1e-9) {
@@ -1170,12 +1155,12 @@ void QuickTradePanel::refresh_quote() {
         quote_->setText("No quote yet");
         return;
     }
-    QString t = QString("Bid %1 · Ask %2").arg(fmt::price_text(q->bid), fmt::price_text(q->ask));
+    QString t = QString("Bid %1 · Ask %2").arg(fmt::price(q->bid), fmt::price(q->ask));
     if (q->delayed) t += " · DELAYED";
     // TP / SL: the underlying's price too, which Stock price's levels and the ≈ estimates are against.
     if (tpsl_on() && underlying_.valid()) {
         const auto s = snapshot();
-        if (std::isfinite(s.und)) t += QString(" · %1 %2").arg(underlying_.code, fmt::price_text(s.und));
+        if (std::isfinite(s.und)) t += QString(" · %1 %2").arg(underlying_.code, fmt::price(s.und));
     }
     quote_->setText(t);
 }
@@ -1183,14 +1168,14 @@ void QuickTradePanel::refresh_quote() {
 void QuickTradePanel::refresh_expiry() {
     const bool have = loaded();
     const QDate e = have ? instrument().expiry : QDate();
-    expiry_->setText(e.isValid() ? QLocale(QLocale::English).toString(e, "d MMM yyyy") : QString());
+    expiry_->setText(e.isValid() ? fmt::english_dates().toString(e, "d MMM yyyy") : QString());
     expiry_highlight_ = have && e.isValid() && chain_expiry_.isValid() && chain_expiry_ != e;
     const auto t = order_tones(palette());
     const QColor muted = mix_colour(palette().color(QPalette::Window), palette().color(QPalette::WindowText), 0.62);
     const QString css = expiry_highlight_ ? QString("color: %1; font-weight: bold;").arg(t.warn.name()) : QString("color: %1;").arg(muted.name());
     if (expiry_->styleSheet() != css) expiry_->setStyleSheet(css);
     expiry_->setToolTip(expiry_highlight_ ? QString("The chain is showing %1; this contract expires %2")
-                                                .arg(QLocale(QLocale::English).toString(chain_expiry_, "d MMM yyyy"), expiry_->text())
+                                                .arg(fmt::english_dates().toString(chain_expiry_, "d MMM yyyy"), expiry_->text())
                                           : QString());
 }
 
@@ -1222,20 +1207,20 @@ void QuickTradePanel::refresh_held() {
         return;
     }
     const double p = *pos;
-    if (std::fabs(p) < 1e-9) held_->setText(contracts_text(0));
-    else if (p < 0) held_->setText(QString("%1 short").arg(QLocale().toString(-p, 'g', 10)));
+    if (std::fabs(p) < 1e-9) held_->setText(fmt::plural(0, "contract", "contracts"));
+    else if (p < 0) held_->setText(QString("%1 short").arg(fmt::quantity(-p, fmt::kShareDecimals)));
     else {
         // QB3: what the bracket exits hold, each bracket once at its larger exit (never position − available, which also
         // holds other sells and fills the positions haven't caught up with), then the other sells.
-        const auto n = [](double v) { return QLocale().toString(v, 'g', 10); };
+        const auto n = [](double v) { return fmt::quantity(v, fmt::kShareDecimals); };
         const QString b = selected_broker(), a = selected_account(), sym = instrument().code;
         const double working = p - svc_->available_to_close(b, a, sym);
         const double exits = std::min(svc_->bracket_exits_holding(b, a, sym), std::max(working, 0.0));
         const double other = working - exits;
         if (exits > 1e-9)
-            held_->setText(other > 1e-9 ? QString("%1 · %2 in TP/SL · %3 in other sells").arg(contracts_text(p), n(exits), n(other))
-                                        : QString("%1 · %2 in TP/SL").arg(contracts_text(p), n(exits)));
-        else held_->setText(working > 1e-9 ? QString("%1 · %2 in other sells").arg(n(p), n(working)) : contracts_text(p));
+            held_->setText(other > 1e-9 ? QString("%1 · %2 in TP/SL · %3 in other sells").arg(fmt::plural(p, "contract", "contracts"), n(exits), n(other))
+                                        : QString("%1 · %2 in TP/SL").arg(fmt::plural(p, "contract", "contracts"), n(exits)));
+        else held_->setText(working > 1e-9 ? QString("%1 · %2 in other sells").arg(n(p), n(working)) : fmt::plural(p, "contract", "contracts"));
     }
 }
 
@@ -1280,7 +1265,7 @@ void QuickTradePanel::update_status() {
     Kind kind = Kind::None;
     bool show_acks = false;
     const Millis fresh = svc_ ? svc_->freshness_ms() : 15000;
-    const QString follow_issue = following_ && is_limit() && loaded() ? follow_problem(form_->quote(), mode_, wall_now(), fresh) : QString();
+    const QString follow_issue = following_ && is_limit() && loaded() ? follow_problem(form_->quote(), mode_, now_ms(), fresh) : QString();
     QStringList warnings;
     QString refusal, notice;
     bool account_off = false;
@@ -1500,7 +1485,7 @@ QuickTradePanel::Snapshot QuickTradePanel::snapshot() const {
     const Millis fresh = svc_ ? svc_->freshness_ms() : 15000;
     auto mid_of = [fresh](const std::optional<market::MarketQuote>& q, QString* issue) {
         if (!q) return kNaN;
-        if (const QString p = follow_problem(q, Follow::Mid, wall_now(), fresh); !p.isEmpty()) {
+        if (const QString p = follow_problem(q, Follow::Mid, now_ms(), fresh); !p.isEmpty()) {
             *issue = p.left(1).toLower() + p.mid(1);
             return kNaN;
         }
@@ -1510,7 +1495,7 @@ QuickTradePanel::Snapshot QuickTradePanel::snapshot() const {
     s.mid = mid_of(form_->quote(), &s.mid_issue);
     const Instrument& in = instrument();
     if (ctx_.calendar && in.expiry.isValid())
-        s.years = std::max(ctx_.calendar->years_to_expiry(in.expiry, wall_now()), 1.0 / (365.0 * 24 * 60));
+        s.years = std::max(ctx_.calendar->years_to_expiry(in.expiry, now_ms()), 1.0 / (365.0 * 24 * 60));
     s.rate = hub::risk_free_rate(ctx_.hub ? ctx_.hub->last(hub::OptionModelTopic{}) : std::nullopt);
     if (const auto iv = option_iv(s.und, in.strike, s.years, s.rate, in.right.toUpper() == QChar('C'), s.mid)) s.iv = *iv;
     return s;
@@ -1612,13 +1597,13 @@ bool QuickTradePanel::choose_basis(TpslBasis to) {
                 const auto level = option_level_for(from.value, in.strike, s.years, s.rate, call, s.iv);
                 if (!level)
                     return stay(QString("No %1 level gives the option %2: the levels stay as they are.")
-                                    .arg(underlying_.code, fmt::price_text(from.value)));
+                                    .arg(underlying_.code, fmt::price(from.value)));
                 out.value = market::snap_trigger(*level);
             } else {
                 const double p = option_estimate(from.value, in.strike, s.years, s.rate, call, s.iv);
                 if (!std::isfinite(p))
                     return stay(QString("No option price at %1 %2: the levels stay as they are.")
-                                    .arg(underlying_.code, fmt::price_text(from.value)));
+                                    .arg(underlying_.code, fmt::price(from.value)));
                 out.value = premium_on_ladder(p);
             }
         }
@@ -1755,10 +1740,10 @@ void QuickTradePanel::refresh_tpsl() {
         QString t;
         if (stock) {
             const double est = std::isfinite(v) && s.ok() ? option_estimate(v, in.strike, s.years, s.rate, call, s.iv) : kNaN;
-            t = QString::fromUtf8("≈ ") + (std::isfinite(est) ? fmt::price_text(est) : QString::fromUtf8("—"));
+            t = QString::fromUtf8("≈ ") + (std::isfinite(est) ? fmt::price(est, 2) : QString::fromUtf8("—"));
         } else if (const double e = entry_ref(); e > 0 && std::isfinite(v)) {
             const long pct = std::lround((v / e - 1) * 100);
-            t = (pct < 0 ? QString::fromUtf8("−") : QString("+")) + QString::number(std::labs(pct)) + "%";
+            t = fmt::number_signed(double(pct), 0) + "%";
         }
         if (note->text() != t) note->setText(t);
         if (note->property("estimate").toBool() != stock) {  // an estimate is muted, as design C shows it
@@ -1897,7 +1882,7 @@ void QuickTradePanel::send_bracket() {
     // What is confirmed is what is sent: `c` is kept as it is.
     orders::BracketConfirmation shown = *c;
     // The countdown ends when the service's confirmation does (on its clock), never after.
-    shown.expires_at = wall_now() + std::clamp<Millis>(c->expires_at - svc_->clock_now(), 0, kConfirmMs);
+    shown.expires_at = now_ms() + std::clamp<Millis>(c->expires_at - svc_->clock_now(), 0, kConfirmMs);
     BracketConfirmDetails details;
     details.broker_name = broker_name();
     const auto& legs = c->legs;
@@ -1912,24 +1897,24 @@ void QuickTradePanel::send_bracket() {
     const auto s = snapshot();
     if (basis_ == TpslBasis::Premium) {
         if (std::isfinite(entry)) {
-            details.max_loss = approx + signed_money((legs[2].stop_price - entry) * units);
-            details.gain = approx + signed_money((legs[1].limit_price - entry) * units);
+            details.max_loss = approx + fmt::money_signed((legs[2].stop_price - entry) * units);
+            details.gain = approx + fmt::money_signed((legs[1].limit_price - entry) * units);
         }
     } else if (std::isfinite(entry) && s.ok()) {
         const auto& x = *d.option;
         const double at_stop = option_estimate(x.stop_level, in.strike, s.years, s.rate, call, s.iv);
         const double at_target = option_estimate(x.target_level, in.strike, s.years, s.rate, call, s.iv);
         if (std::isfinite(at_stop))
-            details.max_loss = QString::fromUtf8("≈ ") + signed_money((at_stop - entry) * units) +
-                               QString(" (estimated, if it sells near %1 at the stop's level)").arg(fmt::price_text(at_stop));
+            details.max_loss = QString::fromUtf8("≈ ") + fmt::money_signed((at_stop - entry) * units) +
+                               QString(" (estimated, if it sells near %1 at the stop's level)").arg(fmt::price(at_stop, 2));
         if (std::isfinite(at_target))
-            details.gain = QString::fromUtf8("≈ ") + signed_money((at_target - entry) * units) +
-                           QString(" (estimated, if it sells near %1 at the target's level)").arg(fmt::price_text(at_target));
+            details.gain = QString::fromUtf8("≈ ") + fmt::money_signed((at_target - entry) * units) +
+                           QString(" (estimated, if it sells near %1 at the target's level)").arg(fmt::price(at_target, 2));
     }
     QStringList now;
     if (oq && (std::isfinite(oq->bid) || std::isfinite(oq->ask)))
-        now << QString("option bid %1 · ask %2").arg(fmt::price_text(oq->bid), fmt::price_text(oq->ask));
-    if (std::isfinite(s.und)) now << QString("%1 %2").arg(underlying_.code, fmt::price_text(s.und));
+        now << QString("option bid %1 · ask %2").arg(fmt::price(oq->bid), fmt::price(oq->ask));
+    if (std::isfinite(s.und)) now << QString("%1 %2").arg(underlying_.code, fmt::price(s.und));
     details.quote_now = now.join(QString::fromUtf8(" · "));
     for (const auto& i : issues)
         if (i.level == Issue::Notice && ((i.code.endsWith("spread") && i.highlight) || i.code == "bracket.option.hours"))
@@ -1937,28 +1922,28 @@ void QuickTradePanel::send_bracket() {
     if (market_entry)
         details.cautions << QString("A market entry buys at the option's ask when it arrives, whatever it is then (%1 now). With a wide "
                                     "spread or in a fast market it can cost well above the mid.")
-                                .arg(std::isfinite(entry) ? fmt::price_text(entry) : QString("no ask"));
+                                .arg(std::isfinite(entry) ? fmt::price(entry) : QString("no ask"));
     if (basis_ == TpslBasis::Premium) {
         if (legs[2].type == OrderType::StopLimit)
             details.cautions << "A stop-limit may not fill if the option's price gaps through its limit. The position then has no stop.";
         else
             details.cautions << QString("The stop becomes a market order once triggered, and sells at the option's bid: in a fast or "
-                                        "thin market well below %1.").arg(fmt::price_text(legs[2].stop_price));
+                                        "thin market well below %1.").arg(fmt::price(legs[2].stop_price));
     } else {
         details.cautions << QString("A market exit sells at the option's bid once %1 reaches its level. In a fast market the bid can be "
                                     "far below the estimate.").arg(underlying_.code);
         if (s.ok())
-            details.cautions << QString::fromUtf8("The ≈ prices are Black-Scholes estimates at IV %1%: real fills move with volatility and decay.")
-                                    .arg(QString::number(s.iv * 100, 'f', 1));
+            details.cautions << QString::fromUtf8("The ≈ prices are Black-Scholes estimates at IV %1: real fills move with volatility and decay.")
+                                    .arg(fmt::percent(s.iv));
     }
-    const Millis at = clock ? clock() : wall_now();
+    const Millis at = clock ? clock() : now_ms();
     if (const auto end = calendar_close(ctx_.calendar)(in, at)) details.session_close = end->text;
     details.expires_today = in.expiry.isValid() && in.expiry == exchange_date(ctx_.calendar, in, at);
 
     const QString key = account_->currentData().toString() + "|" + QString::number(instrument().id);
     sending_key_ = key;
     QPointer<QuickTradePanel> self(this);
-    QPointer<BracketConfirmDialog> dlg(new BracketConfirmDialog(shown, details, wall_now, window()));
+    QPointer<BracketConfirmDialog> dlg(new BracketConfirmDialog(shown, details, now_ms, window()));
     bracket_dialog_ = dlg;
     bracket_abandoned_.clear();
     refresh();  // the fields go off while the dialog is open

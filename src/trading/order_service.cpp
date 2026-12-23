@@ -13,6 +13,7 @@
 #include <cmath>
 
 #include "base/base.hpp"
+#include "base/format.hpp"
 #include "market/symbology.hpp"
 #include "store/stores.hpp"
 
@@ -35,8 +36,7 @@ Millis start_of_year(Millis t) {
 }
 
 QString new_id() { return QUuid::createUuid().toString(QUuid::WithoutBraces); }
-QString money(double v) { return QLocale(QLocale::English).toString(v, 'f', 2); }
-QString qty_text(double v) { return QLocale(QLocale::English).toString(v, 'g', 12); }
+QString qty_text(double v) { return fmt::quantity(v, fmt::kShareDecimals); }
 QString side_text(Side s) { return s == Side::Buy ? "buy" : "sell"; }
 
 bool terminal(OrderState s) { return market::order_state_terminal(s); }
@@ -630,9 +630,9 @@ void OrderService::cover_issues(QVector<Issue>& out, const QString& broker_id, c
     const double free_cash = std::max(0.0, cash - secured);
     const double need = option->strike * need_qty * mult;
     if (need > free_cash + kEps)
-        warn("cover.put", tr("Short put not secured by cash: it needs $%1, and $%2 is free ($%3 cash, $%4 already secures short "
+        warn("cover.put", tr("Short put not secured by cash: it needs %1, and %2 is free (%3 cash, %4 already secures short "
                              "puts or working put sales). Acknowledge to send it anyway.")
-                              .arg(money(need), money(free_cash), money(cash), money(secured)));
+                              .arg(fmt::money(need), fmt::money(free_cash), fmt::money(cash), fmt::money(secured)));
 }
 
 std::optional<double> OrderService::estimate_price(const Instrument& in, market::Side side) const {
@@ -1028,8 +1028,8 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
         const bool wrong = r.side == Side::Buy ? r.limit_price < r.stop_price - kEps : r.limit_price > r.stop_price + kEps;
         if (wrong)
             add(Issue::Refusal, "stoplimit.side",
-                r.side == Side::Buy ? tr("A buy stop-limit's limit (%1) can't be below its stop (%2).").arg(r.limit_price).arg(r.stop_price)
-                                    : tr("A sell stop-limit's limit (%1) can't be above its stop (%2).").arg(r.limit_price).arg(r.stop_price));
+                r.side == Side::Buy ? tr("A buy stop-limit's limit (%1) can't be below its stop (%2).").arg(fmt::price(r.limit_price), fmt::price(r.stop_price))
+                                    : tr("A sell stop-limit's limit (%1) can't be above its stop (%2).").arg(fmt::price(r.limit_price), fmt::price(r.stop_price)));
     }
     // An amend that keeps the stop isn't checked against the market again: the stop was checked when it was set, and the
     // market may since have touched it (a triggered stop-limit is a working limit order whose limit can still change).
@@ -1052,8 +1052,8 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
                 add(Issue::Notice, "stop.quote", tr("No quote to check the stop price against: it may trigger at once."));
         } else if (r.side == Side::Buy ? r.stop_price <= *mkt + kEps : r.stop_price >= *mkt - kEps) {
             add(Issue::Refusal, "stop.side",
-                r.side == Side::Buy ? tr("A buy stop at %1 is at or below the ask (%2), so it would trigger at once.").arg(r.stop_price).arg(*mkt)
-                                    : tr("A sell stop at %1 is at or above the bid (%2), so it would trigger at once.").arg(r.stop_price).arg(*mkt));
+                r.side == Side::Buy ? tr("A buy stop at %1 is at or below the ask (%2), so it would trigger at once.").arg(fmt::price(r.stop_price), fmt::price(*mkt))
+                                    : tr("A sell stop at %1 is at or above the bid (%2), so it would trigger at once.").arg(fmt::price(r.stop_price), fmt::price(*mkt)));
         } else {
             add(Issue::Pass, "stop.side", tr("Stop on the right side of the market"));
         }
@@ -1131,9 +1131,9 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
         } else {
             const double notional = r.quantity * *price * mult;
             if (notional > limits_.max_notional + kEps)
-                add(Issue::Refusal, "limit.notional", tr("Estimated value $%1 is above the $%2 limit per order.").arg(money(notional), money(limits_.max_notional)), "trading");
+                add(Issue::Refusal, "limit.notional", tr("Estimated value %1 is above the %2 limit per order.").arg(fmt::money(notional), fmt::money(limits_.max_notional)), "trading");
             else if (r.quantity <= max_qty + kEps)
-                add(Issue::Pass, "limit.ok", tr("Estimated value $%1, within the limits").arg(money(notional)));
+                add(Issue::Pass, "limit.ok", tr("Estimated value %1, within the limits").arg(fmt::money(notional)));
         }
     }
     // An Unknown order for the same instrument, side and account blocks a duplicate until it is resolved.
@@ -1159,21 +1159,21 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
         if (market_side && *market_side > 0) {
             const double through = r.side == Side::Buy ? (r.limit_price - *market_side) / *market_side : (*market_side - r.limit_price) / *market_side;
             if (through > kThroughPct)
-                add(Issue::Notice, "price.through", tr("The limit is %1% through the market (%2 %3).")
-                                                        .arg(QString::number(through * 100, 'f', 1), r.side == Side::Buy ? tr("ask") : tr("bid"))
-                                                        .arg(*market_side));
+                add(Issue::Notice, "price.through", tr("The limit is %1 through the market (%2 %3).")
+                                                        .arg(fmt::percent(through), r.side == Side::Buy ? tr("ask") : tr("bid"),
+                                                             fmt::price(*market_side)));
         }
     }
     if (q && option && std::isfinite(q->bid) && std::isfinite(q->ask) && q->bid > 0 && q->ask >= q->bid) {
         const double mid = (q->bid + q->ask) / 2;
         const double pct = (q->ask - q->bid) / mid;
-        add(Issue::Notice, "spread", tr("Spread %1 (%2% of the mid)").arg(QString::number(q->ask - q->bid, 'f', 2), QString::number(pct * 100, 'f', 1)),
+        add(Issue::Notice, "spread", tr("Spread %1 (%2 of the mid)").arg(fmt::price(q->ask - q->bid), fmt::percent(pct)),
             {}, pct > kWideSpreadPct);
     }
     if (q && q->delayed) add(Issue::Notice, "quote.delayed", tr("The quote shown is delayed."));
     // The same order again within 5 s asks first.
     if (d.kind == market::OrderOp::Place && !exit) {
-        const QString key = QString("%1|%2|%3|%4|%5|%6").arg(broker_id, account, r.instrument.code, side_text(r.side), qty_text(r.quantity))
+        const QString key = QString("%1|%2|%3|%4|%5|%6").arg(broker_id, account, r.instrument.code, side_text(r.side), QString::number(r.quantity, 'g', 12))
                                 .arg(price_key(r));
         for (const auto& rec : recent_)
             if (rec.key == key && t - rec.at < kDuplicateMs) {
@@ -1394,7 +1394,7 @@ SubmitResult OrderService::send(const Draft& d, const QJsonObject& acks, const Q
     }
     if (d.kind == market::OrderOp::Place) {
         const auto& r = op.request;
-        recent_.push_back({QString("%1|%2|%3|%4|%5|%6").arg(broker_id, op.account, r.instrument.code, side_text(r.side), qty_text(r.quantity))
+        recent_.push_back({QString("%1|%2|%3|%4|%5|%6").arg(broker_id, op.account, r.instrument.code, side_text(r.side), QString::number(r.quantity, 'g', 12))
                                .arg(price_key(r)),
                            t});
         recent_.erase(std::remove_if(recent_.begin(), recent_.end(), [t](const Recent& x) { return t - x.at > kDuplicateMs; }), recent_.end());
@@ -1404,7 +1404,7 @@ SubmitResult OrderService::send(const Draft& d, const QJsonObject& acks, const Q
         return res;
     }
     qInfo().noquote() << "Order:" << op_kind_name(op.kind) << op.request.instrument.code << side_text(op.request.side)
-                      << qty_text(op.request.quantity) << "account" << base::mask_account(op.account) << "ref" << op.request.order_ref;
+                      << QString::number(op.request.quantity, 'g', 12) << "account" << base::mask_account(op.account) << "ref" << op.request.order_ref;
     const QString ref = op.request.order_ref;
     const QString op_id = op.op_id;
     const auto kind = op.kind;
@@ -1657,8 +1657,8 @@ void OrderService::bracket_price_issues(QVector<Issue>& out, const market::Order
     auto refuse = [&](const QString& code, const QString& text) { out.push_back(Issue{Issue::Refusal, code, text, {}, false}); };
     // The exits never cross: a buy bracket's stop below its target, a sell bracket's above.
     if (buy ? !(stop < target - kEps) : !(stop > target + kEps))
-        refuse("bracket.exits.order", buy ? tr("The stop loss (%1) must be below the take profit (%2).").arg(stop).arg(target)
-                                          : tr("The stop loss (%1) must be above the take profit (%2).").arg(stop).arg(target));
+        refuse("bracket.exits.order", buy ? tr("The stop loss (%1) must be below the take profit (%2).").arg(fmt::price(stop), fmt::price(target))
+                                          : tr("The stop loss (%1) must be above the take profit (%2).").arg(fmt::price(stop), fmt::price(target)));
     // Once the entry has filled, its price no longer bounds the exits: a stop moved past it locks in a gain.
     if (!entry_filled) {
         const auto range = entry_range(entry);
@@ -1667,8 +1667,8 @@ void OrderService::bracket_price_issues(QVector<Issue>& out, const market::Order
         } else {
             const auto [lo, hi] = *range;
             if (buy ? !(stop < lo - kEps) : !(stop > hi + kEps))
-                refuse("bracket.stop", buy ? tr("A buy bracket's stop loss (%1) must be below its entry (%2).").arg(stop).arg(lo)
-                                           : tr("A sell bracket's stop loss (%1) must be above its entry (%2).").arg(stop).arg(hi));
+                refuse("bracket.stop", buy ? tr("A buy bracket's stop loss (%1) must be below its entry (%2).").arg(fmt::price(stop), fmt::price(lo))
+                                           : tr("A sell bracket's stop loss (%1) must be above its entry (%2).").arg(fmt::price(stop), fmt::price(hi)));
             if (buy ? !(target > hi + kEps) : !(target < lo - kEps))
                 refuse("bracket.target", buy ? tr("A buy bracket's take profit (%1) must be above its entry (%2).").arg(target).arg(hi)
                                              : tr("A sell bracket's take profit (%1) must be below its entry (%2).").arg(target).arg(lo));
@@ -1869,9 +1869,9 @@ Reach reach_of(const std::optional<market::MarketQuote>& q, double now_price, ma
     if (two_sided) seen << (q->bid + q->ask) / 2;
     if (two_sided && method == market::TriggerMethod::Last) seen << q->bid << q->ask;
     Reach r{*std::min_element(seen.cbegin(), seen.cend()), *std::max_element(seen.cbegin(), seen.cend()),
-            QString::number(now_price, 'f', 2)};
+            fmt::price(now_price, 2)};
     if (two_sided && method == market::TriggerMethod::Last)
-        r.at += QStringLiteral(" (%1 × %2)").arg(QString::number(q->bid, 'f', 2), QString::number(q->ask, 'f', 2));
+        r.at += QStringLiteral(" (%1 × %2)").arg(fmt::price(q->bid, 2), fmt::price(q->ask, 2));
     return r;
 }
 }  // namespace
@@ -1898,8 +1898,8 @@ void OrderService::trigger_move_issues(QVector<Issue>& out, const market::OrderR
     const auto& t = *r.trigger;
     if (!market::on_trigger_grid(t.price)) {
         out.push_back(Issue{Issue::Refusal, "trigger.tick", tr("%1 isn't a price %2 is quoted at (nearest: %3).")
-                                                                 .arg(QString::number(t.price, 'f', 6), t.symbol,
-                                                                      QString::number(market::snap_trigger(t.price), 'f', 2)), {}, false});
+                                                                 .arg(fmt::decimal(t.price, 2, 6), t.symbol,
+                                                                      fmt::price(market::snap_trigger(t.price))), {}, false});
         return;
     }
     if (trigger_now_issues(out, t, broker_id, "trigger", {}))
@@ -1944,13 +1944,13 @@ void OrderService::option_bracket_issues(QVector<Issue>& out, const OptionExits&
             levels = false;
         } else if (!market::on_trigger_grid(level)) {
             refuse(code + ".trigger.tick", tr("%1: %2 isn't a price %3 is quoted at (nearest: %4).")
-                                               .arg(name, QString::number(level, 'f', 6), sym, QString::number(market::snap_trigger(level), 'f', 2)));
+                                               .arg(name, fmt::decimal(level, 2, 6), sym, fmt::price(market::snap_trigger(level))));
             levels = false;
         }
     }
     if (levels && (up ? !(sl < tp - kEps) : !(sl > tp + kEps)))
-        refuse("bracket.exits.order", up ? tr("The stop loss's level (%1) must be below the take profit's (%2).").arg(sl).arg(tp)
-                                         : tr("The stop loss's level (%1) must be above the take profit's (%2).").arg(sl).arg(tp));
+        refuse("bracket.exits.order", up ? tr("The stop loss's level (%1) must be below the take profit's (%2).").arg(fmt::price(sl), fmt::price(tp))
+                                         : tr("The stop loss's level (%1) must be above the take profit's (%2).").arg(fmt::price(sl), fmt::price(tp)));
     // The broker's data and the levels against it: a level the underlying has already reached fires as soon as the entry
     // fills. Each level is checked against both the last trade and the mid, whichever the exits watch.
     QString why;
@@ -2043,7 +2043,7 @@ void OrderService::premium_stop_bid_issues(QVector<Issue>& out, const market::Or
     if (sl.stop_price >= *bid.price - kEps)
         out.push_back(Issue{Issue::Refusal, "stop_loss.stop.side",
                             tr("Stop loss: at %1 it is at or above the option's bid (%2). When the entry fills it would trigger at "
-                               "once and sell at the bid.").arg(sl.stop_price).arg(*bid.price), {}, false});
+                               "once and sell at the bid.").arg(fmt::price(sl.stop_price), fmt::price(*bid.price)), {}, false});
 }
 
 std::function<QString()> OrderService::premium_write_check(const market::OrderRequest& e) const {
@@ -2102,7 +2102,7 @@ void OrderService::entry_fill_stop_issues(QVector<Issue>& out, const market::Ord
     if (sl.side == Side::Sell ? sl.stop_price >= *check.price - kEps : sl.stop_price <= *check.price + kEps)
         out.push_back(Issue{Issue::Refusal, "stop_loss.stop.side",
                             tr("Stop loss: at %1 it is at or through the market (%2), so it would trigger as soon as the entry "
-                               "fills.").arg(sl.stop_price).arg(*check.price), {}, false});
+                               "fills.").arg(fmt::price(sl.stop_price), fmt::price(*check.price)), {}, false});
 }
 
 std::optional<BracketConfirmation> OrderService::confirm_bracket(const BracketDraft& d, const QSet<QString>& acks, QVector<Issue>* issues) {
@@ -2223,14 +2223,14 @@ BracketSubmitResult OrderService::send_bracket(std::array<market::OrderRequest, 
         res.order_refs[k] = o.order_ref;
     }
     const auto& e = legs[0];
-    recent_.push_back({QString("%1|%2|%3|%4|%5|%6").arg(broker_id, account, e.instrument.code, side_text(e.side), qty_text(e.quantity))
+    recent_.push_back({QString("%1|%2|%3|%4|%5|%6").arg(broker_id, account, e.instrument.code, side_text(e.side), QString::number(e.quantity, 'g', 12))
                            .arg(price_key(e)),
                        t});
     if (crash_ && crash_(CrashPoint::AfterIntent)) {
         res.message = "stopped after the intent commit (test)";
         return res;
     }
-    qInfo().noquote() << "Order: bracket" << e.instrument.code << side_text(e.side) << qty_text(e.quantity) << "account"
+    qInfo().noquote() << "Order: bracket" << e.instrument.code << side_text(e.side) << QString::number(e.quantity, 'g', 12) << "account"
                       << base::mask_account(account) << "bracket" << bracket_id;
     std::array<QString, 3> refs, op_ids;
     for (int k = 0; k < 3; ++k) {

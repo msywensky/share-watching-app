@@ -111,7 +111,7 @@ TEST_CASE("a bracket draws three lines: the entry in its side's colour, the targ
     CHECK(sl->colour == TradeColourRole::Loss);
     CHECK(sl->price == Catch::Approx(9.60));
     CHECK(sl->text == "SL SELL STP 10 9.60");
-    CHECK(sl->pnl == QString::fromUtf8("−$3.00 · −1.0R"));
+    CHECK(sl->pnl == QString::fromUtf8("-$3.00 · -1.0R"));
     for (const auto& l : o.lines) {
         CHECK(l.grip);
         CHECK(l.cancellable);
@@ -220,7 +220,7 @@ chart::OrderOverlay two_lines() {
     sl.grip = true;
     sl.cancellable = true;
     sl.text = "SL SELL STP 10 9.70";
-    sl.pnl = QString::fromUtf8("−$3.00 · −1.0R");
+    sl.pnl = QString::fromUtf8("-$3.00 · -1.0R");
     sl.state = "HELD";
     sl.flag = "Position 5, exits for 10";
     o.lines = {out, sl};

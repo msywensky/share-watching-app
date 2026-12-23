@@ -19,10 +19,12 @@
 #include <cmath>
 
 #include "base/base.hpp"
+#include "base/format.hpp"
 #include "market/market.hpp"
 #include "market/symbology.hpp"
 #include "portfolio/portfolio.hpp"
 #include "ui/column_chooser.hpp"
+#include "ui/format.hpp"
 #include "ui/link_button.hpp"
 #include "ui/order_ticket.hpp"
 #include "ui/panels.hpp"
@@ -34,37 +36,9 @@ namespace {
 const QString kDash = QString::fromUtf8("\xE2\x80\x94");  // —
 const QColor kUp{38, 166, 154}, kDown{239, 83, 80}, kLiveDot{41, 98, 255};
 
-QString money(std::optional<double> v, int decimals = 2) {
-    if (!v || !std::isfinite(*v)) return kDash;
-    return QLocale(QLocale::English).toString(*v, 'f', decimals);
-}
-
-// Prices: 2 decimals, up to 4 when the value needs them (option premiums, sub-dollar stocks).
-QString price(std::optional<double> v) {
-    if (!v || !std::isfinite(*v)) return kDash;
-    const double x = *v;
-    for (int d = 2; d <= 4; ++d)
-        if (std::abs(x * std::pow(10.0, d) - std::round(x * std::pow(10.0, d))) < 1e-6) return QLocale(QLocale::English).toString(x, 'f', d);
-    return QLocale(QLocale::English).toString(x, 'f', 4);
-}
-
-QString quantity(double q) {
-    if (std::abs(q - std::round(q)) < 1e-9) return QLocale(QLocale::English).toString(qint64(std::llround(q)));
-    return QLocale(QLocale::English).toString(q, 'f', 4);
-}
-
-QString paper_badge(hub::BrokerPaper p) {
-    switch (p) {
-        case hub::BrokerPaper::Paper: return "PAPER";
-        case hub::BrokerPaper::Live: return "LIVE";
-        default: return "UNKNOWN";
-    }
-}
-
-QString age_text(Millis ms) {
-    const qint64 s = std::max<qint64>(0, ms / 1000);
-    return s < 60 ? QString("%1 s").arg(s) : QString("%1 min").arg(s / 60);
-}
+// Amounts have no currency sign here: the Currency column, or the text after them, names it.
+QString amount(std::optional<double> v) { return v ? fmt::number(*v, 2) : kDash; }
+QString price(std::optional<double> v) { return v ? fmt::price(*v) : kDash; }
 
 // Paints a small blue dot after a value that is a live mark (PositionsModel::kLiveRole).
 class LiveDotDelegate : public QStyledItemDelegate {
@@ -157,19 +131,19 @@ QString PositionsModel::cell_text(int r, const QString& col) const {
         return in && in->kind == InstrumentKind::Etf ? "ETF" : "Stock";
     }
     if (col == "Expiry") return option && in && in->expiry.isValid() ? in->expiry.toString("yyyy-MM-dd") : QString();
-    if (col == "Strike") return option && in ? price(in->strike) : QString();
-    if (col == "Qty") return quantity(p.qty);
-    if (col == "Available") return p.available ? quantity(*p.available) : kDash;
+    if (col == "Strike") return option && in ? fmt::strike(in->strike) : QString();
+    if (col == "Qty") return fmt::quantity(p.qty);
+    if (col == "Available") return p.available ? fmt::quantity(*p.available) : kDash;
     if (col == "Avg cost") return price(p.avg_cost);
     if (col == "Last") return price(row->last());
-    if (col == "Mkt value") return money(row->market_value());
-    if (col == "Unrealised") return money(row->unrealised());
+    if (col == "Mkt value") return amount(row->market_value());
+    if (col == "Unrealised") return amount(row->unrealised());
     if (col == "Unrealised %") {
         const auto v = row->unrealised_pct();
-        return v ? QLocale(QLocale::English).toString(*v, 'f', 2) + "%" : kDash;
+        return v ? fmt::number(*v, 2) + "%" : kDash;
     }
-    if (col == "Day P&L") return money(p.day_pnl);
-    if (col == "Realised") return money(p.realised);
+    if (col == "Day P&L") return amount(p.day_pnl);
+    if (col == "Realised") return amount(p.realised);
     return {};
 }
 
@@ -180,7 +154,7 @@ QString PositionsModel::tool_tip(int r, const QString& col) const {
     if (marked.contains(col)) {
         if (row->live())
             return QString("Live mark: the %1, %2 old. The broker's own value replaces it when it arrives.")
-                .arg(row->mark->basis == "mid" ? "mid of bid and ask" : "last trade", age_text(QDateTime::currentMSecsSinceEpoch() - row->mark->time));
+                .arg(row->mark->basis == "mid" ? "mid of bid and ask" : "last trade", fmt::age(now_ms() - row->mark->time));
         if (row->delayed) return "The broker's value. No live mark: this symbol's data is delayed.";
         if (!row->pos.kind) return "The broker's value (no live mark for this kind of position).";
         return "The broker's value.";
@@ -247,9 +221,9 @@ QString TransactionsModel::cell_text(int r, const QString& col) const {
         return e.symbol;
     }
     if (col == "Side") return e.side == market::Side::Buy ? "Buy" : "Sell";
-    if (col == "Qty") return quantity(e.qty);
+    if (col == "Qty") return fmt::quantity(e.qty);
     if (col == "Price") return price(e.price);
-    if (col == "Commission") return e.commission ? money(e.commission) : kDash;
+    if (col == "Commission") return e.commission ? amount(e.commission) : kDash;
     return {};
 }
 
@@ -490,7 +464,7 @@ void PortfolioPanel::refresh_accounts() {
     const auto list = svc_->accounts();
     accounts_->addItem(list.size() == 1 ? "All (1 account)" : QString("All (%1 accounts)").arg(list.size()), QString());
     for (const auto& a : list) {
-        accounts_->addItem(QString("%1  %2").arg(base::mask_account(a.account), paper_badge(a.paper)), a.key());
+        accounts_->addItem(QString("%1  %2").arg(base::mask_account(a.account), paper_badge(a.paper, "UNKNOWN")), a.key());
         accounts_->setItemData(accounts_->count() - 1,
                                a.paper == hub::BrokerPaper::Paper  ? QColor(41, 98, 255)
                                : a.paper == hub::BrokerPaper::Live ? kDown
@@ -531,7 +505,7 @@ void PortfolioPanel::refresh_summary() {
             continue;
         }
         const auto x = value(name);
-        label->setText(x ? money(x) + (v.currency.isEmpty() ? QString() : " " + v.currency) : kDash);
+        label->setText(x ? amount(x) + (v.currency.isEmpty() ? QString() : " " + v.currency) : kDash);
         label->setToolTip(x ? QString() : "Not reported by the broker");
         const bool signed_field = name == "Day P&L" || name == "Unrealised" || name == "Realised";
         if (signed_field && x && *x != 0) label->setStyleSheet(QString("color: %1;").arg((*x > 0 ? kUp : kDown).name()));

@@ -12,6 +12,7 @@
 #include <deque>
 #include <numeric>
 
+#include "base/format.hpp"
 #include "market/symbology.hpp"
 
 namespace swa::trades {
@@ -486,11 +487,9 @@ Trades build_trades(const QVector<Fill>& fills, const Env& env) {
 
 QString contract_label(const Trade& t) {
     if (!t.option) return t.symbol;
-    QString strike = QString::number(t.strike, 'f', 3);
-    while (strike.contains('.') && (strike.endsWith('0') || strike.endsWith('.'))) strike.chop(1);
-    const QString base = t.root + " " + strike + t.right;
+    const QString base = t.root + " " + fmt::strike(t.strike) + t.right;
     if (t.zero_dte) return base + " 0DTE";
-    return base + " " + QLocale(QLocale::English).toString(t.expiry, "d MMM yy");
+    return base + " " + fmt::english_dates().toString(t.expiry, "d MMM yy");
 }
 
 QString side_label(const Trade& t) {

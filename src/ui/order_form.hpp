@@ -18,6 +18,7 @@
 #include <functional>
 #include <optional>
 
+#include "base/format.hpp"
 #include "history/history.hpp"
 #include "hub/hub.hpp"
 #include "market/broker.hpp"
@@ -30,13 +31,7 @@ namespace swa::ui {
 
 class OrderConfirmDialog;
 
-// ---- text and colours both forms use
-namespace fmt {
-QString price_text(double p);          // "—" when not finite; 4 decimals under 1, else 2
-QString age_text(Millis t, Millis now);  // "12 s", "3 min", "2 h"; empty for no time
-QString money(double v);               // "$1,985.00" in the user's locale
-}  // namespace fmt
-
+// ---- colours both forms use (their text: base/format.hpp)
 // PAPER (blue) and LIVE (red) are the same in both themes; they are the documented exceptions to "colours come from the theme".
 inline constexpr const char* kLiveColour = "#c5221f";
 inline constexpr const char* kPaperColour = "#1a73e8";

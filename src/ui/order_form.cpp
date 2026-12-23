@@ -20,27 +20,9 @@ using orders::Issue;
 
 namespace {
 constexpr int kConfirmMs = 30000;  // OrderService's confirmation lifetime
-Millis wall_now() { return QDateTime::currentMSecsSinceEpoch(); }
 }  // namespace
 
 // ================================================================ text and colours
-namespace fmt {
-QString price_text(double p) {
-    if (!std::isfinite(p)) return "—";
-    return QString::number(p, 'f', std::fabs(p) < 1 ? 4 : 2);
-}
-
-QString age_text(Millis t, Millis now) {
-    if (t <= 0) return {};
-    const qint64 s = std::max<qint64>(0, (now - t) / 1000);
-    if (s < 60) return QString("%1 s").arg(s);
-    if (s < 3600) return QString("%1 min").arg(s / 60);
-    return QString("%1 h").arg(s / 3600);
-}
-
-QString money(double v) { return QLocale().toCurrencyString(v, "$"); }
-}  // namespace fmt
-
 QColor mix_colour(const QColor& a, const QColor& b, qreal t) {
     return QColor::fromRgbF(a.redF() + (b.redF() - a.redF()) * t, a.greenF() + (b.greenF() - a.greenF()) * t,
                             a.blueF() + (b.blueF() - a.blueF()) * t);
@@ -111,7 +93,7 @@ QString follow_problem(const std::optional<market::MarketQuote>& q, Follow which
     if (need_bid) oldest = std::min(oldest, q->bid_time);
     if (need_ask) oldest = std::min(oldest, q->ask_time);
     if (oldest <= 0) return "Quote has no time";
-    if (now - oldest > fresh_ms) return QString("Quote %1 old, not live").arg(fmt::age_text(oldest, now));
+    if (now - oldest > fresh_ms) return QString("Quote %1 old, not live").arg(fmt::age(now - oldest));
     return {};
 }
 
@@ -261,7 +243,7 @@ OrderFormCore::SendResult OrderFormCore::send(const orders::Draft& d, const QSet
         }
     // The dialog counts the 30 s down on the wall clock; OrderService checks its own expiry again at submit.
     orders::Confirmation shown = *c;
-    shown.expires_at = wall_now() + kConfirmMs;
+    shown.expires_at = now_ms() + kConfirmMs;
     const QString broker_id = c->draft.request.broker;
     const auto* entry = ctx_.brokers ? ctx_.brokers->entry(broker_id) : nullptr;
     ConfirmDetails details;
@@ -273,10 +255,10 @@ OrderFormCore::SendResult OrderFormCore::send(const orders::Draft& d, const QSet
         const double mult = r.contract.multiplier > 0 ? r.contract.multiplier : 1;
         if (std::isfinite(price)) details.notional = fmt::money(r.quantity * price * mult);
         if (const auto q = svc_->quote(r.instrument); q && (std::isfinite(q->bid) || std::isfinite(q->ask))) {
-            const Millis now = wall_now();
+            const Millis now = now_ms();
             const Millis t = std::max(q->bid_time, q->ask_time);
             details.quote_now = QString("bid %1 · ask %2%3")
-                                    .arg(fmt::price_text(q->bid), fmt::price_text(q->ask), t > 0 ? " (" + fmt::age_text(t, now) + ")" : QString());
+                                    .arg(fmt::price(q->bid), fmt::price(q->ask), t > 0 ? " (" + fmt::age(now - t) + ")" : QString());
         }
     }
     // From the checks confirm() just ran: a limit far through the market, and a wide option spread (decision 0014).
@@ -285,7 +267,7 @@ OrderFormCore::SendResult OrderFormCore::send(const orders::Draft& d, const QSet
     // On the heap, watched: the form or the dialog's parent may be deleted inside exec()'s event loop (the dialog with it).
     QPointer<OrderFormCore> self(this);
     QPointer<QWidget> parent_alive(dialog_parent);
-    QPointer<OrderConfirmDialog> dlg(new OrderConfirmDialog(shown, details, wall_now, dialog_parent));
+    QPointer<OrderConfirmDialog> dlg(new OrderConfirmDialog(shown, details, now_ms, dialog_parent));
     dialog_ = dlg;
     abandoned_.clear();
     if (on_confirm_dialog) on_confirm_dialog(dlg);

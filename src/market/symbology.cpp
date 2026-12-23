@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "market/symbology.hpp"
 
+#include "base/format.hpp"
+
 #include <QHash>
 #include <QLocale>
 #include <QRegularExpression>
@@ -48,9 +50,7 @@ bool looks_like_occ(const QString& s) { return parse_occ(s).has_value(); }
 
 QString occ_display(const Occ& o) {
     const QLocale c = QLocale::c();
-    QString strike = QString::number(o.strike, 'f', 3);
-    while (strike.contains('.') && (strike.endsWith('0') || strike.endsWith('.'))) strike.chop(1);
-    return QString("%1 %2 %3 %4").arg(o.root, c.toString(o.expiry, "dd MMM yy"), strike, QString(o.right));
+    return QString("%1 %2 %3 %4").arg(o.root, c.toString(o.expiry, "dd MMM yy"), fmt::strike(o.strike), QString(o.right));
 }
 
 std::optional<QString> to_ib_stock(const QString& canonical) {

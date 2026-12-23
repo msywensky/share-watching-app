@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "base/types.hpp"
 
+#include "base/format.hpp"
+
 #include <QLocale>
 
 namespace swa {
@@ -101,11 +103,6 @@ int auto_decimals(double price) {
     return 8;
 }
 
-QString format_price(double v, int decimals) {
-    if (!std::isfinite(v)) return QStringLiteral("—");
-    return QLocale::c().toString(v, 'f', decimals < 0 ? auto_decimals(v) : decimals);
-}
-
 QString kind_name(InstrumentKind k) {
     switch (k) {
         case InstrumentKind::Etf: return "etf";
@@ -124,9 +121,7 @@ QString Instrument::display_name() const {
     if (!is_option()) return code;
     // The OCC root is the code before its 15-character tail (yyMMdd, C/P, 8-digit strike x 1000).
     const QString root = code.size() > 15 ? code.left(code.size() - 15).trimmed() : code;
-    QString k = QString::number(strike, 'f', 3);
-    while (k.contains('.') && (k.endsWith('0') || k.endsWith('.'))) k.chop(1);
-    return QString("%1 %2 %3 %4").arg(root, QLocale::c().toString(expiry, "dd MMM yy"), k, QString(right));
+    return QString("%1 %2 %3 %4").arg(root, QLocale::c().toString(expiry, "dd MMM yy"), fmt::strike(strike), QString(right));
 }
 
 }  // namespace swa

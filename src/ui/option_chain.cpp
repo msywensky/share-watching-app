@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ui/option_chain.hpp"
 
+#include "base/format.hpp"
+
 #include <QApplication>
 #include <QComboBox>
 #include <QDateTime>
@@ -53,12 +55,6 @@ const hub::OptionField* field_of(const hub::OptionTick& t, ChainField f) {
     case ChainField::Vega: return &t.vega;
     default: return nullptr;
     }
-}
-
-QString strike_text(double k) {
-    QString s = QString::number(k, 'f', 3);
-    while (s.contains('.') && (s.endsWith('0') || s.endsWith('.'))) s.chop(1);
-    return s;
 }
 
 QString origin_name(hub::FieldOrigin o) {
@@ -156,18 +152,18 @@ int OptionChainModel::price_row() const {
 QString OptionChainModel::cell_text(int row, int col) const {
     if (row < 0 || row >= rowCount() || col < 0 || col >= columnCount()) return {};
     const auto& r = svc_.rows()[row];
-    if (col == strike_column()) return strike_text(r.strike);
+    if (col == strike_column()) return fmt::strike(r.strike);
     const bool call = is_call_column(col);
     if (!(call ? r.call : r.put).valid()) return {};
     const auto& t = call ? r.call_tick : r.put_tick;
     const ChainField f = field_at(col);
-    auto px = [](double v) { return std::isfinite(v) ? QString::number(v, 'f', 2) : QString(); };
+    auto px = [](double v) { return std::isfinite(v) ? fmt::price(v, 2) : QString(); };
     switch (f) {
     case ChainField::Mid:
         return t.bid.valid() && t.ask.valid() ? px((t.bid.value + t.ask.value) / 2) : QString();
     case ChainField::Change:
         return t.last.valid() && t.previous_close.valid()
-                   ? QString("%1%2").arg(t.last.value >= t.previous_close.value ? "+" : "").arg(t.last.value - t.previous_close.value, 0, 'f', 2)
+                   ? fmt::number_signed(t.last.value - t.previous_close.value, 2)
                    : QString();
     default: break;
     }
@@ -176,12 +172,12 @@ QString OptionChainModel::cell_text(int row, int col) const {
     const double v = fld->value;
     switch (f) {
     case ChainField::Volume:
-    case ChainField::OpenInterest: return QLocale::system().toString(v, 'f', 0);
-    case ChainField::IV: return QString("%1%").arg(v * 100, 0, 'f', 1);
+    case ChainField::OpenInterest: return fmt::number(v, 0);
+    case ChainField::IV: return fmt::percent(v);
     case ChainField::Delta:
     case ChainField::Gamma:
     case ChainField::Theta:
-    case ChainField::Vega: return QString::number(v, 'f', f == ChainField::Gamma ? 4 : 3);
+    case ChainField::Vega: return fmt::number(v, f == ChainField::Gamma ? 4 : 3);
     default: return px(v);
     }
 }
@@ -270,7 +266,7 @@ void ChainPriceDelegate::paint(QPainter* p, const QStyleOptionViewItem& opt, con
         p->drawLine(QPoint(opt.rect.left(), y), QPoint(opt.rect.right(), y));
     }
     if (idx.column() == model_->strike_column()) {
-        const QString txt = format_price(model_->underlying_price(), 2);
+        const QString txt = fmt::price(model_->underlying_price(), 2);
         QFont f = opt.font;
         f.setBold(true);
         if (f.pointSizeF() > 0) f.setPointSizeF(f.pointSizeF() * 0.8);  // small, so the strikes above and below stay readable
@@ -674,13 +670,11 @@ void OptionChainPanel::update_underlying() {
         return;
     }
     const double last = svc_->underlying_last(), prev = svc_->underlying_previous_close();
-    QString txt = QString("<b>%1</b> %2").arg(u.symbol(), format_price(last, 2));
+    QString txt = QString("<b>%1</b> %2").arg(u.symbol(), fmt::price(last, 2));
     if (std::isfinite(last) && std::isfinite(prev) && prev != 0) {
         const double chg = last - prev;
-        txt += QString(" <span style='color:%1'>%2%3 (%2%4%)</span>")
-                   .arg(chg >= 0 ? "#26a69a" : "#ef5350", chg >= 0 ? "+" : "")
-                   .arg(chg, 0, 'f', 2)
-                   .arg(100 * chg / prev, 0, 'f', 2);
+        txt += QString(" <span style='color:%1'>%2 (%3%)</span>")
+                   .arg(chg >= 0 ? "#26a69a" : "#ef5350", fmt::number_signed(chg, 2), fmt::number_signed(100 * chg / prev, 2));
     }
     und_->setText(txt);
     if (symbol_->text() != u.symbol() && !symbol_->hasFocus()) symbol_->setText(u.symbol());
@@ -706,7 +700,7 @@ void OptionChainPanel::update_footer() {
         footer_->clear();
         return;
     }
-    footer_->setText(QString("%1 · ×%2").arg(in.display_name()).arg(in.multiplier, 0, 'g', 6));
+    footer_->setText(QString("%1 · ×%2").arg(in.display_name(), fmt::quantity(in.multiplier)));
 }
 
 void OptionChainPanel::context_menu(const QPoint& p) {

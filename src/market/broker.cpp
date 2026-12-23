@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "market/broker.hpp"
+
+#include "base/format.hpp"
 #include "market/providers.hpp"
 
 #include <QObject>
@@ -212,7 +214,7 @@ QString trigger_text(const PriceTrigger& t, int decimals) {
     const int grid = valid_price(t.price) && t.price < 1.0 ? 4 : 2;
     return QString("%1 %2 %3").arg(t.symbol.isEmpty() ? QObject::tr("the underlying") : t.symbol,
                                    t.at_or_above ? QString::fromUtf8("≥") : QString::fromUtf8("≤"),
-                                   QString::number(t.price, 'f', std::max(decimals, grid)));
+                                   fmt::price(t.price, std::max(decimals, grid)));
 }
 
 QString trigger_method_name(TriggerMethod m) {

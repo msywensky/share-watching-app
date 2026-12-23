@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ui/chart_window.hpp"
+
+#include "base/format.hpp"
 #include "ui/link_button.hpp"
 #include "ui/chart_prefs.hpp"
 #include "ui/chart_bracket.hpp"
@@ -1129,7 +1131,7 @@ void ChartWindow::update_badges() {
     else if (!feed_state_.isEmpty()) b << feed_state_;
     const auto t = view_->config().type;
     if (t == chart::ChartType::HeikinAshi || t == chart::ChartType::Renko || t == chart::ChartType::Kagi)
-        b << chart::chart_type_name(t) + ": synthetic" + (t == chart::ChartType::Renko ? QString(" (box %1)").arg(format_price(view_->renko_box(), -1)) : QString());
+        b << chart::chart_type_name(t) + ": synthetic" + (t == chart::ChartType::Renko ? QString(" (box %1)").arg(fmt::price(view_->renko_box(), -1)) : QString());
     // Extended hours with the RTH/ETH button hidden: said on the chart, never invisible.
     if (session_ == SessionMode::Extended && !session_button_shown_ && interval_intraday(iv_)) b << "ETH";
     view_->set_badges(b);
@@ -2076,7 +2078,7 @@ void ChartWindow::check_triggers() {
             e.window_id = id_;
             e.layer = l.name;
             e.message = QString(hit.message).replace("{{ticker}}", in_.code).replace("{{interval}}", interval_name(iv_))
-                            .replace("{{close}}", format_price(bars[hit.index].c, -1))
+                            .replace("{{close}}", fmt::price(bars[hit.index].c, -1))
                             .replace("{{time}}", QDateTime::fromMSecsSinceEpoch(hit.time).toString(Qt::ISODate));
             Q_EMIT trigger_event(e);
             if (rule.sound) QApplication::beep();
@@ -2436,7 +2438,7 @@ QVector<orders::Issue> ChartWindow::move_issues(const orders::Draft& d) const {
     if (r.side == market::Side::Sell ? r.limit_price <= *market : r.limit_price >= *market)
         issues.push_back(orders::Issue{orders::Issue::Notice, "chart.through",
                                        QString("The market is at %1: this order would fill at once.")
-                                           .arg(QString::number(*market, 'f', view_->price_decimals()))});
+                                           .arg(fmt::price(*market, view_->price_decimals()))});
     return issues;
 }
 
@@ -2969,13 +2971,13 @@ void ChartWindow::fill_bracket_menu(QMenu* m, std::optional<double> price) {
     const auto& caps = ctx_.orders->router(orders_account().section('/', 0, 0))->capabilities();
     if (price) {
         const double p = snap_price(*price, {});
-        m->addSection("Order at " + QString::number(p, 'f', dec));
+        m->addSection("Order at " + fmt::price(p, dec));
         for (const auto side : {market::Side::Buy, market::Side::Sell}) {
             const double mkt = chart_market(ctx_, in_, side, real_bars(view_));
             const auto type = bracket_entry_type(side, p, mkt);
             const bool buy = side == market::Side::Buy;
             const QString where = !std::isfinite(mkt) ? QString() : p < mkt ? QString(" below the market") : p > mkt ? QString(" above the market") : QString(" at the market");
-            auto* a = m->addAction(QString("%1 bracket at %2 · %3 entry").arg(buy ? "Buy" : "Sell", QString::number(p, 'f', dec),
+            auto* a = m->addAction(QString("%1 bracket at %2 · %3 entry").arg(buy ? "Buy" : "Sell", fmt::price(p, dec),
                                                                               type == market::OrderType::Stop ? "stop" : "limit"),
                                    [this, side, p, type] { start_bracket(side, p, type); });
             a->setObjectName(buy ? "bracket_buy_at" : "bracket_sell_at");

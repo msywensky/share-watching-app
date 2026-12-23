@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ui/trade_history_panel.hpp"
 
+#include "base/format.hpp"
+
 #include <QButtonGroup>
 #include <QColor>
 #include <QComboBox>
@@ -65,13 +67,6 @@ const char* kNotRecorded =
     "This page shows the fills this app recorded, live or in a broker's reconcile; fills from before you used it, or from "
     "while it was closed longer than the broker keeps them, aren't included.";
 
-const QLocale& en_us() {
-    static const QLocale l(QLocale::English, QLocale::UnitedStates);
-    return l;
-}
-
-QString plural(int n, const char* one, const char* many) { return QString("%1 %2").arg(en_us().toString(n), n == 1 ? one : many); }
-
 }  // namespace
 
 // ================================================================ the day's trades
@@ -106,8 +101,8 @@ QString DayTradesModel::cell_text(int row, int col) const {
     switch (col) {
         case Time: {
             const auto dt = QDateTime::fromMSecsSinceEpoch(to_local_(t.open_time), QTimeZone::UTC);
-            if (t.open_date != t.close_date) return en_us().toString(dt, "d MMM HH:mm");  // opened on an earlier day
-            return en_us().toString(dt, week_ ? "ddd HH:mm" : "HH:mm");
+            if (t.open_date != t.close_date) return fmt::english_dates().toString(dt, "d MMM HH:mm");  // opened on an earlier day
+            return fmt::english_dates().toString(dt, week_ ? "ddd HH:mm" : "HH:mm");
         }
         case Contract: {
             QString c = trades::contract_label(t);
@@ -116,17 +111,17 @@ QString DayTradesModel::cell_text(int row, int col) const {
             return c;
         }
         case Side: return trades::side_label(t);
-        case Qty: return count(t.qty);
-        case EntryExit: return price(t.entry) + " / " + price(t.exit);
+        case Qty: return fmt::quantity(t.qty);
+        case EntryExit: return fmt::price(t.entry) + " / " + fmt::price(t.exit);
         case Hold: return trades::hold_label(t.hold());
         case Fees:
             switch (t.fee_state) {
-                case trades::FeeState::Estimated: return QString::fromUtf8("≈") + en_us().toString(t.fees, 'f', 2);
+                case trades::FeeState::Estimated: return QString::fromUtf8("≈") + fmt::number(t.fees, 2);
                 case trades::FeeState::Pending: return "pending";
                 case trades::FeeState::NotReported: return QString::fromUtf8("—");
-                default: return en_us().toString(t.fees, 'f', 2);
+                default: return fmt::number(t.fees, 2);
             }
-        case Net: return money(t.net);
+        case Net: return fmt::money_signed(t.net);
         default: return {};
     }
 }
@@ -134,18 +129,18 @@ QString DayTradesModel::cell_text(int row, int col) const {
 QString DayTradesModel::tool_tip(int row, int col) const {
     const auto& t = rows_[row];
     auto when = [this](Millis ms) {
-        return en_us().toString(QDateTime::fromMSecsSinceEpoch(to_local_(ms), QTimeZone::UTC), "d MMM yyyy HH:mm");
+        return fmt::english_dates().toString(QDateTime::fromMSecsSinceEpoch(to_local_(ms), QTimeZone::UTC), "d MMM yyyy HH:mm");
     };
     switch (col) {
         case Time: return QString("Opened %1, closed %2 (New York)").arg(when(t.open_time), when(t.close_time));
         case Contract: {
             QStringList tip;
             if (t.option) tip << t.symbol;
-            if (t.expired) tip << QString("Expired (estimated): closed at %1 at the regular close on %2").arg(price(t.exit), en_us().toString(t.expiry, "d MMM yyyy"));
+            if (t.expired) tip << QString("Expired (estimated): closed at %1 at the regular close on %2").arg(fmt::price(t.exit), fmt::english_dates().toString(t.expiry, "d MMM yyyy"));
             if (t.am_settled) tip << "Approximate: AM-settled, so the settlement value comes from the next morning's opening prices";
             if (t.check == trades::Trade::Check::MayBeExercised) tip << "Check: in the money at expiry; it may have been exercised or assigned";
             if (t.check == trades::Trade::Check::CashValueUnknown) tip << "Check: settled in cash, value unknown (no index close in the history cache)";
-            if (t.multiplier_assumed) tip << QString("Multiplier %1 assumed").arg(t.multiplier);
+            if (t.multiplier_assumed) tip << QString("Multiplier %1 assumed").arg(fmt::quantity(t.multiplier));
             return tip.join("\n");
         }
         case Fees:
@@ -153,11 +148,11 @@ QString DayTradesModel::tool_tip(int row, int col) const {
                 case trades::FeeState::Estimated: return "Estimated from the fee rate in Settings → Trading";
                 case trades::FeeState::Pending: return "The broker hasn't reported this commission yet";
                 case trades::FeeState::NotReported:
-                    return t.fees > 0 ? QString("Not every fill's fee is known (%1 known)").arg(money_abs(t.fees))
+                    return t.fees > 0 ? QString("Not every fill's fee is known (%1 known)").arg(fmt::money(t.fees))
                                       : "The broker doesn't report commissions and no fee rate is set (Settings → Trading)";
                 default: return {};
             }
-        case Net: return QString("Gross %1 · Fees %2").arg(money(t.gross), money_abs(t.fees));
+        case Net: return QString("Gross %1 · Fees %2").arg(fmt::money_signed(t.gross), fmt::money(t.fees));
         default: return {};
     }
 }
@@ -590,8 +585,7 @@ void TradeHistoryPanel::fill_months() {
     month_->clear();
     month_->addItem("Whole year", 0);
     if (i < 0 || i >= tfs.size()) return;
-    const QLocale en(QLocale::English, QLocale::UnitedStates);
-    for (int m : trades::months(tfs[i], today)) month_->addItem(QString("%1 %2").arg(en.standaloneMonthName(m)).arg(tfs[i].year), m);
+    for (int m : trades::months(tfs[i], today)) month_->addItem(QString("%1 %2").arg(fmt::english_dates().standaloneMonthName(m)).arg(tfs[i].year), m);
     // A month outside the timeframe restores as Whole year.
     const int at = month_->findData(wanted_month_);
     month_->setCurrentIndex(at >= 0 ? at : 0);
@@ -669,7 +663,7 @@ void TradeHistoryPanel::update_message() {
         if (svc_->results(s).summary.trades == 0 && (s.month == 0 || svc_->results(year).summary.trades == 0)) {
             QString when;
             if (s.month > 0) {
-                when = QLocale(QLocale::English, QLocale::UnitedStates).standaloneMonthName(s.month) + " " + QString::number(s.from.year());
+                when = fmt::english_dates().standaloneMonthName(s.month) + " " + QString::number(s.from.year());
             } else if (auto* b = timeframes_->checkedButton(); b && b->text() == "YTD") {
                 when = QString::number(s.from.year()) + " so far";
             } else {
@@ -703,7 +697,7 @@ std::optional<Millis> TradeHistoryPanel::selected_start() const {
 }
 
 QString TradeHistoryPanel::time_label(Millis t) const {
-    return en_us().toString(QDateTime::fromMSecsSinceEpoch(to_local(t), QTimeZone::UTC), "d MMM yyyy HH:mm");
+    return fmt::english_dates().toString(QDateTime::fromMSecsSinceEpoch(to_local(t), QTimeZone::UTC), "d MMM yyyy HH:mm");
 }
 
 void TradeHistoryPanel::refresh_clear() {
@@ -849,7 +843,7 @@ void TradeHistoryPanel::step_month(int delta) {
 }
 
 void TradeHistoryPanel::refresh_cards(const trades::Summary& sum, trades::KindFilter kind) {
-    auto m = [this](double v) { return coloured(money(v), v, style_); };
+    auto m = [this](double v) { return coloured(fmt::money_signed(v), v, style_); };
     auto om = [&](const std::optional<double>& v) { return v ? m(*v) : QString::fromUtf8("—"); };
     auto hold = [](const std::optional<Millis>& h) { return h ? trades::hold_label(*h) : QString::fromUtf8("—"); };
     auto set = [this](const QString& k, const QString& text) {
@@ -859,21 +853,21 @@ void TradeHistoryPanel::refresh_cards(const trades::Summary& sum, trades::KindFi
     // Net P&L, with Trades and Fees (D13: they follow every filter).
     set("net_value", m(sum.net));
     set("net_won_lost", "Won " + m(sum.won) + dot + "Lost " + m(sum.lost));
-    QString rate = "Win rate " + (sum.win_rate ? percent(*sum.win_rate) : dash) + QString(" (%1W / %2L)").arg(sum.wins).arg(sum.losses);
-    if (sum.scratches > 0) rate += dot + plural(sum.scratches, "scratch", "scratches");
+    QString rate = "Win rate " + (sum.win_rate ? fmt::percent(*sum.win_rate) : dash) + QString(" (%1W / %2L)").arg(sum.wins).arg(sum.losses);
+    if (sum.scratches > 0) rate += dot + fmt::plural(sum.scratches, "scratch", "scratches");
     set("net_win_rate", rate);
-    set("net_profit_factor", "Profit factor " + (sum.profit_factor ? QString::number(*sum.profit_factor, 'f', 2) : dash));
-    set("net_trades", "Trades " + en_us().toString(sum.trades));
+    set("net_profit_factor", "Profit factor " + (sum.profit_factor ? fmt::number(*sum.profit_factor, 2) : dash));
+    set("net_trades", "Trades " + fmt::quantity(sum.trades));
     QString fees;
     if (!sum.any_fee) {
-        if (sum.fees_complete) fees = "Fees " + money_abs(0);
+        if (sum.fees_complete) fees = "Fees " + fmt::money(0);
         else if (sum.fees_pending) fees = "Fees pending";  // IB's commissions come after the fill (D14)
         else fees = "Fees " + dash + " (not reported)";
     } else if (sum.fees_estimated > 0.005 && std::abs(sum.fees_estimated - sum.fees) < 0.005) {
-        fees = "Fees " + QString::fromUtf8("≈") + money_abs(sum.fees) + " (estimated)";
+        fees = "Fees " + QString::fromUtf8("≈") + fmt::money(sum.fees) + " (estimated)";
     } else {
-        fees = "Fees " + money_abs(sum.fees);
-        if (sum.fees_estimated > 0.005) fees += QString::fromUtf8(" (≈") + money_abs(sum.fees_estimated) + " estimated)";
+        fees = "Fees " + fmt::money(sum.fees);
+        if (sum.fees_estimated > 0.005) fees += QString::fromUtf8(" (≈") + fmt::money(sum.fees_estimated) + " estimated)";
     }
     if (sum.any_fee && !sum.fees_complete) fees += dot + "some not reported or pending";
     set("net_fees", fees);
@@ -891,15 +885,15 @@ void TradeHistoryPanel::refresh_cards(const trades::Summary& sum, trades::KindFi
     if (auto* l = kpi_.value("drawdown_value")) {
         l->setToolTip(sum.dd_trough.isValid()
                           ? QString("From the peak %1 to %2, by closed trades per day")
-                                .arg(sum.dd_peak.isValid() ? en_us().toString(sum.dd_peak, "d MMM yyyy") : QString("at the start"),
-                                     en_us().toString(sum.dd_trough, "d MMM yyyy"))
+                                .arg(sum.dd_peak.isValid() ? fmt::english_dates().toString(sum.dd_peak, "d MMM yyyy") : QString("at the start"),
+                                     fmt::english_dates().toString(sum.dd_trough, "d MMM yyyy"))
                           : QString("No drawdown, by closed trades per day"));
     }
     // The largest win and loss: the amount, with the contract and the day in the tooltip.
     auto extreme = [&](const char* key, const char* label, const std::optional<trades::Extreme>& e) {
         set(key, QString(label) + " " + (e ? m(e->net) : dash));
         if (auto* l = kpi_.value(key))
-            l->setToolTip(e ? QString("%1, closed %2").arg(e->contract, en_us().toString(e->date, "ddd d MMM yyyy")) : QString());
+            l->setToolTip(e ? QString("%1, closed %2").arg(e->contract, fmt::english_dates().toString(e->date, "ddd d MMM yyyy")) : QString());
     };
     extreme("drawdown_win", "Largest win", sum.largest_win);
     extreme("drawdown_loss", "Largest loss", sum.largest_loss);
@@ -909,13 +903,13 @@ void TradeHistoryPanel::refresh_cards(const trades::Summary& sum, trades::KindFi
         set("options_zero_dte", QString());
         if (auto* l = kpi_.value("options_zero_dte")) l->setToolTip(QString());
     } else {
-        set("options_value", count(sum.contracts) + (std::abs(sum.contracts - 1) < 1e-9 ? " contract" : " contracts"));
-        set("options_zero_dte", "0DTE " + percent(double(sum.zero_dte) / sum.option_trades, 0) +
-                                    QString(" (%1 of %2)").arg(sum.zero_dte).arg(plural(sum.option_trades, "trade", "trades")));
+        set("options_value", fmt::plural(sum.contracts, "contract", "contracts"));
+        set("options_zero_dte", "0DTE " + fmt::percent(double(sum.zero_dte) / sum.option_trades, 0) +
+                                    QString(" (%1 of %2)").arg(sum.zero_dte).arg(fmt::plural(sum.option_trades, "trade", "trades")));
         if (auto* l = kpi_.value("options_zero_dte"))
             l->setToolTip(QString("By contracts: %1 (%2 of %3 contracts)")
-                              .arg(percent(sum.contracts > 0 ? sum.zero_dte_contracts / sum.contracts : 0, 0), count(sum.zero_dte_contracts),
-                                   count(sum.contracts)));
+                              .arg(fmt::percent(sum.contracts > 0 ? sum.zero_dte_contracts / sum.contracts : 0, 0), fmt::quantity(sum.zero_dte_contracts),
+                                   fmt::quantity(sum.contracts)));
     }
 }
 
@@ -935,13 +929,13 @@ void TradeHistoryPanel::refresh_completeness() {
         completeness_->setText(QString::fromUtf8("⚠ Positions differ"));
         tip << "The recorded fills leave open positions that the broker's list doesn't match, so some fills may be missing:";
         for (const auto& d : c.differences)
-            tip << QString("%1: recorded %2, broker %3").arg(d.symbol, count(d.journal), count(d.broker_qty));
+            tip << QString("%1: recorded %2, broker %3").arg(d.symbol, fmt::quantity(d.journal), fmt::quantity(d.broker_qty));
     } else {
-        completeness_->setText(QString::fromUtf8("⚠ ") + plural(c.skipped, "fill skipped", "fills skipped"));
+        completeness_->setText(QString::fromUtf8("⚠ ") + fmt::plural(c.skipped, "fill skipped", "fills skipped"));
     }
     if (c.skipped > 0)
         tip << QString("%1 of instruments other than US stocks, ETFs and options (futures, FX, bonds, crypto) not counted.")
-                   .arg(plural(c.skipped, "fill", "fills"));
+                   .arg(fmt::plural(c.skipped, "fill", "fills"));
     tip << kNotRecorded;
     completeness_->setToolTip(tip.join("\n"));
     completeness_->show();
@@ -993,11 +987,11 @@ void TradeHistoryPanel::refresh_day() {
     for (const auto& t : list) net += t.net;
     QString title = "Trades";
     if (day_from_.isValid()) {
-        if (!week_ || day_from_ == day_to_) title = "Trades for " + en_us().toString(day_from_, "dddd, MMM d, yyyy");
-        else if (day_from_ == week_of_ && day_to_ == week_of_.addDays(4)) title = "Trades for the week of " + en_us().toString(day_from_, "MMM d, yyyy");
-        else title = "Trades for " + en_us().toString(day_from_, "MMM d") + QString::fromUtf8(" – ") + en_us().toString(day_to_, "MMM d, yyyy");
+        if (!week_ || day_from_ == day_to_) title = "Trades for " + fmt::english_dates().toString(day_from_, "dddd, MMM d, yyyy");
+        else if (day_from_ == week_of_ && day_to_ == week_of_.addDays(4)) title = "Trades for the week of " + fmt::english_dates().toString(day_from_, "MMM d, yyyy");
+        else title = "Trades for " + fmt::english_dates().toString(day_from_, "MMM d") + QString::fromUtf8(" – ") + fmt::english_dates().toString(day_to_, "MMM d, yyyy");
         title += list.isEmpty() ? QString(" (no trades)")
-                                : QString(" (%1%2%3)").arg(plural(list.size(), "trade", "trades"), QString::fromUtf8(" · "), money(net));
+                                : QString(" (%1%2%3)").arg(fmt::plural(list.size(), "trade", "trades"), QString::fromUtf8(" · "), fmt::money_signed(net));
     }
     day_header_->setText(title);
     day_model_->set_trades(list, week_);

@@ -42,11 +42,7 @@ namespace {
 constexpr const char* kQtyKeyShares = "trading_qty_buttons_shares";
 constexpr const char* kQtyKeyOptions = "trading_qty_buttons_options";
 
-Millis wall_now() { return QDateTime::currentMSecsSinceEpoch(); }
 
-using fmt::age_text;
-using fmt::money;
-using fmt::price_text;
 
 QString tif_text(market::Tif t) {
     switch (t) {
@@ -55,7 +51,6 @@ QString tif_text(market::Tif t) {
     return "?";
 }
 
-QString money0(double v) { return "$" + QLocale().toString(v, 'f', 0); }
 
 // `a` towards `b` by `t` (0..1).
 QColor mix(const QColor& a, const QColor& b, qreal t) { return mix_colour(a, b, t); }
@@ -245,7 +240,7 @@ void FitLabel::paintEvent(QPaintEvent*) {
 // ================================================================ confirmation
 OrderConfirmDialog::OrderConfirmDialog(const orders::Confirmation& c, const ConfirmDetails& details, std::function<Millis()> now,
                                        QWidget* parent)
-    : QDialog(parent), c_(c), now_(now ? std::move(now) : std::function<Millis()>(wall_now)) {
+    : QDialog(parent), c_(c), now_(now ? std::move(now) : std::function<Millis()>(now_ms)) {
     const bool amend = c.draft.kind == market::OrderOp::Amend;
     setWindowTitle(amend ? "Confirm the modification" : "Confirm the order");
     setModal(true);
@@ -275,7 +270,7 @@ OrderConfirmDialog::OrderConfirmDialog(const orders::Confirmation& c, const Conf
     bv->setContentsMargins(20, 16, 20, 16);
     bv->setSpacing(10);
     auto* head = new QLabel(QString("<b style='color:%1'>%2</b> <b>%3 %4</b>")
-                                .arg(side_colour.name(), sell ? "SELL" : "BUY", QLocale().toString(r.quantity, 'g', 10),
+                                .arg(side_colour.name(), sell ? "SELL" : "BUY", fmt::quantity(r.quantity, fmt::kShareDecimals),
                                      r.instrument.display_name().toHtmlEscaped()),
                             body);
     head->setObjectName("confirm_summary");
@@ -301,10 +296,10 @@ OrderConfirmDialog::OrderConfirmDialog(const orders::Confirmation& c, const Conf
     // Every type by its own name and prices, so a confirmation never shows a stop as a limit or market order.
     QString what;
     switch (r.type) {
-    case OrderType::Limit: what = "Limit " + price_text(r.limit_price); break;
+    case OrderType::Limit: what = "Limit " + fmt::price(r.limit_price); break;
     case OrderType::Market: what = "Market"; break;
-    case OrderType::Stop: what = "Stop " + price_text(r.stop_price); break;
-    case OrderType::StopLimit: what = "Stop " + price_text(r.stop_price) + ", limit " + price_text(r.limit_price); break;
+    case OrderType::Stop: what = "Stop " + fmt::price(r.stop_price); break;
+    case OrderType::StopLimit: what = "Stop " + fmt::price(r.stop_price) + ", limit " + fmt::price(r.limit_price); break;
     }
     add_row("Order", QString("%1 · %2").arg(what, tif_text(r.tif)));
     // B10: an order that waits for another contract's price says so, at the level that is sent (the broker's, when it moved
@@ -378,7 +373,7 @@ void OrderConfirmDialog::tick() {
 // ================================================================ bracket confirmation (B6)
 BracketConfirmDialog::BracketConfirmDialog(const orders::BracketConfirmation& c, const BracketConfirmDetails& details,
                                            std::function<Millis()> now, QWidget* parent)
-    : QDialog(parent), c_(c), now_(now ? std::move(now) : std::function<Millis()>(wall_now)) {
+    : QDialog(parent), c_(c), now_(now ? std::move(now) : std::function<Millis()>(now_ms)) {
     setWindowTitle("Confirm the bracket order");
     setModal(true);
     const auto& e = c.legs[0];
@@ -425,10 +420,10 @@ BracketConfirmDialog::BracketConfirmDialog(const orders::BracketConfirmation& c,
     }
     auto what = [](const market::OrderRequest& r) {
         switch (r.type) {
-            case OrderType::Limit: return "Limit " + price_text(r.limit_price);
+            case OrderType::Limit: return "Limit " + fmt::price(r.limit_price);
             case OrderType::Market: return QString("Market");
-            case OrderType::Stop: return "Stop " + price_text(r.stop_price);
-            case OrderType::StopLimit: return "Stop " + price_text(r.stop_price) + ", limit " + price_text(r.limit_price);
+            case OrderType::Stop: return "Stop " + fmt::price(r.stop_price);
+            case OrderType::StopLimit: return "Stop " + fmt::price(r.stop_price) + ", limit " + fmt::price(r.limit_price);
         }
         return QString();
     };
@@ -440,7 +435,7 @@ BracketConfirmDialog::BracketConfirmDialog(const orders::BracketConfirmation& c,
         // An exit with a trigger: "When SPY ≥ 585.50 · after 1 · OCO with 3".
         const QString w = r.trigger ? QString::fromUtf8("When %1 · after 1 · OCO with %2").arg(market::trigger_text(*r.trigger), i == 1 ? "3" : "2")
                                     : QString(when[i]);
-        const QStringList cells{QString::number(i + 1), names[i], sell ? "SELL" : "BUY", QLocale().toString(r.quantity, 'g', 10), what(r),
+        const QStringList cells{QString::number(i + 1), names[i], sell ? "SELL" : "BUY", fmt::quantity(r.quantity, fmt::kShareDecimals), what(r),
                                 tif_text(r.tif), w};
         rows_ << cells.join(" | ");
         for (int k = 0; k < cells.size(); ++k) {
@@ -1165,7 +1160,7 @@ void OrderTicket::open_amend(const QString& order_ref) {
     limit_->setValue(std::isfinite(o->request.limit_price) ? o->request.limit_price : 0);
     qty_->setValue(o->request.quantity);
     const double filled = o->filled();
-    qty_caption_->setText(filled > 0 ? QString("New total quantity (%1 already filled)").arg(QLocale().toString(filled, 'g', 10))
+    qty_caption_->setText(filled > 0 ? QString("New total quantity (%1 already filled)").arg(fmt::quantity(filled, fmt::kShareDecimals))
                                      : QString("New total quantity"));
     for (auto* w : {static_cast<QWidget*>(account_), static_cast<QWidget*>(buy_), static_cast<QWidget*>(sell_),
                     static_cast<QWidget*>(type_), static_cast<QWidget*>(tif_)})
@@ -1272,13 +1267,13 @@ void OrderTicket::refresh_quote() {
         for (auto* w : {price_, age_}) w->setToolTip({});
         return;
     }
-    const Millis now = wall_now();
+    const Millis now = now_ms();
     const double mid = std::isfinite(q->bid) && std::isfinite(q->ask) ? (q->bid + q->ask) / 2 : kNaN;
-    bid_val_->setText(price_text(q->bid));
-    mid_val_->setText(price_text(mid));
-    ask_val_->setText(price_text(q->ask));
-    price_->setText(price_text(q->last));
-    const QString age = age_text(q->last_time, now);
+    bid_val_->setText(fmt::price(q->bid));
+    mid_val_->setText(fmt::price(mid));
+    ask_val_->setText(fmt::price(q->ask));
+    price_->setText(fmt::price(q->last));
+    const QString age = q->last_time > 0 ? fmt::age(now - q->last_time) : QString();
     age_->setText(age.isEmpty() ? QString("Last") : "Last · " + age);
     QString tail = q->provider;
     if (!q->stream) tail += tail.isEmpty() ? "snapshot" : " · snapshot";
@@ -1291,7 +1286,7 @@ void OrderTicket::refresh_quote() {
     const bool stale = newest > 0 && now - newest > fresh_ms;
     const bool last_old = !stale && std::isfinite(q->last) && q->last_time > 0 && now - q->last_time > fresh_ms;
     QString tip;
-    if (stale) tip = QString("Quote is %1 old%2, not live").arg(age_text(newest, now), q->stream ? QString() : QString(" (snapshot)"));
+    if (stale) tip = QString("Quote is %1 old%2, not live").arg(fmt::age(now - newest), q->stream ? QString() : QString(" (snapshot)"));
     else if (last_old) tip = QString("Last trade was %1 ago").arg(age);
     price_->setToolTip(tip);
     age_->setToolTip(tip);
@@ -1314,7 +1309,7 @@ void OrderTicket::refresh_position() {
     const double fill = position_quantity();
     position_->setEnabled(fill > 0);
     position_->setCursor(fill > 0 ? Qt::PointingHandCursor : Qt::ArrowCursor);
-    position_->setToolTip(fill > 0 ? "Set Quantity to " + QString::number(fill, 'g', 10) : QString());
+    position_->setToolTip(fill > 0 ? "Set Quantity to " + fmt::quantity(fill, fmt::kShareDecimals) : QString());
     if (!svc_ || !have_account()) {
         position_->setText({});
         return;
@@ -1330,7 +1325,7 @@ void OrderTicket::refresh_position() {
     if (std::fabs(p) < 1e-9) what = "opens";
     else if ((p > 0) == buy) what = "adds";
     else what = qty_->value() > std::fabs(p) + 1e-9 ? "closes and reverses" : "closes";
-    position_->setText(QString("Pos: %1\n(%2)").arg(std::fabs(p) < 1e-9 ? QString("0") : QString::number(p, 'g', 10), what));
+    position_->setText(QString("Pos: %1\n(%2)").arg(fmt::quantity(std::fabs(p) < 1e-9 ? 0 : p, fmt::kShareDecimals), what));
 }
 
 void OrderTicket::refresh_notional() {
@@ -1343,8 +1338,8 @@ void OrderTicket::refresh_notional() {
     }
     const double mult = core_->multiplier();
     const double notional = std::isfinite(price) ? qty_->value() * price * mult : kNaN;
-    notional_->setText("Est. Notional: " + (std::isfinite(notional) ? money(notional) : QString("—")));
-    max_notional_lbl_->setText(svc_ ? "Max Allowed: " + money0(svc_->limits().max_notional) : QString());
+    notional_->setText("Est. Notional: " + (std::isfinite(notional) ? fmt::money(notional) : QString("—")));
+    max_notional_lbl_->setText(svc_ ? "Max Allowed: " + fmt::money(svc_->limits().max_notional, {}, 0) : QString());
 }
 
 void OrderTicket::reload_settings() { refresh_qty_buttons(); }
@@ -1638,7 +1633,7 @@ void OrderTicket::on_preview() {
             set("No preview: " + p.message);
             return;
         }
-        auto val = [&](const std::optional<double>& v) { return v ? money(*v) : QString("—"); };
+        auto val = [&](const std::optional<double>& v) { return v ? fmt::money(*v) : QString("—"); };
         QStringList parts;
         if (p.commission_min || p.commission_max) {
             const QString lo = val(p.commission_min), hi = val(p.commission_max);

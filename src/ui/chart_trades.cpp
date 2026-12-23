@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ui/chart_trades.hpp"
 
+#include "base/format.hpp"
+#include "ui/format.hpp"
+
 #include <QDateTime>
 #include <QTimeZone>
 
@@ -24,20 +27,6 @@ QString ny_text(const ChartTradesEnv& env, Millis t, const QString& format) {
     return QDateTime::fromMSecsSinceEpoch(local, QTimeZone::UTC).toString(format);  // English names (C locale)
 }
 
-QString number_text(double v) {
-    QString s = QString::number(v, 'f', 3);
-    while (s.contains('.') && (s.endsWith('0') || s.endsWith('.'))) s.chop(1);
-    return s;
-}
-
-QString paper_badge(market::PaperFlag p) {
-    switch (p) {
-        case market::PaperFlag::Paper: return "PAPER";
-        case market::PaperFlag::Live: return "LIVE";
-        default: return {};
-    }
-}
-
 chart::TradeColourRole result_of(double v) {
     return v > kCent ? chart::TradeColourRole::Win : v < -kCent ? chart::TradeColourRole::Loss : chart::TradeColourRole::Scratch;
 }
@@ -47,10 +36,10 @@ bool bearish(const trades::Trade& t) { return t.option && (t.is_long == (t.right
 
 QString fees_text(const trades::Trade& t) {
     switch (t.fee_state) {
-        case trades::FeeState::Estimated: return QString::fromUtf8("≈") + money_abs(t.fees);
+        case trades::FeeState::Estimated: return QString::fromUtf8("≈") + fmt::money(t.fees);
         case trades::FeeState::Pending: return "pending";
-        case trades::FeeState::NotReported: return t.fees > kCent ? money_abs(t.fees) + QString::fromUtf8(" (some not reported)") : QString::fromUtf8("—");
-        default: return money_abs(t.fees);
+        case trades::FeeState::NotReported: return t.fees > kCent ? fmt::money(t.fees) + QString::fromUtf8(" (some not reported)") : QString::fromUtf8("—");
+        default: return fmt::money(t.fees);
     }
 }
 
@@ -67,8 +56,8 @@ QVector<double> remaining(const trades::ChartTrade& c) {
 
 QString leg_label(const trades::ChartTrade& c, const trades::ChartLeg& l) {
     if (l.expiry_close) return "Expired (est.)";
-    if (!c.trade.option) return count(l.leg.qty);
-    return number_text(c.trade.strike) + c.trade.right + QString::fromUtf8(" ×") + count(l.leg.qty) + " @ " + price(l.leg.price);
+    if (!c.trade.option) return fmt::quantity(l.leg.qty);
+    return fmt::strike(c.trade.strike) + c.trade.right + QString::fromUtf8(" ×") + fmt::quantity(l.leg.qty) + " @ " + fmt::price(l.leg.price);
 }
 
 chart::TradeCard card_of(const trades::ChartTrade& c, const QVector<double>& left, const ChartTradesEnv& env) {
@@ -93,11 +82,11 @@ chart::TradeCard card_of(const trades::ChartTrade& c, const QVector<double>& lef
         row << (l.expiry_close ? "Expiry" : l.leg.opening ? "Entry" : "Exit");
         row << ny_text(env, l.leg.time, days ? "d MMM HH:mm:ss" : "HH:mm:ss");
         row << (l.leg.side == market::Side::Buy ? "BUY" : "SELL");
-        row << count(l.leg.qty);
-        row << (l.expiry_close ? price(l.leg.price) + " est." : price(l.leg.price));
+        row << fmt::quantity(l.leg.qty);
+        row << (l.expiry_close ? fmt::price(l.leg.price) + " est." : fmt::price(l.leg.price));
         if (t.option) {
             if (l.expiry_close) row << QString::fromUtf8("—");
-            else if (l.underlying_px) row << price(*l.underlying_px) + " " + l.underlying_basis;
+            else if (l.underlying_px) row << fmt::price(*l.underlying_px) + " " + l.underlying_basis;
             else if (l.date.isValid() && l.date < kUnderlyingRecordedFrom) row << QString::fromUtf8("— recorded before this version");
             else row << QString::fromUtf8("— not recorded: no fresh quote");
         }
@@ -105,8 +94,8 @@ chart::TradeCard card_of(const trades::ChartTrade& c, const QVector<double>& lef
     }
     const QString dot = QString::fromUtf8(" · ");
     if (t.closed) {
-        card.figures << "Hold " + trades::hold_label(t.hold()) + dot + "Gross " + money(t.gross) + dot + "Fees " + fees_text(t) + dot +
-                            "Net " + money(t.net);
+        card.figures << "Hold " + trades::hold_label(t.hold()) + dot + "Gross " + fmt::money_signed(t.gross) + dot + "Fees " + fees_text(t) + dot +
+                            "Net " + fmt::money_signed(t.net);
     } else {
         // What is still open: its quantity and FIFO average (O8), and the Portfolio panel's mark and unrealised P&L (D5).
         double q = 0, cost = 0;
@@ -114,32 +103,32 @@ chart::TradeCard card_of(const trades::ChartTrade& c, const QVector<double>& lef
             q += left[i];
             cost += left[i] * c.legs[i].leg.price;
         }
-        QString open = "Open " + count(t.open_qty) + dot + "avg " + (q > kQtyEps ? price(cost / q) : QString::fromUtf8("—"));
+        QString open = "Open " + fmt::quantity(t.open_qty) + dot + "avg " + (q > kQtyEps ? fmt::price(cost / q) : QString::fromUtf8("—"));
         if (env.now) open += dot + "held " + trades::hold_label(env.now() - t.open_time);
         card.figures << open;
-        if (!t.matches.isEmpty()) card.figures << "Realised so far (gross) " + money(t.realised);
+        if (!t.matches.isEmpty()) card.figures << "Realised so far (gross) " + fmt::money_signed(t.realised);
         const portfolio::PositionRow* row = env.position ? env.position(t.broker, t.account, t.symbol) : nullptr;
         const double journal = t.is_long ? t.open_qty : -t.open_qty;
         if (row && std::fabs(row->pos.qty - journal) < 1e-6) {
             const auto mark = row->last();
             const auto unreal = row->unrealised();
-            card.figures << "Mark " + (mark ? price(*mark) : QString::fromUtf8("—")) + dot + "Unrealised " +
-                                (unreal ? money(*unreal) : QString::fromUtf8("—")) + " (Portfolio panel)";
+            card.figures << "Mark " + (mark ? fmt::price(*mark) : QString::fromUtf8("—")) + dot + "Unrealised " +
+                                (unreal ? fmt::money_signed(*unreal) : QString::fromUtf8("—")) + " (Portfolio panel)";
         } else {
             card.figures << QString::fromUtf8("Mark — · Unrealised —");
-            card.notes << (row ? QString("Unrealised not shown: the Portfolio panel holds %1, the journal %2").arg(count(row->pos.qty), count(journal))
+            card.notes << (row ? QString("Unrealised not shown: the Portfolio panel holds %1, the journal %2").arg(fmt::quantity(row->pos.qty), fmt::quantity(journal))
                                : QString("Unrealised not shown: the Portfolio panel has no %1 position in this account").arg(t.symbol));
         }
     }
     if (t.expired)
         card.notes << QString("Expired (estimated): closed at %1 at the regular close on %2")
-                          .arg(price(t.exit), QLocale(QLocale::English).toString(t.expiry, "d MMM yyyy"));
+                          .arg(fmt::price(t.exit), fmt::english_dates().toString(t.expiry, "d MMM yyyy"));
     if (t.am_settled) card.notes << "Approximate: AM-settled, so the settlement value comes from the next morning's opening prices";
     if (t.check == trades::Trade::Check::MayBeExercised) card.notes << "Check: in the money at expiry; it may have been exercised or assigned";
     if (t.check == trades::Trade::Check::CashValueUnknown) card.notes << "Check: settled in cash, value unknown (no index close in the history cache)";
     if (t.fee_state == trades::FeeState::Pending) card.notes << "Fees pending: the broker hasn't reported a commission yet";
     if (t.fee_state == trades::FeeState::Estimated) card.notes << QString::fromUtf8("Fees estimated from the fee rate in Settings → Trading");
-    if (t.multiplier_assumed) card.notes << QString("Multiplier %1 assumed").arg(number_text(t.multiplier));
+    if (t.multiplier_assumed) card.notes << QString("Multiplier %1 assumed").arg(fmt::quantity(t.multiplier));
     return card;
 }
 
@@ -193,7 +182,7 @@ chart::TradeOverlay chart_trades(const trades::ChartTrades& sel, const chart::Tr
                 if (mt.open_leg >= 0 && mt.open_leg < legs.size() && mt.close_leg >= 0 && mt.close_leg < legs.size())
                     o.links.push_back({ti, legs[mt.open_leg], legs[mt.close_leg]});
         if (t.closed && last_close >= 0) {
-            QString text = money(t.net);
+            QString text = fmt::money_signed(t.net);
             if (t.fee_state == trades::FeeState::Estimated) text = QString::fromUtf8("≈") + text;
             text += QString::fromUtf8(" · ") + trades::hold_label(t.hold());
             if (t.fee_state == trades::FeeState::Pending) text += QString::fromUtf8(" · fees pending");

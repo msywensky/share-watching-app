@@ -89,7 +89,7 @@ checked against a live broker, unless the row says so.
 | Quick Trade TP/SL QB5 | The panel on Alpaca (option price through AB's app-target bracket) | Not started | — | Waits on AB0 accepted, AB3, AB4, and AB6's Orders dock rows, Send exits again there and the quit prompt; shares AB5's app-target confirmation; enabled under AB's gate |
 | Quick Trade TP/SL QB6 | Alpaca owner's paper check | Not started | — | Folded into AB7's session where it can be |
 | DRY/efficiency DE0 | The plan and decision record 0021; the runtime model's Orders dock sentence corrected | Accepted (owner, 2026-12-23): D1 to D12 answered | — | Merge #105 |
-| DRY/efficiency DE1 | One formatting module in `swa_base`, in the user's locale (D1); copied helpers removed | Not started | — | — |
+| DRY/efficiency DE1 | One formatting module in `swa_base`, in the user's locale (D1); copied helpers removed | Built | The owner's look at the changed text (the bracket ticket, order lines, Quick Trade) | — |
 | DRY/efficiency DE2 | One "≈" estimate rule, one option bracket confirmation, one confirmation lifetime | Not started | — | After DE1 |
 | DRY/efficiency DE3 | Settings keys in one catalogue | Not started | — | — |
 | DRY/efficiency DE4 | Settings read from memory; display settings posted, trading settings still waited on | Not started | — | After DE3 |
