@@ -51,7 +51,7 @@ QDate last_trading_date(const QDate& today, const Env& env);
 
 // The trades of one account (`account_key`: Trade::account_key(), "<broker>/<account>") on one underlying (`symbol`:
 // Trade::underlying, a stock's own symbol or an option's underlying), closed, expired and open. `fills` are the trade
-// history's normalised fills (TradeHistoryService::fills()), for each leg's date, recorded underlying and part.
+// history's normalised fills in id order (TradeHistoryService::fills()), for each leg's date, recorded underlying and part.
 // Today keeps the trades with a leg dated `from` to `through` (last_trading_date and TradeHistoryService::through()) and
 // every open trade; All keeps every one.
 ChartTrades for_underlying(const Trades& trades, const QVector<Fill>& fills, const QString& symbol, const QString& account_key,

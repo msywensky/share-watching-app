@@ -113,7 +113,7 @@ swa_module(swa_trading SOURCES trading/journal.cpp trading/journal.hpp trading/o
 # L6, above the order path: the trade history (docs/trade-history-plan.md, decision 0015). It reads the journal through
 # swa_trading; nothing on the order path links it, so no order check can read its results.
 swa_module(swa_trades SOURCES trades/round_trips.cpp trades/round_trips.hpp trades/trade_history.cpp trades/trade_history.hpp
-  trades/chart_trades.cpp trades/chart_trades.hpp
+  trades/chart_trades.cpp trades/chart_trades.hpp trades/rebuild.cpp trades/rebuild.hpp
   DEPS swa_trading)
 swa_module(swa_chart SOURCES chart/chart_types.cpp chart/chart_view.cpp chart/chart_types.hpp chart/chart_view.hpp
   DEPS swa_history Qt6::Widgets)

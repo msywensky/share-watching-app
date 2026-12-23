@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // swa_trades: TradeHistoryService (docs/trade-history-plan.md, H3). Holds the journal's fill rows read so far and the
 // trades derived from them, for the trade history page. GUI thread only; it reads the journal lazily (nothing before the
-// page is first shown), in chunks, and only new rows after an execution. Read-only: it never writes a store, and nothing
+// page is first shown), in chunks, and only new rows after an execution, and then derives again only what their brokers
+// touch (DE8, decision 0021). Read-only: it never writes a store, and nothing
 // on the order path reads it.
 #pragma once
 
@@ -19,6 +20,7 @@
 #include <vector>
 
 #include "hub/hub.hpp"
+#include "trades/rebuild.hpp"
 #include "trades/round_trips.hpp"
 
 namespace swa::orders {
@@ -77,8 +79,8 @@ public:
     void set_env(Env env);  // rebuilds what has been read
     const Env& env() const { return env_; }
     void set_chunk(int rows) { chunk_ = std::max(1, rows); }  // rows a read takes at a time (5,000)
-    // From this many rows a rebuild runs on a worker thread, and the previous result stays shown until it is done (decision
-    // 0015, H3 measurement). Below it a rebuild is immediate.
+    // From this many rows to normalise again a rebuild runs on a worker thread, and the previous result stays shown until it
+    // is done (decision 0015, H3 measurement). Below it a rebuild is immediate.
     void set_worker_rows(int rows) { worker_rows_ = std::max(0, rows); }
     void set_include_demo(bool on);  // the demo broker's accounts (Env::is_demo) are listed only in --demo (D2)
     bool synthetic() const { return source_->synthetic(); }
@@ -136,17 +138,22 @@ public:
     // The generation trades(), fills() and accounts() are from. Behind generation() while a worker rebuilds: a reader keyed
     // on it (a chart's Trades layer) rebuilds on the changed() that applies it.
     quint64 applied_generation() const { return applied_generation_; }
+    // The applied generation that last changed the trades on an underlying (any case), so a chart keeps its layer through a
+    // fill on another one. Every full rebuild counts as a change to all of them.
+    quint64 underlying_generation(const QString& symbol) const {
+        return std::max(all_changed_, underlying_changed_.value(symbol.toUpper(), 0));
+    }
     QDate today() const;  // New York
     // The last date a fill made now lands on: today, or the next trading day after the close on a weekend or holiday
     // evening (D16), within today's year. YTD runs to it, and the month box lists its month.
     QDate through() const;
     QVector<Timeframe> timeframes() const;
-    const QVector<Fill>& fills() const { return normalised_.fills; }
-    const Trades& trades() const { return trades_; }
-    const QVector<Account>& accounts() const { return accounts_; }
-    int skipped() const { return normalised_.skipped.size(); }
-    int before_start() const { return normalised_.before_start; }  // fills left out by a paper account's history start (D18)
-    int row_count() const { return rows_.size(); }
+    const QVector<Fill>& fills() const { return derived_.normalised.fills; }  // in id order
+    const Trades& trades() const { return derived_.trades; }
+    const QVector<Account>& accounts() const { return derived_.accounts; }
+    int skipped() const { return int(derived_.normalised.skipped.size()); }
+    int before_start() const { return derived_.normalised.before_start; }  // fills left out by a paper account's history start (D18)
+    int row_count() const { return row_count_; }
     // The journal's open positions against the broker's complete list, for one account (D5). Its skipped count is that
     // account's, plus rows no broker can be named for.
     Completeness completeness(const QString& broker, const QString& account) const;
@@ -168,6 +175,17 @@ public:
     int reads() const { return reads_; }
     qint64 last_rebuild_ms() const { return last_rebuild_ms_; }
     qint64 longest_read_ms() const { return longest_read_ms_; }
+    // The last read and rebuild's parts, in microseconds. gui() is the GUI thread's share of them.
+    struct Cost : RebuildCost {
+        qint64 read{0};       // the last read step
+        qint64 env{0};        // rebuild_env
+        qint64 apply{0};      // taking the result
+        qint64 listeners{0};  // changed(): the charts, the page and the order lines
+        bool worker{false};
+        bool full{false};     // every row and trade, not only the touched brokers'
+        qint64 gui() const { return read + env + (worker ? 0 : total) + apply + listeners; }
+    };
+    const Cost& last_cost() const { return cost_; }
 
 Q_SIGNALS:
     void changed();                    // trades, accounts or anything derived changed
@@ -175,25 +193,44 @@ Q_SIGNALS:
     void completeness_changed();       // a broker's position list changed while shown
 
 private:
-    // What a rebuild derives from the rows, on whichever thread it runs.
+    // What a rebuild has to cover: everything, or the brokers with new rows or other answers from the Env.
+    struct Scope {
+        bool full{false};
+        QSet<QString> brokers;
+        void add(const Scope& o) {
+            full |= o.full;
+            brokers += o.brokers;
+        }
+    };
+    // One rebuild, on whichever thread it runs: the rows, the last result (when only a part is built again) and the Env.
+    struct Job {
+        quint64 generation{0};
+        Millis now{0};  // Env::now for all of it
+        Scope scope;
+        RowsByBroker rows;
+        Derived derived;
+        Env env;
+        bool include_demo{false};
+    };
     struct Built {
         quint64 generation{0};
-        Normalised normalised;
-        Trades trades;
-        QVector<Account> accounts;
-        qint64 ms{0};
+        Millis now{0};
+        bool full{false};
+        Derived derived;
+        QSet<QString> underlyings;  // changed; when not full
+        RebuildCost cost;
     };
-    static Built compute(const QVector<orders::FillRow>& rows, const Env& env, bool include_demo, quint64 generation);
-    void start_worker();
-    // The Env a rebuild uses: the GUI-thread functions resolved now, the instrument lookups through a cache kept between
-    // rebuilds.
-    Env rebuild_env();
+    static Built compute(Job job);
+    void start_rebuild();
+    // The Env a rebuild uses: the GUI-thread functions resolved now for the brokers and accounts seen, the instrument lookups
+    // through a cache kept between rebuilds. A broker with other answers than the last time joins the scope.
+    Env rebuild_env(Millis now);
     void apply(Built b);
     void activate(bool on);  // the first lease taken, or the last released
     void schedule_read();
     void read_step();
-    void rebuild();
-    void arm_clock();
+    void rebuild(bool full);
+    void arm_clock(Millis from);  // `from`: the time the result shown is as of
     void watch_positions();
     void log_new_skips();
 
@@ -204,12 +241,29 @@ private:
     int worker_rows_{5000};
     bool include_demo_{false};
     // State (RUNTIME_MODEL.md §2, "Trade history"): the rows read, the watermark, and what is derived from them.
-    QVector<orders::FillRow> rows_;
+    RowsByBroker rows_;
+    int row_count_{0};
     qint64 watermark_{0};
-    Normalised normalised_;
-    Trades trades_;
-    QVector<Account> accounts_;
+    Derived derived_;
     quint64 generation_{0};
+    // The accounts with an execution, by broker, and what the Env last answered for them.
+    struct Answers {
+        bool reports_commission{true};
+        FeeRate rate;
+        struct Of {
+            market::PaperFlag paper{market::PaperFlag::Unknown};
+            std::optional<Millis> start;
+            bool operator==(const Of&) const = default;
+        };
+        QHash<QString, Of> accounts;
+        bool operator==(const Answers&) const = default;
+    };
+    QHash<QString, QSet<QString>> accounts_seen_;
+    QHash<QString, Answers> answers_;
+    Scope pending_{true, {}};  // not yet handed to a rebuild
+    Scope running_;            // the worker's: pending again when its result is dropped
+    quint64 all_changed_{0};   // the last full rebuild applied
+    QHash<QString, quint64> underlying_changed_;  // since then, by upper-case symbol
     mutable QHash<QString, Results> cache_;
     // loaded_: every row has been read once since the start or the last refresh; built_: a result has been applied.
     int leases_{0};
@@ -229,6 +283,7 @@ private:
     QSet<QString> watched_brokers_;
     int reads_{0};
     qint64 last_rebuild_ms_{0}, longest_read_ms_{0};
+    Cost cost_;
 };
 
 }  // namespace swa::trades
