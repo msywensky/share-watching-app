@@ -124,12 +124,9 @@ QString QuickTradeTpslDefaults::stop_type_key(OrderType t) { return t == OrderTy
 QuickTradeTpslDefaults QuickTradeTpslDefaults::load(store::UserStore* u) {
     QuickTradeTpslDefaults d;
     if (!u) return d;
-    bool ok = false;
-    const int tp = u->setting(kQuickTradeTpPctKey, d.tp_pct).toInt(&ok);
-    if (ok && tp >= 1 && tp <= 500) d.tp_pct = tp;
-    const int sl = u->setting(kQuickTradeSlPctKey, d.sl_pct).toInt(&ok);
-    if (ok && sl >= 1 && sl <= 95) d.sl_pct = sl;
-    const QString t = u->setting(kQuickTradeStopTypeKey, "stop").toString().trimmed().toLower();
+    d.tp_pct = store::get_setting(*u, store::keys::quick_trade_tp_pct);
+    d.sl_pct = store::get_setting(*u, store::keys::quick_trade_sl_pct);
+    const QString t = store::get_setting(*u, store::keys::quick_trade_stop_type).trimmed().toLower();
     for (const auto type : stop_types())
         if (t == stop_type_key(type)) d.stop_type = type;  // anything else, or a type not offered: Stop
     const auto bd = BracketDefaults::load(u);
@@ -137,6 +134,12 @@ QuickTradeTpslDefaults QuickTradeTpslDefaults::load(store::UserStore* u) {
     d.trigger_method = bd.trigger_method;
     d.trigger_rth = bd.trigger_rth;
     return d;
+}
+
+void QuickTradeTpslDefaults::save(store::UserStore& u) const {
+    store::set_setting(u, store::keys::quick_trade_tp_pct, tp_pct);
+    store::set_setting(u, store::keys::quick_trade_sl_pct, sl_pct);
+    store::set_setting(u, store::keys::quick_trade_stop_type, stop_type_key(stop_type));
 }
 
 // ================================================================ the panel

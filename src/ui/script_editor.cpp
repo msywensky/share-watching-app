@@ -20,6 +20,7 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include "store/setting_keys.hpp"
 #include "store/stores.hpp"
 #include "ui/dialogs.hpp"
 
@@ -258,7 +259,7 @@ ScriptEditor::ScriptEditor(AppContext& ctx, QWidget* parent) : QWidget(parent), 
     auto* ext = mk("Open externally", "Open the source in the default external editor");
     auto* fnd = mk("Find", "Find / replace (Ctrl+F)");
     build_on_save_ = new QCheckBox("Build on save", this);
-    build_on_save_->setChecked(ctx_.user->setting("build_on_save", true).toBool());
+    build_on_save_->setChecked(store::get_setting(*ctx_.user, store::keys::build_on_save));
     status_ = new QLabel(this);
     for (auto* w : {nw, sv, bd, dup, ext, fnd}) bar->addWidget(w);
     bar->addWidget(build_on_save_);
@@ -311,7 +312,7 @@ ScriptEditor::ScriptEditor(AppContext& ctx, QWidget* parent) : QWidget(parent), 
     connect(prev, &QToolButton::clicked, this, [this] { find_next(true); });
     connect(find_, &QLineEdit::returnPressed, this, [this] { find_next(false); });
     connect(rep, &QToolButton::clicked, this, &ScriptEditor::replace_one);
-    connect(build_on_save_, &QCheckBox::toggled, this, [this](bool on) { ctx_.user->set_setting("build_on_save", on); });
+    connect(build_on_save_, &QCheckBox::toggled, this, [this](bool on) { store::set_setting(*ctx_.user, store::keys::build_on_save, on); });
     connect(tabs_, &QTabWidget::tabCloseRequested, this, [this](int i) {
         auto* e = qobject_cast<CodeEditor*>(tabs_->widget(i));
         if (e && e->document()->isModified() &&

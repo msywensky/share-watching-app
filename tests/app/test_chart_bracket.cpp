@@ -329,8 +329,8 @@ TEST_CASE("a new draft starts from the chart's ATR and the settings, and its lin
         CHECK(c.ticket()->summary()->text() == QString::fromUtf8("Risk $1.00 · Reward $2.00 · Ratio 1 : 2.0"));
     }
     SECTION("Settings → Trading's multiples") {
-        c.s.user->set_setting(ui::kBracketStopAtrKey, 0.5);
-        c.s.user->set_setting(ui::kBracketTargetAtrKey, 1.5);
+        c.s.user->set_setting(store::keys::bracket_stop_atr.name, 0.5);
+        c.s.user->set_setting(store::keys::bracket_target_atr.name, 1.5);
         c.w->start_bracket(market::Side::Sell, 10.40);
         REQUIRE(c.ticket());
         const auto& p = c.ticket()->plan();
@@ -386,8 +386,8 @@ TEST_CASE("a new draft starts from the chart's ATR and the settings, and its lin
 TEST_CASE("dragging a draft line and typing in the ticket agree", "[chart][bracket]") {
     BracketRig c;
     // Exits inside the bars' 9.5 to 10.5, where the lines are drawn (they never change the scale).
-    c.s.user->set_setting(ui::kBracketStopAtrKey, 0.2);
-    c.s.user->set_setting(ui::kBracketTargetAtrKey, 0.4);
+    c.s.user->set_setting(store::keys::bracket_stop_atr.name, 0.2);
+    c.s.user->set_setting(store::keys::bracket_target_atr.name, 0.4);
     c.w->start_bracket(market::Side::Buy, 9.80);
     REQUIRE(c.ticket());
     c.paint();
@@ -427,8 +427,8 @@ TEST_CASE("dragging a draft line and typing in the ticket agree", "[chart][brack
 
 TEST_CASE("a draft is drawn as its line alone, with its price on the axis", "[chart][bracket]") {
     BracketRig c;
-    c.s.user->set_setting(ui::kBracketStopAtrKey, 0.2);
-    c.s.user->set_setting(ui::kBracketTargetAtrKey, 0.4);
+    c.s.user->set_setting(store::keys::bracket_stop_atr.name, 0.2);
+    c.s.user->set_setting(store::keys::bracket_target_atr.name, 0.4);
     c.w->view()->set_render_log(true);
     c.w->start_bracket(market::Side::Buy, 9.80);
     REQUIRE(c.ticket());
@@ -624,7 +624,7 @@ TEST_CASE("Settings → Trading keeps the bracket's starting multiples", "[chart
     CHECK(d.target_atr == Approx(2.4));
     CHECK(d.stop_limit_ticks == 3);
     // A stored value out of range falls back to the default.
-    c.s.user->set_setting(ui::kBracketStopAtrKey, -4);
+    c.s.user->set_setting(store::keys::bracket_stop_atr.name, -4);
     CHECK(ui::BracketDefaults::load(c.s.user.get()).stop_atr == Approx(1.0));
 }
 
@@ -633,8 +633,8 @@ TEST_CASE("a bracket draft on the chart, as a picture", "[.screenshot][chart][br
     const QString path = qEnvironmentVariable("SWA_BRACKET_SHOT");
     if (path.isEmpty()) return;
     BracketRig c;
-    c.s.user->set_setting(ui::kBracketStopAtrKey, 0.2);
-    c.s.user->set_setting(ui::kBracketTargetAtrKey, 0.4);
+    c.s.user->set_setting(store::keys::bracket_stop_atr.name, 0.2);
+    c.s.user->set_setting(store::keys::bracket_target_atr.name, 0.4);
     c.w->start_bracket(market::Side::Buy, 9.80);
     REQUIRE(wait_until([&] { return c.ready(); }, 3000));
     c.paint();

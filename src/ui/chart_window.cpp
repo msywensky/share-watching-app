@@ -2,6 +2,7 @@
 #include "ui/chart_window.hpp"
 
 #include "base/format.hpp"
+#include "store/setting_keys.hpp"
 #include "ui/link_button.hpp"
 #include "ui/chart_prefs.hpp"
 #include "ui/chart_bracket.hpp"
@@ -550,7 +551,7 @@ ChartWindow::ChartWindow(AppContext& ctx, const QString& id, QWidget* parent) : 
     connect(feed_, &ChartFeed::repainted, this, &ChartWindow::check_triggers);
     // Trades (0016 C3): the account shared by every chart, the service's changes, and the Portfolio panel's rows for the
     // cards of open trades (their mark and unrealised P&L), at most once a second.
-    if (ctx_.user) trades_account_ = ctx_.user->setting("chart_trades_account", QString()).toString();
+    trades_account_ = store::get_setting(ctx_.user, store::keys::chart_trades_account);
     trades_refresh_.setSingleShot(true);
     trades_refresh_.setInterval(1000);
     connect(&trades_refresh_, &QTimer::timeout, this, [this] { rebuild_trades(true); });
@@ -861,7 +862,6 @@ void ChartWindow::build_toolbar(QWidget* bar) {
         const Interval iv = Interval(interval_->itemData(i).toInt());
         if (iv == iv_) return;
         set_interval(iv);
-        Q_EMIT interval_chosen(link_, iv);
     });
     connect(cfg, &QToolButton::clicked, this, &ChartWindow::chart_settings);
     connect(session_btn_, &QToolButton::toggled, this, [this](bool ext) {
@@ -1722,7 +1722,7 @@ void ChartWindow::edit_item_settings(const QString& item_id) {
         if (layers_panel_->isVisible()) layers_panel_->refresh();
     });
     connect(&dlg, &LayerSettingsDialog::save_default, this, [this, script](const QJsonObject& d) {
-        ctx_.user->set_setting("indicator_defaults/" + script, d.isEmpty() ? QVariant() : QVariant(d.toVariantMap()));
+        store::set_setting(*ctx_.user, store::keys::indicator_defaults(script), d.toVariantMap());
     });
     const bool ok = dlg.exec() == QDialog::Accepted;
     auto* x = item(item_id);
@@ -1745,7 +1745,7 @@ void ChartWindow::edit_item_settings(const QString& item_id) {
 }
 
 QJsonObject ChartWindow::saved_indicator_default(const QString& script_id) const {
-    return QJsonObject::fromVariantMap(ctx_.user->setting("indicator_defaults/" + script_id).toMap());
+    return QJsonObject::fromVariantMap(store::get_setting(*ctx_.user, store::keys::indicator_defaults(script_id)));
 }
 
 QString ChartWindow::input_summary(const chart::LayerItem& it) const {
@@ -1975,7 +1975,7 @@ void ChartWindow::set_trades_account(const QString& key) {
 }
 
 void ChartWindow::choose_trades_account(const QString& key) {
-    if (ctx_.user) ctx_.user->set_setting("chart_trades_account", key);
+    if (ctx_.user) store::set_setting(*ctx_.user, store::keys::chart_trades_account, key);
     set_trades_account(key);
     Q_EMIT trades_account_chosen(key);  // MainWindow passes it to every other chart (O3)
 }

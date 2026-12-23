@@ -43,6 +43,7 @@
 #include "market/market.hpp"
 #include "market/registry.hpp"
 #include "scripting/scripting.hpp"
+#include "store/setting_keys.hpp"
 #include "trades/round_trips.hpp"
 #include "trading/order_service.hpp"
 #include "ui/chart_bracket.hpp"
@@ -1099,10 +1100,10 @@ BrokersPage::BrokersPage(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
     auto* uf = new QFormLayout(use);
     for (market::Feature f : {market::History, market::Live}) {
         auto* combo = new QComboBox(use);
-        combo->setObjectName("use_for_" + market::feature_key(f));
+        combo->setObjectName(market::BrokerRegistry::use_for_name(f));
         combo->addItem(QString("Automatic (%1)").arg(reg.entry(reg.default_for(f, *ctx_.user)) ? reg.entry(reg.default_for(f, *ctx_.user))->name : QString("Demo")), QString());
         for (const auto* e : reg.providing(f)) combo->addItem(e->name, e->id);
-        const QString chosen = ctx_.user->setting("use_for_" + market::feature_key(f)).toString();
+        const QString chosen = market::BrokerRegistry::chosen(f, *ctx_.user);
         const int at = combo->findData(chosen);
         combo->setCurrentIndex(at >= 0 ? at : 0);
         uf->addRow(market::feature_label(f), combo);
@@ -1271,7 +1272,7 @@ SettingsDialog::SettingsDialog(AppContext& ctx, QWidget* parent) : QDialog(paren
     auto* pf = new QFormLayout(disp);
     theme_ = new QComboBox(disp);
     theme_->addItems({"dark", "light"});
-    theme_->setCurrentText(ctx_.user->setting("theme", "dark").toString());
+    theme_->setCurrentText(store::get_setting(*ctx_.user, store::keys::theme));
     pf->addRow("Theme", theme_);
     // Interface font: each machine keeps its own (the user database is per machine).
     const UiFont uf = load_ui_font(*ctx_.user);
@@ -1391,7 +1392,7 @@ SettingsDialog::SettingsDialog(AppContext& ctx, QWidget* parent) : QDialog(paren
     mark_freshness_ = new QSpinBox(port);
     mark_freshness_->setRange(1, 600);
     mark_freshness_->setSuffix(" s");
-    mark_freshness_->setValue(ctx_.user ? ctx_.user->setting("portfolio_mark_freshness_s", 15).toInt() : 15);
+    mark_freshness_->setValue(store::get_setting(ctx_.user, store::keys::portfolio_mark_freshness_s));
     mark_freshness_->setToolTip("Between the broker's updates (IB: about every 3 minutes), positions are marked from the live stream: "
                                 "the mid when both sides are this recent, else the last trade if it is. Older or delayed data gives "
                                 "no live mark, and the broker's value stays.");
@@ -1402,9 +1403,9 @@ SettingsDialog::SettingsDialog(AppContext& ctx, QWidget* parent) : QDialog(paren
     auto* inf = new QFormLayout(ind);
     const auto& tc = ctx_.builds->toolchain();
     inf->addRow(new QLabel("Detected: " + tc.describe().toHtmlEscaped(), ind));
-    cmake_ = new QLineEdit(ctx_.user->setting("tool_cmake", "").toString(), ind);
-    ninja_ = new QLineEdit(ctx_.user->setting("tool_ninja", "").toString(), ind);
-    cxx_ = new QLineEdit(ctx_.user->setting("tool_cxx", "").toString(), ind);
+    cmake_ = new QLineEdit(store::get_setting(*ctx_.user, store::keys::tool_cmake), ind);
+    ninja_ = new QLineEdit(store::get_setting(*ctx_.user, store::keys::tool_ninja), ind);
+    cxx_ = new QLineEdit(store::get_setting(*ctx_.user, store::keys::tool_cxx), ind);
     cmake_->setPlaceholderText(tc.cmake);
     ninja_->setPlaceholderText(tc.ninja);
     cxx_->setPlaceholderText(tc.cxx);
@@ -1412,7 +1413,7 @@ SettingsDialog::SettingsDialog(AppContext& ctx, QWidget* parent) : QDialog(paren
     inf->addRow("Ninja", ninja_);
     inf->addRow("C++ compiler", cxx_);
     build_on_save_ = new QCheckBox("Build on save", ind);
-    build_on_save_->setChecked(ctx_.user->setting("build_on_save", true).toBool());
+    build_on_save_->setChecked(store::get_setting(*ctx_.user, store::keys::build_on_save));
     inf->addRow(build_on_save_);
     inf->addRow(new QLabel("Scripts folder (trusted development directory):\n" + base::Paths::scripts_dir(), ind));
     tabs->addTab(ind, "Indicators");
@@ -1469,13 +1470,18 @@ void SettingsDialog::save() {
     if (trading_) trading_->save();
     const QString note = brokers_ ? brokers_->save() : QString();
     if (!note.isEmpty()) QMessageBox::information(this, "Brokers", note);
-    u->set_setting("theme", theme_->currentText());
-    u->set_setting("tool_cmake", cmake_->text());
-    u->set_setting("tool_ninja", ninja_->text());
-    u->set_setting("tool_cxx", cxx_->text());
-    u->set_setting("build_on_save", build_on_save_->isChecked());
-    u->set_setting("portfolio_mark_freshness_s", mark_freshness_->value());
+    store::set_setting(*u, store::keys::theme, theme_->currentText());
+    store::set_setting(*u, store::keys::tool_cmake, cmake_->text());
+    store::set_setting(*u, store::keys::tool_ninja, ninja_->text());
+    store::set_setting(*u, store::keys::tool_cxx, cxx_->text());
+    store::set_setting(*u, store::keys::build_on_save, build_on_save_->isChecked());
+    store::set_setting(*u, store::keys::portfolio_mark_freshness_s, mark_freshness_->value());
     if (ctx_.portfolio) ctx_.portfolio->set_freshness_ms(mark_freshness_->value() * 1000);
+    if (const QStringList unsaved = u->unsaved_settings(); !unsaved.isEmpty())
+        QMessageBox::warning(this, "Settings not saved",
+                             "These settings could not be saved to disk: " + unsaved.join(", ") +
+                                 ".\n\nThey apply until the app closes, then go back to their old values. Check that the disk isn't full, "
+                                 "then open Settings and press OK to try again.");
 }
 
 void SettingsDialog::show_page(const QString& page) {
@@ -1546,42 +1552,41 @@ TradingPage::TradingPage(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
                                   "the portfolio's \"Live marks no older than\".");
     lf->addRow("Live market order: quote no older than", market_quote_age_);
     // The order ticket's quantity buttons: four positive whole numbers each; anything else is refused on save.
-    auto make_qty = [&](const char* key, const char* def) {
+    auto make_qty = [&](bool option) {
         auto* e = new QLineEdit(lim);
-        const QString stored = ctx_.user ? ctx_.user->setting(key, def).toString() : QString(def);
-        const auto parsed = parse_qty_buttons(stored);
         QStringList parts;
-        for (int n : parsed.isEmpty() ? parse_qty_buttons(def) : parsed) parts << QString::number(n);
+        for (int n : qty_buttons_for(ctx_, option)) parts << QString::number(n);
         e->setText(parts.join(", "));
-        e->setToolTip(QString("Four positive whole numbers, separated by commas (default %1).").arg(def));
+        e->setToolTip(QString("Four positive whole numbers, separated by commas (default %1).")
+                          .arg((option ? store::keys::trading_qty_buttons_options : store::keys::trading_qty_buttons_shares).def));
         connect(e, &QLineEdit::textChanged, e, [e](const QString& t) {
             e->setStyleSheet(parse_qty_buttons(t).isEmpty() ? "border: 1px solid #c5221f;" : QString());
         });
         return e;
     };
-    qty_shares_ = make_qty("trading_qty_buttons_shares", kDefaultQtyButtonsShares);
-    qty_options_ = make_qty("trading_qty_buttons_options", kDefaultQtyButtonsOptions);
+    qty_shares_ = make_qty(false);
+    qty_options_ = make_qty(true);
     lf->addRow("Quantity buttons, shares", qty_shares_);
     lf->addRow("Quantity buttons, options", qty_options_);
     // Brackets on the chart (B6, decision 0018): where the draft's stop and target start, in ATR(14) of the chart's bars.
     {
         const auto d = BracketDefaults::load(ctx_.user);
         bracket_stop_atr_ = new QDoubleSpinBox(lim);
-        bracket_stop_atr_->setObjectName("bracket_stop_atr");
+        bracket_stop_atr_->setObjectName(store::keys::bracket_stop_atr.name);
         bracket_stop_atr_->setRange(0.1, 20);
         bracket_stop_atr_->setSingleStep(0.1);
         bracket_stop_atr_->setDecimals(1);
         bracket_stop_atr_->setSuffix(QString::fromUtf8(" × ATR"));
         bracket_stop_atr_->setValue(d.stop_atr);
         bracket_target_atr_ = new QDoubleSpinBox(lim);
-        bracket_target_atr_->setObjectName("bracket_target_atr");
+        bracket_target_atr_->setObjectName(store::keys::bracket_target_atr.name);
         bracket_target_atr_->setRange(0.1, 50);
         bracket_target_atr_->setSingleStep(0.1);
         bracket_target_atr_->setDecimals(1);
         bracket_target_atr_->setSuffix(QString::fromUtf8(" × ATR"));
         bracket_target_atr_->setValue(d.target_atr);
         bracket_stop_limit_ticks_ = new QSpinBox(lim);
-        bracket_stop_limit_ticks_->setObjectName("bracket_stop_limit_ticks");
+        bracket_stop_limit_ticks_->setObjectName(store::keys::bracket_stop_limit_ticks.name);
         bracket_stop_limit_ticks_->setRange(0, 100);
         bracket_stop_limit_ticks_->setSuffix(" ticks");
         bracket_stop_limit_ticks_->setValue(d.stop_limit_ticks);
@@ -1593,14 +1598,14 @@ TradingPage::TradingPage(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
         lf->addRow("Bracket stop-limit's limit", bracket_stop_limit_ticks_);
         // Option brackets (B10): what a new bracket's exits watch on the underlying, and when.
         bracket_trigger_method_ = new QComboBox(lim);
-        bracket_trigger_method_->setObjectName("bracket_trigger_method");
+        bracket_trigger_method_->setObjectName(store::keys::bracket_trigger_method.name);
         bracket_trigger_method_->addItem("Last trade", int(market::TriggerMethod::Last));
         bracket_trigger_method_->addItem("Midpoint", int(market::TriggerMethod::Midpoint));
         bracket_trigger_method_->setCurrentIndex(bracket_trigger_method_->findData(int(d.trigger_method)));
         bracket_trigger_method_->setToolTip("An option bracket's exits start watching this price of the underlying: its last trade, or "
                                             "the midpoint of its bid and ask. Each bracket can change it.");
         bracket_trigger_rth_ = new QCheckBox("Option bracket exits watch regular hours only", lim);
-        bracket_trigger_rth_->setObjectName("bracket_trigger_rth");
+        bracket_trigger_rth_->setObjectName(store::keys::bracket_trigger_rth.name);
         bracket_trigger_rth_->setChecked(d.trigger_rth);
         bracket_trigger_rth_->setToolTip("On: the broker judges an option bracket's levels only in the underlying's regular trading "
                                          "hours. Each bracket can change it.");
@@ -1608,7 +1613,7 @@ TradingPage::TradingPage(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
         lf->addRow(bracket_trigger_rth_);
         // Dragging a working order's line (B7, decision 0018): ask first (default), or send on release.
         order_drag_confirm_ = new QCheckBox("Ask before a dragged order line changes the order", lim);
-        order_drag_confirm_->setObjectName("chart_order_drag_confirm");
+        order_drag_confirm_->setObjectName(store::keys::chart_order_drag_confirm.name);
         order_drag_confirm_->setChecked(drag_confirm(ctx_.user));
         order_drag_confirm_->setToolTip("On: a working order's line dragged on the chart asks \"Send modify / Undo\" before anything "
                                         "is sent. Off: letting go of the line sends the modify (a warning still asks first).");
@@ -1617,21 +1622,21 @@ TradingPage::TradingPage(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
         // and its stop's type. The stop-limit's ticks, the trigger method and regular hours are the chart's, above.
         const auto q = QuickTradeTpslDefaults::load(ctx_.user);
         qt_tp_pct_ = new QSpinBox(lim);
-        qt_tp_pct_->setObjectName(kQuickTradeTpPctKey);
+        qt_tp_pct_->setObjectName(store::keys::quick_trade_tp_pct.name);
         qt_tp_pct_->setRange(1, 500);
         qt_tp_pct_->setPrefix("+");
         qt_tp_pct_->setSuffix(" %");
         qt_tp_pct_->setValue(q.tp_pct);
         qt_tp_pct_->setToolTip("A new Quick Trade bracket's take profit starts this far above the entry price.");
         qt_sl_pct_ = new QSpinBox(lim);
-        qt_sl_pct_->setObjectName(kQuickTradeSlPctKey);
+        qt_sl_pct_->setObjectName(store::keys::quick_trade_sl_pct.name);
         qt_sl_pct_->setRange(1, 95);
         qt_sl_pct_->setPrefix(QString::fromUtf8("−"));
         qt_sl_pct_->setSuffix(" %");
         qt_sl_pct_->setValue(q.sl_pct);
         qt_sl_pct_->setToolTip("A new Quick Trade bracket's stop loss starts this far below the entry price.");
         qt_stop_type_ = new QComboBox(lim);
-        qt_stop_type_->setObjectName(kQuickTradeStopTypeKey);
+        qt_stop_type_->setObjectName(store::keys::quick_trade_stop_type.name);
         for (const auto t : QuickTradeTpslDefaults::stop_types())
             qt_stop_type_->addItem(t == market::OrderType::StopLimit ? "Stop limit" : "Stop", int(t));
         qt_stop_type_->setCurrentIndex(qt_stop_type_->findData(int(q.stop_type)));
@@ -1705,10 +1710,11 @@ void TradingPage::save() {
             }
     auto* svc = ctx_.orders;
     if (!svc) return;
+    const bool retry = ctx_.user && ctx_.user->unsaved_settings().contains(store::keys::trading_enabled.name);
     for (auto it = boxes_.begin(); it != boxes_.end(); ++it) {
         if (!it.value()->isEnabled()) continue;  // greyed out: the stored setting stays as it was
         const QString broker = it.key().section('/', 0, 0), account = it.key().section('/', 1);
-        if (svc->account_enabled(broker, account) != it.value()->isChecked()) svc->set_account_enabled(broker, account, it.value()->isChecked());
+        if (retry || svc->account_enabled(broker, account) != it.value()->isChecked()) svc->set_account_enabled(broker, account, it.value()->isChecked());
     }
     orders::OrderService::Limits l;
     l.max_contracts = max_contracts_->value();
@@ -1719,28 +1725,31 @@ void TradingPage::save() {
     // The quantity buttons: a value that isn't four positive whole numbers is refused and the field goes back to what is stored.
     auto* u = ctx_.user;
     if (!u) return;
-    u->set_setting(kBracketStopAtrKey, bracket_stop_atr_->value());
-    u->set_setting(kBracketTargetAtrKey, bracket_target_atr_->value());
-    u->set_setting(kBracketStopLimitTicksKey, bracket_stop_limit_ticks_->value());
-    u->set_setting(kBracketTriggerMethodKey, market::trigger_method_key(market::TriggerMethod(bracket_trigger_method_->currentData().toInt())));
-    u->set_setting(kBracketTriggerRthKey, bracket_trigger_rth_->isChecked());
-    u->set_setting(kChartOrderDragConfirmKey, order_drag_confirm_->isChecked());
-    u->set_setting(kQuickTradeTpPctKey, qt_tp_pct_->value());
-    u->set_setting(kQuickTradeSlPctKey, qt_sl_pct_->value());
-    u->set_setting(kQuickTradeStopTypeKey, QuickTradeTpslDefaults::stop_type_key(market::OrderType(qt_stop_type_->currentData().toInt())));
-    for (auto [edit, key, def] : {std::tuple{qty_shares_, "trading_qty_buttons_shares", kDefaultQtyButtonsShares},
-                                  std::tuple{qty_options_, "trading_qty_buttons_options", kDefaultQtyButtonsOptions}}) {
+    BracketDefaults b;
+    b.stop_atr = bracket_stop_atr_->value();
+    b.target_atr = bracket_target_atr_->value();
+    b.stop_limit_ticks = bracket_stop_limit_ticks_->value();
+    b.trigger_method = market::TriggerMethod(bracket_trigger_method_->currentData().toInt());
+    b.trigger_rth = bracket_trigger_rth_->isChecked();
+    b.save(*u);
+    store::set_setting(*u, store::keys::chart_order_drag_confirm, order_drag_confirm_->isChecked());
+    QuickTradeTpslDefaults q;
+    q.tp_pct = qt_tp_pct_->value();
+    q.sl_pct = qt_sl_pct_->value();
+    q.stop_type = market::OrderType(qt_stop_type_->currentData().toInt());
+    q.save(*u);
+    for (const bool option : {false, true}) {
+        auto* edit = option ? qty_options_ : qty_shares_;
         const auto parsed = parse_qty_buttons(edit->text());
         if (parsed.isEmpty()) {
-            const auto kept = parse_qty_buttons(u->setting(key, def).toString());
             QStringList parts;
-            for (int n : kept.isEmpty() ? parse_qty_buttons(def) : kept) parts << QString::number(n);
+            for (int n : qty_buttons_for(ctx_, option)) parts << QString::number(n);
             edit->setText(parts.join(", "));
             continue;
         }
         QStringList parts;
         for (int n : parsed) parts << QString::number(n);
-        u->set_setting(key, parts.join(", "));
+        store::set_setting(*u, option ? store::keys::trading_qty_buttons_options : store::keys::trading_qty_buttons_shares, parts.join(", "));
         edit->setText(parts.join(", "));
     }
 }

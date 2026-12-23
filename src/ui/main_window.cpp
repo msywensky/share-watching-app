@@ -40,6 +40,7 @@
 #include "market/market.hpp"
 #include "market/registry.hpp"
 #include "scripting/scripting.hpp"
+#include "store/setting_keys.hpp"
 #include "store/stores.hpp"
 #include "ui/chart_window.hpp"
 #include "ui/dialogs.hpp"
@@ -224,7 +225,7 @@ void MainWindow::open_settings(const QString& page) {
 void MainWindow::apply_display_settings() {
     // The theme first: changing the colour scheme makes Qt reset the platform's per-class fonts
     // (menus, item views, the status bar), which would undo the interface font.
-    set_theme(ctx_.user->setting("theme", "dark").toString());
+    set_theme(store::get_setting(*ctx_.user, store::keys::theme));
     apply_ui_font(load_ui_font(*ctx_.user));
     const ChartPrefs prefs = load_chart_prefs(*ctx_.user);  // Settings -> Charts
     for (auto* w : charts_) w->apply_chart_prefs(prefs);
@@ -493,11 +494,11 @@ void MainWindow::build_menus() {
     view->addSeparator();
     auto* theme = view->addMenu("Theme");
     theme->addAction("Dark", this, [this] {
-        ctx_.user->set_setting("theme", "dark");
+        store::set_setting(*ctx_.user, store::keys::theme, "dark");
         apply_display_settings();
     });
     theme->addAction("Light", this, [this] {
-        ctx_.user->set_setting("theme", "light");
+        store::set_setting(*ctx_.user, store::keys::theme, "light");
         apply_display_settings();
     });
 
@@ -682,7 +683,7 @@ ChartWindow* MainWindow::new_chart_window(const QString& symbol, const QString& 
     }
     auto* w = new ChartWindow(ctx_, id);
     w->set_workspace(docks_);  // it keeps streaming while the Trade history view is shown
-    w->set_theme(ctx_.user->setting("theme", "dark").toString() == "dark" ? chart::Theme::dark_theme() : chart::Theme::light_theme());
+    w->set_theme(store::get_setting(*ctx_.user, store::keys::theme) == "dark" ? chart::Theme::dark_theme() : chart::Theme::light_theme());
     auto* dock = new ads::CDockWidget("Chart");
     dock->setObjectName(id);
     // No scroll area: a narrow window shrinks its chart (the toolbar wraps) instead of scrolling,
@@ -719,11 +720,6 @@ ChartWindow* MainWindow::new_chart_window(const QString& symbol, const QString& 
     connect(w, &ChartWindow::new_chart_requested, this, [this](ChartWindow* from) { new_chart_beside(from); });
     connect(w, &ChartWindow::state_changed, this, &MainWindow::schedule_save);
     connect(w, &ChartWindow::symbol_chosen, this, [this, w](int g, const Instrument& in) { link_symbol(w, g, in); });
-    connect(w, &ChartWindow::interval_chosen, this, [this, w](int g, Interval iv) {
-        if (g == 0 || !ctx_.user->setting("link_intervals", false).toBool()) return;
-        for (auto* o : charts_)
-            if (o != w && o->link_group() == g) o->set_interval(iv);
-    });
     connect(w, &ChartWindow::trigger_event, this, [this](const TriggerEvent& e) { triggers_->add(e); });
     // One account for every chart's trades (0016 O3): the one picked in any chart's Trades menu. A new chart reads the
     // saved choice (chart_trades_account) itself.

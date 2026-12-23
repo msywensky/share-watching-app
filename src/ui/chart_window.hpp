@@ -240,7 +240,6 @@ public:
 Q_SIGNALS:
     void trades_account_chosen(QString key);  // the account picked in this chart's Trades menu
     void symbol_chosen(int link_group, swa::Instrument in);
-    void interval_chosen(int link_group, swa::Interval iv);
     void title_changed(QString title);
     void trigger_event(swa::ui::TriggerEvent e);
     void state_changed();

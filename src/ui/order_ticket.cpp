@@ -29,6 +29,7 @@
 
 #include "base/base.hpp"
 #include "market/registry.hpp"
+#include "store/setting_keys.hpp"
 #include "store/stores.hpp"
 
 namespace swa::ui {
@@ -39,8 +40,6 @@ using orders::Issue;
 
 namespace {
 
-constexpr const char* kQtyKeyShares = "trading_qty_buttons_shares";
-constexpr const char* kQtyKeyOptions = "trading_qty_buttons_options";
 
 
 
@@ -111,10 +110,9 @@ QVector<int> parse_qty_buttons(const QString& text) {
 }
 
 QVector<int> qty_buttons_for(AppContext& ctx, bool option) {
-    const char* def = option ? kDefaultQtyButtonsOptions : kDefaultQtyButtonsShares;
-    const QString stored = ctx.user ? ctx.user->setting(option ? kQtyKeyOptions : kQtyKeyShares, def).toString() : QString(def);
-    auto v = parse_qty_buttons(stored);
-    return v.isEmpty() ? parse_qty_buttons(def) : v;
+    const auto& key = option ? store::keys::trading_qty_buttons_options : store::keys::trading_qty_buttons_shares;
+    auto v = parse_qty_buttons(store::get_setting(ctx.user, key));
+    return v.isEmpty() ? parse_qty_buttons(key.def) : v;
 }
 
 // ================================================================ LadderSpinBox

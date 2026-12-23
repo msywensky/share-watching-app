@@ -4,6 +4,7 @@ add_executable(swa_tests
   test_support.hpp
   test_base.cpp
   test_format.cpp
+  test_settings.cpp
   test_market.cpp
   test_history.cpp
   test_live.cpp

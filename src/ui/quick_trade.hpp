@@ -20,6 +20,7 @@
 
 #include <cmath>
 
+#include "store/setting_keys.hpp"
 #include "ui/option_bracket_draft.hpp"
 #include "ui/order_form.hpp"
 
@@ -42,20 +43,18 @@ class BracketConfirmDialog;
 
 // Settings → Trading, "Quick Trade TP / SL" (the plan's part 5): where a new bracket's levels start, in whole percent of the
 // entry price, and the stop's type. A missing, unreadable or out-of-range value falls back to its default.
-inline constexpr const char* kQuickTradeTpPctKey = "quick_trade_tp_pct";        // 1 to 500, default 50: above the entry
-inline constexpr const char* kQuickTradeSlPctKey = "quick_trade_sl_pct";        // 1 to 95, default 25: below it (stored positive)
-inline constexpr const char* kQuickTradeStopTypeKey = "quick_trade_stop_type";  // "stop" (default) or "stop_limit"
 struct QuickTradeTpslDefaults {
-    int tp_pct{50};
-    int sl_pct{25};
+    int tp_pct{store::keys::quick_trade_tp_pct.def};
+    int sl_pct{store::keys::quick_trade_sl_pct.def};
     market::OrderType stop_type{market::OrderType::Stop};
     // The chart ticket's saved bracket settings the panel's drafts use too (decision 0018): a stop-limit's ticks, and
     // Stock price's trigger method and regular hours.
-    int stop_limit_ticks{10};
+    int stop_limit_ticks{store::keys::bracket_stop_limit_ticks.def};
     market::TriggerMethod trigger_method{market::TriggerMethod::Last};
-    bool trigger_rth{true};
+    bool trigger_rth{store::keys::bracket_trigger_rth.def};
     // Read at a new contract and again at each press, never on a refresh (each read is a query on the user store).
     static QuickTradeTpslDefaults load(store::UserStore* u);
+    void save(store::UserStore& u) const;  // the percentages and the stop's type: the rest is BracketDefaults'
     bool operator==(const QuickTradeTpslDefaults&) const = default;
     // The stop types offered: the ones QB1's paper spike is to confirm IB holds on an option (a saved type not among them falls
     // back to Stop).

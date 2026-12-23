@@ -2,6 +2,7 @@
 #include "ui/panels.hpp"
 
 #include "base/format.hpp"
+#include "store/setting_keys.hpp"
 #include "ui/link_button.hpp"
 
 #include <QCheckBox>
@@ -427,7 +428,7 @@ WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
     v->setContentsMargins(2, 2, 2, 2);
     auto* bar = new QHBoxLayout();
     live_ = tool("Live", "Live Update: on = stream where a line is free, else snapshots; off = no live updates", this, true);
-    live_->setChecked(ctx_.user->setting("watchlist_live", true).toBool());
+    live_->setChecked(store::get_setting(*ctx_.user, store::keys::watchlist_live));
     display_ = tool("Hide", "Display/Hide the watchlist", this, true);
     auto* add = tool("+ Add", "Add a symbol to the watchlist", this);
     auto* settings = tool("⚙", "Watchlist settings", this);
@@ -454,7 +455,7 @@ WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
     table_->horizontalHeader()->setSectionsMovable(true);
     table_->horizontalHeader()->setFirstSectionMovable(true);
     // Column widths: the user's are kept by column name; the others fit their contents (fit_columns).
-    const auto saved_widths = QJsonDocument::fromJson(ctx_.user->setting("watchlist_widths").toString().toUtf8()).object();
+    const auto saved_widths = QJsonDocument::fromJson(store::get_setting(*ctx_.user, store::keys::watchlist_widths).toUtf8()).object();
     for (auto it = saved_widths.begin(); it != saved_widths.end(); ++it)
         if (it.value().toInt() > 0) widths_[it.key()] = it.value().toInt();
     widths_timer_.setSingleShot(true);
@@ -481,7 +482,7 @@ WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
         QStringList order;
         for (int vis = 0; vis < h->count(); ++vis) order << model_->columns().value(h->logicalIndex(vis));
         if (order.size() != model_->columns().size() || order == model_->columns()) return;
-        ctx_.user->set_setting("watchlist_columns", order);
+        store::set_setting(*ctx_.user, store::keys::watchlist_columns, order);
         QTimer::singleShot(0, this, [this, order] {
             auto* hh = table_->horizontalHeader();
             {
@@ -501,13 +502,13 @@ WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
     });
     v->addWidget(table_, 1);
     live_on_ = live_->isChecked();
-    show_columns(ctx_.user->setting("watchlist_columns", QStringList{"Symbol", "Last", "Chg", "Chg %", "Currency", "Status"}).toStringList());
+    show_columns(store::get_setting(*ctx_.user, store::keys::watchlist_columns));
     // New values (and rows) can be wider than their column; the interface font changes every width.
     connect(model_, &QAbstractItemModel::dataChanged, this, [this] { fit_soon(false); });
     connect(model_, &QAbstractItemModel::rowsInserted, this, [this] { fit_soon(false); });
     table_->installEventFilter(this);
-    model_->set_decimals(ctx_.user->setting("watchlist_decimals", -1).toInt());
-    model_->set_flash(ctx_.user->setting("watchlist_flash", true).toBool());
+    model_->set_decimals(store::get_setting(*ctx_.user, store::keys::watchlist_decimals));
+    model_->set_flash(store::get_setting(*ctx_.user, store::keys::watchlist_flash));
     // Visibility drives demand: only rows on screen, while the panel is shown and Live is on.
     demand_timer_.setSingleShot(true);
     demand_timer_.setInterval(100);
@@ -516,7 +517,7 @@ WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
     table_->viewport()->installEventFilter(this);
     connect(live_, &QToolButton::toggled, this, [this](bool on) {
         live_on_ = on;
-        ctx_.user->set_setting("watchlist_live", on);
+        store::set_setting(*ctx_.user, store::keys::watchlist_live, on);
         update_demand();
     });
     setProperty("swaLiveUser", "Watchlist");  // named in the Live symbols panel
@@ -592,7 +593,7 @@ void WatchlistPanel::save_widths() {
     widths_timer_.stop();
     QJsonObject o;
     for (auto it = widths_.cbegin(); it != widths_.cend(); ++it) o[it.key()] = it.value();
-    ctx_.user->set_setting("watchlist_widths", QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)));
+    store::set_setting(*ctx_.user, store::keys::watchlist_widths, QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)));
 }
 
 void WatchlistPanel::fit_columns_to_contents() {
@@ -804,11 +805,11 @@ void WatchlistPanel::settings_dialog() {
     f->addRow("Columns (drag to reorder)", cols);
     auto* dec = new QSpinBox(&d);
     dec->setRange(-1, 10);
-    dec->setValue(ctx_.user->setting("watchlist_decimals", -1).toInt());
+    dec->setValue(store::get_setting(*ctx_.user, store::keys::watchlist_decimals));
     dec->setSpecialValueText("auto");
     f->addRow("Decimals", dec);
     auto* flash = new QCheckBox("Flash on change", &d);
-    flash->setChecked(ctx_.user->setting("watchlist_flash", true).toBool());
+    flash->setChecked(store::get_setting(*ctx_.user, store::keys::watchlist_flash));
     f->addRow(flash);
     auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &d);
     f->addRow(bb);
@@ -819,9 +820,9 @@ void WatchlistPanel::settings_dialog() {
     for (int i = 0; i < cols->count(); ++i)
         if (cols->item(i)->checkState() == Qt::Checked) chosen << cols->item(i)->text();
     if (chosen.isEmpty()) chosen = {"Symbol", "Last"};
-    ctx_.user->set_setting("watchlist_columns", chosen);
-    ctx_.user->set_setting("watchlist_decimals", dec->value());
-    ctx_.user->set_setting("watchlist_flash", flash->isChecked());
+    store::set_setting(*ctx_.user, store::keys::watchlist_columns, chosen);
+    store::set_setting(*ctx_.user, store::keys::watchlist_decimals, dec->value());
+    store::set_setting(*ctx_.user, store::keys::watchlist_flash, flash->isChecked());
     model_->set_decimals(dec->value());
     model_->set_flash(flash->isChecked());
     show_columns(chosen);
@@ -866,7 +867,7 @@ LiveSymbolsPanel::LiveSymbolsPanel(AppContext& ctx, QWidget* parent) : QWidget(p
     tree_->setColumnCount(4);
     tree_->setHeaderLabels({"Symbol", "Live", "Feed", "Used by"});
     tree_->setRootIsDecorated(false);
-    remember_columns(tree_->header(), ctx_.user, "live_symbols_columns");
+    remember_columns(tree_->header(), ctx_.user, store::keys::live_symbols_columns.name);
     tree_->setToolTip("Every symbol something wants live. Symbols beyond the provider's stream lines are refreshed by "
                       "snapshots. Switch one off to free its line: it then gets no live data anywhere.");
     v->addWidget(tree_);
@@ -980,7 +981,7 @@ TriggerEventsPanel::TriggerEventsPanel(AppContext* ctx, QWidget* parent) : QWidg
     tree_->setColumnCount(5);
     tree_->setHeaderLabels({"Time", "Symbol", "Window", "Layer", "Message"});
     tree_->setRootIsDecorated(false);
-    remember_columns(tree_->header(), ctx ? ctx->user : nullptr, "trigger_event_columns");
+    remember_columns(tree_->header(), ctx ? ctx->user : nullptr, store::keys::trigger_event_columns.name);
     v->addWidget(tree_);
     connect(tree_, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem* it) {
         Q_EMIT activate(it->data(0, Qt::UserRole).toString(), it->data(1, Qt::UserRole).toLongLong());

@@ -14,6 +14,7 @@
 
 #include "base/format.hpp"
 #include "market/symbology.hpp"
+#include "store/setting_keys.hpp"
 
 namespace swa::trades {
 
@@ -872,7 +873,7 @@ Completeness completeness(const QVector<Trade>& open, const QHash<QString, marke
 
 
 QString fee_setting_key(const QString& broker, bool per_share) {
-    return (per_share ? QStringLiteral("trade_history_fee_per_share.") : QStringLiteral("trade_history_fee_per_contract.")) + broker;
+    return QString(per_share ? store::keys::kFeePerSharePrefix : store::keys::kFeePerContractPrefix) + broker;
 }
 
 std::optional<double> parse_fee_rate(const QString& text) {
@@ -884,7 +885,7 @@ std::optional<double> parse_fee_rate(const QString& text) {
 }
 
 QString history_start_key(const QString& broker, const QString& account) {
-    return QStringLiteral("trade_history_start.") + broker + "." + account;
+    return store::keys::kHistoryStartPrefix + broker + "." + account;
 }
 
 std::optional<Millis> parse_history_start(const QString& text) {
