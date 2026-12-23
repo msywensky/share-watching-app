@@ -214,6 +214,15 @@ table.grid tr.sel td { background:var(--sel) !important; }
 .tkstat.ok { background:var(--okBg); color:var(--ok); } .tkstat.warn { background:var(--warnBg); color:var(--warn); }
 .btn.outline { background:transparent; }
 .dialog.tk { border:2px solid var(--paper); }
+/* Watchlist chart (decision 0022) */
+.wc-body { display:flex; flex-direction:column; height:520px; }
+.wc-table { flex:1 1 auto; min-height:66px; }
+.wc-split { flex:none; height:6px; background:var(--hdr); border-top:1px solid var(--line); border-bottom:1px solid var(--line); cursor:row-resize; position:relative; }
+.wc-split::after { content:""; position:absolute; left:50%; top:1px; width:28px; margin-left:-14px; height:2px; border-top:1px solid var(--faint); border-bottom:1px solid var(--faint); }
+.wc-chart { flex:none; position:relative; background:var(--chart); display:flex; flex-direction:column; overflow:hidden; }
+.wc-head { display:flex; align-items:center; gap:6px; height:24px; padding:0 6px; border-bottom:1px solid var(--line); background:var(--panel); white-space:nowrap; overflow:hidden; }
+.wc-head .combo { min-height:18px; padding:0 5px; gap:10px; }
+.wc-head .nm { overflow:hidden; text-overflow:ellipsis; }
 </style>
 </head>
 <body>
@@ -547,6 +556,74 @@ table.grid tr.sel td { background:var(--sel) !important; }
       <ul><li>OCC symbols, "Add to watchlist" from the chain, optional IV and Delta columns; same live path as stocks.</li><li>Session high/low/previous close from the SessionBar channel.</li></ul>
       <h3>Suggestions</h3>
       <ul><li><span class="sugg">SUGGESTION</span> Option rows shown as "AAPL 18 Dec 26 250 C" (OCC code in the tooltip), and a Source column with feed or delay.</li></ul>
+    </div>
+  </div>
+</section>
+
+<!-- ================================================================= WATCHLIST CHART -->
+<section class="screen" id="s-watch-chart" data-title="Watchlist chart" data-phase="W2, decision 0022" data-grp="Docks">
+  <h2>A chart in the watchlist</h2>
+  <div class="sub">One optional chart below the tickers, in a splitter. It shows the selected row's symbol with the default setup's indicators, and never trades or bracket orders. Drag the bar between the table and the chart to resize it.</div>
+  <div class="states">
+    <span class="lbl">State</span>
+    <button data-st="on">Chart on</button>
+    <button data-st="opt">Option row selected</button>
+    <button data-st="none">No row selected</button>
+    <button data-st="menu">Right-click menu</button>
+    <button data-st="tall">Taller panel</button>
+    <button data-st="narrow">Narrow side column</button>
+    <button data-st="off">Chart off</button>
+    <button data-st="hidden">Hide</button>
+  </div>
+  <div class="layout">
+    <div style="position:relative">
+      <div class="menu st" data-st="menu" style="left:150px; bottom:30px; min-width:200px">
+        <div>Open in active window</div>
+        <div>Open in new window</div>
+        <hr>
+        <div>Interval <span class="dim">5m ▸</span></div>
+        <div>Chart type <span class="dim">Candles ▸</span></div>
+        <div>Volume <span>✓</span></div>
+        <hr>
+        <div>Reset axis</div>
+      </div>
+      <div class="win" id="wcWin" style="width:380px">
+        <div class="titlebar"><span class="tab">Watchlist <span class="x">✕</span></span><span class="sp"></span><span class="ctl">▾ ⧉ ✕</span></div>
+        <div class="toolbar" style="gap:2px; flex-wrap:nowrap">
+          <span class="tb-btn box" title="Symbol-link group: Red"><span class="dot" style="background:#e5484d"></span></span>
+          <span class="tb-btn box">Live</span>
+          <span class="tb-btn" id="wcHide">Hide</span>
+          <span class="tb-btn" id="wcBtn" title="Show a chart of the selected symbol below the watchlist">Chart</span>
+          <span style="flex:1"></span>
+          <span class="tb-btn">+ Add</span><span class="tb-btn">⚙</span>
+        </div>
+        <div id="wcBody" class="wc-body">
+          <div class="scroll wc-table" id="wcTable"></div>
+          <div class="wc-split" id="wcSplit" title="Drag to resize the chart"></div>
+          <div class="wc-chart" id="wcChart">
+            <div class="wc-head" id="wcHead"></div>
+            <div id="wcSvg"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="notes">
+      <h3>Decided (0022)</h3>
+      <ul>
+        <li>One chart, below the table, in a splitter. When the panel is resized the chart keeps its height and the table takes the change. Neither side collapses: the table keeps its header and two rows, the chart 120 px. The first time it is switched on, it takes 40% of the panel (D8).</li>
+        <li>A <b>Chart</b> button beside Live and Hide, off until switched on. Hide hides the table and the chart (D9).</li>
+        <li>Shows the current row, chosen by a click or the arrow keys, 250 ms after it stops changing. A double-click still sends the row to the linked charts (D2).</li>
+        <li>An option row shows its underlying, and the header says so (D3).</li>
+        <li>Settings → Charts' default timeframe, regular hours. The interval drop-down is in the header; the chart type is in the right-click menu. Both are saved with the workspace (D4).</li>
+        <li>The default setup's indicators (here EMA 20 and RSI 14), read-only: no eye, gear or × in the legend. No triggers and no drawings (D5, D5a, D5b).</li>
+        <li>Streams with Chart priority, only while on screen and while the watchlist's Live is on (D6, D7).</li>
+      </ul>
+      <h3>Never on this chart</h3>
+      <ul>
+        <li>Trade markers, lines, badges or cards; order lines; the Bracket tool, ticket or card; Trade…, Buy or Sell. A chart window on the same symbol still shows them.</li>
+      </ul>
+      <h3>Mockup only</h3>
+      <ul><li>Prices and bars are synthetic.</li></ul>
     </div>
   </div>
 </section>
@@ -944,6 +1021,7 @@ function setState(s, st){
   s.querySelectorAll('.states button[data-st]').forEach(b => b.classList.toggle('on', b.dataset.st === st));
   s.querySelectorAll('.st').forEach(e => e.classList.toggle('hide', !e.dataset.st.split(' ').includes(st)));
   if (s.id === 's-chain') buildChain(st);
+  if (s.id === 's-watch-chart') buildWatchChart(st);
 }
 function markNav(){
   nav.querySelectorAll('a').forEach(a => { const r = review[a.dataset.id]; const rv = a.querySelector('.rv');
@@ -1012,6 +1090,119 @@ function buildChain(st){
     h += '</tr>';
   });
   document.getElementById('chainTbl').innerHTML = h;
+}
+
+// ---------- watchlist chart (decision 0022; synthetic 5-minute bars) ----------
+function buildWatchChart(st){
+  const sec = document.getElementById('s-watch-chart'); sec.dataset.st = st;
+  const win = document.getElementById('wcWin'), body = document.getElementById('wcBody');
+  const chart = document.getElementById('wcChart'), split = document.getElementById('wcSplit');
+  const narrow = st === 'narrow', W = narrow ? 260 : 380, bodyH = st === 'tall' ? 660 : 520;
+  const chartOn = st !== 'off', hidden = st === 'hidden';
+  win.style.width = W + 'px'; body.style.height = bodyH + 'px';
+  document.getElementById('wcBtn').className = 'tb-btn' + (chartOn ? ' on' : '');
+  const hide = document.getElementById('wcHide');
+  hide.className = 'tb-btn' + (hidden ? ' on' : ''); hide.textContent = hidden ? 'Show' : 'Hide';
+  body.classList.toggle('hide', hidden); split.classList.toggle('hide', !chartOn); chart.classList.toggle('hide', !chartOn);
+  const rows = [['AAPL','247.83','+0.87%'],['MSFT','512.40','-0.60%'],['NVDA','181.06','-0.66%'],['SPY','668.21','+0.31%'],
+    ['QQQ','601.77','+0.44%'],['TSLA','347.12','-1.82%'],['AMZN','228.40','+0.12%'],['AAPL 18 Dec 26 250 C','3.45','+21.9%'],
+    ['META','702.55','-0.28%'],['GOOGL','251.30','+1.05%'],['AMD','164.20','+2.31%'],['NFLX','1,182.00','-0.40%'],
+    ['IWM','243.18','+0.52%'],['DIA','463.90','+0.09%'],['JPM','301.45','-0.71%'],['XOM','117.36','+0.84%'],['COST','921.10','-0.15%'],['AVGO','344.80','+1.62%']];
+  const selRow = st === 'opt' ? 7 : st === 'none' ? -1 : 0;
+  let t = '<table class="grid"><tr><th class="l">Symbol</th><th>Last</th><th>Chg %</th></tr>';
+  rows.forEach((r, i) => t += `<tr class="${i === selRow ? 'sel' : ''}"><td class="l">⚡ ${r[0]}</td><td>${r[1]}</td><td class="${r[2][0] === '-' ? 'down' : 'up'}">${r[2]}</td></tr>`);
+  document.getElementById('wcTable').innerHTML = t + '</table>';
+  initWatchSplit();
+  if (!chartOn || hidden) return;
+  // D8: the chart keeps its height when the panel is resized (40% of the panel the first time); neither side collapses.
+  if (!sec.dataset.h) sec.dataset.h = Math.round(520 * 0.4);
+  const h = Math.max(120, Math.min(bodyH - 66 - 6, +sec.dataset.h));
+  chart.style.height = h + 'px';
+  const combo = '<span class="combo" title="Interval">5m</span>', sp = '<span style="flex:1"></span>';
+  document.getElementById('wcHead').innerHTML =
+    st === 'none' ? `<span class="dim">No symbol</span>${sp}${combo}`
+    : st === 'opt' ? `<b>AAPL</b><span class="dim nm">underlying of AAPL 18 Dec 26 250 C</span>${sp}${combo}`
+    : `<b>AAPL</b>${narrow ? '' : '<span class="dim nm">Apple Inc.</span>'}${sp}${combo}`;
+  document.getElementById('wcSvg').innerHTML = st === 'none' ? watchChartEmpty(W - 2, h - 25) : watchChartSvg(W - 2, h - 25);
+}
+function initWatchSplit(){
+  const sec = document.getElementById('s-watch-chart');
+  if (sec.dataset.drag) return;
+  sec.dataset.drag = '1';
+  document.getElementById('wcSplit').addEventListener('mousedown', e => {
+    e.preventDefault();
+    const y0 = e.clientY, h0 = document.getElementById('wcChart').offsetHeight;
+    const move = ev => { const bh = document.getElementById('wcBody').clientHeight;
+      sec.dataset.h = Math.max(120, Math.min(bh - 66 - 6, h0 - (ev.clientY - y0))); buildWatchChart(sec.dataset.st); };
+    const up = () => { removeEventListener('mousemove', move); removeEventListener('mouseup', up); };
+    addEventListener('mousemove', move); addEventListener('mouseup', up);
+  });
+}
+function watchChartEmpty(w, h){
+  return `<svg width="${w}" height="${h}" style="display:block; font:11px 'Segoe UI', system-ui, sans-serif">
+    <rect width="${w}" height="${h}" style="fill:var(--chart)"/>
+    <text x="${w / 2}" y="${h / 2}" text-anchor="middle" style="fill:var(--dim)">Select a symbol in the watchlist</text></svg>`;
+}
+function watchChartSvg(w, hgt){
+  const axisW = 52, timeH = 16, plotW = w - axisW, sp = 8, n = Math.floor((plotW - 20) / sp), warm = 30;
+  // synthetic bars, shifted so the last close is the watchlist's 247.83
+  const all = []; let c = 245;
+  for (let i = 0; i < n + warm; i++) {
+    const o = c; c = o + (rnd(i * 3.1 + 1) - 0.47) * 0.7;
+    all.push({o, c, h: Math.max(o, c) + rnd(i * 5.7 + 2) * 0.3, l: Math.min(o, c) - rnd(i * 2.3 + 3) * 0.3, v: 1500 + rnd(i * 1.7 + 4) * 9000});
+  }
+  const shift = 247.83 - all[all.length - 1].c;
+  all.forEach(b => { b.o += shift; b.c += shift; b.h += shift; b.l += shift; });
+  const ema = [], k = 2 / 21; all.forEach((b, i) => ema.push(i ? b.c * k + ema[i - 1] * (1 - k) : b.c));
+  const rsi = []; let ag = 0, al = 0;
+  all.forEach((b, i) => { if (!i) { rsi.push(NaN); return; } const d = b.c - all[i - 1].c, g = Math.max(d, 0), l = Math.max(-d, 0);
+    if (i <= 14) { ag += g / 14; al += l / 14; } else { ag = (ag * 13 + g) / 14; al = (al * 13 + l) / 14; }
+    rsi.push(i < 14 ? NaN : 100 - 100 / (1 + ag / Math.max(al, 1e-9))); });
+  const bars = all.slice(warm), E = ema.slice(warm), R = rsi.slice(warm), last = bars[n - 1];
+  const avail = hgt - timeH, pH = Math.round(avail * 0.7), rTop = pH + 1, rH = avail - rTop;
+  let lo = Math.min(...bars.map(b => b.l)), hi = Math.max(...bars.map(b => b.h)); const m = (hi - lo) * 0.1; lo -= m; hi += m;
+  const y = v => (hi - v) / (hi - lo) * pH, yr = v => rTop + (100 - v) / 100 * rH, x = i => 4 + i * sp + sp / 2;
+  const vmax = Math.max(...bars.map(b => b.v)), vH = pH * 0.2, f = v => v.toFixed(2);
+  let s = `<svg width="${w}" height="${hgt}" style="display:block; font:10px 'Segoe UI', system-ui, sans-serif">`;
+  s += `<rect width="${w}" height="${hgt}" style="fill:var(--chart)"/>`;
+  // price grid and axis labels
+  const step = (hi - lo) > 4 ? 1 : 0.5;
+  for (let v = Math.ceil(lo / step) * step; v < hi; v += step) {
+    s += `<line x1="0" x2="${plotW}" y1="${y(v)}" y2="${y(v)}" style="stroke:var(--line); stroke-opacity:.6"/>`;
+    // no label under the last-price tag, nor one cut by the top edge
+    if (Math.abs(y(v) - y(all[all.length - 1].c)) > 11 && y(v) > 8) s += `<text x="${plotW + 6}" y="${y(v) + 3}" style="fill:var(--dim)">${f(v)}</text>`;
+  }
+  // time grid: 5-minute bars, the last one at 14:35 ET
+  for (let i = 0; i < n; i++) { const mins = 14 * 60 + 35 - (n - 1 - i) * 5;
+    if (mins % 60) continue; const xi = x(i);
+    s += `<line x1="${xi}" x2="${xi}" y1="0" y2="${avail}" style="stroke:var(--line); stroke-opacity:.6"/>`;
+    s += `<text x="${xi}" y="${hgt - 4}" text-anchor="middle" style="fill:var(--dim)">${String(mins / 60).padStart(2, '0')}:00</text>`; }
+  // volume, then candles
+  bars.forEach((b, i) => { const col = b.c >= b.o ? 'var(--up)' : 'var(--down)', bh = b.v / vmax * vH;
+    s += `<rect x="${x(i) - 3}" y="${pH - bh}" width="6" height="${bh}" style="fill:${col}; fill-opacity:.3"/>`; });
+  bars.forEach((b, i) => { const col = b.c >= b.o ? 'var(--up)' : 'var(--down)', top = y(Math.max(b.o, b.c)), bot = y(Math.min(b.o, b.c));
+    s += `<line x1="${x(i)}" x2="${x(i)}" y1="${y(b.h)}" y2="${y(b.l)}" style="stroke:${col}"/>`;
+    s += `<rect x="${x(i) - 2.5}" y="${top}" width="5" height="${Math.max(1, bot - top)}" style="fill:${col}"/>`; });
+  s += `<polyline fill="none" style="stroke:#2962ff; stroke-width:1.4" points="${E.map((v, i) => x(i) + ',' + y(v)).join(' ')}"/>`;
+  // last price: dotted line and the axis tag
+  s += `<line x1="0" x2="${plotW}" y1="${y(last.c)}" y2="${y(last.c)}" style="stroke:var(--up); stroke-dasharray:2 2"/>`;
+  s += `<rect x="${plotW + 1}" y="${y(last.c) - 7}" width="${axisW - 2}" height="14" rx="2" style="fill:var(--up)"/>`;
+  s += `<text x="${plotW + 6}" y="${y(last.c) + 3.5}" style="fill:#fff">${f(last.c)}</text>`;
+  // read-only legend (D5b): names and values, no eye, gear or ×
+  const ohlc = plotW > 260 ? `<tspan style="fill:var(--dim)">O</tspan> ${f(last.o)} <tspan style="fill:var(--dim)">H</tspan> ${f(last.h)} <tspan style="fill:var(--dim)">L</tspan> ${f(last.l)} ` : '';
+  s += `<text x="6" y="13" style="fill:var(--text)">${ohlc}<tspan style="fill:var(--dim)">C</tspan> ${f(last.c)} <tspan style="fill:var(--up)">+0.87%</tspan></text>`;
+  s += `<text x="6" y="26" style="fill:#2962ff">EMA 20 close <tspan style="fill:var(--text)">${f(E[n - 1])}</tspan></text>`;
+  s += `<rect x="${plotW - 36}" y="4" width="32" height="14" rx="3" style="fill:var(--hdr2); stroke:var(--line)"/><text x="${plotW - 20}" y="14" text-anchor="middle" style="fill:var(--dim)">Live</text>`;
+  // RSI pane
+  s += `<line x1="0" x2="${w}" y1="${pH + 0.5}" y2="${pH + 0.5}" style="stroke:var(--line)"/>`;
+  [70, 30].forEach(v => { s += `<line x1="0" x2="${plotW}" y1="${yr(v)}" y2="${yr(v)}" style="stroke:var(--faint); stroke-dasharray:3 3"/>`;
+    s += `<text x="${plotW + 6}" y="${yr(v) + 3}" style="fill:var(--dim)">${v}</text>`; });
+  s += `<polyline fill="none" style="stroke:#9c6ade; stroke-width:1.3" points="${R.map((v, i) => x(i) + ',' + yr(v)).join(' ')}"/>`;
+  s += `<text x="6" y="${rTop + 12}" style="fill:#9c6ade">RSI 14 close <tspan style="fill:var(--text)">${R[n - 1].toFixed(1)}</tspan></text>`;
+  // axes
+  s += `<line x1="${plotW + 0.5}" x2="${plotW + 0.5}" y1="0" y2="${hgt}" style="stroke:var(--line)"/>`;
+  s += `<line x1="0" x2="${w}" y1="${avail + 0.5}" y2="${avail + 0.5}" style="stroke:var(--line)"/>`;
+  return s + '</svg>';
 }
 </script>
 </body>
