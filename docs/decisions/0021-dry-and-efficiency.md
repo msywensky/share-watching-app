@@ -118,3 +118,18 @@ it is journaled, whether the replay reproduces it, and whether it is transient o
 - **Visible in US English:** "-" where the chart ticket, Quick Trade and the order lines had "−"; digit grouping in the
   chart's prices and order lines; a quote's last or mid shows up to 4 decimals (10.025, not 10.03), and so do the order
   prices; a strike has one form everywhere (the Portfolio's "200.00" is "200"); "2 h", not "120 min", in the Portfolio.
+
+## As built in DE2 (2026-12-23)
+
+- **The estimate:** `ui::option_estimate_inputs` serves the chart ticket and Quick Trade (`EstimateRule::Strict`) and the
+  chart's order lines (`EstimateRule::Display`, O1). The chart ticket's note gives the reason when there is no estimate, in
+  Quick Trade's words.
+- **A quote can stop being live without a tick,** so the chart ticket checks once a second.
+- **Limit exits (O2), one addition:** a limit that is already there stays when the quotes stop being live, as decided, but is
+  cleared if its level then moves. It was the estimate for another level, and it would be sent.
+- **The confirmation:** `ui::option_bracket_confirm_details` reads everything from the confirmation itself and from quotes taken
+  at the press, for both forms and both bases, including the close caution (both forms made it the same way). The chart
+  ticket's "Quote now" gives the underlying's live mid, as Quick Trade's does, not its last trade.
+- **One addition:** without an estimate the confirmation says why the loss and the gain aren't shown. Before, the two rows
+  were just missing.
+- **The countdown** is the time the service has left (`ui::confirm_deadline`), for a single order and a stock bracket too.

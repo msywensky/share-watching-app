@@ -35,6 +35,7 @@
 #include "ui/chart_working.hpp"
 #include "ui/dialogs.hpp"
 #include "ui/order_ticket.hpp"
+#include "ui/quick_trade.hpp"
 
 using namespace swa_test;
 using swa::market::BracketRole;
@@ -95,7 +96,7 @@ struct OptionRig {
     Millis opt_bid_age{0}, opt_ask_age{0};  // added to opt_age for one side only
     QString opt_quote_provider{"demo"};     // the option's bid and ask's source
     QString opt_feed;                       // the option's feed status, when one was published
-    bool have_opt{true};
+    bool have_opt{true}, opt_stream{true}, opt_delayed{false};
 
     explicit OptionRig(bool with_conditions = true) : OptionRig(conditions(with_conditions)) {}
     explicit OptionRig(demo::DemoBroker::Options o) : rig(o) { quotes(); }
@@ -123,7 +124,8 @@ struct OptionRig {
             q.bid_time = q.ask_time = q.last_time = rig.clock - opt_age;
             q.bid_time -= opt_bid_age;
             q.ask_time -= opt_ask_age;
-            q.stream = true;
+            q.stream = opt_stream;
+            q.delayed = opt_delayed;
             q.provider = "demo";
             q.quote_provider = opt_quote_provider;
             q.feed = opt_feed;
@@ -1688,6 +1690,157 @@ TEST_CASE("the ticket's confirmation names each exit's level, and the bracket go
     CHECK(with_trigger == 2);
 }
 
+TEST_CASE("the ticket estimates only from live quotes, says why when it can't, and its limit exits are then typed", "[ui][bracket][option][estimate]") {
+    OptionUi c;
+    c.option_ticket();
+    auto* t = c.ticket();
+    REQUIRE(std::isfinite(t->plan().target_estimate));
+    auto blank = [](QDoubleSpinBox* b) { return b->cleanText().isEmpty(); };
+    auto limits = [&] { t->exit_type_box()->setCurrentIndex(t->exit_type_box()->findData(int(OrderType::Limit))); };
+    auto no_estimate = [&] {
+        CHECK(std::isnan(t->plan().target_estimate));
+        CHECK(std::isnan(t->plan().stop_estimate));
+        CHECK_FALSE(t->summary()->text().contains("Risk"));
+        CHECK_FALSE(c.line(ui::kDraftTargetRef)->pnl.contains(QString::fromUtf8("≈")));
+    };
+
+    SECTION("a stale, a delayed and a snapshot option quote, and a stale underlying") {
+        QString why;
+        SECTION("stale") { c.o.opt_age = 60000; why = "No estimate for TESTU from the option's quote: quote 1 min old, not live."; }
+        SECTION("delayed") { c.o.opt_delayed = true; why = "No estimate for TESTU from the option's quote: quote is delayed, not live."; }
+        SECTION("snapshot") { c.o.opt_stream = false; why = "No estimate for TESTU from the option's quote: quote is a snapshot, not live."; }
+        SECTION("the underlying") { c.o.und_age = 60000; why = "No estimate for TESTU from its quote: quote 1 min old, not live."; }
+        t->option_quote_moved();
+        no_estimate();
+        CHECK(t->estimate_note()->text() == why);
+    }
+    SECTION("a quote that grows old with no tick loses its estimate, and gets it back") {
+        c.o.opt_age = 60000;
+        REQUIRE(wait_until([&] { return std::isnan(t->plan().target_estimate); }, 3000));
+        no_estimate();
+        c.o.opt_age = 0;
+        REQUIRE(wait_until([&] { return std::isfinite(t->plan().target_estimate); }, 3000));
+        CHECK(t->estimate_note()->text().contains("IV"));
+    }
+    SECTION("limit exits with no live quote stay empty, and nothing is sent until both are typed") {
+        c.o.opt_age = 60000;
+        t->option_quote_moved();
+        limits();
+        CHECK(std::isnan(t->plan().target_exit_limit));
+        CHECK(std::isnan(t->plan().stop_exit_limit));
+        CHECK(blank(t->target_limit_box()));
+        CHECK(blank(t->stop_exit_limit_box()));
+        CHECK(t->estimate_note()->text().endsWith("Type the exits' limits."));
+        CHECK(refused(t->issues()));
+        CHECK_FALSE(t->review_button()->isEnabled());
+        t->target_limit_box()->setValue(13.00);
+        CHECK(refused(t->issues()));
+        t->stop_exit_limit_box()->setValue(8.00);
+        INFO(codes(t->issues()).toStdString());
+        CHECK_FALSE(refused(t->issues()));
+        CHECK_FALSE(t->estimate_note()->text().contains("Type the exits"));
+        // The quote comes back: what was typed stays.
+        c.o.opt_age = 0;
+        t->option_quote_moved();
+        REQUIRE(std::isfinite(t->plan().target_estimate));
+        CHECK(t->plan().target_exit_limit == Approx(13.00));
+        CHECK(t->plan().stop_exit_limit == Approx(8.00));
+        CHECK(t->target_limit_box()->value() == Approx(13.00));
+    }
+    SECTION("a limit already there stays when the quote stops being live, unless its level moves") {
+        limits();
+        const double tp = t->plan().target_exit_limit, sl = t->plan().stop_exit_limit;
+        REQUIRE(std::isfinite(tp));
+        REQUIRE(std::isfinite(sl));
+        c.o.opt_age = 60000;
+        t->option_quote_moved();
+        CHECK(t->plan().target_exit_limit == Approx(tp));
+        CHECK(t->plan().stop_exit_limit == Approx(sl));
+        t->set_line_price(ui::kDraftStopRef, t->plan().stop - 3.00);
+        CHECK(std::isnan(t->plan().stop_exit_limit));  // it was the estimate at another level
+        CHECK(blank(t->stop_exit_limit_box()));
+        CHECK(t->plan().target_exit_limit == Approx(tp));
+        CHECK_FALSE(t->review_button()->isEnabled());
+        c.o.opt_age = 0;
+        t->option_quote_moved();
+        CHECK(t->plan().stop_exit_limit < sl);
+    }
+    SECTION("the confirmation without an estimate shows no figure, and says why") {
+        c.o.opt_age = 60000;
+        t->option_quote_moved();
+        INFO(codes(t->issues()).toStdString());
+        REQUIRE(t->review_button()->isEnabled());  // market exits, a paper account
+        QStringList texts;
+        t->on_confirm_dialog = [&](ui::BracketConfirmDialog* d) {
+            for (auto* l : d->findChildren<QLabel*>()) texts << l->text();
+            QTimer::singleShot(0, d, [d] { d->reject(); });
+        };
+        t->review_button()->click();
+        REQUIRE_FALSE(texts.isEmpty());
+        CHECK_FALSE(texts.contains("Loss if filled at stop"));
+        CHECK_FALSE(texts.contains("Gain at target"));
+        CHECK(texts.join("\n").contains("quote 1 min old, not live. The loss at the stop and the gain at the target can't be shown."));
+    }
+}
+
+TEST_CASE("the chart ticket and Quick Trade confirm the same option bracket with the same words", "[ui][bracket][option][quicktrade]") {
+    OptionUi c;
+    c.o.rig.clock = QDateTime::currentMSecsSinceEpoch();  // Quick Trade judges a quote's age on the wall clock
+    c.option_ticket();
+    auto* t = c.ticket();
+    REQUIRE(t->review_button()->isEnabled());
+    auto read = [](ui::BracketConfirmDialog* d, QStringList& out) {
+        for (auto* l : d->findChildren<QLabel*>())
+            if (l->objectName() != "confirm_countdown") out << l->text();
+        out << d->rows();
+        QTimer::singleShot(0, d, [d] { d->reject(); });
+    };
+    QStringList from_ticket, from_panel;
+    QString left_ticket, left_panel;
+    c.o.rig.clock = QDateTime::currentMSecsSinceEpoch();
+    t->option_quote_moved();
+    t->on_confirm_dialog = [&](ui::BracketConfirmDialog* d) {
+        left_ticket = d->countdown()->text();
+        read(d, from_ticket);
+    };
+    t->review_button()->click();
+    REQUIRE_FALSE(from_ticket.isEmpty());
+
+    ui::QuickTradePanel qt(c.ctx);
+    qt.show();
+    qt.load(t->plan().contract, ui::Follow::Mid);
+    REQUIRE(wait_until([&] { return qt.form()->contract().has_value(); }, 3000));
+    qt.set_tpsl(true);
+    if (qt.tpsl_basis() != ui::TpslBasis::Stock) REQUIRE(qt.choose_basis(ui::TpslBasis::Stock));
+    REQUIRE(wait_until([&] { return qt.underlying_form()->contract().has_value(); }, 3000));
+    qt.tp_box()->setValue(t->plan().target);
+    qt.sl_box()->setValue(t->plan().stop);
+    c.o.rig.clock = QDateTime::currentMSecsSinceEpoch();
+    qt.set_tpsl(true);
+    INFO(qt.status_text().toStdString());
+    REQUIRE(qt.tp_level() == Approx(t->plan().target));
+    REQUIRE(qt.sl_level() == Approx(t->plan().stop));
+    REQUIRE(qt.buy_button()->isEnabled());
+    qt.on_bracket_dialog = [&](ui::BracketConfirmDialog* d) {
+        left_panel = d->countdown()->text();
+        read(d, from_panel);
+    };
+    qt.buy_button()->click();
+    REQUIRE_FALSE(from_panel.isEmpty());
+    CHECK(from_panel.join("\n").toStdString() == from_ticket.join("\n").toStdString());
+    CHECK(from_ticket.contains("Loss if filled at stop"));
+    CHECK(left_ticket == "Expires in 30 s");
+    CHECK(left_panel == left_ticket);
+}
+
+TEST_CASE("a confirmation's countdown is the time the service has left", "[ui][bracket][trading]") {
+    OptionRig o;  // its service's clock is not the wall clock
+    auto left = [&](Millis expires_in) { return ui::confirm_deadline(*o.rig.svc, o.rig.clock + expires_in) - now_ms(); };
+    CHECK(std::abs(left(12000) - 12000) < 1000);
+    CHECK(left(-5000) <= 0);
+    CHECK(left(90000) <= swa::orders::OrderService::kConfirmationMs);
+}
+
 TEST_CASE("the ticket's chain follows the app's when Settings changes its provider", "[ui][bracket][option]") {
     OptionUi c;
     c.option_ticket();
@@ -1915,6 +2068,7 @@ TEST_CASE("Settings → Trading keeps what option bracket exits watch", "[ui][br
 // ================================================================ working exits on the underlying's chart
 TEST_CASE("a working option bracket's exits are drawn on the underlying's chart at their levels", "[ui][bracket][option][chart]") {
     OptionUi c;
+    c.o.rig.clock += 7 * 3600000LL;  // Friday 15 January 2027, 10:00 in New York: the options market is open
     auto d = c.o.draft(true, 583.00, 577.25);
     d.entry.instrument = option_on(c.o.und, 'C', 580, in_days(30), c.master.ensure(option_on(c.o.und, 'C', 580, in_days(30))));
     c.o.rig.broker->resolve(d.entry.instrument, [&](market::BrokerContract bc) { d.entry.contract = bc; });
@@ -1934,6 +2088,21 @@ TEST_CASE("a working option bracket's exits are drawn on the underlying's chart 
     const auto* sl = c.line(r.order_refs[2]);
     CHECK(sl->price == Approx(577.25));
     CHECK(sl->text.startsWith(QString::fromUtf8("SL TESTU ≤ 577.25")));
+    // O1: display only, so a quiet option's older quote and a snapshot still give the "≈"; delayed data and a closed market
+    // don't.
+    auto pnl = [&](const std::function<void()>& change) {
+        change();
+        Q_EMIT c.o.rig.svc->orders_changed();  // the lines are built again (a timer does it every 30 s too)
+        spin(20);
+        return c.line(r.order_refs[1])->pnl;
+    };
+    const Millis open = c.o.rig.clock;
+    CHECK(pnl([&] { c.o.opt_age = 60000; }).startsWith(QString::fromUtf8("≈ ")));
+    CHECK(pnl([&] { c.o.opt_age = 0; c.o.opt_stream = false; }).startsWith(QString::fromUtf8("≈ ")));
+    CHECK(pnl([&] { c.o.opt_stream = true; c.o.opt_delayed = true; }).isEmpty());
+    CHECK(pnl([&] { c.o.opt_delayed = false; c.o.und_delayed = true; }).isEmpty());
+    CHECK(pnl([&] { c.o.und_delayed = false; c.o.rig.clock = open + 12 * 3600000LL; }).isEmpty());  // 22:00 New York
+    CHECK(pnl([&] { c.o.rig.clock = open; }).startsWith(QString::fromUtf8("≈ ")));
     // The card is the option bracket's, its exits by their levels.
     c.w->show_bracket_card(r.bracket_id);
     REQUIRE(c.w->bracket_card());

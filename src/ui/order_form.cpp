@@ -19,7 +19,6 @@ using market::Side;
 using orders::Issue;
 
 namespace {
-constexpr int kConfirmMs = 30000;  // OrderService's confirmation lifetime
 }  // namespace
 
 // ================================================================ text and colours
@@ -95,6 +94,10 @@ QString follow_problem(const std::optional<market::MarketQuote>& q, Follow which
     if (oldest <= 0) return "Quote has no time";
     if (now - oldest > fresh_ms) return QString("Quote %1 old, not live").arg(fmt::age(now - oldest));
     return {};
+}
+
+Millis confirm_deadline(const orders::OrderService& svc, Millis expires_at) {
+    return now_ms() + std::clamp<Millis>(expires_at - svc.clock_now(), 0, orders::OrderService::kConfirmationMs);
 }
 
 // ================================================================ the account choice
@@ -241,9 +244,9 @@ OrderFormCore::SendResult OrderFormCore::send(const orders::Draft& d, const QSet
             res.message = why;
             return res;
         }
-    // The dialog counts the 30 s down on the wall clock; OrderService checks its own expiry again at submit.
+    // OrderService checks its own expiry again at submit.
     orders::Confirmation shown = *c;
-    shown.expires_at = now_ms() + kConfirmMs;
+    shown.expires_at = confirm_deadline(*svc_, c->expires_at);
     const QString broker_id = c->draft.request.broker;
     const auto* entry = ctx_.brokers ? ctx_.brokers->entry(broker_id) : nullptr;
     ConfirmDetails details;
