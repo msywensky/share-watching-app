@@ -188,8 +188,8 @@ type and price, target, stop type and price, TIF (Day, fixed), and risk, reward 
 dragging a line updates it. **Review 3 orders…** opens the confirmation dialog with one row per leg and one Place button.
 
 **Working.** Sent lines go solid. Exits waiting for their entry are labelled **Held**. Once the entry fills, its line
-becomes the open-position line (amber dashed, 0016's O8) and the exits are **Working · OCO**. Dragging a working line follows
-the Settings switch. Each tag has × to cancel that order. The chart's card for the bracket offers Cancel exits and Flatten.
+becomes the open-position line (amber dashed, 0016's O8) and the exits work, with no state on their lines (they read
+"WORKING · OCO" until the owner had it removed, 2026-12-23). Dragging a working line follows the Settings switch. Each tag has × to cancel that order. The chart's card for the bracket offers Cancel exits and Flatten.
 
 **Before the close.** 15 minutes before the session's close (the calendar's, so early closes count), every filled bracket
 with working Day exits gets a notice on its chart and in the Orders dock: "SPY exits expire at 16:00 ET. The position
@@ -575,7 +575,7 @@ with a grip; an outside order's tag has no grip and no ×.
   - **Which orders:** every open order (Submitting to PendingReplace, or Unknown and not resolved) on the chart's
     stock symbol in the chip's account that has a price. A market order has no line.
   - **Prices:** a stop's line is at its stop. A stop-limit's text gives both prices.
-  - **State:** HELD comes from the service's `held`; WORKING · OCO is an exit whose entry has fills.
+  - **State:** HELD comes from the service's `held`; a working exit whose entry has fills shows none ("WORKING · OCO" until 2026-12-23).
   - **P&L and R:** an exit's P&L is from its entry (the average fill once filled, else the entry's price) for what is
     left to fill. R is that distance over the stop's risk.
   - **Flag:** `bracket_flag` on the exits.
@@ -698,7 +698,7 @@ frozen order (the dialog sends what was confirmed, as in Quick Trade); a demo br
 ### B7. Working brackets
 
 - Drag to modify with the Settings switch (default ask), the prompt, Undo.
-- Held / Working · OCO labels; the entry becoming the open-position line; Cancel exits; Flatten (D5).
+- Held / Working · OCO labels (the second removed 2026-12-23); the entry becoming the open-position line; Cancel exits; Flatten (D5).
 - The close warning (D6).
 
 Tests: drag with ask on and off, on a bracket leg and on a single limit order; a modify refused by the broker puts the line
@@ -736,7 +736,7 @@ the close while an exit is working; the warning at 15:45 and on an early-close d
   (Alpaca's single orders) is drawn as its new order only. A refusal by the broker, now or later, puts the line back,
   and the chart's status line says "Not modified: …"; a confirmation says "Modified.".
 - **Undo** is for a move not sent. A modify already sent is changed by moving the line again.
-- **Held and Working · OCO** come from B5 unchanged.
+- **Held and Working · OCO** come from B5 unchanged (the second was removed 2026-12-23).
 - **The open-position line.** Once a bracket's entry has filled, an amber dashed line at its average fill ("BOUGHT 100 @
   583.48  OPEN") is drawn while an exit is open. It is a label (ref `position:<bracket id>`): no grip, no ×. The Trades
   layer's own open-trade line (0016 O8) is unchanged, so with the Trades layer on the same account both are drawn.

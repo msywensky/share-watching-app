@@ -919,7 +919,7 @@ sequenceDiagram
     SVC-->>CW: order_changed: ui::chart_orders draws HELD exits and the entry
     U->>CW: K5 drag the stop by its tag (the prompt, Send modify)
     CW->>SVC: amend_draft, confirm, submit (Journey 3)
-    R-->>SVC: the entry fills: the open-position line, WORKING · OCO
+    R-->>SVC: the entry fills: the open-position line, the exits' HELD goes
     alt an exit fills
         R-->>SVC: the other exit ends (OCO); the lines go
     else K6 Flatten from the card

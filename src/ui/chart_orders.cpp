@@ -174,13 +174,14 @@ chart::OrderOverlay chart_orders(const std::deque<TrackedOrder>& all, const QStr
             at += " / " + QString::number(limit, 'f', env.decimals);
         }
         if (!drawn_at_trigger(r)) l.text = role + (l.buy ? "BUY " : "SELL ") + market::order_type_code(r.type) + " " + amount + " " + at;
-        // The state: Held, Working · OCO once the entry has fills, else the order's own; a dragged line NOT SENT.
+        // The state: HELD, none for an exit working once the entry has fills (the normal case), else the order's own; a
+        // dragged line NOT SENT.
         const bool exit = market::is_exit(r.bracket_role);
         const TrackedOrder* entry = exit && env.leg ? env.leg(r.bracket_id, BracketRole::Entry) : nullptr;
         const Fills f = exit ? brackets.value(r.bracket_id) : Fills{};
         if (moving(o)) l.state = "NOT SENT";
         else if (exit && env.held && env.held(o)) l.state = "HELD";
-        else if (exit && f.entry_filled > 1e-9 && o.state == OrderState::Working) l.state = QString::fromUtf8("WORKING · OCO");
+        else if (exit && f.entry_filled > 1e-9 && o.state == OrderState::Working) l.state.clear();
         else l.state = market::order_state_name(o.state).toUpper();
         // An exit's P&L at its level from the entry (its average fill once it has fills, else its price), and R: the
         // distance in units of the stop's risk.

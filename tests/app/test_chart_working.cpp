@@ -313,7 +313,7 @@ TEST_CASE("an amend sent is drawn at its new price with the old one as a ghost; 
     CHECK_FALSE(c.line(r.order_refs[1])->grip);
     CHECK(c.line(r.order_refs[1])->pnl.startsWith("+$4.00"));  // from the entry 9.90 at the new 10.30
     c.rig.broker->set_faults({});
-    // The entry fills: its line goes, the open-position line takes its place at the average fill, and the exits work as OCO.
+    // The entry fills: its line goes, the open-position line takes its place at the average fill, and the exits work, with no state shown.
     c.fill_entry(r, 10, 9.88);
     const QString pos = "position:" + c.bracket_id(r);
     REQUIRE(wait_until([&] { return c.line(pos) != nullptr; }, 2000));
@@ -323,7 +323,7 @@ TEST_CASE("an amend sent is drawn at its new price with the old one as a ghost; 
     CHECK(c.line(pos)->text == "BOUGHT 10 @ 9.88");
     CHECK_FALSE(c.line(pos)->grip);
     CHECK_FALSE(c.line(pos)->cancellable);
-    CHECK(c.line(r.order_refs[2])->state == QString::fromUtf8("WORKING · OCO"));
+    CHECK(c.line(r.order_refs[2])->state.isEmpty());
     c.paint();
     const auto log = c.w->view()->render_log();  // the cached pass draws the order lines
     CHECK(std::any_of(log.cbegin(), log.cend(), [](const QString& s) { return s.startsWith("order line position role 4 9.88 app"); }));
@@ -1234,11 +1234,11 @@ TEST_CASE("the paper session on the demo broker: placed from the chart, the stop
     c.w->move_prompt()->send_button()->click();
     REQUIRE(c.rig.spin_until([&] { return c.stop(sl) == Approx(to) && !c.rig.order(sl).pending_amend; }, 3000));
     REQUIRE(wait_until([&] { return c.line(sl) && c.line(sl)->price == Approx(to) && !std::isfinite(c.line(sl)->was); }, 3000));
-    // The entry fills: the open-position line, and the exits are one working OCO pair.
+    // The entry fills: the open-position line, and the exits work, with no state shown.
     c.fill_entry(r, 10, 9.80);
     c.rig.wait_position("DEMO1", 10);
-    REQUIRE(wait_until([&] { return c.line(tp) && c.line(tp)->state == QString::fromUtf8("WORKING · OCO"); }, 3000));
-    CHECK(c.line(sl)->state == QString::fromUtf8("WORKING · OCO"));
+    REQUIRE(wait_until([&] { return c.line(tp) && c.line(tp)->state.isEmpty(); }, 3000));
+    CHECK(c.line(sl)->state.isEmpty());
     CHECK_FALSE(c.line(r.order_refs[0]));
     CHECK(has_position_line(c));
     // The target fills: the broker cancels the stop (OCO), the position is flat and the chart has nothing left to draw.

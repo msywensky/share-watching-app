@@ -296,7 +296,7 @@ struct OrderLine {
     bool cancellable{false};  // × on its tag cancels it, through the normal cancel
     QString text;             // "TP SELL LMT 100 585.50"
     QString pnl;              // "+$202.00 · 2.0R" at this level; empty: none
-    QString state;            // "HELD", "WORKING · OCO", "PENDING CANCEL", ...
+    QString state;            // "HELD", "PENDING CANCEL", ...; empty: none (an exit at work)
     QString flag;             // "Position 40, exits for 100": a bracket whose exits are more than the position
     // A line moved and not yet sent, or sent and not yet confirmed (B7): where the order was, drawn as a faint ghost line
     // with `was_text` ("old stop 582.50"). NaN: none.
