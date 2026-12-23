@@ -203,6 +203,14 @@ rest of the file stays as it is.
   - demo screenshots of a chart window with indicators, order lines and a bracket draft, unchanged from `main`'s (taken
     again if DE1 or DE2 lands during the review);
   - trading-safety review. The order lines' drag checks rely on the chart's Quotes demand, and that code moves.
+  - *As it went (2026-12-23):* suite green; the chart screenshots byte-identical to `main`'s but for the bracket card's
+    clock. The owner asked for a code review only and waived the trading-safety review for W1; the Quotes channel the
+    drag checks need is still pinned by `test_chart_working.cpp` ("a chart drawing the app's orders asks for the bid and ask live, and stops once
+    they're gone"). The code
+    review found no change of behaviour; its findings were fixed in the PR: the window deletes its feed and studies
+    before its view, `ChartFeed::open` closes a series still open, `ChartStudies` detaches what it attached (whatever
+    the layers hold now), the muted flag is the window's again (for its own symbol, as before), and a window-level test
+    covers the demand's name, an unchanged demand and muting.
 
 This is first, and alone, because it moves code next to the order lines. It should be reviewable as "nothing changed".
 It goes in before DE1, DE2 and DE8, never alongside them (see "Order with the DRY and efficiency plan").
@@ -218,7 +226,10 @@ It goes in before DE1, DE2 and DE8, never alongside them (see "Order with the DR
   - "Select a symbol in the watchlist" when no row is selected.
 - **`chart::ChartView::set_legend_read_only(bool)`** (D5b): no eye, gear or × drawn or hit, and no settings request from a
   double-click on the legend or a plotted line. Chart windows never call it.
-- **Following the default setup at once (D5b).** `ChartWindow::save_default_setup` emits `default_setup_saved`;
+- **The feed status on a new row.** `ChartFeed::open` keeps the last symbol's feed state until the new symbol's first
+  `FeedStatus` (as chart windows always have): with a row change on every arrow key, clear it on `open()` of another
+  instrument (found in W1's code review; a visible change, so not in W1).
+- **Following the default setup at once (D5b). `ChartWindow::save_default_setup` emits `default_setup_saved`;
   `MainWindow` passes it to the watchlist, whose chart reads the setup again and re-attaches. `MainWindow` also passes
   `PluginManager::loaded_module` to it, as it does to each chart window.
 - **The default setup is kept in memory, never read on a row change.** The chart reads it when it is switched on and

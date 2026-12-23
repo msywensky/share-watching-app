@@ -141,6 +141,7 @@ void ChartStudies::attach(const chart::LayerItem& it, const Instrument& in, Inte
         c.transform = indicators::Transform::HeikinAshi;
     }
     host_->attach(uid(it.id), it.script, c, QString::fromUtf8(QJsonDocument(it.inputs).toJson(QJsonDocument::Compact)));
+    attached_.insert(it.id);
 }
 
 void ChartStudies::attach_all(const QVector<chart::LayerState>& layers, const Instrument& in, Interval iv, SessionMode session) {
@@ -149,11 +150,14 @@ void ChartStudies::attach_all(const QVector<chart::LayerState>& layers, const In
             for (const auto& it : l.items) attach(it, in, iv, session);
 }
 
-void ChartStudies::detach_all(const QVector<chart::LayerState>& layers) {
-    if (!host_) return;
-    for (const auto& l : layers)
-        if (l.kind == chart::LayerKind::Indicator)
-            for (const auto& it : l.items) host_->detach(uid(it.id));
+void ChartStudies::detach(const QString& item_id) {
+    if (host_) host_->detach(uid(item_id));
+    attached_.remove(item_id);
+}
+
+void ChartStudies::detach_all() {
+    const auto ids = attached_;
+    for (const auto& id : ids) detach(id);
 }
 
 void ChartStudies::reattach(const QVector<chart::LayerState>& layers, const QString& script_id, const Instrument& in, Interval iv,

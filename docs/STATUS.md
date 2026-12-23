@@ -101,7 +101,7 @@ checked against a live broker, unless the row says so.
 | DRY/efficiency DE8 | The trade history's partial rebuild: charts skip unchanged underlyings; only touched groups recomputed | Not started | — | After watchlist chart W1 (both in `chart_window.cpp`; 0022) |
 | DRY/efficiency DE9 | One rule for order state, with a restart-equivalence test | Not started | — | The owner's paper check on IB and Alpaca |
 | Watchlist chart W0 | The plan, decision record 0022 and the mockup (`docs/mockups/new-ui.html`, "Watchlist chart") | Accepted (owner, 2026-12-23): D1 to D9 answered, and D5a, D5b; mockup approved (owner, 2026-12-23) | #108, 2026-12-23 | — |
-| Watchlist chart W1 | The chart window's data and indicator code moved into `ui::ChartFeed` and `ui::ChartStudies`; no visible change (D1) | Built on DE1 and DE2 (they merged first, owner 2026-12-23) | — | Code and trading-safety reviews; merge before DE8 |
+| Watchlist chart W1 | The chart window's data and indicator code moved into `ui::ChartFeed` and `ui::ChartStudies`; no visible change (D1) | Built on DE1 and DE2 (they merged first, owner 2026-12-23); code review done, its findings fixed; trading-safety review waived by the owner (2026-12-23) | — | Merge #112, before DE8 |
 | Watchlist chart W2 | The chart in the watchlist: splitter, Chart button, follows the selected row, the default setup's indicators (read-only, no triggers); never trades or brackets | Not started | — | After W1 and DE5 (DE1 has merged) |
 | Watchlist chart W3 | Hardening, documents and the owner's check on IB and Alpaca | Not started | — | — |
 

@@ -7,6 +7,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QObject>
+#include <QSet>
 #include <QVector>
 
 #include "base/types.hpp"
@@ -34,7 +35,8 @@ QVector<chart::LayerState> flatten_layers(const QVector<chart::LayerState>& laye
 class ChartStudies : public QObject {
     Q_OBJECT
 public:
-    // Study ids are "<prefix>:<item id>" (ChartWindow: its window id). `view` gives the chart type and its settings.
+    // Study ids are "<prefix>:<item id>" (ChartWindow: its window id). `view` gives the chart type and its settings; like
+    // ChartFeed's, it must outlive the studies (ChartWindow's destructor deletes them first).
     ChartStudies(indicators::IndicatorHost* host, const QString& prefix, const chart::ChartView* view, QObject* parent = nullptr);
     QString uid(const QString& item_id) const { return prefix_ + ":" + item_id; }
 
@@ -45,7 +47,10 @@ public:
     void attach(const chart::LayerItem& it, const Instrument& in, Interval iv, SessionMode session);
     // Every Indicator layer's items (the owner repaints the view after).
     void attach_all(const QVector<chart::LayerState>& layers, const Instrument& in, Interval iv, SessionMode session);
-    void detach_all(const QVector<chart::LayerState>& layers);
+    void detach(const QString& item_id);
+    // Every study this chart attached and has not detached, whatever its layers hold now (a setup swapped since).
+    void detach_all();
+    bool attached(const QString& item_id) const { return attached_.contains(item_id); }
     // A script rebuilt: its items attached again.
     void reattach(const QVector<chart::LayerState>& layers, const QString& script_id, const Instrument& in, Interval iv,
                   SessionMode session);
@@ -60,6 +65,7 @@ private:
     indicators::IndicatorHost* host_;
     QString prefix_;
     const chart::ChartView* view_;
+    QSet<QString> attached_;  // item ids
 };
 
 }  // namespace swa::ui

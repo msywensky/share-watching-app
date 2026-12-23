@@ -534,7 +534,11 @@ ChartWindow::ChartWindow(AppContext& ctx, const QString& id, QWidget* parent) : 
         apply_chart_prefs(prefs);
     }
     connect(feed_, &ChartFeed::muted_changed, this, [this] {
+        const bool m = feed_->muted(in_);
+        if (m == muted_) return;
+        muted_ = m;
         update_live_demand();
+        feed_->refresh();
         update_badges();
     });
     connect(feed_, &ChartFeed::feed_state_changed, this, &ChartWindow::update_badges);
@@ -753,6 +757,12 @@ ChartWindow::ChartWindow(AppContext& ctx, const QString& id, QWidget* parent) : 
 ChartWindow::~ChartWindow() {
     detach_studies();
     close_series();
+    // The view is a child of split_, made before the feed and the studies, so Qt would destroy it first: they go now,
+    // and the live demand with them, as when they were the window's members.
+    delete studies_;
+    studies_ = nullptr;
+    delete feed_;
+    feed_ = nullptr;
 }
 
 bool ChartWindow::eventFilter(QObject* o, QEvent* e) {
@@ -948,6 +958,7 @@ void ChartWindow::open_series() {
         return;
     }
     feed_->open(in_, iv_, session_);
+    muted_ = feed_->muted(in_);
     view_->set_drawings_read_only(false, {});
     feed_->set_live_user("Chart: " + title());  // named in the Live symbols panel
     update_live_demand();
@@ -1012,7 +1023,7 @@ void ChartWindow::set_live(bool on) {
 }
 
 void ChartWindow::update_badges() {
-    QStringList b = feed_->badges(in_, session_, live_on_);
+    QStringList b = feed_->badges(in_, session_, live_on_, muted_);
     const auto t = view_->config().type;
     if (t == chart::ChartType::HeikinAshi || t == chart::ChartType::Renko || t == chart::ChartType::Kagi)
         b << chart::chart_type_name(t) + ": synthetic" + (t == chart::ChartType::Renko ? QString(" (box %1)").arg(fmt::price(view_->renko_box(), -1)) : QString());
@@ -1354,7 +1365,7 @@ void ChartWindow::attach_studies() {
     view_->invalidate();
 }
 
-void ChartWindow::detach_studies() { studies_->detach_all(model_); }
+void ChartWindow::detach_studies() { studies_->detach_all(); }
 
 void ChartWindow::scripts_reloaded(const QString& script_id) { studies_->reattach(model_, script_id, in_, iv_, session_); }
 
@@ -1390,7 +1401,7 @@ void ChartWindow::remove_layer(const QString& layer_id) {
         for (int i = 0; i < model_.size(); ++i) {
             if (model_[i].id != layer_id) continue;
             for (const auto& it : model_[i].items)
-                if (!it.script.isEmpty()) ctx_.indicators->detach(study_uid(it.id));
+                if (!it.script.isEmpty()) studies_->detach(it.id);
             model_.removeAt(i);
             break;
         }
@@ -1578,7 +1589,7 @@ void ChartWindow::remove_item(const QString& item_id) {
         for (auto& l : model_)
             for (int i = 0; i < l.items.size(); ++i)
                 if (l.items[i].id == item_id) {
-                    if (!l.items[i].script.isEmpty()) ctx_.indicators->detach(study_uid(item_id));
+                    if (!l.items[i].script.isEmpty()) studies_->detach(item_id);
                     l.items.removeAt(i);
                     return;
                 }

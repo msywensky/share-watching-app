@@ -13,6 +13,7 @@
 #include "ui/app_context.hpp"
 #include "ui/chart_feed.hpp"
 #include "ui/chart_studies.hpp"
+#include "ui/chart_window.hpp"
 
 using namespace swa;
 using namespace swa_test;
@@ -93,12 +94,21 @@ TEST_CASE("a chart feed opens a symbol's series in its view and closes it", "[ch
     CHECK(feed.instrument().id == in.id);
     CHECK(feed.interval() == Interval::M5);
     CHECK(feed.session() == SessionMode::Extended);
+    CHECK(r.hist.open_instruments() == QSet<InstrumentId>{in.id});
+
+    // Opening another symbol while one is open closes the first: the history holds one series for this feed.
+    const auto next = r.add("NEXTT", true);
+    feed.open(next, Interval::M5, SessionMode::Extended);
+    CHECK(r.hist.open_instruments() == QSet<InstrumentId>{next.id});
+    int before = changed;
+    Q_EMIT r.hist.series_updated(SeriesKey{in.id, Interval::M5, SessionMode::Extended}, false);
+    CHECK(changed == before);
 
     // A closed feed passes on no more of the series' changes.
     feed.close();
-    const int before = changed;
-    Q_EMIT r.hist.series_updated(SeriesKey{in.id, Interval::M5, SessionMode::Extended}, false);
-    spin(20);
+    CHECK(r.hist.open_instruments().isEmpty());
+    before = changed;
+    Q_EMIT r.hist.series_updated(SeriesKey{next.id, Interval::M5, SessionMode::Extended}, false);
     CHECK(changed == before);
 }
 
@@ -161,9 +171,14 @@ TEST_CASE("a chart feed asks for live data only while its owner wants it", "[cha
     CHECK_FALSE(feed.holds_demand());  // open() asks for nothing: the owner decides
     CHECK(r.hub.demand_priority("trade", key) == hub::NoDemand);
 
+    int notices = 0;  // the hub's demand changes for this symbol (what LiveCoordinator hears)
+    r.hub.set_demand_listener([&](const QString& kind, const QString& k, int) { notices += kind == "trade" && k == key; });
     feed.update_demand(in, Interval::M5, true);
     CHECK(feed.holds_demand());
     CHECK(r.hub.demand_priority("trade", key) == hub::ChartDemand);
+    CHECK(notices == 1);
+    feed.update_demand(in, Interval::M5, true);  // unchanged: the same subscription, nothing told
+    CHECK(notices == 1);
     const int intraday = r.hub.demand_channels("trade", key);
     CHECK(intraday & hub::TradesChannel);
     CHECK(intraday & hub::SessionBarChannel);
@@ -181,6 +196,7 @@ TEST_CASE("a chart feed asks for live data only while its owner wants it", "[cha
     CHECK(r.hub.demand_priority("trade", key) == hub::NoDemand);
     feed.update_demand(Instrument{}, Interval::D1, true);  // no symbol
     CHECK_FALSE(feed.holds_demand());
+    r.hub.set_demand_listener(nullptr);
 }
 
 TEST_CASE("a chart feed's badges follow Live, the Live symbols panel and the feed status", "[chart][feed][live]") {
@@ -193,35 +209,29 @@ TEST_CASE("a chart feed's badges follow Live, the Live symbols panel and the fee
     QObject::connect(&feed, &ui::ChartFeed::muted_changed, [&] { ++mutes; });
     feed.open(in, Interval::D1, SessionMode::Regular);
     const QString demo = "DEMO DATA (synthetic)";
-    CHECK(feed.badges(in, SessionMode::Regular, false) == QStringList{demo, "Live off"});
-    CHECK(feed.badges(in, SessionMode::Regular, true) == QStringList{demo});
+    auto badges = [&](bool live) { return feed.badges(in, SessionMode::Regular, live, feed.muted(in)); };
+    CHECK(badges(false) == QStringList{demo, "Live off"});
+    CHECK(badges(true) == QStringList{demo});
 
     r.hub.publish(hub::FeedStatusTopic{in.id}, hub::FeedStatus{in.id, "live", {}});
     REQUIRE(wait_until([&] { return states > 0; }, 1000));
-    CHECK(feed.badges(in, SessionMode::Regular, true) == QStringList{demo, "Live"});
+    CHECK(badges(true) == QStringList{demo, "Live"});
     r.hub.publish(hub::FeedStatusTopic{in.id}, hub::FeedStatus{in.id, "snapshot", {}});
-    REQUIRE(wait_until([&] { return feed.badges(in, SessionMode::Regular, true).contains("Snapshots"); }, 1000));
+    REQUIRE(wait_until([&] { return badges(true).contains("Snapshots"); }, 1000));
     r.hub.publish(hub::FeedStatusTopic{in.id}, hub::FeedStatus{in.id, "off", {}});
-    REQUIRE(wait_until([&] { return feed.badges(in, SessionMode::Regular, true) == QStringList{demo}; }, 1000));
+    REQUIRE(wait_until([&] { return badges(true) == QStringList{demo}; }, 1000));
 
-    // Switched off in the Live symbols panel: said once, and the Live off badge wins.
+    // Switched off in the Live symbols panel: the owner hears of each list, and the Live off badge wins.
     r.hub.publish(hub::LiveMutedTopic{}, QStringList{in.symbol()});
-    REQUIRE(wait_until([&] { return feed.muted(); }, 1000));
+    REQUIRE(wait_until([&] { return feed.muted(in); }, 1000));
     CHECK(mutes == 1);
-    CHECK(feed.badges(in, SessionMode::Regular, true) == QStringList{demo, "Live off (Live symbols)"});
-    CHECK(feed.badges(in, SessionMode::Regular, false) == QStringList{demo, "Live off"});
-    r.hub.publish(hub::LiveMutedTopic{}, QStringList{in.symbol(), "ZZZ"});
-    spin(30);
-    CHECK(mutes == 1);  // unchanged for this symbol
-    // Another symbol opened is not muted by the first one's entry.
-    feed.close();
-    feed.open(other, Interval::D1, SessionMode::Regular);
-    CHECK_FALSE(feed.muted());
-    feed.close();
-    feed.open(in, Interval::D1, SessionMode::Regular);
-    CHECK(feed.muted());
+    CHECK_FALSE(feed.muted(other));
+    CHECK_FALSE(feed.muted(Instrument{}));
+    CHECK(badges(true) == QStringList{demo, "Live off (Live symbols)"});
+    CHECK(badges(false) == QStringList{demo, "Live off"});
     r.hub.publish(hub::LiveMutedTopic{}, QStringList{});
-    REQUIRE(wait_until([&] { return !feed.muted(); }, 1000));
+    REQUIRE(wait_until([&] { return !feed.muted(in); }, 1000));
+    CHECK(mutes == 2);
 }
 
 TEST_CASE("a chart feed reports its own series' fetch errors and clears them when bars load", "[chart][feed]") {
@@ -244,7 +254,6 @@ TEST_CASE("a chart feed reports its own series' fetch errors and clears them whe
     // Another series' failure is not this chart's.
     const int n = failures.size();
     Q_EMIT r.hist.fetch_failed(SeriesKey{other.id, Interval::D1, SessionMode::Regular}, "elsewhere");
-    spin(20);
     CHECK(failures.size() == n);
     CHECK_FALSE(feed.fetch_error().contains("elsewhere"));
 
@@ -254,10 +263,8 @@ TEST_CASE("a chart feed reports its own series' fetch errors and clears them whe
     REQUIRE(wait_until([&] { return recovered.contains(true); }));
     CHECK(feed.fetch_error().isEmpty());
     CHECK(r.view.empty_hint().isEmpty());
-    // A new symbol starts without the last one's error.
-    src.error = market::FetchError::Other;
+    // A later failure is shown again; a new symbol starts without it.
     Q_EMIT r.hist.fetch_failed(feed.key(), "late");
-    spin(20);
     CHECK(feed.fetch_error() == "late");
     feed.close();
     r.hist.set_provider(nullptr);
@@ -394,6 +401,52 @@ TEST_CASE("a chart's studies are attached under its own ids, on its chart type's
     b.attach(it, Instrument{}, Interval::D1, SessionMode::Regular);
     CHECK_FALSE(r.host.study("wl2:ma"));
 
-    a.detach_all(layers);
+    // Detached by what was attached, whatever the layers hold now (a setup swapped since).
+    CHECK(a.attached("ma"));
+    CHECK_FALSE(a.attached("blank"));
+    chart::LayerItem extra = it;
+    extra.id = "extra";
+    a.attach(extra, in, Interval::D1, SessionMode::Regular);
+    a.detach("extra");
+    CHECK_FALSE(r.host.study("wl:extra"));
+    CHECK_FALSE(a.attached("extra"));
+    a.attach(extra, in, Interval::D1, SessionMode::Regular);
+    a.detach_all();
     CHECK_FALSE(r.host.study("wl:ma"));
+    CHECK_FALSE(r.host.study("wl:extra"));
+    CHECK_FALSE(a.attached("ma"));
+}
+
+TEST_CASE("a chart window names its demand, and a symbol muted in Live symbols releases it", "[chart][feed][live][ui]") {
+    FeedRig r;
+    const auto in = r.add("WIRET", true);  // synthetic: its badges don't depend on the clock
+    const QString key = QString::number(in.id);
+    ui::ChartWindow w(r.ctx, "chart-feed-wiring");
+    w.set_interval(Interval::M5);
+    w.set_instrument(in);
+    w.resize(700, 400);
+    w.show();
+    REQUIRE(wait_until([&] { return w.holds_live_demand(); }, 2000));
+    CHECK(r.hub.demand_priority("trade", key) == hub::ChartDemand);
+    CHECK(r.hub.demand_users("trade", key) == QStringList{"Chart: WIRET - 5m"});  // the Live symbols panel's name
+    auto* v = w.findChild<chart::ChartView*>();
+    REQUIRE(v);
+    CHECK_FALSE(v->badges().contains("Live off (Live symbols)"));
+
+    // An unchanged demand keeps its subscription: nothing is told to the coordinator.
+    int notices = 0;
+    r.hub.set_demand_listener([&](const QString& kind, const QString& k, int) { notices += kind == "trade" && k == key; });
+    w.set_workspace(nullptr);  // asks for the demand again
+    CHECK(notices == 0);
+    CHECK(w.holds_live_demand());
+
+    r.hub.publish(hub::LiveMutedTopic{}, QStringList{in.symbol()});
+    REQUIRE(wait_until([&] { return !w.holds_live_demand(); }, 2000));
+    CHECK_FALSE(w.live_effective());
+    CHECK(r.hub.demand_priority("trade", key) == hub::NoDemand);
+    CHECK(v->badges().contains("Live off (Live symbols)"));
+    r.hub.publish(hub::LiveMutedTopic{}, QStringList{});
+    REQUIRE(wait_until([&] { return w.holds_live_demand(); }, 2000));
+    CHECK_FALSE(v->badges().contains("Live off (Live symbols)"));
+    r.hub.set_demand_listener(nullptr);
 }

@@ -27,7 +27,8 @@ struct AppContext;
 class ChartFeed : public QObject {
     Q_OBJECT
 public:
-    // `view` outlives the feed (both belong to the owner). The feed subscribes on the hub and HistoryService at once.
+    // The feed subscribes on the hub and HistoryService at once. `view` must outlive it: an owner whose view is destroyed
+    // first (a child made before the feed) deletes the feed before that, as ChartWindow's destructor does.
     ChartFeed(AppContext& ctx, chart::ChartView* view, QObject* parent = nullptr);
 
     // The text the view's header shows for the open symbol (ChartWindow: the symbol, and the company name when
@@ -36,7 +37,8 @@ public:
 
     // Opens `in` at `iv` (`session` applies to intraday intervals; the key uses Regular hours otherwise) and shows it:
     // clears the last fetch error, sets the view's series, header, trading dates and the quote's previous close, holds the
-    // quote and follows the feed status. It asks for no live data: the owner calls update_demand.
+    // quote and follows the feed status. It asks for no live data: the owner calls update_demand. A series still open is
+    // closed first (keeping the quote hold when `in` is the same instrument).
     void open(const Instrument& in, Interval iv, SessionMode session);
     // keep_quote: the same instrument opens again at once (RTH/ETH, interval, chart settings), so the quote hold stays and its
     // snapshot (previous close, latest price) isn't lost while the series reopens. The feed status and the live demand are
@@ -68,12 +70,13 @@ public:
     // How the Live symbols panel names this chart's demand.
     void set_live_user(const QString& name);
 
-    // Switched off in the Live symbols panel: the open symbol is muted (as of the last open() or Live symbols change).
-    bool muted() const { return muted_; }
+    // Switched off in the Live symbols panel (the latest LiveMutedTopic list). The owner keeps the answer for its own
+    // symbol and acts when muted_changed() changes it (ChartWindow: its demand and badges).
+    bool muted(const Instrument& in) const { return in.valid() && muted_names_.contains(in.symbol()); }
     // The badges the feed knows about, for `in` and `session` (the owner's; the open series' whenever one is open):
     // "DEMO DATA (synthetic)", then the market state first ("Market closed"), else "Live off" when not `live`, else
-    // "Live off (Live symbols)", else the feed state ("Live", "Snapshots", "Demo feed", ...).
-    QStringList badges(const Instrument& in, SessionMode session, bool live) const;
+    // "Live off (Live symbols)" when `muted`, else the feed state ("Live", "Snapshots", "Demo feed", ...).
+    QStringList badges(const Instrument& in, SessionMode session, bool live, bool muted) const;
     const QString& fetch_error() const { return error_; }
 
 Q_SIGNALS:
@@ -83,7 +86,7 @@ Q_SIGNALS:
     void repainted();                        // request_repaint's turn ran
     void fetch_failed(QString message);      // for the open series
     void feed_state_changed();               // the open symbol's feed status
-    void muted_changed();                    // muted() changed
+    void muted_changed();                    // the Live symbols panel's list changed (muted() may answer otherwise)
 
 private:
     void apply_quote(const hub::QuoteSnapshot& q);
@@ -105,7 +108,6 @@ private:
     QString feed_state_;
     hub::Subscription muted_sub_;
     QStringList muted_names_;
-    bool muted_{false};
     hub::Subscription demand_;
     QPair<InstrumentId, int> demand_key_{0, 0};  // what demand_ asks for: kept while unchanged
     QTimer repaint_;

@@ -15,10 +15,6 @@ ChartFeed::ChartFeed(AppContext& ctx, chart::ChartView* view, QObject* parent) :
     if (ctx_.hub)
         muted_sub_ = ctx_.hub->subscribe(hub::LiveMutedTopic{}, this, [this](const QStringList& names) {
             muted_names_ = names;
-            const bool m = in_.valid() && names.contains(in_.symbol());
-            if (m == muted_) return;
-            muted_ = m;
-            if (open_) view_->set_series(ctx_.history->snapshot(key_), true);
             Q_EMIT muted_changed();
         });
     repaint_.setSingleShot(true);
@@ -47,6 +43,7 @@ QString ChartFeed::title() const { return header_title ? header_title() : in_.di
 BarSeriesPtr ChartFeed::snapshot() const { return open_ ? ctx_.history->snapshot(key_) : BarSeriesPtr{}; }
 
 void ChartFeed::open(const Instrument& in, Interval iv, SessionMode session) {
+    if (open_) close(in.id == in_.id);  // one series at a time: the history's reference to the last one is released
     in_ = in;
     iv_ = iv;
     session_ = session;
@@ -54,7 +51,6 @@ void ChartFeed::open(const Instrument& in, Interval iv, SessionMode session) {
     update_empty_hint();
     key_ = SeriesKey{in_.id, iv_, interval_intraday(iv_) ? session_ : SessionMode::Regular};
     open_ = true;
-    muted_ = muted_names_.contains(in_.symbol());
     auto snap = ctx_.history->open(key_);
     view_->set_series(snap, false);
     view_->set_header(title(), in_.currency, iv_, snap && last_real(snap->bars) ? auto_decimals(last_real(snap->bars)->c) : 2);
@@ -175,7 +171,7 @@ void ChartFeed::update_demand(const Instrument& in, Interval iv, bool wanted, in
 
 void ChartFeed::set_live_user(const QString& name) { setProperty("swaLiveUser", name); }
 
-QStringList ChartFeed::badges(const Instrument& in, SessionMode session, bool live) const {
+QStringList ChartFeed::badges(const Instrument& in, SessionMode session, bool live, bool muted) const {
     QStringList b;
     if (in.synthetic) b << "DEMO DATA (synthetic)";
     // The market state comes first: a live stream slot says nothing about whether anything trades.
@@ -183,7 +179,7 @@ QStringList ChartFeed::badges(const Instrument& in, SessionMode session, bool li
                         !ctx_.calendar->is_open(in.exchange, QDateTime::currentMSecsSinceEpoch(), session).value_or(true);
     if (closed) b << "Market closed";
     else if (!live) b << "Live off";
-    else if (muted_) b << "Live off (Live symbols)";
+    else if (muted) b << "Live off (Live symbols)";
     else if (!feed_state_.isEmpty()) b << feed_state_;
     return b;
 }

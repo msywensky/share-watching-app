@@ -92,7 +92,7 @@ public:
     // a symbol switched off in the Live symbols panel is off in every window.
     void set_live(bool on);
     bool live() const { return live_on_; }
-    bool live_effective() const { return live_on_ && !feed_->muted(); }
+    bool live_effective() const { return live_on_ && !muted_; }
     bool load_pending() const { return load_pending_; }  // restored while hidden, history not loaded yet
     // The dock workspace the window lives in (MainWindow passes its dock manager). The window holds live demand while it
     // is visible in it, so it keeps streaming while the main window shows the Trade history view, and releases it in a
@@ -288,8 +288,8 @@ private:
     chart::ChartView* view_;
     // The series, quote, feed status, empty hint, live demand and repaints (ChartFeed), and the indicators' study ids
     // (ChartStudies): the parts the watchlist's chart shares (decision 0022 D1).
-    ChartFeed* feed_;
-    ChartStudies* studies_;
+    ChartFeed* feed_{nullptr};
+    ChartStudies* studies_{nullptr};
     LayerManager* layers_panel_;
     QSplitter* split_;
     QLineEdit* symbol_;
@@ -316,6 +316,7 @@ private:
     void set_orders_need_quotes(bool on);
     QPointer<QWidget> workspace_;
     bool live_on_{true};
+    bool muted_{false};  // this window's symbol is switched off in the Live symbols panel (ChartFeed::muted)
     // A window restored while hidden (a background tab) loads its history when first shown.
     bool defer_load_{false};
     // The symbol a restored window's saved view (a manual price range) belongs to; any other symbol rescales.
