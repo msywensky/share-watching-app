@@ -11,6 +11,9 @@ namespace swa::base {
 // Logs are local, rotate at 10 MB x 5, and redact api_token values, Authorization headers and
 // every value registered with add_secret (the API key), wherever it appears in a line.
 void init_logging(const QString& directory);
+// One line to stderr, as the log does. A Windows console gets it as Unicode: the app's bytes are UTF-8 (its manifest),
+// which a console on another code page shows as "DUΓÇóΓÇóΓÇó123". A file or a pipe gets the bytes.
+void write_stderr(const QString& line);
 void add_secret(const QString& secret);
 QString redact(const QString& text);
 // Account numbers in logs and on screen: the first two characters, a mask and the last three,
