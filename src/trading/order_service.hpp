@@ -26,6 +26,7 @@
 #include "market/broker.hpp"
 #include "store/setting_keys.hpp"
 #include "trading/journal.hpp"
+#include "trading/order_state.hpp"
 
 namespace swa::store {
 class UserStore;
@@ -147,7 +148,7 @@ struct TrackedOrder {
     QString broker, account;
     market::PaperFlag paper{market::PaperFlag::Unknown};
     market::OrderRequest request;  // the order as last sent (or as the broker describes an outside order)
-    market::OrderState state{market::OrderState::Draft};
+    market::OrderState state{market::OrderState::Draft};  // assigned only by order_state.cpp
     QString broker_status, message, warning;
     QString broker_order_id, perm_ref;
     // The API client that placed it, where the broker scopes order ids by client (IB's client id; empty otherwise): from
@@ -159,9 +160,12 @@ struct TrackedOrder {
     bool app_owned{true};
     bool final_from_error{false};  // state is a Rejected that only an error report said; the broker's evidence overrides it
     double status_filled{0};  // what the broker's status says (counts only while no execution has arrived)
+    double status_restored{0};  // the part of it read from the journal (O4): the connection's position list has it already
     std::map<QString, market::Execution> executions;  // by exec id; corrections replace what they correct
     double filled() const;
     double avg_fill() const;
+    // Filled by a status of this run whose execution hasn't arrived: perhaps not in the broker's positions either.
+    double status_ahead() const;
     std::optional<double> commission() const;
     double remaining() const { return std::max(0.0, request.quantity - filled()); }
     // An amend sent and not yet confirmed by the broker's own details. It stays (and counts in the netting, as the larger

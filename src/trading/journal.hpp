@@ -31,24 +31,6 @@ market::OrderRequest request_from_json(const QJsonObject& o);
 // The hash that binds a confirmation: kind, the complete request and the order it changes.
 QByteArray payload_hash(market::OrderOp::Kind kind, const market::OrderRequest& r, const QString& broker_order_id);
 
-// How an order's state moves when a state event arrives: the one rule OrderService applies live and OrderJournal::load
-// applies when it replays the events, so a restart derives the state the running app had.
-//  - A final state stays: a late status after Filled is kept in the log and changes nothing.
-//  - Except a Rejected that only came from an error report (source "error"): the broker's own evidence that the order
-//    is working or filled (any event that isn't an error), or cancelled (IB's 202, which arrives as an error), outranks
-//    it. Any other error can be about something else.
-//  - Inactive-style statuses arrive as Unknown, which is not final, so working evidence after them applies freely.
-struct StateFold {
-    market::OrderState state;
-    bool from_error;  // the state is a Rejected that came only from an error
-};
-StateFold fold_state(market::OrderState cur, bool cur_from_error, market::OrderState event, const QString& source);
-// Working, PartiallyFilled or Filled: states that say the order exists at the broker.
-bool is_working_evidence(market::OrderState s);
-// Whether an event outranks a Rejected that only an error report said: IB's 202 (Cancelled) does, and so does broker
-// evidence that the order exists (a working or filled state; pass event_is_error false for an execution). Other errors don't.
-bool outranks_error_rejection(market::OrderState event, bool event_is_error);
-
 // One order as the journal knows it, for start-up.
 struct JournalOrder {
     QString order_ref, replaces_ref;
@@ -56,10 +38,12 @@ struct JournalOrder {
     market::PaperFlag paper{market::PaperFlag::Unknown};
     market::OrderRequest request;          // the last place or amend that was recorded
     double max_quantity{0};                // the largest quantity any recorded place or amend asked for
-    std::optional<market::OrderState> state;  // the state the events fold to (fold_state)
+    std::optional<market::OrderState> state;  // the state the events fold to (order_state.hpp)
     bool state_from_error{false};          // that state is a Rejected that only an error report said
     QString broker_status, message;
+    // As TrackedOrder::filled(): the executions' total, else what the broker's statuses said (status_filled).
     double filled{0}, avg_fill{0};
+    double status_filled{0};               // the largest filled quantity a status reported (O4); a warning's doesn't count
     double commission{0};
     bool has_commission{false};
     QString broker_order_id, perm_ref;

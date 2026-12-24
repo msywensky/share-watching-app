@@ -152,14 +152,39 @@ states of unfinished ones only once both sides have reconciled and nothing is pe
   stays the broker: below 5,000 rows that is under 10 ms, and above it a worker does it. One chart's 30 ms at 50,000 rows is
   building the layer of its own underlying's 1,400 trades.
 
-## DE9 audit (to fill in)
+## DE9 audit (2026-12-24)
 
-Every write of `TrackedOrder::state`, of `JournalOrder::state` and of `TrackedOrder`'s 33 fields: what triggers it, whether
-it is journaled, whether the replay reproduces it, and whether it is transient or persisted.
+Taken at `cfc0f3c`, before the change. Every write of an order's state, whether the journal has it, and what the replay made of
+it:
 
-From DE7's second review: an order that an error rejected and that then filled replays as partially filled even when its fills
-cover the whole quantity, so it shows as Unknown at every start until it is marked resolved. Decided 2026-12-24 (O6): the replay
-says Filled then. The running app already journals Filled after such an execution, so this is for rows without that event.
+| Write | Trigger | Journaled | The replay |
+|---|---|---|---|
+| `send`, `send_bracket`: Submitting | the app sends an order | the op, and a local event | the same |
+| `set_state`: PendingReplace, PendingCancel | an amend or a cancel is sent | a local event | the same |
+| `set_state`: Unknown | no acknowledgement in 10 s; no answer for a bracket's leg; an error on an acknowledged order | a local event | the same |
+| `set_state`: Rejected | the router refused before the transmit | a local event | the same |
+| `set_state`: the state before the change | a change refused or undone | a local event, only when the state moved | **a gap:** with another change still pending the state didn't move, so the error's Rejected was the last row, and a restart loaded a working order as Rejected |
+| `on_update`: a new outside order | a report on an order the app doesn't know | the report | not read: an outside order has no op |
+| `on_update`: a final state gives way (Unknown for a moment) | broker evidence over an error's Rejected | the report | the same |
+| `on_update`: the report's state | any other report | the report, before it is applied | **the error flag differed** when the broker's Rejected followed an error's; **the state differed** when an error's followed the broker's on an acknowledged order (O5) |
+| `on_execution`: a new outside order, Filled | a fill of an order the app doesn't know | the execution | not read |
+| `on_execution`: PartiallyFilled, Filled | the fills' total | a local event when the state moved | the same |
+| `from_journal`: a final state, or Unknown | a restart, or an order the broker reports that isn't in memory | nothing new | - |
+| `journal.cpp:448`: the fold | the replay | - | the rule |
+| `journal.cpp:486`: PartiallyFilled | the replay: fills under an error's Rejected | - | **only here:** the running app left a Rejected that came after the fills (O6), and said Filled where the fills covered the order |
+
+The fields of `TrackedOrder`:
+
+| Class | Fields |
+|---|---|
+| Persisted, from the order's ops | `order_ref`, `broker`, `account`, `paper`, `request` (as last sent), `client_id`, `last_op`, `replaces`, `created`, `dispatched` |
+| Persisted, from its events | `state` (Unknown when not final), `final_from_error`, `broker_status`, `message`, `broker_order_id`, `perm_ref`, `executions` (without `received`, the time this run got them), `updated`; `status_filled` was not restored (O4) |
+| Derived when read | `app_owned` (true: only the app's orders have ops), `changed_outside`, `conditions_outside` (the last report's details against the request), `maybe_sent` (not dispatched), `resolved` (the last status is the app's "resolved"), `pending_amend` and `net_floor` (an amend that may not have landed) |
+| Runtime only, reset | `warning` (its text is in the event's message), `amend_waiting`, `pending_cancel`, `before_change`, `replaced_by` (comes back with the broker's report), `checked`, `reconcile_mark` |
+
+From DE7's second review: an order that an error rejected and that then filled replayed as partially filled even when its fills
+covered the whole quantity, so it showed as Unknown at every start until it was marked resolved. Decided 2026-12-24 (O6): the
+replay says Filled then. The running app already journaled Filled after such an execution, so this is for rows without that event.
 
 ## As built in DE1 (2026-12-23)
 
@@ -267,7 +292,7 @@ After the trading-safety review:
 - **`OrderJournal::current` and `op_count`** are labelled as for tests and diagnosis (D10).
 - **More columns are written and never read** than the plan listed, found by checking every column. They are kept as a record:
   on `order_op`, the profile, connection generation, payload hash and acknowledgements; on `order_event`, the broker's reported
-  filled, average and remaining; and the times plugins, workspaces, layouts and scripts were saved. The plan's exit criterion
+  filled (read again since DE9), average and remaining; and the times plugins, workspaces, layouts and scripts were saved. The plan's exit criterion
   now says so, and `orm.json` ("Columns that nothing reads") lists them.
 
 ## As built in DE7 (2026-12-23)
@@ -341,3 +366,31 @@ After the trading-safety review:
 After the code review: a change marked while nobody looked was lost when a read already scheduled then ran (an option could stay
 open past its expiry until midnight, or a symbol the master had just learnt stay missing); that read's rebuild is now a full one.
 The closes above were left to the next full rebuild, which also showed a cash-settled option's P&L without its value until then.
+
+## As built in DE9 (2026-12-24)
+
+- **`src/trading/order_state.{hpp,cpp}`** holds the rule (`fold_state`, with O5) and the only code that assigns an order's state:
+  `apply` (an event), `apply_fills` (the fills changed) and `apply_restore`, for `TrackedOrder`, and `apply` and `apply_fills` for
+  the replay's `JournalOrder`. `OrderService` still decides what an event is about: which pending change it answers, whether an
+  error is about the order at all. It returns whether the state moved, and the caller journals; the plan had it return the event.
+- **O6 in the replay is applied after the last event,** not at each one. The running app journals what it made of the fills, so
+  only rows without that event need it, and applying it at each event could make an order final that the app still held as
+  waiting. The quantity is the largest any op or report gave.
+- **A fifth difference, found by the audit:** an error that refuses one change while another is pending now journals the state the
+  order keeps. Before, a restart loaded that order as Rejected until the broker reported it.
+- **O4 needed one more field,** `status_restored`: the part of `status_filled` read from the journal. `TrackedOrder::status_ahead`
+  (a status's fill whose execution hasn't arrived) leaves it out, for the shares free to close and for Flatten, which would
+  otherwise have refused after every restart.
+- **One addition:** an order that an error rejected and its fills keep alive is asked about at the broker, as one set aside as
+  Unknown is.
+- **The start-up read** also keeps a rejected or replaced order whose events report a fill. It may read an order that turns out
+  final, as before. With 50,000 finished orders it took 203 to 209 ms in one run, against DE7's 180 to 188 ms (the same run's
+  read without the index was slower than DE7's too: 458 ms against 415 to 438 ms).
+- **Checked:** 1,000 seeds of random events (40 in the suite) in both amend models, the state compared after every event and the
+  whole journal per rig; 100 seeds driven through the demo broker, restarted and reconciled; and one order life each on the
+  scripted TWS and the Alpaca fake (`restart_equivalence.hpp`). Each rule taken out makes a test fail.
+- **A test changed with O5:** an error's Rejected, the broker's, then a fill replayed as partially filled; it is Rejected now, as
+  the running app already said.
+- **Seen and left** (by reading, not reproduced): the IB module forgets at a restart which execution a correction replaced. If TWS
+  then sent the original again before its correction, and the correction had lowered the quantity, both would count for a moment,
+  and the order could be taken as Filled. The random test leaves such a repeat out.

@@ -2660,12 +2660,8 @@ QString ChartWindow::flatten_blocker(const QString& bracket_id) const {
     bool status_ahead = false;
     for (const auto& ref : svc->bracket_orders(bracket_id))
         if (const auto* o = svc->order(ref)) {
-            double seen = 0;
-            for (const auto& [xid, x] : o->executions) {
-                last = std::max(last, x.received);
-                seen += x.qty;
-            }
-            status_ahead = status_ahead || o->status_filled > seen + 1e-9;
+            for (const auto& [xid, x] : o->executions) last = std::max(last, x.received);
+            status_ahead = status_ahead || o->status_ahead() > 0;
         }
     if (status_ahead || svc->positions_as_of(e->broker) < last)
         return "Not flattened: the broker's positions don't include the bracket's last fill yet, so the close can't be sized. "

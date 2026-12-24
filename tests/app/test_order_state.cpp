@@ -1,0 +1,429 @@
+// SPDX-License-Identifier: Apache-2.0
+// SWA tests: the one rule for an order's state (src/trading/order_state.hpp; docs/dry-efficiency-plan.md DE9, 0021 O4 to
+// O6), live and after a restart, and the seeded restart-equivalence test. Synthetic only.
+#include <random>
+
+#include "restart_equivalence.hpp"
+#include "trading_rig.hpp"
+
+using namespace swa;
+using namespace swa_test;
+
+namespace {
+
+using S = OrderState;
+
+std::string key(S s) { return market::order_state_key(s).toStdString(); }
+
+// An order the broker has said nothing about: no acknowledgement, no permanent reference.
+QString unacked(TradeRig& rig, double qty) {
+    demo::DemoBroker::Faults f;
+    f.drop_acks = true;
+    rig.broker->set_faults(f);
+    rig.svc->set_ack_timeout_ms(60000);
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, qty, 9.00));
+    REQUIRE(r.sent);
+    REQUIRE(rig.order(r.order_ref).perm_ref.isEmpty());
+    REQUIRE(rig.order(r.order_ref).state == S::Submitting);
+    return r.order_ref;
+}
+
+void execute(TradeRig& rig, const QString& ref, const QString& id, double qty) {
+    auto x = exec_for(id, rig.order(ref).broker_order_id, rig.order(ref).perm_ref, qty);
+    x.order_ref = ref;
+    rig.hub.publish(market::ExecutionsTopic{"demo"}, x);
+    REQUIRE(rig.spin_until([&] { return rig.order(ref).executions.count(id) == 1; }));
+}
+
+}  // namespace
+
+TEST_CASE("the rule for an order's state: what a final state gives way to", "[trading][state]") {
+    using orders::fold_state;
+    auto is = [](const orders::StateFold& f, S s, bool from_error) { return f.state == s && f.from_error == from_error; };
+    CHECK(is(fold_state(S::Submitting, false, S::Rejected, "error"), S::Rejected, true));
+    CHECK(is(fold_state(S::Working, false, S::Rejected, "order_status"), S::Rejected, false));
+    // O5: the broker's own Rejected takes over an error's, and no later error reopens or reflags it.
+    CHECK(is(fold_state(S::Rejected, true, S::Rejected, "order_status"), S::Rejected, false));
+    CHECK(is(fold_state(S::Rejected, true, S::Rejected, "lookup"), S::Rejected, false));
+    CHECK(is(fold_state(S::Rejected, true, S::Rejected, "error"), S::Rejected, true));
+    for (const auto* source : {"error", "order_status", "local", "execution"})
+        for (S s : {S::Submitting, S::Working, S::PartiallyFilled, S::Filled, S::Cancelled, S::Rejected, S::Unknown}) {
+            CHECK(is(fold_state(S::Rejected, false, s, source), S::Rejected, false));
+            CHECK(is(fold_state(S::Filled, false, s, source), S::Filled, false));
+            CHECK(is(fold_state(S::Cancelled, false, s, source), S::Cancelled, false));
+        }
+    // The app's own decision after an error stands over it; a broker's Unknown doesn't.
+    CHECK(is(fold_state(S::Rejected, true, S::Unknown, "local"), S::Unknown, false));
+    CHECK(is(fold_state(S::Rejected, true, S::Unknown, "order_status"), S::Rejected, true));
+    CHECK_FALSE(orders::fill_state(0, 10));
+    CHECK(orders::fill_state(4, 10) == S::PartiallyFilled);
+    CHECK(orders::fill_state(10, 10) == S::Filled);
+    CHECK(orders::fill_state(4, 0) == S::PartiallyFilled);  // a quantity nobody gave covers nothing
+}
+
+TEST_CASE("the broker's own Rejected is final: it clears an error's, and a later error doesn't reopen it (O5)", "[trading][state][errors]") {
+    TradeRig rig;
+    const QString ref = unacked(rig, 10);
+    SECTION("an error's first, then the broker's") {
+        publish(rig, update_for(rig, ref, S::Rejected, "error"));
+        REQUIRE(rig.order(ref).final_from_error);
+        publish(rig, update_for(rig, ref, S::Rejected));
+    }
+    SECTION("the broker's first, then an error's, with no permanent reference") {
+        publish(rig, update_for(rig, ref, S::Rejected));
+        publish(rig, update_for(rig, ref, S::Rejected, "error"));
+    }
+    SECTION("the broker's first, then an error's, with a permanent reference") {
+        auto u = update_for(rig, ref, S::Rejected);
+        u.perm_ref = "p-77";
+        publish(rig, u);
+        REQUIRE(rig.order(ref).perm_ref == "p-77");
+        publish(rig, update_for(rig, ref, S::Rejected, "error"));
+        CHECK(rig.order(ref).warning.isEmpty());  // nothing says the order is being checked with the broker: it ended
+        CHECK(rig.order(ref).message.isEmpty());
+    }
+    CHECK(key(rig.order(ref).state) == "rejected");
+    CHECK_FALSE(rig.order(ref).final_from_error);
+    check_loaded(*rig.svc, *rig.journal);
+    publish(rig, update_for(rig, ref, S::Working));  // final now: a late status changes nothing
+    CHECK(key(rig.order(ref).state) == "rejected");
+    check_loaded(*rig.svc, *rig.journal);
+}
+
+TEST_CASE("an error's Rejected never ends an order with fills, whichever came first (O6)", "[trading][state][errors]") {
+    TradeRig rig;
+    const QString ref = unacked(rig, 10);
+    SECTION("a partial fill, then the error") {
+        execute(rig, ref, "x1", 4);
+        publish(rig, update_for(rig, ref, S::Rejected, "error"));
+        // The demo broker may answer the question the error raises, with the order as it has it: never Rejected.
+        CHECK(key(rig.order(ref).state) != "rejected");
+        CHECK(rig.order(ref).filled() == 4);
+    }
+    SECTION("a fill a status reported, then the error") {
+        auto u = update_for(rig, ref, S::Submitting);
+        u.filled = 3;
+        publish(rig, u);
+        publish(rig, update_for(rig, ref, S::Rejected, "error"));
+        CHECK(key(rig.order(ref).state) != "rejected");
+        CHECK(rig.order(ref).filled() == 3);
+    }
+    SECTION("fills that cover a quantity the broker lowered, then the error: Filled, and the journal says so") {
+        auto u = update_for(rig, ref, S::Working);
+        u.details = details_of(4, 9.00);  // 10 was placed: the replay alone couldn't tell that 4 is all of it
+        publish(rig, u);
+        REQUIRE(rig.order(ref).request.quantity == 4);
+        u = update_for(rig, ref, S::Submitting);
+        u.filled = 4;
+        publish(rig, u);
+        REQUIRE(key(rig.order(ref).state) != "filled");
+        publish(rig, update_for(rig, ref, S::Rejected, "error"));
+        CHECK(key(rig.order(ref).state) == "filled");
+    }
+    SECTION("the error, then a fill that covers the order") {
+        publish(rig, update_for(rig, ref, S::Rejected, "error"));
+        REQUIRE(rig.order(ref).final_from_error);
+        execute(rig, ref, "x1", 10);
+        CHECK(key(rig.order(ref).state) == "filled");
+    }
+    SECTION("the error, then a status that says nothing but a fill") {
+        publish(rig, update_for(rig, ref, S::Rejected, "error"));
+        auto u = update_for(rig, ref, S::Unknown);
+        u.filled = 2;
+        publish(rig, u);
+        CHECK(key(rig.order(ref).state) == "partially_filled");
+    }
+    CHECK_FALSE(rig.order(ref).final_from_error);
+    check_loaded(*rig.svc, *rig.journal);
+}
+
+TEST_CASE("rows from before the rule: an error's Rejected with fills that cover the order replays as Filled (O6)", "[trading][state][journal]") {
+    TradeRig rig;
+    const QString ref = unacked(rig, 10);
+    // As a stop between the rows, or an older build, left them: the error and the fills, and nothing the app made of them.
+    auto err = update_for(rig, ref, S::Rejected, "error");
+    double qty = 0;
+    std::string want;
+    SECTION("covered") { qty = 10, want = "filled"; }
+    SECTION("not covered") { qty = 4, want = "partially_filled"; }
+    SECTION("covered, but a report gave the order a larger quantity") {
+        auto w = update_for(rig, ref, S::Working);
+        w.details = details_of(15, 9.00);
+        rig.journal->append_update(ref, w);
+        qty = 10, want = "partially_filled";
+    }
+    rig.journal->append_update(ref, err);
+    SECTION("a later Replaced doesn't hide it from the start-up read") {
+        qty = 4, want = "partially_filled";
+        rig.journal->append_update(ref, update_for(rig, ref, S::Replaced));
+    }
+    if (qty == 0) return;  // the pass that enters no section
+    auto x = exec_for("old-1", {}, {}, qty);
+    rig.journal->append_execution(ref, x);
+    rig.journal->flush();
+    const auto j = rig.journal->load_order(ref);
+    REQUIRE(j);
+    REQUIRE(j->state);
+    CHECK(key(*j->state) == want);
+    CHECK_FALSE(j->state_from_error);
+    QStringList kept;
+    for (const auto& o : rig.journal->load(std::numeric_limits<Millis>::max())) kept << o.order_ref;
+    if (want != "filled") CHECK(kept.contains(ref));
+}
+
+TEST_CASE("a fill known only from the broker's status survives a restart, and isn't held back from a close twice (O4)", "[trading][state][positions]") {
+    TradeRig rig;
+    rig.bid = 30.00;
+    rig.ask = 30.05;
+    rig.broker->set_position("DEMO1", 10, 25);
+    rig.wait_position("DEMO1", 10);
+    const auto sell = rig.send(rig.place(TradeRig::stock(), Side::Sell, 6, 31.00));
+    REQUIRE(sell.sent);
+    auto done = update_for(rig, sell.order_ref, S::Filled);
+    done.filled = 6;
+    publish(rig, done);
+    REQUIRE(rig.order(sell.order_ref).state == S::Filled);
+    REQUIRE(rig.order(sell.order_ref).executions.empty());
+    CHECK(rig.svc->available_to_close("demo", "DEMO001", "DEMO1") == 4);  // the positions may not have it yet
+    check_loaded(*rig.svc, *rig.journal);
+
+    rig.broker->set_position("DEMO1", 4, 25);  // the list the next connection starts with has the fill
+    rig.restart();
+    rig.wait_position("DEMO1", 4);
+    const auto& o = rig.order(sell.order_ref);
+    CHECK(key(o.state) == "filled");
+    CHECK(o.filled() == 6);
+    CHECK(rig.svc->available_to_close("demo", "DEMO001", "DEMO1") == 4);
+    CHECK(has(rig.issues(rig.place(TradeRig::stock(), Side::Sell, 4, 31.00)), "close.covered", Issue::Pass));
+}
+
+TEST_CASE("a refused change that leaves the order waiting for another isn't loaded as Rejected", "[trading][state][errors]") {
+    TradeRig rig;
+    rig.svc->set_ack_timeout_ms(60000);
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(r.sent);
+    demo::DemoBroker::Faults hold;
+    hold.hold_dispatch = true;
+    rig.broker->set_faults(hold);
+    REQUIRE(rig.send(*rig.svc->amend_draft(r.order_ref, 12, 9.50)).sent);
+    REQUIRE(rig.svc->cancel(r.order_ref).sent);
+    REQUIRE(rig.order(r.order_ref).state == S::PendingCancel);
+    // An error that doesn't say which of the two changes it is about: the order keeps waiting.
+    publish(rig, update_for(rig, r.order_ref, S::Rejected, "error"));
+    REQUIRE(rig.order(r.order_ref).state == S::PendingCancel);
+    check_loaded(*rig.svc, *rig.journal);
+}
+
+namespace {
+
+// Random events for one order at a time: the broker's reports and executions by hand, the app's own ops through the service
+// and what the demo broker itself does. Only what a broker module can deliver: an exec id keeps its values, and an
+// execution a correction replaced isn't reported again (the modules drop it).
+struct RandomOrders {
+    TradeRig& rig;
+    std::mt19937 rng;
+    QString prefix;
+    QStringList refs;
+    int execs{0};
+    double px{8.00};
+    std::map<std::string, int> seen;  // what was reached, so the test can say it covered the cases
+
+    RandomOrders(TradeRig& r, quint32 seed) : rig(r), rng(seed), prefix(QString("r%1-").arg(seed)) {}
+    int pick(int n) { return int(rng() % quint32(n)); }
+    bool one_in(int n) { return pick(n) == 0; }
+    void settle() { spin(2); }
+
+    void faults() {
+        demo::DemoBroker::Faults f;
+        f.drop_acks = one_in(2);
+        f.hold_dispatch = one_in(6);
+        f.refuse_dispatch = !f.hold_dispatch && one_in(8);
+        f.duplicate_events = one_in(4);
+        rig.broker->set_faults(f);
+        rig.svc->set_ack_timeout_ms(one_in(5) ? 1 : 60000);  // some waits run out at once
+    }
+    void place() {
+        faults();
+        rig.clock += 10'000;  // past the duplicate check
+        px = px > 9.5 ? 8.00 : px + 0.01;
+        const auto d = rig.place(TradeRig::stock(), Side::Buy, 2 + pick(9), std::round(px * 100) / 100);
+        QVector<Issue> issues;
+        if (const auto c = rig.svc->confirm(d, {}, &issues)) {
+            const auto r = rig.svc->submit(*c);
+            if (!r.order_ref.isEmpty()) refs << r.order_ref;
+        }
+        settle();
+    }
+    void report(const QString& ref) {
+        static constexpr S states[] = {S::Submitting, S::Working, S::Working, S::PartiallyFilled, S::Filled, S::Cancelled, S::Rejected, S::Unknown};
+        const auto& o = rig.order(ref);
+        auto u = update_for(rig, ref, states[pick(8)], one_in(3) ? "open_order" : "order_status");
+        if (one_in(3)) {  // an error: a rejection, a cancel (IB's 202), or a state nobody can tell
+            u.source = "error";
+            u.state = one_in(5) ? S::Cancelled : one_in(5) ? S::Unknown : S::Rejected;
+            u.message = "synthetic error";
+        } else {
+            if (one_in(3)) u.filled = pick(int(o.request.quantity) + 1);
+            if (one_in(3)) u.details = details_of(one_in(4) ? 1 + pick(12) : o.request.quantity, o.request.limit_price);
+            if (one_in(6)) u.perm_ref = "p-" + ref;
+            u.broker_status = one_in(2) ? "Synthetic" : "";
+        }
+        if (one_in(8)) {
+            u.source = "error";
+            u.warning_only = true;
+            u.change_refused = one_in(2);
+            u.refusal_certain = one_in(2);
+            if (one_in(2)) u.refused = market::OrderUpdate::Refused::Cancel;
+        }
+        rig.hub.publish(market::OrdersTopic{"demo"}, u);
+    }
+    void execution(const QString& ref) {
+        const auto& o = rig.order(ref);
+        auto x = exec_for(prefix + QString::number(++execs), o.broker_order_id, o.perm_ref, 1 + pick(int(o.request.quantity)));
+        x.order_ref = ref;
+        x.price = 9.00 + pick(20) * 0.01;
+        if (!o.executions.empty() && one_in(2)) {
+            auto it = o.executions.begin();
+            std::advance(it, pick(int(o.executions.size())));
+            if (one_in(2)) {
+                x.corrects = it->first;  // a correction: another quantity under a new id
+            } else {
+                x = it->second;  // the same again, perhaps with its commission now
+                x.corrects.clear();
+                if (!x.commission) x.commission = 1.25;
+            }
+        }
+        rig.hub.publish(market::ExecutionsTopic{"demo"}, x);
+    }
+    void step(const QString& ref) {
+        const auto& o = rig.order(ref);
+        switch (pick(12)) {
+        case 0: case 1: case 2: case 3: case 4: report(ref); break;
+        case 5: case 6: execution(ref); break;
+        case 7: rig.svc->cancel(ref); break;
+        case 8:
+            if (const auto d = rig.svc->amend_draft(ref, std::max(1.0, o.filled() + 1 + pick(6)), 8.50))
+                if (const auto c = rig.svc->confirm(*d, {})) {
+                    const auto r = rig.svc->submit(*c);
+                    if (!r.order_ref.isEmpty() && !refs.contains(r.order_ref)) refs << r.order_ref;
+                }
+            break;
+        case 9: rig.broker->fill(o.broker_order_id, 1, 9.00); break;
+        case 10: rig.svc->mark_resolved(ref); break;
+        default: faults(); break;
+        }
+        settle();
+        const auto& n = rig.order(ref);
+        ++seen[key(n.state) + (n.final_from_error ? " by an error" : "")];
+        if (!n.executions.empty()) ++seen["executions"];
+        else if (n.filled() > 0) ++seen["filled by a status alone"];
+    }
+};
+
+// Seeds 1 to 40; SWA_STATE_SEED and SWA_STATE_SEEDS (at least 40) name others.
+quint32 first_seed() { return quint32(std::max(1, qEnvironmentVariableIntValue("SWA_STATE_SEED"))); }
+quint32 seed_count() { return quint32(std::max(40, qEnvironmentVariableIntValue("SWA_STATE_SEEDS"))); }
+
+}  // namespace
+
+TEST_CASE("after any sequence of events a restart gives the state the running app has", "[trading][state][equivalence]") {
+    std::map<std::string, int> seen;
+    const quint32 first = first_seed(), last = first + seed_count();
+    for (quint32 seed = first; seed < last;) {
+        demo::DemoBroker::Options o;
+        o.replace_mode = seed / 20 % 2;  // both amend models
+        TradeRig rig(o);
+        for (int k = 0; k < 20 && seed < last; ++k, ++seed) {
+            CAPTURE(seed);
+            RandomOrders make(rig, seed);
+            make.place();
+            if (make.refs.isEmpty()) continue;
+            for (int i = 4 + make.pick(12); i > 0; --i) {
+                const QString ref = make.refs[make.pick(int(make.refs.size()))];
+                make.step(ref);
+                // Every step, the order alone; the whole journal once per seed.
+                rig.journal->flush();
+                const auto j = rig.journal->load_order(ref);
+                REQUIRE(j);
+                const auto& live = rig.order(ref);
+                const S replayed = j->state.value_or(S::Submitting);
+                INFO("step " << i << ": the app says " << key(live.state) << ", the journal " << key(replayed));
+                REQUIRE(market::order_state_terminal(live.state) == market::order_state_terminal(replayed));
+                if (market::order_state_terminal(live.state)) {
+                    REQUIRE(key(live.state) == key(replayed));
+                    REQUIRE(live.final_from_error == j->state_from_error);
+                }
+                REQUIRE(live.filled() == Catch::Approx(j->filled));
+            }
+            for (const auto& [what, n] : make.seen) seen[what] += n;
+        }
+        CAPTURE(seed);
+        check_loaded(*rig.svc, *rig.journal);
+    }
+    // What the sequences reached: without these the test would say little.
+    for (const auto* what : {"submitting", "working", "partially_filled", "pending_replace", "pending_cancel", "filled", "cancelled",
+                             "rejected", "rejected by an error", "unknown", "executions", "filled by a status alone"}) {
+        INFO(what);
+        CHECK(seen[what] > 0);
+    }
+}
+
+TEST_CASE("after a restart and a reconcile the states are those of the app that ran on", "[trading][state][equivalence]") {
+    // Driven through the broker alone, so it knows every order as the app does.
+    const quint32 first = first_seed(), count = seed_count() / 10;
+    for (quint32 seed = first; seed < first + count; ++seed) {
+        CAPTURE(seed);
+        demo::DemoBroker::Options o;
+        o.replace_mode = seed % 2;
+        TradeRig rig(o);
+        std::mt19937 rng(seed);
+        auto pick = [&](int n) { return int(rng() % quint32(n)); };
+        QStringList refs;
+        for (int k = 0; k < 6; ++k) {
+            rig.clock += 10'000;
+            const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 2 + pick(8), 8.00 + k * 0.01));
+            REQUIRE(r.sent);
+            refs << r.order_ref;
+        }
+        for (int i = 0; i < 14; ++i) {
+            const QString ref = refs[pick(int(refs.size()))];
+            const auto& t = rig.order(ref);
+            switch (pick(6)) {
+            case 0: rig.svc->cancel(ref); break;
+            case 1: rig.broker->cancel_outside(t.broker_order_id); break;
+            case 2:
+                if (const auto d = rig.svc->amend_draft(ref, t.filled() + 1 + pick(5), 8.50))
+                    if (const auto c = rig.svc->confirm(*d, {})) {
+                        const auto r = rig.svc->submit(*c);
+                        if (!r.order_ref.isEmpty() && !refs.contains(r.order_ref)) refs << r.order_ref;
+                    }
+                break;
+            default:
+                if (t.working() && t.filled() < t.request.quantity) rig.broker->fill(t.broker_order_id, 1 + pick(int(t.request.quantity - t.filled())), 9.00);
+                break;
+            }
+            spin(3);
+        }
+        rig.svc->reconcile();
+        REQUIRE(rig.spin_until([&] {
+            for (const auto& x : rig.svc->orders())
+                if (x.state == S::PendingCancel || x.state == S::PendingReplace || x.state == S::Submitting || x.state == S::Unknown) return false;
+            return true;
+        }));
+        struct Was { S state; double filled, avg, quantity; };
+        std::map<QString, Was> before;
+        for (const auto& x : rig.svc->orders()) before[x.order_ref] = {x.state, x.filled(), x.avg_fill(), x.request.quantity};
+        check_loaded(*rig.svc, *rig.journal);
+        rig.restart();
+        rig.svc->reconcile();
+        rig.spin_until([&] { return rig.svc->unknown_count() == 0; });
+        CHECK(rig.svc->orders().size() == before.size());
+        for (const auto& [ref, was] : before) {
+            INFO(ref.toStdString());
+            CHECK(key(rig.order(ref).state) == key(was.state));
+            CHECK(rig.order(ref).filled() == Catch::Approx(was.filled));
+            CHECK(rig.order(ref).avg_fill() == Catch::Approx(was.avg));
+            if (was.state != S::Replaced) CHECK(rig.order(ref).request.quantity == was.quantity);
+        }
+    }
+}

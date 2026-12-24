@@ -33,7 +33,7 @@ set by a decision, the decision is named. The data model and runtime terms are d
 - **Intent.** The `order_op` row committed before an operation is handed to the router. If the commit fails, nothing is
   sent (fail closed).
 - **Journal.** The append-only `order_op` and `order_event` tables in `user2.db`, and `OrderJournal` (`src/trading/journal.cpp`),
-  which writes and reads them. The order state is the fold of its events (`fold_state`).
+  which writes and reads them. The order state is the fold of its events (`fold_state`, `src/trading/order_state.hpp`).
 - **Live market order.** A market order on a live account. It is priced from a quote no older than
   `market_quote_max_age_s` (1 to 15 s, default 5), and the quote must be real-time and fresh (`Strictness::Strict`).
 - **Mark resolved.** The owner's statement that an Unknown order is dealt with. It is a local event in the journal, and
