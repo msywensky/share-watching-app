@@ -10,6 +10,7 @@
 #include "ib/ib_contracts.hpp"
 #include "ib/ib_orders.hpp"
 #include "market/symbology.hpp"
+#include "restart_equivalence.hpp"
 #include "store/stores.hpp"
 #include "test_ib_support.hpp"
 
@@ -17,7 +18,10 @@ using namespace swa;
 
 namespace {
 
-void run_demo(bool replace_mode, bool premium_option_brackets = true, bool exit_cancel_cancels_other = false) {
+using Suite = void (*)(swa_test::BrokerTarget&);
+
+void run_demo(bool replace_mode, bool premium_option_brackets = true, bool exit_cancel_cancels_other = false,
+              Suite suite = swa_test::broker_conformance) {
     hub::DataHub hub;
     demo::DemoBroker::Options o;
     o.replace_mode = replace_mode;
@@ -44,7 +48,7 @@ void run_demo(bool replace_mode, bool premium_option_brackets = true, bool exit_
     t.option_working_price = 9.50;
     t.fill = [&broker](const QString& id, const QString&, double qty, double price) { broker.fill(id, qty, price); };
     t.correct = [&broker](const QString& exec_id, double qty) { broker.correct_execution(exec_id, qty); };
-    swa_test::broker_conformance(t);
+    suite(t);
     broker.stop();
 }
 
@@ -69,7 +73,7 @@ QList<QByteArray> details_frame(int req_id) {
 QList<QByteArray> exec_frame(int order_id, int client_id, const QByteArray& ref, const QByteArray& exec_id, double qty, double price) {
     return {"11", "-1", num(order_id), "111", "TESTA", "STK", "", "0", "", "", "SMART", "USD", "TESTA", "NMS",
             exec_id, "20261209  10:15:00", "DU0000001", "NASDAQ", "BOT", QByteArray::number(qty), QByteArray::number(price),
-            "5551234", num(client_id), "0", QByteArray::number(qty), QByteArray::number(price), ref, "", "", "", "1", ""};
+            num(5551234 + order_id), num(client_id), "0", QByteArray::number(qty), QByteArray::number(price), ref, "", "", "", "1", ""};
 }
 
 // A fake TWS that acknowledges orders, cancels them, fills them on request and answers the reconciliation.
@@ -84,6 +88,7 @@ struct IbTarget {
     std::unique_ptr<ib::IbOrderRouter> router;
     QHash<int, QByteArray> refs;
     QHash<int, double> qty, filled;
+    QHash<int, QByteArray> limit;
     // Brackets (B3), as TWS does them: an order written with transmit false waits until an order of its group transmits;
     // a child (parentId) is PreSubmitted until its parent fills; the parent's cancel takes its children; a child's full
     // fill or its cancel cancels its siblings (the OCA group).
@@ -93,7 +98,14 @@ struct IbTarget {
     int execs{0};
     void status(int oid, const QByteArray& st) {
         server.send_frame({"3", num(oid), st, QByteArray::number(filled.value(oid)), QByteArray::number(qty.value(oid) - filled.value(oid)),
-                           "0", "5551234", num(parent.value(oid)), "0", num(client_id), "", "0.0"});
+                           "0", num(5551234 + oid), num(parent.value(oid)), "0", num(client_id), "", "0.0"});
+    }
+    // What TWS says about a stock order in a reconcile, and after a modify it took (the exits of a bracket aren't listed).
+    void open_order(int oid) {
+        auto o = swa_test::open_order_frame(oid, client_id, refs.value(oid), "Submitted", false, 5551234 + oid);
+        o[14] = QByteArray::number(qty.value(oid));
+        o[16] = limit.value(oid);
+        server.send_frame(o);
     }
     void cancelled(int oid) {
         if (done.contains(oid)) return;
@@ -111,6 +123,7 @@ struct IbTarget {
         }
     }
     int client_id{17};
+    bool confirm_modify{false};  // an openOrder after a modify: it is what confirms an amend to the order service
 
     IbTarget() {
         REQUIRE(server.listen());
@@ -128,6 +141,8 @@ struct IbTarget {
                 const bool modify = refs.contains(oid);
                 refs.insert(oid, f.value(26));
                 qty.insert(oid, f.value(17).toDouble());
+                limit.insert(oid, f.value(19));
+                if (modify && confirm_modify) open_order(oid);
                 if (const int p = f.value(28).toInt(); p > 0) parent.insert(oid, p);
                 if (f.value(27) == "0") {  // transmit false: held in TWS
                     untransmitted.push_back(oid);
@@ -157,6 +172,11 @@ struct IbTarget {
                 for (auto it = parent.cbegin(); it != parent.cend(); ++it)
                     if (it.value() == oid && filled.value(oid) <= 0) cancelled(it.key());
             } else if (id == "16") {
+                for (auto it = refs.cbegin(); it != refs.cend(); ++it) {
+                    if (done.contains(it.key()) || parent.contains(it.key())) continue;
+                    open_order(it.key());
+                    status(it.key(), "Submitted");
+                }
                 server.send_frame({"53", "1"});
             } else if (id == "99") {
                 server.send_frame({"102"});
@@ -195,8 +215,9 @@ TEST_CASE("the demo broker conforms when one exit's cancel takes the other (as I
 
 namespace {
 
-void run_ib(bool premium_option_brackets) {
+void run_ib(bool premium_option_brackets, Suite suite = swa_test::broker_conformance) {
     IbTarget ib;
+    ib.confirm_modify = suite != swa_test::broker_conformance;
     ib.router->set_premium_option_brackets(premium_option_brackets);
     swa_test::BrokerTarget t;
     t.hub = &ib.hub;
@@ -225,7 +246,7 @@ void run_ib(bool premium_option_brackets) {
         ib.server.send_frame(exec_frame(oid, ib.client_id, ref.toLatin1(), exec_id, qty, price));
         ib.server.send_frame({"59", "1", exec_id, "1.0", "USD", "1.7976931348623157E308", "1.7976931348623157E308", "0"});
         ib.server.send_frame({"3", num(oid), left > 0 ? "Submitted" : "Filled", QByteArray::number(done), QByteArray::number(left),
-                              QByteArray::number(price), "5551234", num(ib.parent.value(oid)), QByteArray::number(price),
+                              QByteArray::number(price), num(5551234 + oid), num(ib.parent.value(oid)), QByteArray::number(price),
                               num(ib.client_id), "", "0.0"});
         if (left <= 0) ib.filled_fully(oid);
     };
@@ -238,7 +259,7 @@ void run_ib(bool premium_option_brackets) {
     // TWS cancels the other exit with one (the exits are one OCA group; IB paper, 2026-12-22): the router says so.
     CHECK(ib.router->capabilities().exit_cancel_cancels_other);
     CHECK_FALSE(ib.router->capabilities().cancel_cancels_bracket);  // the entry is never in the group
-    swa_test::broker_conformance(t);
+    suite(t);
 }
 
 }  // namespace
@@ -249,4 +270,17 @@ TEST_CASE("the IB router conforms over a scripted TWS", "[trading][conformance][
 // switch on, the router passes the same suite, the premium section included.
 TEST_CASE("the IB router conforms over a scripted TWS with option brackets on the option's own price", "[trading][conformance][ib]") {
     run_ib(true);
+}
+
+// The same routers under OrderService: what the journal gives after a restart is what the running app held (DE9).
+TEST_CASE("the demo broker's orders are the same after a restart (amend keeps the id)", "[trading][conformance][equivalence]") {
+    run_demo(false, true, false, swa_test::restart_equivalence);
+}
+
+TEST_CASE("the demo broker's orders are the same after a restart (amend replaces the order)", "[trading][conformance][equivalence]") {
+    run_demo(true, true, false, swa_test::restart_equivalence);
+}
+
+TEST_CASE("IB orders are the same after a restart, over a scripted TWS", "[trading][conformance][ib][equivalence]") {
+    run_ib(false, swa_test::restart_equivalence);
 }

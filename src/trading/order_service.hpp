@@ -18,6 +18,7 @@
 #include <functional>
 #include <deque>
 #include <map>
+#include <set>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -26,6 +27,7 @@
 #include "market/broker.hpp"
 #include "store/setting_keys.hpp"
 #include "trading/journal.hpp"
+#include "trading/order_state.hpp"
 
 namespace swa::store {
 class UserStore;
@@ -147,7 +149,7 @@ struct TrackedOrder {
     QString broker, account;
     market::PaperFlag paper{market::PaperFlag::Unknown};
     market::OrderRequest request;  // the order as last sent (or as the broker describes an outside order)
-    market::OrderState state{market::OrderState::Draft};
+    market::OrderState state{market::OrderState::Draft};  // assigned only by order_state.cpp
     QString broker_status, message, warning;
     QString broker_order_id, perm_ref;
     // The API client that placed it, where the broker scopes order ids by client (IB's client id; empty otherwise): from
@@ -157,18 +159,28 @@ struct TrackedOrder {
     // written for it carries it (order_event.op_id), until the next. Empty for an order from outside the app.
     QString last_op;
     bool app_owned{true};
-    bool final_from_error{false};  // state is a Rejected that only an error report said; the broker's evidence overrides it
+    bool final_from_error{false};  // state is a Rejected that only an error report (or a lookup that found nothing) said; the broker's evidence overrides it
     double status_filled{0};  // what the broker's status says (counts only while no execution has arrived)
+    double status_restored{0};  // the part of it read from the journal (O4): the connection's position list has it already
     std::map<QString, market::Execution> executions;  // by exec id; corrections replace what they correct
+    std::set<QString> corrected;  // the exec ids a correction replaced: the broker may report one again, and it counts no more
     double filled() const;
     double avg_fill() const;
+    // Filled by a status of this run whose execution hasn't arrived: perhaps not in the broker's positions either.
+    double status_ahead() const;
+    // What the broker's status reported beyond the executions held, when there are some: `filled` is then short of it. Unlike
+    // status_ahead, also for what the journal restored: the execution may never come.
+    double fills_missing() const;
     std::optional<double> commission() const;
     double remaining() const { return std::max(0.0, request.quantity - filled()); }
     // An amend sent and not yet confirmed by the broker's own details. It stays (and counts in the netting, as the larger
     // quantity) after the wait for its acknowledgement ended in Unknown, until the details match it, the order ends, or an
     // error refuses it: the broker not having changed the order yet is not proof it won't (a TWS precaution dialog).
     std::optional<market::OrderRequest> pending_amend;
-    double net_floor{0};          // after a restart: the largest quantity any recorded op asked for, until the broker's details say
+    double net_floor{0};          // after a restart: the largest quantity any recorded op asked for, or the broker last reported
+    // The most the order can be for at the broker: its quantity, or a larger one while an amend isn't confirmed. What it can
+    // still fill, and whether its fills cover it, are measured against this.
+    double largest_quantity() const;
     bool amend_waiting{false};    // the wait for the amend's (or replace's) acknowledgement is running
     bool pending_cancel{false};   // a cancel was sent and the order isn't reported cancelled yet
     market::OrderState before_change{market::OrderState::Working};  // the state before the first pending change
@@ -431,6 +443,7 @@ private:
     void undo_pending(TrackedOrder& o, const QString& message, Change which, bool certain);
     market::OrderState settled_state(const TrackedOrder& o) const;  // pending cancel, else pending amend, else before_change
     void clear_pending_amend(TrackedOrder& o);
+    void end_pending_amend(TrackedOrder& o, market::OrderState ended);  // the order ended: was it the amended one?
     void restore_pending(TrackedOrder& o, const QString& message);
     void on_warning(TrackedOrder& o, const market::OrderUpdate& u);
     // The account-level checks every order action shares (a cancel skips the trading switch and the live sign-off).

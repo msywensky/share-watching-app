@@ -6,6 +6,7 @@
 #include <array>
 
 #include "broker_conformance.hpp"
+#include "restart_equivalence.hpp"
 
 #include "alpaca/alpaca_providers.hpp"
 #include "alpaca/alpaca_trading.hpp"
@@ -1490,9 +1491,20 @@ TEST_CASE("reconcile publishes the fills after the order records, under the app'
     CHECK(x->order_ref == op.request.order_ref);  // matched to the app's order, not made an outside one
 }
 
-TEST_CASE("the Alpaca router passes the broker conformance suite over its fake", "[alpaca][trading][conformance]") {
+namespace {
+
+void run_alpaca(void (*suite)(swa_test::BrokerTarget&)) {
     OrderRig rig;
     rig.open();
+    // The paper flag comes with the live provider's status in the app (alpaca_entry.cpp).
+    hub::BrokerStatus st;
+    st.broker = alpaca::kId;
+    st.state = "connected";
+    hub::BrokerAccountStatus paper;
+    paper.account = "PA1234567";
+    paper.paper = hub::BrokerPaper::Paper;
+    st.accounts = {paper};
+    rig.hub.publish(hub::BrokerStatusTopic{alpaca::kId}, st);
     swa_test::BrokerTarget t;
     t.hub = &rig.hub;
     t.router = rig.router.get();
@@ -1505,7 +1517,17 @@ TEST_CASE("the Alpaca router passes the broker conformance suite over its fake",
     t.option = option_instrument(kOCC);
     t.option_working_price = 2.00;
     t.fill = [&rig](const QString& id, const QString&, double qty, double price) { rig.book.fill(id, qty, price); };
-    swa_test::broker_conformance(t);
+    suite(t);
+}
+
+}  // namespace
+
+TEST_CASE("the Alpaca router passes the broker conformance suite over its fake", "[alpaca][trading][conformance]") {
+    run_alpaca(swa_test::broker_conformance);
+}
+
+TEST_CASE("Alpaca orders are the same after a restart, over the fake", "[alpaca][trading][conformance][equivalence]") {
+    run_alpaca(swa_test::restart_equivalence);
 }
 
 // ================================================================ A4: single-leg options

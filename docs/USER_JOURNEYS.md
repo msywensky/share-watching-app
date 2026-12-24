@@ -725,13 +725,13 @@ stateDiagram-v2
 | T19 | No ack in 10 s (`order_service.cpp:1031-1049`; a cancel reconciles at once, `:1050`); Alpaca 404 on the cancel or the amend (`alpaca_trading.cpp:1082-1087`, `:1021-1024`) | `ack_timeout`, `on_update` | `order_event[local/unknown]` or `[error/unknown]` |
 | T20 | An error on an acknowledged order that names Rejected (`order_service.cpp:1204-1216`); IB `Inactive` (`ib_orders.cpp:164-166`); Alpaca `done_for_day`, `held`, `suspended`, … (`alpaca_trading.cpp:597`) | `on_update` | `order_event[local/unknown]`, `[order_status/unknown]` |
 | T21 | Reconcile publishes what the broker says; Unknown is not final, so any state applies | `OrderService::reconcile` (`order_service.cpp:1367-1386`); router reconciles (`ib_orders.cpp:639-671`, `alpaca_trading.cpp:1108-1219`, `demo_broker.cpp:240-249`). A report that repeats a settled order exactly, or an execution the order already holds, is not journaled or applied (`is_echo`; PERF-02 and DEF-05, fixed in #52); Alpaca publishes its fills after the order records (DEF-07, fixed in #53) | `order_event[open_order/…]`, `[completed_order/…]`, `[execution]` for what changed |
-| T22 | Working or filled evidence, or a cancel, after a Rejected that only an error said | `fold_state` (`journal.cpp:43-52`); `on_update` (`order_service.cpp:1186-1195`); `on_execution` (`:1342-1346`) | the evidence's row |
+| T22 | Working or filled evidence, or a cancel, after a Rejected that only an error said | `fold_state` and `apply_fills` (`src/trading/order_state.cpp`), called by `on_update` and `on_execution`. An error's Rejected on an order that has fills never stays (0021 O6) | the evidence's row |
 | T23 | The broker ends the order without a cancel from the app (Alpaca `expired`, a TWS cancel) | `on_update` (`order_service.cpp:1273`) | `order_event[order_status/cancelled]` |
 | T24 | Alpaca `rejected` after `new` | `on_update` (`order_service.cpp:1273-1277`) | `order_event[order_status/rejected]` |
 | T25 | Mark resolved… (Unknown tab, asks Yes/No) | `OrdersPanel::mark_resolved_selected` (`orders_panel.cpp:433-444`) → `OrderService::mark_resolved` (`order_service.cpp:1393-1401`): the app's own orders only (DEF-09, fixed in #53); state stays Unknown, `resolved = true` | `order_event[local/unknown]` with `broker_status = resolved` |
 | T26 | Restart: the journal is replayed | `OrderJournal::load` (`journal.cpp:284-409`) folds the status events; `load_journal` (`order_service.cpp:1419-1432`) reads every order of the current year and every unfinished one (DEF-03, fixed in #54); `from_journal` (`:1449-1483`) maps every non-final state to Unknown (`:1469-1482`) | none |
 
-A late status after a final one is written to the journal and changes nothing (`fold_state`, `journal.cpp:44-49`;
+A late status after a final one is written to the journal and changes nothing (`fold_state`, `src/trading/order_state.cpp`;
 `order_service.cpp:1186-1192`). The `order_current` view, which kept the last reported status
 instead, is gone (`RUNTIME_MODEL.md` §4.4(b)).
 

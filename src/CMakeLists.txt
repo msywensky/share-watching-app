@@ -109,6 +109,7 @@ target_compile_definitions(swa_scripting PRIVATE
   SWA_CMAKE_COMMAND="${CMAKE_COMMAND}" SWA_NINJA_COMMAND="${SWA_NINJA_PATH}")
 swa_module(swa_portfolio SOURCES portfolio/portfolio.cpp portfolio/portfolio.hpp DEPS swa_history)
 swa_module(swa_trading SOURCES trading/journal.cpp trading/journal.hpp trading/order_service.cpp trading/order_service.hpp
+  trading/order_state.cpp trading/order_state.hpp
   DEPS swa_market)
 # L6, above the order path: the trade history (docs/trade-history-plan.md, decision 0015). It reads the journal through
 # swa_trading; nothing on the order path links it, so no order check can read its results.

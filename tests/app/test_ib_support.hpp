@@ -109,4 +109,32 @@ private:
     bool got_handshake_{false};
 };
 
+// An openOrder message: a limit buy of 10 TESTA at 1.5 (field 14 is the quantity, 16 the limit price).
+inline QList<QByteArray> open_order_frame(int order_id, int client_id, const QByteArray& ref, const QByteArray& status, bool what_if = false,
+                                          qint64 perm_id = 5551234) {
+    QList<QByteArray> f{QByteArray::number(order_id), "111", "TESTA", "STK", "", "0", "?", "", "SMART", "USD", "TESTA", "NMS",
+                        "BUY", "10", "LMT", "1.5", "0.0", "DAY", "", "DU0000001", "", "0", ref, QByteArray::number(client_id), QByteArray::number(perm_id),
+                        "0", "0", "0", "", "5551234.0/DU0000001/100",
+                        "", "", "",
+                        "", "", "", "", "", "0", "", "-1",
+                        "0", "", "", "", "", "",
+                        "2147483647", "0", "0", "0", "", "3", "0", "0", "", "0", "0", "", "0",
+                        "None", "",
+                        "0", "", "", "", "?", "0", "0", ""};
+    f += QList<QByteArray>{"0", "0", "", "", "", "", "",
+                           "0", "0", "0",
+                           "2147483647", "2147483647", "",
+                           "",
+                           "0", "", "IB", "0", "0",
+                           "",
+                           "0", what_if ? "1" : "0", status,
+                           "0.0", "0.0", "1033147.92", "115.03", "104.57", "114.01", "115.03", "104.57", "1033261.93",
+                           "", "1.0", "1.3", "USD", "", "0", "0",
+                           "0"};
+    f += QList<QByteArray>{"None", "1.7976931348623157E308", "2.0", "1.7976931348623157E308", "1.7976931348623157E308",
+                           "1.7976931348623157E308", "1.7976931348623157E308", "0", "", "", "", "0", "1", "0", "0", "0",
+                           "", "", "0", "", "100", "0.02", "", ""};
+    return QList<QByteArray>{"5"} + f;
+}
+
 }  // namespace swa_test
