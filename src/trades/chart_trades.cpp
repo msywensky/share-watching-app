@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "trades/chart_trades.hpp"
 
-#include <QHash>
-
 #include <algorithm>
 
 namespace swa::trades {
@@ -11,9 +9,13 @@ namespace {
 
 constexpr double kQtyEps = 1e-9;
 
-using FillIndex = QHash<qint64, const Fill*>;
+// The fill of that id: the fills are in id order.
+const Fill* find(const QVector<Fill>& fills, qint64 id) {
+    const auto it = std::lower_bound(fills.cbegin(), fills.cend(), id, [](const Fill& f, qint64 v) { return f.id < v; });
+    return it != fills.cend() && it->id == id ? &*it : nullptr;
+}
 
-ChartTrade chart_trade(const Trade& t, const FillIndex& fills) {
+ChartTrade chart_trade(const Trade& t, const QVector<Fill>& fills) {
     ChartTrade c;
     c.trade = t;
     c.legs.reserve(t.legs.size());
@@ -24,7 +26,7 @@ ChartTrade chart_trade(const Trade& t, const FillIndex& fills) {
         if (l.leg.fill_id == 0) {
             l.expiry_close = true;
             l.date = t.close_date;
-        } else if (const Fill* f = fills.value(l.leg.fill_id, nullptr)) {
+        } else if (const Fill* f = find(fills, l.leg.fill_id)) {
             l.date = f->date;
             l.part = l.leg.qty + kQtyEps < f->qty;
             l.underlying_px = f->underlying_px;
@@ -58,14 +60,11 @@ ChartTrades for_underlying(const Trades& trades, const QVector<Fill>& fills, con
                            ChartMode mode, const QDate& from, const QDate& through) {
     ChartTrades out;
     if (symbol.isEmpty() || account_key.isEmpty()) return out;
-    FillIndex index;
-    index.reserve(fills.size());
-    for (const auto& f : fills) index.insert(f.id, &f);
     auto take = [&](const QVector<Trade>& list) {
         for (const auto& t : list) {
             if (t.underlying.compare(symbol, Qt::CaseInsensitive) != 0 || t.account_key() != account_key) continue;
             ++out.on_symbol;
-            ChartTrade c = chart_trade(t, index);
+            ChartTrade c = chart_trade(t, fills);
             if (mode == ChartMode::Today && !in_today(c, from, through)) continue;
             out.trades.push_back(std::move(c));
         }

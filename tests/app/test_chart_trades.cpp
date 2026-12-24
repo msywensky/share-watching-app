@@ -174,17 +174,6 @@ chart::TradeMark mark(int trade, int leg, Millis t, bool buy, bool opening, bool
 }
 
 // ---------------------------------------------------------------- the window, over a trade history service
-struct RowsSource final : trades::FillSource {
-    const QVector<FillRow>* rows;
-    explicit RowsSource(const QVector<FillRow>* r) : rows(r) {}
-    QVector<FillRow> read(qint64 after_id, int limit) override {
-        QVector<FillRow> out;
-        for (const auto& r : *rows)
-            if (r.id > after_id && out.size() < limit) out.push_back(r);
-        return out;
-    }
-};
-
 Instrument add_stock(market::InstrumentMaster& m, const QString& code) {
     Instrument in;
     in.code = code;
@@ -1251,6 +1240,52 @@ TEST_CASE("a new fill is drawn on the next turn", "[chart][trades]") {
     CHECK(drawn() == before + 1);
 }
 
+TEST_CASE("a fill redraws the charts of its underlying only, and Refresh and a settings change redraw every chart",
+          "[chart][trades]") {
+    WindowRig r;
+    r.fill("CHA", market::Side::Buy, 10, 50.0, r.ny(2026, 12, 14, 10, 0));
+    r.master.insert("CHA", {InstrumentKind::Stock, 1, {}});
+    auto* spy = r.start(r.spy);
+    auto* cha = r.win->new_chart_window("CHA");
+    REQUIRE(cha);
+    REQUIRE(wait_until([&] { return cha->trades_on_symbol() == 1; }, 3000));
+    spin(50);
+    struct Builds {
+        int spy, cha;
+        bool operator==(const Builds&) const = default;
+    };
+    auto builds = [&] { return Builds{spy->trades_builds(), cha->trades_builds()}; };
+    int changes = 0;
+    QObject::connect(r.svc.get(), &trades::TradeHistoryService::changed, spy, [&] { ++changes; });
+    // Runs `f` and waits for the rebuild it asks for.
+    auto after = [&](const std::function<void()>& f) {
+        const int c = changes;
+        f();
+        REQUIRE(wait_until([&] { return changes > c; }, 3000));
+        spin(10);
+        return builds();
+    };
+    auto fill = [&](const QString& symbol, int minute) {
+        return after([&] {
+            r.fill(symbol, market::Side::Buy, 1, 100.0, r.ny(2026, 12, 14, 14, minute));
+            r.svc->on_executions_changed();
+        });
+    };
+    Builds now = builds();
+    CHECK(fill("AAPL", 0) == now);  // on neither chart
+    now = builds();
+    CHECK(fill(kCall, 1) == Builds{now.spy + 1, now.cha});  // a SPY option is on SPY's chart
+    CHECK(spy->trades_on_symbol() == 4);
+    now = builds();
+    CHECK(fill("CHA", 2) == Builds{now.spy, now.cha + 1});
+    now = builds();
+    CHECK(after([&] { r.svc->reload_settings(); }) == Builds{now.spy + 1, now.cha + 1});
+    now = builds();
+    const Builds refreshed = after([&] { r.svc->refresh(); });
+    CHECK(refreshed.spy > now.spy);
+    CHECK(refreshed.cha > now.cha);
+}
+
 TEST_CASE("a rebuild on a worker reaches the chart when it lands", "[chart][trades]") {
     WindowRig r;
     // An Alpaca trade: its fees are the rate's estimate, so a rate change rebuilds the service.
@@ -1394,4 +1429,52 @@ TEST_CASE("an option whose root ends in a digit charts the stock the shared rule
     REQUIRE(opt.is_option());
     REQUIRE(w->set_instrument(opt));
     CHECK(w->instrument().id == demo1.id);
+}
+
+TEST_CASE("one new fill with 1, 4 and 9 charts over 5,000 and 50,000 fill rows (measurement)", "[.][perf][trades]") {
+    // DE8's measurement (decisions 0015 and 0021): the GUI thread's time from one execution to the last chart's layer, over
+    // round trips on nine underlyings in one account, divided between its parts.
+    const QStringList roots{"SPY", "QQQ", "AAPL", "TSLA", "NVDA", "MSFT", "AMZN", "META", "GOOG"};
+    for (const int size : {4988, 50000}) {  // the first stays below the worker's 5,000 with the nine fills added
+        for (const int charts : {1, 4, 9}) {
+            WindowRig r;
+            r.rows.clear();
+            r.next_id = 1;
+            for (const auto& s : roots) {
+                r.master.insert(s, {InstrumentKind::Stock, 1, {}});
+                add_stock(r.im, s);
+            }
+            for (int i = 0; r.rows.size() + 4 <= size; ++i) {
+                const QDate day = QDate(2024, 1, 2).addDays(i / 20);
+                if (day.dayOfWeek() > 5) continue;
+                const QString sym =
+                    market::symbology::occ_compact({roots[i % 9], day, i % 3 ? QChar('C') : QChar('P'), 100.0 + i % 40});
+                const Millis t = r.ny_time(day, 9 * 60 + 35 + (i % 20) * 15);
+                r.fill(sym, market::Side::Buy, 5, 2.00, t);
+                r.fill(sym, market::Side::Sell, 5, 2.10 + (i % 7) * 0.05 - 0.15, t + 600000);
+            }
+            auto* w = r.start(r.spy);
+            QVector<ui::ChartWindow*> all{w};
+            for (int i = 1; i < charts; ++i) all.push_back(r.win->new_chart_window(roots[i]));
+            spin(100);
+            for (auto* c : all) REQUIRE(c->trades_on_symbol() > 0);
+            // The median of nine single fills, all on SPY.
+            QVector<trades::TradeHistoryService::Cost> costs;
+            for (int i = 0; i < 9; ++i) {
+                const auto gen = r.svc->applied_generation();
+                r.exec("ib", "DU1", "SPY", i % 2 ? market::Side::Sell : market::Side::Buy, 10, 100.0 + i, r.ny(2026, 12, 14, 11, i));
+                r.svc->on_executions_changed();
+                REQUIRE(wait_until([&] { return r.svc->applied_generation() > gen && !r.svc->rebuilding(); }, 10000));
+                costs.push_back(r.svc->last_cost());
+            }
+            std::sort(costs.begin(), costs.end(), [](const auto& a, const auto& b) { return a.gui() < b.gui(); });
+            const auto& c = costs[4];
+            std::printf("%6d rows, %d chart(s), %s, %d rows normalised: GUI %.2f ms (read %.2f, env %.2f, apply %.2f, charts %.2f); "
+                        "rebuild %.2f ms (normalise %.2f, accounts %.2f, trades %.2f, merge %.2f)\n",
+                        int(r.rows.size()), charts, c.worker ? "worker" : "GUI thread", c.rows, c.gui() / 1000.0, c.read / 1000.0,
+                        c.env / 1000.0, c.apply / 1000.0, c.listeners / 1000.0, c.total / 1000.0, c.normalise / 1000.0,
+                        c.accounts / 1000.0, c.trades / 1000.0, c.merge / 1000.0);
+            std::fflush(stdout);
+        }
+    }
 }

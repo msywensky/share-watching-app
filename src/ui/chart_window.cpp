@@ -2935,11 +2935,11 @@ void ChartWindow::rebuild_trades(bool force) {
     const QString account = trades_account();
     const chart::TradesConfig cfg = chart::TradesConfig::from_json(l->config);
     const bool intraday = interval_intraday(iv_);
-    // Unchanged inputs keep the overlay: dragging the layer's opacity or moving it changes none of them. The generation is
-    // the one trades() is from: while a worker rebuilds, generation() is already the next, and the changed() that applies
-    // it must still rebuild.
+    // Unchanged inputs keep the overlay: dragging the layer's opacity or moving it changes none of them, nor does a fill on
+    // another underlying (DE8). The generation is the applied one that last changed this underlying's trades: while a worker
+    // rebuilds, generation() is already the next, and the changed() that applies it must still rebuild.
     const QString key = QStringList{in_.symbol(), account, QString::fromUtf8(QJsonDocument(cfg.to_json()).toJson(QJsonDocument::Compact)),
-                                    intraday ? "intraday" : "daily", QString::number(svc->applied_generation()),
+                                    intraday ? "intraday" : "daily", QString::number(svc->underlying_generation(in_.symbol())),
                                     svc->loaded() ? "loaded" : "reading"}
                             .join('\n');
     if (!force && key == trades_key_) return;

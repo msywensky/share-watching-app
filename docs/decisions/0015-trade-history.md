@@ -304,3 +304,9 @@ a paper account only from its Client Portal, and no API resets it).
   started when it lands (H3 review: a burst of fills no longer queues a rebuild per event-loop turn). The GUI thread's part of a rebuild over 50,000 rows was about 1 ms.
   Below 5,000 rows a rebuild runs at once (a few ms), so a test or a small journal sees it synchronously. The selection
   results stay on the GUI thread (4 ms), cached per selection until the next rebuild.
+- **Amended by 0021 (DE8, 2026-12-23): a fill rebuilds only what it touches.** The rows of the brokers with new rows are
+  normalised again, and only the contracts whose fills changed get new trades; the 5,000-row rule counts the rows normalised
+  again. Everything is still rebuilt at the first read, Refresh, a settings or symbol master change, the clock, the first
+  lease after a change nobody looked at, and the first fill after an expired option's missing close is cached. The GUI thread's time for one fill, before and after (0021 has the parts): 16 to
+  30 ms against 10 to 16 ms over 5,000 rows with 1 to 9 charts, and 40 to 258 ms against 32 to 38 ms over 50,000. Exec ids are
+  joined within a broker, and trades with the same opening and closing times are ordered by the fill that opened them.

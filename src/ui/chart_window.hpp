@@ -336,7 +336,7 @@ private:
     QToolButton* trades_btn_{nullptr};
     trades::TradeHistoryService::Lease trades_lease_;
     QString trades_account_;  // the saved choice (chart_trades_account), maybe not listed
-    QString trades_key_;      // symbol, account, config, interval kind and service generation of the overlay shown
+    QString trades_key_;      // symbol, account, config, interval kind and the underlying's generation of the overlay shown
     int trades_on_symbol_{-1};
     int trades_builds_{0};
     QTimer trades_refresh_;  // the Portfolio panel's rows changed: the open trades' cards, at most once a second

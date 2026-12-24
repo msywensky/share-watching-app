@@ -241,7 +241,8 @@ All three were built in H1 to H3 (merged 2026-12-15, #70).
     the service's trades are from, loaded) is checked again when the layer is shown, so dragging the opacity or moving
     the layer never rebuilds. The generation is `applied_generation()`: from 5,000 rows the service rebuilds on a worker
     and `generation()` moves on at once, so a key taken from it would skip the `changed()` that brings the new trades
-    (the code review found it).
+    (the code review found it). Since 0021's DE8 it is `underlying_generation(symbol)`, the applied generation that last
+    changed the symbol's trades, so a fill on another underlying keeps the layer.
   - The Portfolio panel's changes rebuild only while an open trade is shown, at most once a second (`trades_refresh_`).
     An open trade's card is also built again each minute (`trades_clock_`), for its time held.
   - Choosing what is already chosen in the menu changes nothing: no undo point, no unsaved setup.

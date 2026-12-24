@@ -40,6 +40,7 @@ struct InstrumentInfo {
 // The owner's fee estimate for a broker that doesn't report commissions (D6): per option contract and per share.
 struct FeeRate {
     std::optional<double> per_contract, per_share;
+    bool operator==(const FeeRate&) const = default;
 };
 
 // The fee-rate settings (D6): Setting "trade_history_fee_per_contract.<broker>" and "trade_history_fee_per_share.<broker>",
@@ -106,6 +107,7 @@ struct Fill {
     std::optional<double> underlying_px;
     QString underlying_basis;  // "mid" or "last"
     Millis underlying_at{0};
+    bool operator==(const Fill&) const = default;
 };
 
 struct Skipped {
@@ -115,6 +117,7 @@ struct Skipped {
     Reason reason{Reason::OtherInstrument};
     Millis time{0};                                       // the execution's time (D18)
     market::PaperFlag paper{market::PaperFlag::Unknown};  // as a fill of the account would have it
+    bool operator==(const Skipped&) const = default;
 };
 
 struct Normalised {
@@ -123,12 +126,17 @@ struct Normalised {
     QVector<qint64> duplicates; // dropped by the duplicate guard (the lowest id of each is kept)
     int corrected{0};           // executions another execution corrects
     int before_start{0};        // fills apply_history_start left out (D18)
+    bool operator==(const Normalised&) const = default;
 };
 
 // Rows to fills: corrections applied, commissions attached by exec id (in any order), fees estimated, broker and paper set,
 // OCC parsed, dated (D16), other instruments skipped (D15), and one fill under two exec ids counted once (the same broker,
-// account, order key, cumulative quantity, quantity and price).
+// account, order key, cumulative quantity, quantity and price). An exec id is one broker's: a correction and a commission
+// join the rows of their own broker, whatever their account (rows with no broker join each other), so a broker's rows give
+// the same fills alone as among the others' (DE8, decision 0021).
 Normalised normalise(const QVector<orders::FillRow>& rows, const Env& env);
+// `out` becomes the brokers' parts together, in id order. Its fills before the id `from` must be the parts' already.
+void merge_normalised(Normalised& out, const QVector<const Normalised*>& parts, qint64 from = 0);
 
 // D18: leaves out each paper fill, and each skipped row of a paper account, from before its account's history start
 // (Env::history_start), and counts the fills in before_start. A fill that isn't paper (live, or not known) always stays,
@@ -148,6 +156,7 @@ struct Leg {
     double qty{0}, price{0}, fee{0};
     FeeState fee_state{FeeState::Reported};
     bool opening{true};
+    bool operator==(const Leg&) const = default;
 };
 
 // One FIFO match (0016): the part of an opening leg that a closing leg closed. Legs are named by their index in
@@ -157,6 +166,7 @@ struct Match {
     int open_leg{0}, close_leg{0};
     double qty{0};
     double gross{0};  // (close price - open price) x qty x multiplier, negated for a short
+    bool operator==(const Match&) const = default;
 };
 
 struct Trade {
@@ -197,12 +207,19 @@ struct Trade {
     bool loss() const { return net < -0.005; }
     bool scratch() const { return !win() && !loss(); }
     QString account_key() const { return broker + "/" + account; }
+    bool operator==(const Trade&) const = default;
 };
 
 struct Trades {
-    QVector<Trade> closed;  // by close time
-    QVector<Trade> open;
+    QVector<Trade> closed;  // closes_before's order
+    QVector<Trade> open;    // opens_before's
+    bool operator==(const Trades&) const = default;
 };
+// By close time, then opening time, then the fill that opened the trade: a total order (a fill opens one trade at most), so
+// it doesn't depend on which contracts were built together.
+bool closes_before(const Trade& a, const Trade& b);
+// By opening time, then the fill that opened the trade.
+bool opens_before(const Trade& a, const Trade& b);
 
 // Per (broker, account, symbol), in time order: a trade opens when the position leaves zero and closes when it returns. An
 // option still open after its expiry's regular close is closed by the estimate (D3, D17) as of env.now.
@@ -345,10 +362,13 @@ struct Account {
     QString broker, account;
     market::PaperFlag paper{market::PaperFlag::Unknown};
     QString key() const { return broker + "/" + account; }
+    bool operator==(const Account&) const = default;
 };
 // Every account with a fill: live first, then paper, then unknown. `hidden` leaves out a broker's accounts (the demo's
 // outside --demo, D2).
 QVector<Account> accounts(const QVector<Fill>& fills, const std::function<bool(const QString& broker)>& hidden = {});
+// accounts()' order.
+void sort_accounts(QVector<Account>& list);
 // The account to start on (D2): the saved one if listed, else the first live, else the first paper, else the first.
 std::optional<Account> default_account(const QVector<Account>& list, const QString& saved_key);
 // The underlyings of the selection's trades (ignoring its underlying filter), sorted.

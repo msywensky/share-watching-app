@@ -7,11 +7,24 @@
 #include "test_support.hpp"
 
 #include "trades/round_trips.hpp"
+#include "trades/trade_history.hpp"
 #include "trading/journal.hpp"
 
 namespace swa_test {
 
 using swa::orders::FillRow;
+
+// A service's source over rows the test holds.
+struct RowsSource final : trades::FillSource {
+    const QVector<FillRow>* rows;
+    explicit RowsSource(const QVector<FillRow>* r) : rows(r) {}
+    QVector<FillRow> read(qint64 after_id, int limit) override {
+        QVector<FillRow> out;
+        for (const auto& r : *rows)
+            if (r.id > after_id && out.size() < limit) out.push_back(r);
+        return out;
+    }
+};
 
 struct TradesRig {
     TempStores stores;

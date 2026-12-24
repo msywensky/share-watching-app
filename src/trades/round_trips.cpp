@@ -11,6 +11,8 @@
 #include <cmath>
 #include <deque>
 #include <numeric>
+#include <utility>
+#include <vector>
 
 #include "base/format.hpp"
 #include "market/symbology.hpp"
@@ -43,14 +45,11 @@ QDate fill_date(Millis t, const Env& env) {
     return d;
 }
 
-Normalised normalise(const QVector<orders::FillRow>& in_rows, const Env& env) {
-    Normalised out;
-    // Oldest event first: the duplicate guard keeps the lowest id.
-    QVector<const orders::FillRow*> rows;
-    rows.reserve(in_rows.size());
-    for (const auto& r : in_rows) rows.push_back(&r);
-    std::stable_sort(rows.begin(), rows.end(), [](const auto* a, const auto* b) { return a->id < b->id; });
+namespace {
 
+// One broker's rows (or the rows with no broker), oldest event first: the duplicate guard keeps the lowest id.
+Normalised normalise_broker(const QVector<const orders::FillRow*>& rows, const Env& env) {
+    Normalised out;
     QSet<QString> corrected;
     QHash<QString, double> commissions;
     // The recorded underlying (0016) by exec id. Oldest first, so a correction finds the row it corrects already here, and
@@ -243,6 +242,70 @@ Normalised normalise(const QVector<orders::FillRow>& in_rows, const Env& env) {
         if (f.option && !from_op && !own_root && !f.root.isEmpty() && f.root.back().isDigit()) f.multiplier_assumed = true;
         out.fills.push_back(std::move(f));
     }
+    return out;
+}
+
+// The parts' lists of `T` from the id `from` on, each in id order, appended to `out` in id order.
+template <class T, class List, class Id>
+void append_by_id(QVector<T>& out, const QVector<const Normalised*>& parts, qint64 from, List list, Id id) {
+    struct Run {
+        typename QVector<T>::const_iterator at, end;
+    };
+    std::vector<Run> runs;
+    for (const auto* p : parts) {
+        const QVector<T>& l = list(*p);
+        const auto at = std::lower_bound(l.cbegin(), l.cend(), from, [&](const T& x, qint64 v) { return id(x) < v; });
+        if (at != l.cend()) runs.push_back({at, l.cend()});
+    }
+    while (!runs.empty()) {
+        const auto next = std::min_element(runs.begin(), runs.end(), [&](const Run& a, const Run& b) { return id(*a.at) < id(*b.at); });
+        out.push_back(*next->at);
+        if (++next->at == next->end) runs.erase(next);
+    }
+}
+
+}  // namespace
+
+void merge_normalised(Normalised& out, const QVector<const Normalised*>& parts, qint64 from) {
+    const auto fills = [](const Normalised& n) -> const QVector<Fill>& { return n.fills; };
+    QVector<const Normalised*> filled;
+    for (const auto* p : parts)
+        if (!p->fills.isEmpty()) filled.push_back(p);
+    if (filled.size() == 1) {
+        out.fills = filled[0]->fills;  // shared, not copied
+    } else {
+        const auto keep = std::lower_bound(out.fills.cbegin(), out.fills.cend(), from, [](const Fill& f, qint64 v) { return f.id < v; });
+        out.fills.resize(keep - out.fills.cbegin());
+        append_by_id(out.fills, filled, from, fills, [](const Fill& f) { return f.id; });
+    }
+    out.skipped.clear();
+    out.duplicates.clear();
+    out.corrected = out.before_start = 0;
+    append_by_id(out.skipped, parts, 0, [](const Normalised& n) -> const QVector<Skipped>& { return n.skipped; },
+                 [](const Skipped& s) { return s.id; });
+    append_by_id(out.duplicates, parts, 0, [](const Normalised& n) -> const QVector<qint64>& { return n.duplicates; },
+                 [](qint64 id) { return id; });
+    for (const auto* p : parts) {
+        out.corrected += p->corrected;
+        out.before_start += p->before_start;
+    }
+}
+
+Normalised normalise(const QVector<orders::FillRow>& in_rows, const Env& env) {
+    // Oldest event first, by broker: an exec id names an execution of one broker.
+    QHash<QString, QVector<const orders::FillRow*>> brokers;
+    for (const auto& r : in_rows) brokers[r.broker].push_back(&r);
+    QVector<Normalised> each;
+    each.reserve(brokers.size());
+    for (auto& rows : brokers) {
+        std::stable_sort(rows.begin(), rows.end(), [](const auto* a, const auto* b) { return a->id < b->id; });
+        each.push_back(normalise_broker(rows, env));
+    }
+    if (each.size() == 1) return std::move(each[0]);
+    QVector<const Normalised*> parts;
+    for (const auto& n : std::as_const(each)) parts.push_back(&n);
+    Normalised out;
+    merge_normalised(out, parts);
     return out;
 }
 
@@ -454,6 +517,18 @@ private:
 
 }  // namespace
 
+namespace {
+qint64 opening_fill(const Trade& t) { return t.legs.isEmpty() ? 0 : t.legs.front().fill_id; }
+}  // namespace
+
+bool closes_before(const Trade& a, const Trade& b) {
+    return a.close_time != b.close_time ? a.close_time < b.close_time : opens_before(a, b);
+}
+
+bool opens_before(const Trade& a, const Trade& b) {
+    return a.open_time != b.open_time ? a.open_time < b.open_time : opening_fill(a) < opening_fill(b);
+}
+
 Trades build_trades(const QVector<Fill>& fills, const Env& env) {
     Trades out;
     const Millis now = env.now ? env.now() : now_ms();
@@ -478,11 +553,8 @@ Trades build_trades(const QVector<Fill>& fills, const Env& env) {
         for (int i : idx) b.add(fills[i]);
         b.end();
     }
-    auto by_close = [](const Trade& a, const Trade& b) {
-        return a.close_time != b.close_time ? a.close_time < b.close_time : a.open_time < b.open_time;
-    };
-    std::stable_sort(out.closed.begin(), out.closed.end(), by_close);
-    std::stable_sort(out.open.begin(), out.open.end(), [](const Trade& a, const Trade& b) { return a.open_time < b.open_time; });
+    std::sort(out.closed.begin(), out.closed.end(), closes_before);
+    std::sort(out.open.begin(), out.open.end(), opens_before);
     return out;
 }
 
@@ -778,12 +850,16 @@ QVector<Account> accounts(const QVector<Fill>& fills, const std::function<bool(c
         if (a.paper == market::PaperFlag::Unknown) a.paper = f.paper;
     }
     QVector<Account> out(map.begin(), map.end());
+    sort_accounts(out);
+    return out;
+}
+
+void sort_accounts(QVector<Account>& list) {
     auto rank = [](market::PaperFlag p) { return p == market::PaperFlag::Live ? 0 : p == market::PaperFlag::Paper ? 1 : 2; };
-    std::sort(out.begin(), out.end(), [&](const Account& a, const Account& b) {
+    std::sort(list.begin(), list.end(), [&](const Account& a, const Account& b) {
         if (rank(a.paper) != rank(b.paper)) return rank(a.paper) < rank(b.paper);
         return a.broker != b.broker ? a.broker < b.broker : a.account < b.account;
     });
-    return out;
 }
 
 std::optional<Account> default_account(const QVector<Account>& list, const QString& saved_key) {

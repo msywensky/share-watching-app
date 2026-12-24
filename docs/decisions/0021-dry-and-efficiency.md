@@ -112,8 +112,31 @@ The owner's answers to the three questions it raised (2026-12-23):
 
   One order read by its ref takes about 0.1 ms at every size. Its op statement alone took 34 ms at 50,000 orders before,
   because it scanned `order_op`.
-- **DE8:** a fill's GUI-thread time at 4,999 rows, and at 50,000 rows with 1, 4 and 9 charts, before and after the
-  partial rebuild, divided by step (`rebuild_env`, `normalise`, `build_trades`, `accounts`, the charts).
+- **DE8** (one PC, Release, MSVC; one broker and account, round trips on nine underlyings, each chart on its own; the
+  median of nine single fills on one of them, one run before and two after; `swa_tests "one new fill with*"`). GUI-thread
+  time from reading the fill's row to the last chart's layer, in ms. The journal's write and the later repaint aren't in it.
+
+  | Rows | Charts | Before | After | Before: `rebuild_env`, the rebuild, taking the result, the charts | After |
+  |---|---|---|---|---|---|
+  | 4,997 | 1 | 16 | 12 to 13 | 0.2, 10.4, 0.6, 5.0 | 0.01, 8 to 9, 0.1, 3 to 5 |
+  | 4,997 | 4 | 23 | 10 to 11 | 0.2, 12.4, 0.6, 9.3 | 0.01, 7 to 9, 0.04, 3 |
+  | 4,997 | 9 | 30 | 10 to 16 | 0.2, 8.1, 0.5, 21 | 0.01, 7 to 11, 0.1, 3 to 5 |
+  | 50,009 | 1 | 40 | 35 to 36 | 2.1, on a worker, 4.4, 33 | 0.01, on a worker, 5, 30 to 31 |
+  | 50,009 | 4 | 120 | 35 to 36 | 1.7, on a worker, 5.1, 113 | 0.01, on a worker, 5, 30 to 31 |
+  | 50,009 | 9 | 258 | 32 to 38 | 1.6, on a worker, 4.1, 252 | 0.01, on a worker, 4 to 5, 29 to 33 |
+
+  The rebuild itself, by step, in ms:
+
+  | Rows | | `normalise` | accounts | `build_trades` | comparing and merging |
+  |---|---|---|---|---|---|
+  | 4,997 | before | 6 to 9 | 0.7 to 1.0 | 1.5 to 2.9 | — |
+  | 4,997 | after | 5 to 9 | 0.6 to 1.0 | 0.02 | 0.6 to 1.1 |
+  | 50,009 | before (worker) | 60 to 76 | 6 | 23 to 29 | — |
+  | 50,009 | after (worker) | 64 to 86 | 6 to 9 | 0.02 | 6 to 8 |
+
+  What is left: with one broker in use, `normalise` still reads every row and is now four fifths of the rebuild. The group
+  stays the broker: below 5,000 rows that is under 10 ms, and above it a worker does it. One chart's 30 ms at 50,000 rows is
+  building the layer of its own underlying's 1,400 trades.
 
 ## DE9 audit (to fill in)
 
@@ -273,3 +296,34 @@ After the trading-safety review:
 - **The start-up read keeps an old order that an error rejected and that then filled** (the replay counts it as working:
   the start now reads every rejected order that has an execution and lets the replay decide), and an
   event without a ref, which the app never writes, no longer hides the open orders of earlier years.
+
+## As built in DE8 (2026-12-23)
+
+- **`trades::rebuild_all` and `rebuild_brokers`** (`src/trades/rebuild.{hpp,cpp}`) are pure functions over the rows by broker.
+  The partial one normalises the touched brokers' rows again, compares their fills with the last ones, and builds again only
+  the trades of contracts whose fills differ. `TradeHistoryService` runs either, on the GUI thread or a worker.
+- **Two rules of the engine changed, so that a part can equal the whole:**
+  - corrections, commissions and the recorded underlying are joined by exec id **within a broker** (any account). The
+    store keeps an exec id once for all brokers, so two brokers' executions never share one; but a commission or a correction
+    could join another broker's execution. Rows with no broker join only each other: the journal writes an
+    order's rows under one ref, so their executions have no broker either;
+  - trades that open and close at the same times are ordered by the fill that opened them, not by which contract came first.
+- **An account's answers are compared too.** The paper flag is known only from the login on, and a rate or a history start can
+  change: a broker whose answers differ from the last time is normalised again with the next rows. Before, every fill did that.
+- **The clock:** a fill read after the close and before the clock's timer gives a full rebuild, and a result that was started
+  before the close keeps the close as its next clock. Before, a rebuild on a worker that ran over the close left the day's
+  options open until midnight.
+- **An expired option's value and check** (a cash-settled one's intrinsic value, in the money or not) need its underlying's
+  close from the price cache. The service remembers the closes it asked for and didn't get, for options that expired within
+  the last week; once one is there, the next fill gives a full rebuild. A close from longer ago counts at the next full
+  rebuild.
+- **A lease taken after new rows or a change nobody looked at** gets a full rebuild, so every chart is drawn again.
+- **Charts** keep their layer while `underlying_generation(symbol)` is unchanged. `for_underlying` finds a leg's fill by a
+  binary search.
+- **Checked:** partial against full over 1,000 seeds of random rows (40 in the suite), the synthetic history read in parts, and
+  the service on either thread. The measurement is in `test_chart_trades.cpp`, where the chart windows are, not in
+  `test_trades_service.cpp` as the plan said.
+
+After the code review: a change marked while nobody looked was lost when a read already scheduled then ran (an option could stay
+open past its expiry until midnight, or a symbol the master had just learnt stay missing); that read's rebuild is now a full one.
+The closes above were left to the next full rebuild, which also showed a cash-settled option's P&L without its value until then.
