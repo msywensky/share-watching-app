@@ -318,6 +318,9 @@ private:
     QPointer<BracketConfirmDialog> bracket_dialog_;
     QString bracket_abandoned_;
     QStringList last_bracket_refs_;
+    // What the broker said against the order last sent (sent_problem), as shown: each is said once.
+    QString sent_said_;
+    void follow_sent();
     QCheckBox* tpsl_switch_{nullptr};
     QComboBox* basis_box_{nullptr};
     QLabel* tp_cap_{nullptr};

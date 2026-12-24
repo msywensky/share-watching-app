@@ -273,6 +273,10 @@ QuickTradePanel::QuickTradePanel(AppContext& ctx, QWidget* parent)
             transient_kind_ = Kind::Err;
             refresh();
         });
+        // The broker's own answer comes after "Order sent": a rejection is said here, not only in the Orders panel.
+        connect(svc_, &orders::OrderService::order_changed, this, [this](const QString& ref) {
+            if (ref == last_ref_ || last_bracket_refs_.contains(ref)) follow_sent();
+        });
     }
     age_timer_.setInterval(1000);
     connect(&age_timer_, &QTimer::timeout, this, [this] {
@@ -287,6 +291,20 @@ QuickTradePanel::~QuickTradePanel() {
     // As the ticket: a spin box still holding typed text commits it as it loses focus while the children are deleted.
     age_timer_.stop();
     for (QObject* child : findChildren<QObject*>()) QObject::disconnect(child, nullptr, this, nullptr);
+}
+
+void QuickTradePanel::follow_sent() {
+    const QString now = sent_problem(*svc_, last_bracket_refs_.contains(last_ref_) ? last_bracket_refs_ : QStringList{last_ref_});
+    if (now == sent_said_) return;
+    if (!now.isEmpty()) {
+        transient_ = now;
+        transient_kind_ = Kind::Err;
+    } else if (transient_ == sent_said_) {  // it settled well after all
+        transient_ = "Order sent. Follow it in the Orders panel.";
+        transient_kind_ = Kind::Ok;
+    }
+    sent_said_ = now;
+    refresh();
 }
 
 void QuickTradePanel::build_ui() {
@@ -1133,6 +1151,8 @@ void QuickTradePanel::send(Side side) {
         clear_acks();
         transient_ = "Order sent. Follow it in the Orders panel.";
         transient_kind_ = Kind::Ok;
+        sent_said_.clear();
+        follow_sent();  // the answer may have come already
         break;
     }
     refresh();
@@ -1909,6 +1929,8 @@ void QuickTradePanel::send_bracket() {
     clear_acks();
     transient_ = "Bracket sent: 3 orders. Follow them in the Orders panel.";
     transient_kind_ = Kind::Ok;
+    sent_said_.clear();
+    follow_sent();
     refresh();
 }
 

@@ -350,6 +350,7 @@ private:
     int orders_decimals_{-1};  // the decimals the lines were built with: new bars rebuild only when they change
     QString cancel_sent_ref_;  // the last cancel × sent from this chart: a later refusal of it is shown here
     QSet<QString> placed_refs_;  // the bracket last placed from this chart: a later refusal of it is shown here (B8)
+    QString placed_said_;        // the broker's rejection of it, as shown: said once
     // × on a bracket's exit while its entry may still fill: why it is refused (B8; after the entry the service's
     // bracket.exit_alone notice is asked instead). Empty when it doesn't apply.
     QString exit_cancel_refusal(const QString& order_ref) const;

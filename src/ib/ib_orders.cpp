@@ -220,6 +220,7 @@ market::BrokerCapabilities IbOrderRouter::capabilities() const {
     c.option_bracket_modes = {market::OptionBracketMode::Underlying};
     if (premium_brackets_) c.option_bracket_modes.insert(market::OptionBracketMode::Premium);
     c.premium_option_brackets_paper_only = premium_paper_only_;
+    c.option_one_side = true;
     return c;
 }
 
@@ -259,6 +260,15 @@ market::OrderState IbOrderRouter::map_status(const QString& status, double fille
     // active again, and later evidence must be able to say so.
     if (status == "Inactive") return OrderState::Unknown;
     return OrderState::Unknown;
+}
+
+market::OrderState IbOrderRouter::map_completed(const QString& status, double filled, QString* reason) {
+    const auto s = map_status(status, filled);
+    if (s != OrderState::Unknown) return s;
+    if (filled > 0) return OrderState::Filled;
+    if (!status.startsWith("Rejected", Qt::CaseInsensitive)) return OrderState::Cancelled;
+    if (reason) *reason = status.mid(status.indexOf(':') + 1).simplified();
+    return OrderState::Rejected;
 }
 
 bool IbOrderRouter::standard_option(const ibproto::Contract& c, const QString& occ_symbol) {
@@ -912,8 +922,7 @@ void IbOrderRouter::on_open_order(const ibproto::OpenOrder& oo, bool completed) 
     u.handle = {kId, mine ? o.order_ref : QString(), o.order_id > 0 ? id_text(o.order_id, o.client_id) : QString()};
     if (o.order_id > 0) u.client_id = QString::number(o.client_id);
     const QString status = completed && !oo.state.completed_status.isEmpty() ? oo.state.completed_status : oo.state.status;
-    u.state = map_status(status, o.filled_quantity);
-    if (completed && u.state == OrderState::Unknown) u.state = o.filled_quantity > 0 ? OrderState::Filled : OrderState::Cancelled;
+    u.state = completed ? map_completed(status, o.filled_quantity, &u.message) : map_status(status, o.filled_quantity);
     u.filled = o.filled_quantity;
     u.broker_status = status;
     u.account = o.account;
@@ -940,7 +949,7 @@ void IbOrderRouter::on_open_order(const ibproto::OpenOrder& oo, bool completed) 
         else conditions_.insert(o.order_id, {d.trigger, d.conditions_unread});
     }
     u.details = d;
-    if (d.conditions_unread) u.message = tr("Has conditions the app doesn't read: change it in TWS.");
+    if (d.conditions_unread && u.message.isEmpty()) u.message = tr("Has conditions the app doesn't read: change it in TWS.");
     u.source = completed ? "completed_order" : "open_order";
     u.time = now_ms();
     QMetaObject::invokeMethod(this, [this, u] { publish(u); }, Qt::QueuedConnection);

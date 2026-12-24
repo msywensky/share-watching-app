@@ -509,6 +509,21 @@ double OrderService::bracket_exit_hold(const QString& broker_id, const QString& 
     return total;
 }
 
+const TrackedOrder* OrderService::open_other_side(const QString& broker_id, const QString& account, const market::OrderRequest& r) const {
+    for (const auto& o : orders_) {
+        if (o.broker != broker_id || o.account != account || o.request.side == r.side || terminal(o.state)) continue;
+        if (o.state == OrderState::Unknown && o.resolved) continue;
+        if (o.request.instrument.code.compare(r.instrument.code, Qt::CaseInsensitive) != 0) continue;
+        // Exits the broker still holds for their entry aren't open yet: it takes them beside that entry.
+        if (market::is_exit(o.request.bracket_role)) {
+            const auto* e = bracket_leg(o.request.bracket_id, market::BracketRole::Entry);
+            if (e && !terminal(e->state) && role_filled(o.request.bracket_id, market::BracketRole::Entry) <= kEps) continue;
+        }
+        return &o;
+    }
+    return nullptr;
+}
+
 bool OrderService::CloseCheck::fits() const { return need <= available + kEps; }
 
 OrderService::CloseCheck OrderService::close_check(const QString& broker_id, const QString& account, const market::OrderRequest& r,
@@ -1167,6 +1182,17 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
             add(Issue::Warning, "bracket.exits",
                 tr("%1 has bracket exits working for %2. This order and an exit together could take the position through zero.")
                     .arg(r.instrument.code, qty_text(hold)));
+    // An order on the other side of an option with an open order: the broker refuses it, so say it before it is sent.
+    if (option && !exit && d.kind == market::OrderOp::Place && caps.option_one_side)
+        if (const auto* other = open_other_side(broker_id, account, r)) {
+            const bool sell = other->request.side == Side::Sell;
+            add(Issue::Warning, "option.one_side",
+                (market::is_exit(other->request.bracket_role)
+                     ? tr("A bracket's exits on this option are open %1 orders, and the broker refuses orders on both sides of one option. ")
+                     : tr("A %1 order for this option is open, and the broker refuses orders on both sides of one option. "))
+                        .arg(side_text(other->request.side)) +
+                    tr("This %1 will probably be rejected.").arg(sell ? tr("buy") : tr("sell")));
+        }
     // Notices: never block.
     if (!exit && q && r.type == market::OrderType::Limit && std::isfinite(r.limit_price)) {
         const auto market_side = market::price_for(*q, r.side, market::Strictness::Estimate, t, freshness_ms_).price;

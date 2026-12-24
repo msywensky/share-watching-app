@@ -285,6 +285,8 @@ private:
     QHash<QString, QCheckBox*> ack_boxes_;  // warning code -> its acknowledge box, kept across revalidations
     QTimer age_timer_;
     QString last_ref_;
+    QString sent_said_;  // what the broker said against it (sent_problem), as shown: each is said once
+    void follow_sent();
     // The status line's sources, highest priority first: an outcome (sent, refused, ...), the contract lookup, then what
     // validate() returned (a warning, else the trading state).
     QString transient_;

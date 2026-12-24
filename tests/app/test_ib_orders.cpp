@@ -254,6 +254,15 @@ TEST_CASE("IB order states and capabilities map to the neutral types", "[ib][ord
     CHECK(ib::IbOrderRouter::map_status("Filled", 10) == S::Filled);
     CHECK(ib::IbOrderRouter::map_status("Inactive", 0) == S::Unknown);  // not final: TWS can make the order active again
     CHECK(ib::IbOrderRouter::map_status("Something", 0) == S::Unknown);
+    // A completed order's status is text. A rejection says so and why; anything else that filled nothing was cancelled.
+    QString reason;
+    CHECK(ib::IbOrderRouter::map_completed("Rejected by System:\nCannot have open orders on both sides.", 0, &reason) == S::Rejected);
+    CHECK(reason == "Cannot have open orders on both sides.");
+    reason.clear();
+    CHECK(ib::IbOrderRouter::map_completed("Cancelled by Trader", 0, &reason) == S::Cancelled);
+    CHECK(ib::IbOrderRouter::map_completed("Filled Size: 10", 10, &reason) == S::Filled);
+    CHECK(ib::IbOrderRouter::map_completed("Rejected by System:\nlate", 4, &reason) == S::Filled);  // fills count, as before
+    CHECK(reason.isEmpty());
 
     ibproto::Contract c;
     c.symbol = "TESTA";

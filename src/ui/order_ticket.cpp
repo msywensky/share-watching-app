@@ -662,6 +662,10 @@ OrderTicket::OrderTicket(AppContext& ctx, QWidget* parent)
         connect(svc_, &orders::OrderService::dispatch_failed, this, [this](const QString& ref, const QString& msg) {
             if (ref == last_ref_) set_transient(msg, Kind::Err);
         });
+        // The broker's own answer comes after "Order sent": a rejection is said here, not only in the Orders panel.
+        connect(svc_, &orders::OrderService::order_changed, this, [this](const QString& ref) {
+            if (ref == last_ref_) follow_sent();
+        });
     }
     connect(core_, &OrderFormCore::contract_status_changed, this, [this] { update_status(); });
     connect(core_, &OrderFormCore::contract_resolved, this, [this] {
@@ -1533,6 +1537,14 @@ void OrderTicket::revalidate() {
     update_status();
 }
 
+void OrderTicket::follow_sent() {
+    const QString now = sent_problem(*svc_, {last_ref_});
+    if (now == sent_said_) return;
+    const QString before = std::exchange(sent_said_, now);
+    if (!now.isEmpty()) set_transient(now, Kind::Err);
+    else if (transient_ == before) set_transient("Order sent. Follow it in the Orders panel.", Kind::Ok);  // it settled well after all
+}
+
 void OrderTicket::set_transient(const QString& text, Kind kind) {
     transient_ = text;
     transient_kind_ = kind;
@@ -1698,6 +1710,8 @@ void OrderTicket::on_submit() {
                                                   : QString("Order sent. Follow it in the Orders panel.");
     transient_kind_ = Kind::Ok;
     acks_.clear();
+    sent_said_.clear();
+    follow_sent();  // the answer may have come already
     revalidate();
     Q_EMIT submitted(res.order_ref);
 }

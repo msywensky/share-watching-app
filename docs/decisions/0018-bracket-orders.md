@@ -370,6 +370,21 @@ IB for SPCX's bid and ask, and the order service's strict quote went stale. The 
 the app's orders or a bracket draft (`ChartWindow::orders_need_quotes_`). The option chain's demand for the underlying is
 trades only too; Quick Trade asks for the underlying's quotes itself while it shows a contract.
 
+**Seen on IB paper, 2026-12-24 (the owner, an option bracket on QQQ placed from Quick Trade):** with the entry filled and
+the exits working, IB rejected each further buy of the same option (error 201, "Cannot have open orders on both sides of
+the same US Option contract"), exits on the underlying's price included. So a position with a bracket can't be added to on
+the same contract while its exits are open. Quick Trade had said only "Order sent", and the Orders window listed the order
+as Cancelled. Now:
+- The order service warns before such an order is sent (`option.one_side`, where the broker has
+  `BrokerCapabilities::option_one_side`: IB). It is a warning, to be acknowledged, not a refusal: the rule is IB's and may
+  change. Exits still held for an unfilled entry don't count, since IB takes them beside that entry. Alpaca isn't marked:
+  whether it refuses the same hasn't been seen.
+- A completed order IB reports as "Rejected by System" is Rejected, with IB's reason, not Cancelled. So an exit rejected
+  while its entry works now also cancels the rest of the bracket (the rule for a rejected exit, B2). Orders already in the
+  journal as Cancelled stay so.
+- The form the order was sent from (Quick Trade, the ticket, the chart for its bracket) says the rejection and the reason.
+- The Orders window shows an order's status and reason in every column's tooltip, not only Status.
+
 In regular hours, on IB paper (the assistant asks before placing anything):
 1. An option bracket on SPY from its chart (IB live data for SPY), with the levels a few cents either side of SPY. Does IB
    send an exit when SPY crosses its level, and does the other exit cancel?
