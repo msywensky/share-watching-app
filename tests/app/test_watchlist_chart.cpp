@@ -1337,12 +1337,13 @@ double press(ui::WatchlistPanel& p, Qt::Key key) {
     return double(t.nsecsElapsed()) / 1e6;
 }
 
-// The Down key every `every_ms` until the last row, as a held key repeats. The longest pause between two keys tells
-// whether the row delay could have run out on the way (a stalled machine), and the longest key how long the panel took.
+// The Down key every `every_ms` until the last row, as a held key repeats. The longest pause between two keys, or after
+// the last one, tells whether the row delay could have run out on the way (a stalled machine); `key_ms` holds how long
+// the panel took over each key.
 struct Arrowed {
     int keys{0};
     qint64 longest_pause{0};
-    double longest_key{0};
+    QVector<double> key_ms;
 };
 Arrowed arrow_to_end(ui::WatchlistPanel& p, int every_ms) {
     Arrowed a;
@@ -1350,12 +1351,30 @@ Arrowed arrow_to_end(ui::WatchlistPanel& p, int every_ms) {
     const int last = p.model()->rowCount() - 1;
     while (p.view()->currentIndex().row() < last && a.keys <= last) {
         if (since.isValid()) a.longest_pause = std::max(a.longest_pause, since.elapsed());
-        a.longest_key = std::max(a.longest_key, press(p, Qt::Key_Down));
+        a.key_ms << press(p, Qt::Key_Down);
         since.start();
         ++a.keys;
         spin(every_ms);
     }
+    if (since.isValid()) a.longest_pause = std::max(a.longest_pause, since.elapsed());
     return a;
+}
+
+// The value at `q` (0 to 1) of sorted `v`; 0 when it is empty.
+double quantile(const QVector<double>& v, double q) {
+    return v.isEmpty() ? 0.0 : v[std::min<qsizetype>(v.size() - 1, qsizetype(q * v.size()))];
+}
+
+// A study has computed over a loaded series: at least `bars` bars, and a value on the last bar or the one before it (on
+// a trading day, a daily series ends on today's placeholder, which has no price until the session's first bar).
+bool computed_over(const indicators::LayerStudy& st, int bars) {
+    if (st.model.last_bar_index + 1 < bars) return false;
+    for (const auto& [k, plot] : st.model.plots) {
+        const auto& v = plot.values;
+        for (size_t i = v.size() >= 2 ? v.size() - 2 : 0; i < v.size(); ++i)
+            if (std::isfinite(v[i])) return true;
+    }
+    return false;
 }
 
 }  // namespace
@@ -1384,7 +1403,7 @@ TEST_CASE("a 200-row watchlist arrowed through at key-repeat speed opens one ser
     CHECK(a.keys == 199);
     if (a.longest_pause >= ui::WatchlistPanel::kChartRowDelayMs - 20)
         SKIP("the machine stalled " << a.longest_pause << " ms between two keys: the row delay may have run out on the way");
-    CHECK(r.chart().instrument().id == r.aapl.id);  // nothing yet: the last key was 30 ms ago
+    CHECK(r.chart().instrument().id == r.aapl.id);  // nothing yet: the last key was about 30 ms ago
     CHECK(r.chart().study_attaches() == attaches);
     CHECK(r.provider.asked().isEmpty());
     r.settle();
@@ -1430,8 +1449,8 @@ TEST_CASE("the watchlist's chart, with five indicators, keeps the GUI thread fre
     }();
     save_default(*r.s.user, setup_layers({item_json("ema", "swa.ma", 0, {{"ma_type", "ema"}, {"length", 20}}),
                                           item_json("sma", "swa.ma", 0, {{"ma_type", "sma"}, {"length", 50}}),
-                                          item_json("vwap", "swa.vwap"), item_json("rsi", "swa.rsi", 1),
-                                          item_json("macd", "swa.macd", 2)}));
+                                          item_json("vwap", "swa.vwap", 0, {{"hide_on_daily", false}}),  // else empty on a daily chart
+                                          item_json("rsi", "swa.rsi", 1), item_json("macd", "swa.macd", 2)}));
     // The generator's 200 stocks are the watchlist's rows after the first four. No live coordinator: the generator
     // streams every symbol, as a provider streaming the demand would, and the bar builder makes their live bars.
     history::LiveBarBuilder builder{r.hub, *r.s.market};
@@ -1442,7 +1461,8 @@ TEST_CASE("the watchlist's chart, with five indicators, keeps the GUI thread fre
     cfg.first_id = stocks[0].id;
     for (const auto& s : stocks) builder.track(s.id);
 
-    // Drawn: each of the five layers has output for the symbol shown, over its loaded series.
+    // Drawn: each of the five layers has computed values for the symbol shown, over its loaded series (the history has
+    // 400 daily bars; the replay over the series before it loaded has none).
     InstrumentId expected = 0;
     QSet<QString> drawn;
     QElapsedTimer since_key;
@@ -1451,8 +1471,7 @@ TEST_CASE("the watchlist's chart, with five indicators, keeps the GUI thread fre
     QObject::connect(&r.host, &indicators::IndicatorHost::outputs_changed, &ctx, [&](const QString& layer) {
         const auto* st = r.host.study(layer);
         if (!expected || !layers.contains(layer) || !st || st->context.instrument.id != expected) return;
-        const auto snap = r.hist.snapshot(st->context.key());
-        if (!snap || snap->bars.size() < 100) return;  // the replay over the series before it loaded
+        if (!computed_over(*st, 100)) return;
         drawn.insert(layer);
         if (drawn.size() == layers.size() && since_key.isValid()) {
             to_drawn << double(since_key.nsecsElapsed()) / 1e6;
@@ -1497,16 +1516,22 @@ TEST_CASE("the watchlist's chart, with five indicators, keeps the GUI thread fre
     QElapsedTimer clock;
     clock.start();
 
-    // Down to the last row at key-repeat speed, then up one row at a time, each a symbol not shown before.
+    // Down to the last row at key-repeat speed, then up one row at a time (each a symbol not shown before), and back down
+    // from the top on a run long enough to reach it.
     p.view()->setFocus();
     const Arrowed a = arrow_to_end(p, 30);
-    double longest_key = a.longest_key;
+    QVector<double> key_ms = a.key_ms;
+    const int last = p.model()->rowCount() - 1;
+    Qt::Key step_key = Qt::Key_Up;
     int steps = 0, missed = 0;
     while (clock.elapsed() < seconds * 1000LL || steps == 0) {
         r.settle();
+        const int row = p.view()->currentIndex().row();
+        if (row == 0) step_key = Qt::Key_Down;
+        else if (row == last) step_key = Qt::Key_Up;
         drawn.clear();
         since_key.start();
-        longest_key = std::max(longest_key, press(p, Qt::Key_Up));
+        key_ms << press(p, step_key);
         expected = p.model()->rows()[p.view()->currentIndex().row()]->in.id;
         ++steps;
         if (!wait_until([&] { return drawn.size() == layers.size(); }, 5000)) ++missed;
@@ -1515,19 +1540,20 @@ TEST_CASE("the watchlist's chart, with five indicators, keeps the GUI thread fre
     gen.stop();
     wait_until([&] { return trades_seen == gen.trades(); }, 10000);
     std::sort(to_drawn.begin(), to_drawn.end());
-    const auto pct = [&](double q) { return to_drawn.isEmpty() ? 0.0 : to_drawn[std::min<qsizetype>(to_drawn.size() - 1, qsizetype(q * to_drawn.size()))]; };
+    std::sort(key_ms.begin(), key_ms.end());
     WARN("watchlist chart under load: " << seconds << " s; " << a.keys << " keys down at key-repeat speed, then " << steps
-                                        << " rows up; longest key " << longest_key << " ms; row change to five indicators drawn "
-                                        << "(the 250 ms row delay included): median " << pct(0.5) << " ms, p95 " << pct(0.95)
-                                        << " ms, max " << (to_drawn.isEmpty() ? 0.0 : to_drawn.back()) << " ms; " << live_updates
-                                        << " live updates of the chart; GUI thread's longest gap " << max_gap << " ms; trades "
-                                        << gen.trades() << " delivered " << trades_seen);
+                                        << " rows one at a time; a key: median " << quantile(key_ms, 0.5) << " ms, p95 " << quantile(key_ms, 0.95)
+                                        << " ms, max " << quantile(key_ms, 1) << " ms; row change to five indicators drawn (the 250 ms row "
+                                        << "delay included): median " << quantile(to_drawn, 0.5) << " ms, p95 " << quantile(to_drawn, 0.95) << " ms, max "
+                                        << quantile(to_drawn, 1) << " ms; " << live_updates << " live updates of the chart; GUI thread's "
+                                        << "longest gap " << max_gap << " ms; trades " << gen.trades() << " delivered " << trades_seen);
     CHECK(trades_seen == gen.trades());
     CHECK(out_of_order == 0);
     CHECK(missed == 0);
-    CHECK(live_updates > 0);    // the chart streamed
-    CHECK(longest_key < 16);    // a row change costs the panel less than a frame
-    CHECK(max_gap < 500);       // as the other [perf] cases: shared CI runners are slower than a desktop
+    CHECK(live_updates > 0);             // the chart streamed
+    CHECK(quantile(key_ms, 0.95) < 16);  // a row change costs the panel less than a frame
+    CHECK(quantile(key_ms, 1) < 100);    // the slowest key loosely: one descheduling on a shared CI runner can cost a frame
+    CHECK(max_gap < 500);                // as the other [perf] cases: shared CI runners are slower than a desktop
 }
 
 TEST_CASE("every layout preset and the narrowest side column keep the chart within its clamp", "[watchlist][chart][layout]") {
@@ -1556,15 +1582,29 @@ TEST_CASE("every layout preset and the narrowest side column keep the chart with
         CHECK(table->height() >= table_min);
         CHECK(split->height() >= 120 + table_min + split->handleWidth());
         CHECK(r.chart().geometry().bottom() < split->height());
+        CHECK(r.chart().geometry().right() < split->width());  // nor its side
+        CHECK(split->mapTo(&wl, QPoint(split->width() - 1, split->height() - 1)).x() < wl.width());
+        CHECK(split->mapTo(&wl, QPoint(split->width() - 1, split->height() - 1)).y() < wl.height());
         CHECK(r.chart().height() == std::min(kept, split->height() - split->handleWidth() - table->minimumHeight()));
         CHECK(r.chart().view()->pane_ids().size() == 2);
         CHECK(wl.chart_height() == kept);
     };
     within_clamp("the default layout");
-    for (const QString preset : {"1", "2 side by side", "2 stacked", "2x2", "1+2", "1+3", "2x3", "2x4"}) {
+    // A preset shows its number of chart windows (the windows beyond it are tabbed behind the first), so a preset that
+    // did nothing fails here.
+    auto shown_charts = [&] {
+        int n = 0;
+        for (auto* w : r.win->chart_windows()) n += w->isVisible() ? 1 : 0;
+        return n;
+    };
+    const std::pair<const char*, int> presets[] = {{"1", 1},   {"2 side by side", 2}, {"2 stacked", 2}, {"2x2", 4},
+                                                   {"1+2", 3}, {"1+3", 4},            {"2x3", 6},       {"2x4", 8}};
+    for (const auto& [preset, charts] : presets) {
+        INFO("the layout preset " << preset);
         r.win->apply_layout_preset(preset);
         spin(100);
-        within_clamp("the layout preset " + preset);
+        CHECK(shown_charts() == charts);
+        within_clamp(QString("the layout preset ") + preset);
     }
     const int preset_width = wl.width();
     r.win->size_side_panels(0.0);  // the side column as narrow as it goes

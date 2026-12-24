@@ -65,7 +65,8 @@ Reviewed against [`dry-efficiency-plan.md`](../dry-efficiency-plan.md) on 2026-1
   constructor); W2 after DE1 if it can wait. DE3, DE4, DE6 and DE7 can run alongside W1.
   As it went: DE1 and DE2 were finished first and the owner merged them before W1 (2026-12-23); W1 was rebased onto
   them, with its screenshots taken against that `main`. DE8 waited for W1, then also for W2: it was built on `main` with
-  W2 merged (#117, 2026-12-23). DE9 shares no file with W3, so they can run in either order.
+  W2 merged (#117, 2026-12-23). DE9 shares no code file with W3 (both add rows to `STATUS.md` and `requirements-traceability.md`), so they can run
+  in either order.
 - **W2 takes three of 0021's points:** the default setup is kept in memory, never read on a row change (finding 11); the
   saved row is found by its symbol, not `WatchItem::instrument` (finding 12, DE6 and DE7); new number text goes through
   `swa::fmt` (finding 4, DE1).
@@ -120,7 +121,8 @@ Details the plan left open, settled while building W2:
   dock area for its minimum while destroying it, so reading the minimum live crashed; the library's own borders (1 px on
   each dock, 3 px on a floating window) would also have needed patches. The owner chose to record the limit and
   leave it (2026-12-24). To get the chart back, give the watchlist more height, or switch the chart off.
-- **The load measured** (the hidden `[perf]` case, 10 s on the Linux build machine, five indicators on a daily chart
-  while the demo load generator sends 5,000 messages a second): a key on the table takes at most 0.5 ms; from a row
-  change to the five indicators drawn takes a median of 256 ms and at most 276 ms, the 250 ms row delay (D2) included; the
-  GUI thread's longest stall is 26 ms; every trade arrives, in order.
+- **The load measured** (the hidden `[perf]` case, 60 s on the Linux build machine as CI runs it, five indicators on a
+  daily chart, VWAP's daily hiding switched off, while the demo load generator sends 5,000 messages a second): a key on
+  the table takes a median of 0.3 ms, 1.0 ms at the 95th percentile and at most 1.6 ms; from a row change to the five
+  indicators drawn takes a median of 268 ms, 301 ms at the 95th percentile and at most 315 ms, the 250 ms row delay (D2)
+  included; the GUI thread's longest stall is 65 ms; all 150,250 trades arrive, in order.

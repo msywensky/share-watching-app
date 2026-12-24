@@ -137,7 +137,8 @@ Both plans start from the same `main`, and three of their files are shared: `cha
    *As it went (2026-12-23):* W2 was built on `main` with DE1 to DE6 merged (`10665f8`), then merged with DE7 (#115)
    before it merged itself (#116).
 5. **W3 and DE9 in either order.** DE9, the last phase of 0021, changes only the order state (`swa_trading`, and
-   `RUNTIME_MODEL.md` §2.1). W3 changes tests, `USER_JOURNEYS.md` and `GLOSSARY.md`, so the two share no file.
+   `RUNTIME_MODEL.md` §2.1). W3 changes tests, `USER_JOURNEYS.md` and `GLOSSARY.md`, so the two share no code file;
+   both add rows to `STATUS.md` and `requirements-traceability.md`.
 
 What the watchlist chart takes from 0021's findings is in W2: the default setup kept in memory (finding 11), the row found
 by symbol (finding 12), and the shared formatter (finding 4). It adds no `Setting` key (DE3, DE4), no table (DE5), no
@@ -323,7 +324,8 @@ out of the default run, the layout code is named by function, and the documents'
     - the watchlist holds the generator's 200 stocks, and the chart streams the row shown while the list is arrowed
       through;
     - it checks that every trade arrives in order, that the GUI thread's longest stall stays under the other cases'
-      bound (500 ms), and the 16 ms below.
+      bound (500 ms), and the 16 ms below. VWAP's "Hide VWAP on 1D or Above" is switched off in the setup, so all five
+      indicators compute on the daily chart.
 
     The chart is on a daily interval: the history merges a daily chart's live bars at any hour, but drops an intraday
     chart's outside regular hours, so the case does the same work whenever it runs. `ctest -L perf` runs it for 60 s
@@ -331,8 +333,10 @@ out of the default run, the layout code is named by function, and the documents'
   - **A 200-row watchlist arrowed through at key-repeat speed** (a key every 30 ms) opens one series and attaches the
     indicators once, at the end. The count doesn't depend on the machine's speed, so this test is in the default run.
     It is skipped, not failed, when a pause between two keys reached the row delay (250 ms).
-  - **The time the panel spends on each row change** (under 16 ms) is checked only in the `[perf]` case. A timing
-    check in the default run would fail at random on CI's shared runners.
+  - **The time the panel spends on each row change** (95% of keys under 16 ms, the slowest under 100 ms) is checked
+    only in the `[perf]` case. CI runs that case too, on the same shared runners, so it bounds the 95th percentile, not
+    the slowest key: one descheduling on a shared runner (a Windows time slice is about 15.6 ms) would fail a bound on
+    the maximum. The default run checks counts only.
   - **The time from a row change to the indicators drawn**, with five indicators: the `[perf]` case prints it, and the
     PR records it.
 - **Layouts** (a default-run test), with an indicator in a pane of its own: these keep the chart within its clamp (D8:
