@@ -255,7 +255,7 @@ struct OrderUpdate {
     bool app_owned{true};
     std::optional<OrderDetails> details;     // where the broker sent them (open and completed orders)
     // Where the update came from: open_order | order_status | completed_order | error | local | lookup (a broker's lookup
-    // by client order id answered that the order doesn't exist: Alpaca's replacement never created; final, like a status).
+    // by client order id answered that the order doesn't exist: Alpaca's replacement not found; its later reports outrank it).
     QString source;
     // A warning that leaves the order live (e.g. IB 399): shown, never a state change.
     bool warning_only{false};

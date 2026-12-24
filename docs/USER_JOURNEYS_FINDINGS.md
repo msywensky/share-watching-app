@@ -258,7 +258,7 @@ deadline, about 8 s (`:682`). `TradingPage::save` also rewrites all four setting
   list `order_status, open_order, completed_order, execution, commission, error, local`. The value is stored in
   `order_event.source`. `fold_state` treats it as neither `error` nor `local`, so that Rejected is final. Either add `lookup`
   to both lists, or use `error` (outrankable) or `local`. **Fixed (batch 4, #54):** `orm.json`'s `Source` and the comment on
-  `OrderUpdate::source` list `lookup`; its Rejected stays final.
+  `OrderUpdate::source` list `lookup`; its Rejected stays final (since 0021 DE9, later broker evidence outranks it).
 - **DOC-02.** Columns declared and never written: `order_op.client_id` and `order_op.perm_id` (`stores.cpp:70-73`; not bound
   in `record_op`, `journal.cpp:178-190`), and `order_event.remaining` (`stores.cpp:75-76`; not bound in `append_update`,
   `journal.cpp:222-235`). `orm.json` F29 and F33 list them as facts. Observation 4 covers only `order_event.op_id`. **Fixed

@@ -370,7 +370,9 @@ QVector<JournalOrder> replay(store::Db& db, store::Stmt ops, const QString& whic
             o.paper = paper_from_name(s.text(5));
             if (!s.is_null(6)) o.broker_order_id = s.text(6);
             if (kind != "cancel") {
+                const bool first = o.max_quantity == 0;
                 o.request = request_from_json(obj_of(s.text(7))["request"].toObject());
+                if (first) o.placed = o.request;
                 o.max_quantity = std::max(o.max_quantity, o.request.quantity);
             }
             if (o.client_id.isEmpty() && !s.is_null(11)) o.client_id = s.text(11);
@@ -423,9 +425,15 @@ QVector<JournalOrder> replay(store::Db& db, store::Stmt ops, const QString& whic
             } else if (source == "commission") {
                 commissions[ref][s.text(4)] = s.f64(7);
             } else {
+                bool late = false;    // after a final state: kept in the log, and the order shows nothing of it
+                bool worked = false;  // a report of an order still working
                 if (!s.is_null(2))
                     if (auto st = market::order_state_from_key(s.text(2))) {
+                        const auto was = o.state;
+                        const bool final_word = was == OrderState::Rejected && !o.state_from_error;
                         apply(o, *st, source);
+                        late = was && market::order_state_terminal(*was) && o.state == was && (*st != *was || (final_word && source == "error"));
+                        worked = !late && (*st == OrderState::Working || *st == OrderState::PartiallyFilled || *st == OrderState::Submitting);
                         if (!s.is_null(14)) o.status_filled = std::max(o.status_filled, s.f64(14));
                         // As in the app: a state other than Unknown ends "resolved". An error's alone doesn't: if it didn't end
                         // the order either, the app's own Unknown follows it.
@@ -434,7 +442,7 @@ QVector<JournalOrder> replay(store::Db& db, store::Stmt ops, const QString& whic
                     }
                 if (!s.is_null(3)) o.broker_status = s.text(3);
                 const auto raw = obj_of(s.text(9));
-                if (raw.contains("message")) o.message = raw["message"].toString();
+                if (raw.contains("message") && !late) o.message = raw["message"].toString();
                 // The broker's own description, as append_update wrote it (a code it doesn't know is skipped).
                 if (const auto type = market::order_type_from_code(raw["type"].toString()); type && raw["quantity"].isDouble()) {
                     market::OrderDetails d;
@@ -445,6 +453,7 @@ QVector<JournalOrder> replay(store::Db& db, store::Stmt ops, const QString& whic
                     if (raw.contains("trigger")) d.trigger = trigger_from_json(raw["trigger"].toObject());
                     d.conditions_unread = raw["conditions"].toString() == "unread";
                     o.reported = d;
+                    if (worked) o.described = d;
                     largest[ref] = std::max(largest[ref], d.quantity);
                 }
             }

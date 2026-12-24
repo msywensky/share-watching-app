@@ -159,7 +159,7 @@ struct TrackedOrder {
     // written for it carries it (order_event.op_id), until the next. Empty for an order from outside the app.
     QString last_op;
     bool app_owned{true};
-    bool final_from_error{false};  // state is a Rejected that only an error report said; the broker's evidence overrides it
+    bool final_from_error{false};  // state is a Rejected that only an error report (or a lookup that found nothing) said; the broker's evidence overrides it
     double status_filled{0};  // what the broker's status says (counts only while no execution has arrived)
     double status_restored{0};  // the part of it read from the journal (O4): the connection's position list has it already
     std::map<QString, market::Execution> executions;  // by exec id; corrections replace what they correct
@@ -443,6 +443,7 @@ private:
     void undo_pending(TrackedOrder& o, const QString& message, Change which, bool certain);
     market::OrderState settled_state(const TrackedOrder& o) const;  // pending cancel, else pending amend, else before_change
     void clear_pending_amend(TrackedOrder& o);
+    void end_pending_amend(TrackedOrder& o, market::OrderState ended);  // the order ended: was it the amended one?
     void restore_pending(TrackedOrder& o, const QString& message);
     void on_warning(TrackedOrder& o, const market::OrderUpdate& u);
     // The account-level checks every order action shares (a cancel skips the trading switch and the live sign-off).

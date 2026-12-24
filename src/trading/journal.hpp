@@ -61,6 +61,10 @@ struct JournalOrder {
     // The broker's last description of the order (type, prices, quantity), from its status events' raw_json; none when no
     // event carried one. Restore compares its type with the request's to find an order changed outside the app.
     std::optional<market::OrderDetails> reported;
+    // For a finished order's quantity and prices: the request it was placed with, and the broker's last description of it
+    // while it worked (what the running app takes them from).
+    market::OrderRequest placed;
+    std::optional<market::OrderDetails> described;
 };
 
 // One execution or commission row of the journal, as the trade history reads it (docs/trade-history-plan.md, H1). A read

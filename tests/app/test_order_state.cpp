@@ -44,7 +44,10 @@ TEST_CASE("the rule for an order's state: what a final state gives way to", "[tr
     CHECK(is(fold_state(S::Working, false, S::Rejected, "order_status"), S::Rejected, false));
     // O5: the broker's own Rejected takes over an error's, and no later error reopens or reflags it.
     CHECK(is(fold_state(S::Rejected, true, S::Rejected, "order_status"), S::Rejected, false));
-    CHECK(is(fold_state(S::Rejected, true, S::Rejected, "lookup"), S::Rejected, false));
+    // A lookup that found nothing may have been too early: not the broker's own word.
+    CHECK(is(fold_state(S::PendingReplace, false, S::Rejected, "lookup"), S::Rejected, true));
+    CHECK(is(fold_state(S::Rejected, true, S::Rejected, "lookup"), S::Rejected, true));
+    CHECK(is(fold_state(S::Rejected, false, S::Rejected, "lookup"), S::Rejected, false));
     CHECK(is(fold_state(S::Rejected, true, S::Rejected, "error"), S::Rejected, true));
     for (const auto* source : {"error", "order_status", "local", "execution"})
         for (S s : {S::Submitting, S::Working, S::PartiallyFilled, S::Filled, S::Cancelled, S::Rejected, S::Unknown}) {
@@ -78,9 +81,13 @@ TEST_CASE("the broker's own Rejected is final: it clears an error's, and a later
         u.perm_ref = "p-77";
         publish(rig, u);
         REQUIRE(rig.order(ref).perm_ref == "p-77");
-        publish(rig, update_for(rig, ref, S::Rejected, "error"));
+        auto late = update_for(rig, ref, S::Rejected, "error");
+        late.message = "a late error";
+        publish(rig, late);
         CHECK(rig.order(ref).warning.isEmpty());  // nothing says the order is being checked with the broker: it ended
         CHECK(rig.order(ref).message.isEmpty());
+        rig.journal->flush();
+        CHECK(rig.journal->load_order(ref)->message.isEmpty());  // nor does it give the reason after a restart
     }
     CHECK(key(rig.order(ref).state) == "rejected");
     CHECK_FALSE(rig.order(ref).final_from_error);
@@ -272,6 +279,74 @@ TEST_CASE("fills that cover only the smaller quantity of an unconfirmed amend do
     publish(rig, done);
     CHECK(key(rig.order(ref).state) == "filled");
     check_loaded(*rig.svc, *rig.journal);
+}
+
+TEST_CASE("a finished order keeps its quantity and price over a restart", "[trading][state][amend]") {
+    TradeRig rig;
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(r.sent);
+    const QString ref = r.order_ref;
+    REQUIRE(rig.order(ref).state == S::Working);
+    double quantity = 0, limit = 9.00;
+    SECTION("an amend the broker refused isn't part of it") {
+        demo::DemoBroker::Faults hold;
+        hold.hold_dispatch = true;
+        rig.broker->set_faults(hold);
+        REQUIRE(rig.send(*rig.svc->amend_draft(ref, 12, 9.10)).sent);
+        auto no = update_for(rig, ref, S::Unknown, "error");
+        no.warning_only = no.change_refused = no.refusal_certain = true;
+        publish(rig, no);
+        REQUIRE(rig.order(ref).state == S::Working);
+        quantity = 10;
+    }
+    SECTION("an amend that landed is") {
+        REQUIRE(rig.send(*rig.svc->amend_draft(ref, 12, 9.10)).sent);
+        REQUIRE(rig.spin_until([&] { return rig.order(ref).request.quantity == 12; }));
+        quantity = 12, limit = 9.10;
+    }
+    SECTION("an amend only the fill confirms is") {
+        rig.svc->set_ack_timeout_ms(60000);
+        demo::DemoBroker::Faults hold;
+        hold.hold_dispatch = true;
+        rig.broker->set_faults(hold);
+        REQUIRE(rig.send(*rig.svc->amend_draft(ref, 12, 9.10)).sent);
+        quantity = 12, limit = 9.10;
+    }
+    SECTION("the broker lowered it") {
+        auto u = update_for(rig, ref, S::Working);
+        u.details = details_of(4, 8.90);
+        publish(rig, u);
+        quantity = 4, limit = 8.90;
+    }
+    auto done = update_for(rig, ref, S::Filled);
+    done.filled = quantity;
+    publish(rig, done);
+    REQUIRE(rig.order(ref).state == S::Filled);
+    CHECK(rig.order(ref).request.quantity == quantity);
+    CHECK(rig.order(ref).request.limit_price == Catch::Approx(limit));
+    check_loaded(*rig.svc, *rig.journal, true);
+}
+
+TEST_CASE("a fill only a status reported isn't free to close while the order still works", "[trading][state][positions]") {
+    TradeRig rig;
+    rig.bid = 30.00;
+    rig.ask = 30.05;
+    rig.broker->set_position("DEMO1", 10, 25);
+    rig.wait_position("DEMO1", 10);
+    const auto sell = rig.send(rig.place(TradeRig::stock(), Side::Sell, 6, 31.00));
+    REQUIRE(sell.sent);
+    CHECK(rig.svc->available_to_close("demo", "DEMO001", "DEMO1") == 4);
+    auto part = update_for(rig, sell.order_ref, S::PartiallyFilled);
+    part.filled = 2;
+    publish(rig, part);
+    REQUIRE(rig.order(sell.order_ref).executions.empty());
+    CHECK(rig.svc->available_to_close("demo", "DEMO001", "DEMO1") == 4);  // the position list still says 10
+    auto x = exec_for("s1", rig.order(sell.order_ref).broker_order_id, rig.order(sell.order_ref).perm_ref, 2);
+    x.order_ref = sell.order_ref;
+    x.side = Side::Sell;
+    rig.hub.publish(market::ExecutionsTopic{"demo"}, x);
+    REQUIRE(rig.spin_until([&] { return rig.order(sell.order_ref).executions.size() == 1; }));
+    CHECK(rig.svc->available_to_close("demo", "DEMO001", "DEMO1") == 4);  // held once, not twice
 }
 
 TEST_CASE("an execution a correction replaced counts no more, though the broker reports it again", "[trading][state][executions]") {
@@ -584,7 +659,7 @@ TEST_CASE("after a restart and a reconcile the states are those of the app that 
         struct Was { S state; double filled, avg, quantity; };
         std::map<QString, Was> before;
         for (const auto& x : rig.svc->orders()) before[x.order_ref] = {x.state, x.filled(), x.avg_fill(), x.request.quantity};
-        check_loaded(*rig.svc, *rig.journal);
+        check_loaded(*rig.svc, *rig.journal, true);
         rig.restart();
         rig.svc->reconcile();
         rig.spin_until([&] { return rig.svc->unknown_count() == 0; });

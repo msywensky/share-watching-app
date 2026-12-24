@@ -266,7 +266,7 @@ Recorded in 0021. "Not chosen" is the other option the owner was offered.
 | ID | Question | Decided | Phase |
 |---|---|---|---|
 | O4 | A fill known only from the broker's status is lost at a restart. Restore it? | **Yes**, from `order_event.filled`, which is already written. It counts in the order's filled quantity, and not a second time against the shares free to close. | DE9 |
-| O5 | Which wins, the broker's own Rejected or an error's? | **The broker's.** It is final and clears the error flag, and a later error can't reopen it. | DE9 |
+| O5 | Which wins, the broker's own Rejected or an error's? | **The broker's.** It is final and clears the error flag, and a later error can't reopen it. (A lookup that finds no order isn't the broker's word: 0021, "As built in DE9".) | DE9 |
 | O6 | An error says Rejected on an order that has fills. Is it final? | **Never.** It is PartiallyFilled, or Filled when the fills cover the quantity. This also answers the question DE7 left in 0021. | DE9 |
 
 ## Phases
@@ -555,7 +555,7 @@ review covers all three.
      migration. **A restored one must not count in `available_to_close`'s hold-back for finished orders**
      (`order_service.cpp:463-470`): the position list of the new connection already has that fill, as it has a journal
      execution's, and holding it back again would refuse a covered close.
-   - **O5, the broker's own Rejected** (from any source but "error") is final and clears the error flag, also over a
+   - **O5, the broker's own Rejected** (from any source but "error", or a "lookup": 0021) is final and clears the error flag, also over a
      Rejected that an error reported first. A later error doesn't reopen it.
    - **O6, an error's Rejected on an order with fills** is never final: the order is PartiallyFilled, or Filled when the
      fills cover its quantity, whichever came first. An order with a permanent reference still goes Unknown and is asked

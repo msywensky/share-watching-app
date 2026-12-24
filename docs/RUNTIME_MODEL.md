@@ -122,8 +122,8 @@ Each live struct is mapped to its `orm.json` entity, or marked ephemeral (not in
 **Rule:** the in-memory order state is a function of the journal's `order_op` and `order_event` rows, and nothing else
 changes it. The state after a restart must equal the state the running app had, with one exception made on purpose: an order
 that isn't in a final state is **Unknown** after a restart until the broker reports it (the app doesn't claim that an order
-still works on its own word). Its fills are the same. The rule is about the state and the fills: `request` is restored as last
-sent, so a finished order's quantity or price can differ from what the broker last reported (0021, "Seen and left").
+still works on its own word). Its fills are the same. A finished order's `request` is restored as the broker last described
+it; an unfinished one's as last sent, with the larger quantity kept in `net_floor` until the broker describes it.
 
 **Status: true since DE9 (decision 0021, 2026-12-24).**
 - **Verified:** only `OrderService` mutates `TrackedOrder`. UI code gets `const` access (see the table above). No UI
@@ -131,7 +131,7 @@ sent, so a finished order's quantity or price can differ from what the broker la
   `DemoBroker::publish_order` and `publish_exec`, and Alpaca's `publish_update` and `publish_execution`)
   and never touch `TrackedOrder`.
 - **Verified:** the state itself is assigned only in `src/trading/order_state.cpp`, for the running app (`TrackedOrder`) and for
-  the replay (`JournalOrder`), by one rule (`fold_state`): a final state stays, except a Rejected that only an error report said;
+  the replay (`JournalOrder`), by one rule (`fold_state`): a final state stays, except a Rejected that only an error report, or a lookup that found nothing, said;
   the broker's own Rejected is final (O5); an error's Rejected never ends an order that has fills (O6). `OrderService` decides
   what an event is about, and journals each state it decides itself as a local event.
 - **The fields of `TrackedOrder`:**

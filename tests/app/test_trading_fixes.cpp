@@ -1173,6 +1173,13 @@ TEST_CASE("a replacement the broker never took undoes the pending change on the 
     REQUIRE(rig.spin_until([&] { return rig.order(ref).state == OrderState::Working; }, 3000));
     CHECK_FALSE(rig.order(ref).pending_amend.has_value());
     CHECK(rig.order(ref).request.quantity == Catch::Approx(10));  // the change is not shown as made
+    CHECK(rig.order(new_ref).state == OrderState::Rejected);
+    // The lookup came too early: the replacement works after all, and the broker's word stands.
+    u.source = "order_status";
+    u.state = OrderState::Working;
+    u.message.clear();
+    rig.hub.publish(market::OrdersTopic{"demo"}, u);
+    CHECK(rig.spin_until([&] { return rig.order(new_ref).state == OrderState::Working; }, 3000));
 }
 
 // ================================================================ C5: a cancel the broker doesn't confirm

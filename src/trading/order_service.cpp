@@ -74,10 +74,13 @@ double position_multiplier(const market::Position& p) { return p.multiplier > 1 
 bool still_open(const TrackedOrder& o) { return pending_or_working(o.state) || (o.state == OrderState::Unknown && !o.resolved); }
 // What it can still fill: the larger of its quantity and an unconfirmed amend's, less what has filled.
 double open_qty(const TrackedOrder& o) { return std::max(0.0, o.largest_quantity() - o.filled()); }
+// A fill a status of this run reported before its execution: perhaps not in the broker's positions yet, and not in open_qty
+// either once the order ended, or while filled() goes by the status alone.
+double status_only(const TrackedOrder& o) { return o.executions.empty() || !still_open(o) ? o.status_ahead() : 0.0; }
 // What an order still uses, for the cover sums: what it can still fill while it is open, and what it filled after the
 // position list's time (not in the positions yet; the same lag the covered-close netting allows for).
 double cover_qty(const TrackedOrder& o, Millis positions_as_of) {
-    double qty = still_open(o) ? open_qty(o) : 0.0;
+    double qty = (still_open(o) ? open_qty(o) : 0.0) + status_only(o);
     for (const auto& [id, x] : o.executions)
         if (x.received > positions_as_of) qty += x.qty;
     return qty;
@@ -473,13 +476,8 @@ double OrderService::closable(const QString& broker_id, const QString& account, 
         if (o.request.instrument.code.compare(symbol, Qt::CaseInsensitive) != 0 || o.request.side != closing) continue;
         for (const auto& [id, x] : o.executions)
             if (x.received > as_of) held_back += x.qty;
-        if (o.order_ref == exclude_ref) continue;
-        if (!(pending_or_working(o.state) || (o.state == OrderState::Unknown && !o.resolved))) {
-            // Out of the working netting (Filled, Cancelled, ...): but a fill the status reported before its execution
-            // arrived is in neither the executions above nor, perhaps, the positions yet.
-            held_back += o.status_ahead();
-            continue;
-        }
+        held_back += status_only(o);
+        if (o.order_ref == exclude_ref || !still_open(o)) continue;
         // A bracket's exits count once per bracket, below (B2).
         if (market::is_exit(o.request.bracket_role)) continue;
         // An amend the broker hasn't confirmed may still land: the larger quantity counts until it is known.
@@ -2387,6 +2385,7 @@ QString OrderService::bracket_size_flag(const QString& bracket_id, const Tracked
         if (o.broker != e->broker || o.account != e->account || o.request.instrument.code.compare(sym, Qt::CaseInsensitive) != 0) continue;
         for (const auto& [id, x] : o.executions)
             if (x.received > as_of) held_qty += o.request.side == entry_side ? x.qty : -x.qty;
+        held_qty += o.request.side == entry_side ? status_only(o) : -status_only(o);
         if (!live(o) || market::is_exit(o.request.bracket_role)) continue;
         const double rest = open_qty(o);
         if (o.request.side == exit_side) closing += rest;
@@ -2633,6 +2632,13 @@ void OrderService::clear_pending_amend(TrackedOrder& o) {
     o.net_floor = 0;
 }
 
+void OrderService::end_pending_amend(TrackedOrder& o, OrderState ended) {
+    // Filled at exactly the amend's quantity: the amend had landed, though no details said so.
+    if (ended == OrderState::Filled && o.pending_amend && std::abs(std::max(o.filled(), o.status_filled) - o.pending_amend->quantity) < kEps)
+        o.request = *o.pending_amend;
+    clear_pending_amend(o);
+}
+
 void OrderService::restore_pending(TrackedOrder& o, const QString& message) {
     // Only an order that still shows a pending state is put back: one that has since ended, or gone Unknown, is left as
     // it is (the flags above are already cleared).
@@ -2691,6 +2697,26 @@ void adopt_changed_type(TrackedOrder& o, const market::OrderDetails& d) {
     o.request.stop_price = market::has_stop(d.type) ? d.stop_price : kNaN;
     if (d.quantity > 0) o.request.quantity = d.quantity;
     o.changed_outside = true;
+}
+
+// A finished order as the running app showed it: an amend the broker never confirmed isn't part of it, and what the broker
+// described is. An amend changes a quantity, prices or a trigger's level, nothing else. (An order that isn't finished keeps
+// what was last sent, until the broker describes it.)
+void take_described(market::OrderRequest& r, const JournalOrder& j) {
+    // Filled at exactly what was last sent, or for more than was placed: the last amend landed, whoever said so.
+    if (j.state == OrderState::Filled && std::abs(j.filled - r.quantity) < kEps) return;
+    const bool described = j.described && j.described->type == r.type;
+    if (!described && j.filled > j.placed.quantity + kEps) return;
+    r.quantity = j.placed.quantity;
+    r.limit_price = j.placed.limit_price;
+    r.stop_price = j.placed.stop_price;
+    if (r.trigger && j.placed.trigger) r.trigger->price = j.placed.trigger->price;
+    if (!described) return;
+    const auto& d = *j.described;
+    if (d.quantity > 0) r.quantity = d.quantity;
+    if (std::isfinite(d.limit_price)) r.limit_price = d.limit_price;
+    if (std::isfinite(d.stop_price)) r.stop_price = d.stop_price;
+    if (r.trigger && d.trigger && market::valid_price(d.trigger->price)) r.trigger->price = d.trigger->price;
 }
 
 // What an outside order's details tell: the whole of them, every time they arrive (an order changed in TWS keeps
@@ -2858,7 +2884,7 @@ void OrderService::on_update(const QString& broker_id, const market::OrderUpdate
             o->amend_waiting = false;
             if (next == OrderState::Submitting) next = OrderState::Working;
         } else if (terminal(next)) {
-            clear_pending_amend(*o);
+            end_pending_amend(*o, next);
         }
     }
     if (cur == OrderState::PendingCancel && live_next) {
@@ -2877,7 +2903,7 @@ void OrderService::on_update(const QString& broker_id, const market::OrderUpdate
         // that details which aren't an unconfirmed amend's are not proof that the amend failed: it stays pending (and in
         // the netting, as the larger quantity) until the details match it, the order ends, or an error refuses it.
         if (terminal(next)) {
-            clear_pending_amend(*o);
+            end_pending_amend(*o, next);
         } else if (o->app_owned && u.details && live_next && u.details->quantity > 0 && u.details->type != o->request.type) {
             // The broker reports another type than the app sent: the order was changed outside the app (an app amend
             // never changes the type). Show the broker's order and stop amending it; a pending amend can't land now.
@@ -3002,7 +3028,7 @@ void OrderService::on_execution(const QString& broker_id, const market::Executio
     const bool moved = apply_fills(*o).moved;
     if (moved || !(terminal(before) || pending_state(before))) {
         o->resolved = false;
-        if (terminal(o->state)) clear_pending_amend(*o);
+        if (terminal(o->state)) end_pending_amend(*o, o->state);
     }
     // The state the fills moved the order to is journaled: the replay folds state events, and an order filled by its
     // executions alone (the Filled status lost with the connection) must reload as filled, not as it was before.
@@ -3194,7 +3220,9 @@ TrackedOrder OrderService::from_journal(const JournalOrder& j) const {
     if (j.reported && j.reported->type != o.request.type) adopt_changed_type(o, *j.reported);
     else if (j.reported && o.app_owned && conditions_changed(o.request, *j.reported)) adopt_changed_conditions(o, *j.reported);
     apply_restore(o, j);
-    if (!terminal(o.state)) {
+    if (terminal(o.state)) {
+        if (!o.changed_outside || o.conditions_outside) take_described(o.request, j);
+    } else {
         o.resolved = j.state == OrderState::Unknown && j.resolved;
         o.maybe_sent = !j.last_op_dispatched;
         if (o.message.isEmpty() || !o.resolved)

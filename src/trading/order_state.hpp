@@ -30,6 +30,8 @@ struct StateFold {
 //    it. Any other error can be about something else.
 //  - So does what the app decided after the error (a refused change undone, an acknowledged order set aside as Unknown).
 //  - The broker's own Rejected clears the error flag, and no later error reopens it (O5).
+//  - A "lookup" that found no order isn't the broker rejecting one: it may have been too early (Alpaca registering a
+//    replacement just after). Its Rejected gives way to the broker's evidence as an error's does.
 //  - Inactive-style statuses arrive as Unknown, which is not final, so working evidence after them applies freely.
 StateFold fold_state(market::OrderState cur, bool cur_from_error, market::OrderState event, const QString& source);
 // Working, PartiallyFilled or Filled: states that say the order exists at the broker.

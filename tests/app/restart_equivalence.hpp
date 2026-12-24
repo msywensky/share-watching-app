@@ -17,8 +17,9 @@
 namespace swa_test {
 
 // Every order of the app that `live` holds, against the journal read afresh: the fills always, the state and its error flag
-// when it is final, else Unknown (the app doesn't claim an order still works until the broker says so).
-inline void check_loaded(const swa::orders::OrderService& live, swa::orders::OrderJournal& journal) {
+// when it is final, else Unknown (the app doesn't claim an order still works until the broker says so). `described`: a real
+// broker (or the demo) described every order, so a finished one's quantity and limit are compared too.
+inline void check_loaded(const swa::orders::OrderService& live, swa::orders::OrderJournal& journal, bool described = false) {
     using swa::market::order_state_key;
     journal.flush();
     swa::hub::DataHub quiet;
@@ -32,6 +33,10 @@ inline void check_loaded(const swa::orders::OrderService& live, swa::orders::Ord
         const bool final_state = swa::market::order_state_terminal(a.state);
         CHECK(order_state_key(b->state).toStdString() == order_state_key(final_state ? a.state : swa::market::OrderState::Unknown).toStdString());
         CHECK(b->final_from_error == (final_state && a.final_from_error));
+        if (final_state && described) {
+            CHECK(b->request.quantity == Catch::Approx(a.request.quantity));
+            if (std::isfinite(a.request.limit_price)) CHECK(b->request.limit_price == Catch::Approx(a.request.limit_price));
+        }
         CHECK(b->resolved == (!final_state && a.resolved));
         CHECK(b->corrected == a.corrected);
         // Never less than the running app counts on: fills that cover a smaller quantity would end the order too early.
@@ -175,7 +180,7 @@ inline void restart_equivalence(BrokerTarget& t) {
         INFO(ref.toStdString());
         CHECK(market::order_state_key(state(ref)).toStdString() == market::order_state_key(was).toStdString());
     }
-    check_loaded(*svc, *journal);
+    check_loaded(*svc, *journal, true);
 }
 
 }  // namespace swa_test

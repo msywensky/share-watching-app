@@ -41,14 +41,15 @@ bool outranks_error_rejection(OrderState event, bool event_is_error) {
 
 StateFold fold_state(OrderState cur, bool cur_from_error, OrderState event, const QString& source) {
     const bool error = source == "error";
-    if (!market::order_state_terminal(cur)) return {event, event == OrderState::Rejected && error};
+    const bool unsure = error || source == "lookup";  // its Rejected isn't the broker's own word
+    if (!market::order_state_terminal(cur)) return {event, event == OrderState::Rejected && unsure};
     if (cur != OrderState::Rejected || !cur_from_error) return {cur, false};
     if (outranks_error_rejection(event, error)) return {event, false};
     // The app itself putting the order back to something live (a refused change undone, or an error on an acknowledged
     // order set aside as Unknown): what the app decided after the error stands over the error.
     if (source == "local" && !market::order_state_terminal(event)) return {event, false};
     // O5: the broker's own word that it rejected the order makes the error's Rejected final.
-    return {cur, event != OrderState::Rejected || error};
+    return {cur, event != OrderState::Rejected || unsure};
 }
 
 std::optional<OrderState> fill_state(double filled, double quantity) {

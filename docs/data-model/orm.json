@@ -305,7 +305,7 @@
       "name": "Source",
       "sql_type": "TEXT",
       "where": "order_event.source",
-      "note": "order_status, open_order, completed_order, execution, commission, error, local, lookup. lookup is Alpaca's answer that a replacement doesn't exist (a lookup by client order id found none after an unclear amend reply): its rejected is final, like a broker status (fold_state lets later evidence outrank only a rejected that an error reported). local is a state the app decided: submitting at the send, rejected for a refused dispatch, unknown at a timeout or a resolution, a state restored after a refused change, and the partially_filled or filled that an order's executions moved it to (OrderService::on_execution through journal_local), so the replay reaches the state the app held."
+      "note": "order_status, open_order, completed_order, execution, commission, error, local, lookup. lookup is Alpaca's answer that a replacement doesn't exist (a lookup by client order id found none after an unclear amend reply): it may have come too early, so later broker evidence outranks its rejected, as it does an error's (fold_state). local is a state the app decided: submitting at the send, rejected for a refused dispatch, unknown at a timeout or a resolution, a state restored after a refused change, and the partially_filled or filled that an order's executions moved it to (OrderService::on_execution through journal_local), so the replay reaches the state the app held."
     },
     {
       "name": "ExecId",

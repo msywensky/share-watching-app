@@ -178,7 +178,7 @@ The fields of `TrackedOrder`:
 
 | Class | Fields |
 |---|---|
-| Persisted, from the order's ops | `order_ref`, `broker`, `account`, `paper`, `request` (as last sent: see "Seen and left"), `client_id`, `last_op`, `replaces`, `created`, `dispatched` |
+| Persisted, from the order's ops | `order_ref`, `broker`, `account`, `paper`, `request` (as last sent; a finished order as the broker last described it), `client_id`, `last_op`, `replaces`, `created`, `dispatched` |
 | Persisted, from its events | `state` (Unknown when not final), `final_from_error`, `broker_status`, `message`, `broker_order_id`, `perm_ref`, `executions` (without `received`, the time this run got them), `updated`; `status_filled` was not restored (O4) |
 | Derived when read | `app_owned` (true: only the app's orders have ops), `changed_outside`, `conditions_outside` (the last report's details against the request), `maybe_sent` (not dispatched), `resolved` (the last status is the app's "resolved"), `pending_amend` and `net_floor` (an amend that may not have landed) |
 | Runtime only, reset | `warning` (its text is in the event's message), `amend_waiting`, `pending_cancel`, `before_change`, `replaced_by` (comes back with the broker's report), `checked`, `reconcile_mark` |
@@ -406,11 +406,15 @@ The closes above were left to the next full rebuild, which also showed a cash-se
     and closed only the part it knew.
   - **"Resolved" comes back only when nothing followed it:** a later state that isn't Unknown ends it in the replay, as in the app.
   - The tests' restart now starts with an empty hub, as a new process does.
-- **Seen and left** (older than DE9, by reading, not reproduced):
-  - **A finished order can show another quantity or price after a restart.** `request` is read as last sent, not as the broker last
-    reported it: after a refused amend from 10 to 12, a filled 10 shows as 10 of 12. The state and the fills are right. An order that
-    isn't finished is corrected by the broker's next report.
-  - A status's first fill on a working order, before its execution, isn't held back from the shares free to close for the moment
-    between the two.
-  - Alpaca: a replacement that a lookup doesn't find is Rejected for good; if Alpaca registered it just after, its reports would be
-    ignored.
+- **Then the rest of the reviews' findings** (asked for by the owner, 2026-12-24), all older than DE9:
+  - **A finished order keeps its quantity and prices over a restart:** what the broker last described while it worked, else what
+    was placed. Before, it showed the last amend sent, also a refused one (a filled 10 as 10 of 12). An amend that only the fill
+    confirms (Filled at exactly its quantity) is shown as made, live too.
+  - **A status's fill whose execution hasn't come is held back from the shares free to close** (and counted in the cover sums)
+    while the order still works, as it was for an ended one.
+  - **A lookup that finds no order isn't the broker rejecting it.** This narrows O5's "any source but error": the Rejected of a
+    replacement Alpaca didn't have yet gives way to Alpaca's later reports, as an error's does.
+  - A report after a final state no longer changes the message a restart shows.
+- **Left as it is:** an order that its fills keep alive after an error's Rejected (O6), and that the broker then doesn't list, stays
+  PartiallyFilled until the next start, when it is Unknown and can be marked resolved. It holds shares back meanwhile, the safe
+  side, and needs an error on an order the broker filled without ever acknowledging it.
