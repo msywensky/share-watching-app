@@ -340,6 +340,11 @@ out of the default run, the layout code is named by function, and the documents'
   - every layout preset (`MainWindow::apply_layout_preset`, which sizes the side panels through `size_side_panels`);
   - the watchlist floated;
   - the side column at its narrowest.
+
+  *As it went (2026-12-24):* the presets and the narrowest side column keep the clamp at 1400 x 900, and the test
+  checks them. A short window with the side panels stacked, or a floating watchlist, can give the panel less than the
+  chart and the table need, and then the chart's bottom is cut off: the docking library gives every panel a 60 x 40
+  minimum. The owner chose to record it as a known limit rather than change the library (0022, "As built in W3").
 - **Documents:**
   - `USER_JOURNEYS.md`: a new section, "Journey 10: the watchlist's chart", a step table as Journey 9's (no
     `user2.db` rows; the workspace on save). Like Journey 6 it trades nothing. The scope paragraph names it, and §6
