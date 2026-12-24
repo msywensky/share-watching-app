@@ -15,12 +15,17 @@
 #include <QDir>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QLayout>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSpinBox>
+#include <QScreen>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QStandardItemModel>
 #include <QTimer>
+#include <QToolButton>
 #include <QWheelEvent>
 
 #include <array>
@@ -42,6 +47,7 @@
 #include "ui/order_ticket.hpp"
 #include "ui/orders_panel.hpp"
 #include "ui/quick_trade.hpp"
+#include "ui/ui_font.hpp"
 
 using namespace swa;
 using namespace swa_test;
@@ -1649,6 +1655,209 @@ TEST_CASE("Quick Trade names the leg of a bracket the broker rejected", "[quickt
     CHECK(u.qt->status_text().startsWith("Rejected by the broker: BUY "));
 }
 
+// ---------------------------------------------------------------- QB4: the two extra rows at every font size
+
+namespace {
+
+// The app's font (Settings → Appearance) for as long as it is in scope, set as the app sets it.
+struct FontSize {
+    QFont before{qApp->font()};
+    explicit FontSize(double pt) { set(pt); }
+    static void set(double pt) {
+        ui::UiFont f;
+        f.size = pt;
+        f.family = qEnvironmentVariable("SWA_SCREENSHOT_FONT");  // the review pictures in a real font, e.g. "Segoe UI"
+        ui::apply_ui_font(f);
+    }
+    ~FontSize() {
+        ui::apply_ui_font({});
+        qApp->setFont(before);
+    }
+};
+
+// Nothing the panel shows is cut, squeezed or drawn over something else, and it is no wider than its widest row.
+void check_whole(ui::QuickTradePanel* qt) {
+    CHECK(qt->width() == qt->minimumSizeHint().width());
+    std::vector<QWidget*> shown;
+    for (auto* w : qt->findChildren<QWidget*>()) {
+        const bool leaf = qobject_cast<QLabel*>(w) || qobject_cast<QAbstractButton*>(w) || qobject_cast<QComboBox*>(w) || qobject_cast<QAbstractSpinBox*>(w);
+        if (!leaf || !w->isVisibleTo(qt)) continue;
+        if (auto* l = qobject_cast<QLabel*>(w); l && l->text().isEmpty()) continue;
+        shown.push_back(w);
+    }
+    CHECK(shown.size() > 20);
+    auto where = [qt](QWidget* w) { return QRect(w->mapTo(qt, QPoint(0, 0)), w->size()); };
+    for (std::size_t i = 0; i < shown.size(); ++i) {
+        QWidget* w = shown[i];
+        INFO(w->objectName().toStdString() << " " << w->width() << "x" << w->height());
+        auto* l = qobject_cast<QLabel*>(w);
+        if (l && l->wordWrap()) {
+            CHECK(l->height() >= l->heightForWidth(l->width()));
+        } else {
+            CHECK(w->height() >= w->minimumSizeHint().height());
+            // A number box is as wide as the number it shows (fit_width), not as the longest its range allows.
+            if (auto* box = qobject_cast<ui::LadderSpinBox*>(w)) CHECK(box->width() >= box->width_for(box->text()));
+            else if (!qobject_cast<QAbstractSpinBox*>(w)) CHECK(w->width() >= w->minimumSizeHint().width());
+        }
+        CHECK(where(w).left() >= 0);
+        CHECK(where(w).right() < qt->width());
+        for (std::size_t k = i + 1; k < shown.size(); ++k) {
+            INFO("beside " << shown[k]->objectName().toStdString());
+            CHECK_FALSE(where(w).intersects(where(shown[k])));
+        }
+    }
+}
+
+// A confirmation shows every word: each label is as large as its text, the dialog fits the screen with the account strip,
+// the countdown and the buttons in view, and what doesn't fit between them can be scrolled to.
+void check_whole(QDialog* d) {
+    spin(30);  // the scroll area lays its text out over a few turns
+    const QRect screen = d->screen()->availableGeometry();
+    CHECK(d->width() <= screen.width());
+    CHECK(d->height() <= screen.height());
+    auto* area = d->findChild<QScrollArea*>("confirm_scroll");
+    REQUIRE(area);
+    // Sideways only when the dialog is already as wide as the screen (the test's is 800 px).
+    if (d->width() < screen.width() - 16) CHECK(area->horizontalScrollBar()->maximum() == 0);
+    CHECK(area->horizontalScrollBar()->maximum() >= area->widget()->width() - area->viewport()->width());
+    CHECK(area->verticalScrollBar()->maximum() >= area->widget()->height() - area->viewport()->height());
+    int seen = 0;
+    for (auto* w : d->findChildren<QWidget*>()) {
+        auto* l = qobject_cast<QLabel*>(w);
+        auto* b = qobject_cast<QPushButton*>(w);
+        if ((!l && !b) || !w->isVisibleTo(d)) continue;
+        ++seen;
+        INFO((l ? l->text() : b->text()).toStdString() << " " << w->width() << "x" << w->height());
+        if (l && l->wordWrap()) {
+            CHECK(l->height() >= l->heightForWidth(l->width()));
+        } else {
+            CHECK(w->width() >= w->minimumSizeHint().width());
+            CHECK(w->height() >= w->minimumSizeHint().height());
+        }
+        if (!area->widget()->isAncestorOf(w)) CHECK(d->rect().contains(QRect(w->mapTo(d, QPoint(0, 0)), w->size())));
+    }
+    CHECK(seen > 8);
+}
+
+}  // namespace
+
+TEST_CASE("Quick Trade's TP / SL rows are whole at every font size, in both bases", "[quicktrade][tpsl][font]") {
+    for (const double pt : {ui::UiFont::kMinSize, 9.0, 14.0, ui::UiFont::kMaxSize}) {
+        DYNAMIC_SECTION(pt << " pt") {
+            FontSize font(pt);
+            TpslUi u;
+            // In a scroll area, as in the chain window.
+            QScrollArea area;
+            area.setWidgetResizable(true);
+            area.setWidget(u.qt.release());
+            auto* qt = qobject_cast<ui::QuickTradePanel*>(area.widget());
+            struct Back {  // the rig deletes the panel before the services it reads
+                TpslUi& u;
+                QScrollArea& a;
+                ~Back() { u.qt.reset(static_cast<ui::QuickTradePanel*>(a.takeWidget())); }
+            } back{u, area};
+            area.resize(1200, 300);
+            area.show();
+            qt->load(u.call, ui::Follow::Ask);
+            REQUIRE(wait_for([&] { return qt->form()->contract().has_value(); }));
+            const QString long_held = "1,000 contracts · 1,000 in TP/SL · 1,000 in other sells";
+            for (const auto basis : {TpslBasis::Premium, TpslBasis::Stock}) {
+                qt->set_tpsl(true);
+                if (qt->tpsl_basis() != basis) REQUIRE(qt->choose_basis(basis));
+                if (basis == TpslBasis::Stock) REQUIRE(wait_for([&] { return qt->underlying_form()->contract().has_value(); }));
+                spin(50);
+                INFO((basis == TpslBasis::Premium ? "option price" : "stock price"));
+                check_whole(qt);
+            }
+            // A level on the wrong side: the refusal under the buttons, wrapped.
+            TpslUi::type(qt->sl_box(), 150);
+            spin(50);
+            check_whole(qt);
+            qt->held_label()->setText(long_held);  // the longest line the panel can show
+            spin(50);
+            check_whole(qt);
+        }
+    }
+}
+
+TEST_CASE("a new font size reaches Quick Trade while it is open with TP / SL on, and goes back", "[quicktrade][tpsl][font]") {
+    FontSize font(9.0);
+    TpslUi u;
+    u.load(u.call);
+    u.on(TpslBasis::Premium);
+    spin(50);
+    const int before = u.qt->width();
+    FontSize::set(ui::UiFont::kMaxSize);
+    spin(50);
+    CHECK(u.qt->width() > before);
+    u.qt->resize(u.qt->width(), u.qt->layout()->heightForWidth(u.qt->width()));
+    spin(20);
+    check_whole(u.qt.get());
+    FontSize::set(9.0);
+    spin(50);
+    CHECK(u.qt->width() == before);
+    check_whole(u.qt.get());
+}
+
+TEST_CASE("Quick Trade's confirmations show every word at larger fonts, scrolling when the screen is too small", "[quicktrade][tpsl][font]") {
+    const double pt = GENERATE(9.0, 14.0, 20.0);
+    INFO(pt << " pt");
+    FontSize font(pt);
+    {
+        TpslUi u;
+        u.load(u.call);
+        int seen = 0;
+        u.qt->on_confirm_dialog = [&](ui::OrderConfirmDialog* d) {
+            QTimer::singleShot(0, d, [&, d] {
+                ++seen;
+                check_whole(d);
+                d->reject();
+            });
+        };
+        u.qt->buy_button()->click();
+        CHECK(seen == 1);
+    }
+    for (const auto basis : {TpslBasis::Premium, TpslBasis::Stock}) {
+        TpslUi u;
+        u.load(u.call);
+        u.on(basis);
+        u.ack_all();
+        INFO(u.codes().join(", ").toStdString());
+        REQUIRE(u.qt->buy_button()->isEnabled());
+        u.answer(false, [&](ui::BracketConfirmDialog* d) {
+            check_whole(d);
+            CHECK(d->focusWidget() != d->place_button());
+        });
+        u.qt->buy_button()->click();
+        CHECK(u.in_exec == 1);
+        CHECK(u.router->brackets.empty());
+    }
+}
+
+TEST_CASE("a bracket's confirmation that expires while it is open stays whole", "[quicktrade][tpsl][font]") {
+    const double pt = GENERATE(9.0, 20.0);
+    FontSize font(pt);
+    orders::BracketConfirmation c;
+    c.account = "DEMO001";
+    c.paper = market::PaperFlag::Paper;
+    c.expires_at = 1'000;
+    for (auto& leg : c.legs) {
+        leg.instrument.code = "AAA";
+        leg.quantity = 1;
+        leg.limit_price = leg.stop_price = 100;
+    }
+    Millis now = 0;
+    ui::BracketConfirmDialog d(c, {}, [&now] { return now; });
+    d.show();
+    spin(20);
+    check_whole(&d);
+    now = 2'000;  // the countdown gives way to a longer line
+    REQUIRE(wait_for([&] { return !d.place_button()->isEnabled(); }));
+    spin(20);
+    CHECK(d.countdown()->text().startsWith("This confirmation expired."));
+    check_whole(&d);
+}
+
 TEST_CASE("Quick Trade TP / SL screenshots for review", "[.screenshot]") {
     const QString out = qEnvironmentVariable("SWA_SCREENSHOT_DIR", QDir::tempPath());
     for (const bool dark : {true, false}) {
@@ -1675,5 +1884,32 @@ TEST_CASE("Quick Trade TP / SL screenshots for review", "[.screenshot]") {
             u.qt->grab().save(out + QString("/quicktrade-tpsl-stock-%1.png").arg(dark ? "dark" : "light"));
         }
         qApp->setPalette(old);
+    }
+    for (const double pt : {ui::UiFont::kMinSize, 9.0, 12.0, 14.0, 18.0, ui::UiFont::kMaxSize}) {  // QB4
+        FontSize font(pt);
+        TpslUi u;
+        u.load(u.call);
+        for (const auto basis : {TpslBasis::Premium, TpslBasis::Stock}) {
+            u.on(basis);
+            spin(100);
+            u.qt->resize(u.qt->width(), std::max(u.qt->minimumSizeHint().height(), u.qt->heightForWidth(u.qt->width())));
+            u.qt->grab().save(out + QString("/quicktrade-tpsl-%1-%2pt.png").arg(basis == TpslBasis::Stock ? "stock" : "option").arg(pt));
+            u.ack_all();
+            u.answer(false, [&](ui::BracketConfirmDialog* d) {
+                spin(50);
+                d->grab().save(out + QString("/quicktrade-tpsl-confirm-%1-%2pt.png").arg(basis == TpslBasis::Stock ? "stock" : "option").arg(pt));
+            });
+            u.qt->buy_button()->click();
+        }
+        u.qt->set_tpsl(false);
+        u.qt->on_confirm_dialog = [&](ui::OrderConfirmDialog* d) {
+            QTimer::singleShot(0, d, [&, d] {
+                spin(50);
+                d->grab().save(out + QString("/quicktrade-confirm-%1pt.png").arg(pt));
+                d->reject();
+            });
+        };
+        spin(50);
+        u.qt->buy_button()->click();
     }
 }

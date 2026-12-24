@@ -130,7 +130,28 @@ is older than 5 s". The level boxes showed a dash while they had no level, and a
 are blank now. And Quick Trade asked IB for the option's bid and ask but never the underlying's, so the stock's quote went
 stale while its bars moved; the panel now asks for both while TP / SL is on.
 
-## QB1 paper spike (to fill in)
+## QB1 closed (owner, 2026-12-24)
 
-The questions are in the plan, QB1. Record the answers here, with no prices, contracts or ids (THIRD_PARTY_NOTICES,
-"Market data").
+The owner has tested bracket orders on IB paper enough to sign off QB1 from use. No run of the scripted spike (the hidden
+case in `test_ibproto.cpp`) is recorded, and it stays available. What that leaves:
+- **Answered on paper:** with the target cancelled, the stop doesn't stay ("QB3 as built").
+- **Not recorded:** what size IB leaves the exits at after a partial fill of the entry; what IB triggers an option stop
+  on; whether it holds the stop natively; the stop-limit child; a reconnect while the exits work.
+- **The code is unchanged by the sign-off:** IB's Option price stays on for paper accounts only
+  (`premium_option_brackets_paper_only`). Offering it on a live account is a separate decision, and the partial-fill
+  question should be answered first.
+
+## QB4 as built (2026-12-24)
+
+The window and font-size checks. The panel needed no change: with TP / SL on, in both bases, it is whole from the smallest
+to the largest font the app offers (6 to 32 pt), when the font changes while it is open, and in a narrow, short window,
+where it scrolls to BUY and SELL.
+
+**The confirmations were cut at larger fonts, and now aren't.** A fixed minimum width (560 px for a bracket, 400 for a single
+order) replaced the width the text needed, so with a larger font the exits' "When" and the loss and gain figures were cut.
+Both dialogs (Quick Trade's, the ticket's and the chart's) are now as wide as their text, up to the screen; then the long
+lines wrap, and the text scrolls between the account strip and the countdown with the buttons, which stay in view. What
+they say, their default button and their expiry are unchanged.
+
+The owner's checklist on IB paper (the plan, QB4), reported by the owner on 2026-12-24: all passed but the held line and
+SELL's count with the exits working, which is still to run (planned for 2026-12-28).

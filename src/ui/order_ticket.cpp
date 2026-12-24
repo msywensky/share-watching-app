@@ -18,6 +18,9 @@
 #include <QPainter>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QScreen>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QStyle>
 #include <QStyleOptionSpinBox>
 #include <QToolButton>
@@ -31,6 +34,7 @@
 #include "market/registry.hpp"
 #include "store/setting_keys.hpp"
 #include "store/stores.hpp"
+#include "ui/ui_font.hpp"
 
 namespace swa::ui {
 
@@ -258,6 +262,82 @@ void FitLabel::paintEvent(QPaintEvent*) {
 }
 
 // ================================================================ confirmation
+namespace {
+
+// A confirmation's text scrolls between the account strip and the countdown with the buttons, both always in view: what
+// is about to be sent is never cut, whatever the font or the screen. Returns the widget the text goes in.
+QWidget* confirm_body(QDialog* d, QVBoxLayout* v) {
+    auto* area = new QScrollArea(d);
+    area->setObjectName("confirm_scroll");
+    area->setFrameShape(QFrame::NoFrame);
+    area->setWidgetResizable(true);
+    area->setFocusPolicy(Qt::NoFocus);  // the focus starts on Back or Cancel, as it would with no scroll area
+    auto* body = new QWidget;
+    area->setWidget(body);
+    v->addWidget(area, 1);
+    return body;
+}
+
+QWidget* confirm_footer(QDialog* d, QVBoxLayout* v) {
+    auto* foot = new QWidget(d);
+    foot->setObjectName("confirm_footer");
+    v->addWidget(foot);
+    return foot;
+}
+
+// A label kept on one line, which makes the dialog as wide as it needs, until that is wider than the screen.
+constexpr const char* kWrapsLast = "wraps_last";
+
+// Sizes the dialog to its text: `base` wide with the system's font, wider for a larger one or a long line, never larger than
+// the screen (the text then wraps, and scrolls). A fixed minimum width alone cut the lines that didn't fit in it.
+void fit_confirmation(QDialog* d, int base) {
+    auto* area = d->findChild<QScrollArea*>("confirm_scroll");
+    auto* foot = d->findChild<QWidget*>("confirm_footer");
+    auto* banner = d->findChild<QLabel*>("confirm_banner");
+    if (!area || !foot || !banner) return;
+    QWidget* body = area->widget();
+    const auto labels = d->findChildren<QLabel*>();
+    for (auto* w : d->findChildren<QWidget*>()) w->ensurePolished();  // a style sheet's bold is part of the width
+    const QScreen* screen = d->parentWidget() ? d->parentWidget()->screen() : d->screen();
+    const QSize avail = screen ? screen->availableGeometry().size() : QSize(1280, 720);
+    const QSize room(avail.width() - 16, avail.height() - 48);  // the window's frame and title bar
+    const double sys = system_ui_font().pointSizeF(), pt = d->font().pointSizeF();
+    if (sys > 0 && pt > sys) base = qCeil(base * pt / sys);
+    auto needs = [&] {
+        for (QWidget* w : {body, foot}) {  // the rows' layouts too: activate() reaches the nested ones
+            w->layout()->invalidate();
+            w->layout()->activate();
+        }
+        return std::max({banner->minimumSizeHint().width(), body->minimumSizeHint().width(), foot->minimumSizeHint().width()});
+    };
+    int need = needs();
+    if (need > room.width()) {
+        for (auto* l : labels)
+            if (l->property(kWrapsLast).toBool()) l->setWordWrap(true);
+        need = needs();
+    }
+    auto tall = [](QWidget* w, int width) { return w->hasHeightForWidth() ? w->heightForWidth(width) : w->sizeHint().height(); };
+    int w = std::min(std::max(base, need), room.width());
+    int around = tall(banner, w) + tall(foot, w), text = tall(body, w);
+    int inner = w;  // the text's own width
+    if (around + text > room.height()) {  // it scrolls: room for the bar beside the text
+        const int bar = area->verticalScrollBar()->sizeHint().width();
+        w = std::min(w + bar, room.width());
+        inner = w - bar;
+        around = tall(banner, w) + tall(foot, w);
+    }
+    // Never squeezed: as wide as its longest line and as tall as it wraps there, whatever the scroll area is given.
+    const int body_need = body->layout()->totalMinimumSize().width();
+    inner = std::max(inner, body_need);
+    text = tall(body, inner);
+    body->setMinimumSize(std::min(body_need, inner), text);
+    area->setMinimumHeight(std::min(text, std::max(d->fontMetrics().height() * 3, room.height() - around)));
+    d->setMinimumWidth(w);
+    d->resize(w, std::min(around + text, room.height()));
+}
+
+}  // namespace
+
 OrderConfirmDialog::OrderConfirmDialog(const orders::Confirmation& c, const ConfirmDetails& details, std::function<Millis()> now,
                                        QWidget* parent)
     : QDialog(parent), c_(c), now_(now ? std::move(now) : std::function<Millis()>(now_ms)) {
@@ -283,11 +363,12 @@ OrderConfirmDialog::OrderConfirmDialog(const orders::Confirmation& c, const Conf
     banner->setAlignment(Qt::AlignCenter);
     const QColor strip = live ? QColor(kLiveColour) : paper ? QColor(kPaperColour) : mix(win, text, 0.4);
     banner->setStyleSheet(QString("background: %1; color: white; font-weight: bold; padding: 10px 16px;").arg(strip.name()));
+    banner->setProperty(kWrapsLast, true);
     v->addWidget(banner);
 
-    auto* body = new QWidget(this);
+    auto* body = confirm_body(this, v);
     auto* bv = new QVBoxLayout(body);
-    bv->setContentsMargins(20, 16, 20, 16);
+    bv->setContentsMargins(20, 16, 20, 10);
     bv->setSpacing(10);
     auto* head = new QLabel(QString("<b style='color:%1'>%2</b> <b>%3 %4</b>")
                                 .arg(side_colour.name(), sell ? "SELL" : "BUY", fmt::quantity(r.quantity, fmt::kShareDecimals),
@@ -345,18 +426,22 @@ OrderConfirmDialog::OrderConfirmDialog(const orders::Confirmation& c, const Conf
         note->setStyleSheet(QString("color: %1;").arg(muted.name()));
         bv->addWidget(note);
     }
-    countdown_ = new QLabel(body);
+    auto* foot = confirm_footer(this, v);
+    auto* fv = new QVBoxLayout(foot);
+    fv->setContentsMargins(20, 0, 20, 16);
+    fv->setSpacing(10);
+    countdown_ = new QLabel(foot);
     countdown_->setObjectName("confirm_countdown");
     countdown_->setWordWrap(true);
     countdown_->setStyleSheet(QString("color: %1;").arg(muted.name()));
-    bv->addWidget(countdown_);
+    fv->addWidget(countdown_);
     auto* row_buttons = new QHBoxLayout();
     row_buttons->setSpacing(10);
-    auto* cancel = new QPushButton("Cancel", body);
+    auto* cancel = new QPushButton("Cancel", foot);
     cancel->setStyleSheet(QString("QPushButton { background: transparent; border: 1px solid %1; border-radius: 6px; padding: 8px 20px; }"
                                   "QPushButton:hover { border-color: %2; }")
                               .arg(border.name(), muted.name()));
-    place_ = new QPushButton(amend ? "Modify order" : "Place order", body);
+    place_ = new QPushButton(amend ? "Modify order" : "Place order", foot);
     place_->setObjectName("confirm_place");
     place_->setStyleSheet(action_button_style(side_colour, palette()));
     place_->setAutoDefault(false);
@@ -364,9 +449,7 @@ OrderConfirmDialog::OrderConfirmDialog(const orders::Confirmation& c, const Conf
     row_buttons->addStretch(1);
     row_buttons->addWidget(cancel);
     row_buttons->addWidget(place_);
-    bv->addLayout(row_buttons);
-    v->addWidget(body);
-    setMinimumWidth(400);
+    fv->addLayout(row_buttons);
     connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
     connect(place_, &QPushButton::clicked, this, [this] {
         if (!expired()) accept();
@@ -375,6 +458,7 @@ OrderConfirmDialog::OrderConfirmDialog(const orders::Confirmation& c, const Conf
     connect(&timer_, &QTimer::timeout, this, &OrderConfirmDialog::tick);
     timer_.start();
     tick();
+    fit_confirmation(this, 400);
 }
 
 bool OrderConfirmDialog::expired() const { return now_() > c_.expires_at; }
@@ -385,6 +469,7 @@ void OrderConfirmDialog::tick() {
         countdown_->setText("This confirmation expired. Nothing was transmitted: check the ticket and submit again.");
         place_->setEnabled(false);
         timer_.stop();
+        fit_confirmation(this, 400);  // the text is longer
         return;
     }
     countdown_->setText(QString("Expires in %1 s").arg(left));
@@ -411,10 +496,11 @@ BracketConfirmDialog::BracketConfirmDialog(const orders::BracketConfirmation& c,
     banner->setAlignment(Qt::AlignCenter);
     const QColor strip = live ? QColor(kLiveColour) : paper ? QColor(kPaperColour) : mix(win, text, 0.4);
     banner->setStyleSheet(QString("background: %1; color: white; font-weight: bold; padding: 10px 16px;").arg(strip.name()));
+    banner->setProperty(kWrapsLast, true);
     v->addWidget(banner);
-    auto* body = new QWidget(this);
+    auto* body = confirm_body(this, v);
     auto* bv = new QVBoxLayout(body);
-    bv->setContentsMargins(20, 16, 20, 16);
+    bv->setContentsMargins(20, 16, 20, 10);
     bv->setSpacing(10);
     // B10: an option bracket's exits wait for the underlying's price (each carries its trigger). QB2: a premium bracket's
     // exits are on the option's own price, with no trigger.
@@ -427,6 +513,7 @@ BracketConfirmDialog::BracketConfirmDialog(const orders::BracketConfirmation& c,
     head->setObjectName("confirm_summary");
     head->setFont(scaled(font(), 1.4, false));
     head->setTextFormat(Qt::RichText);
+    head->setProperty(kWrapsLast, true);
     bv->addWidget(head);
     // One row per leg, every type by its own name and prices.
     auto* grid = new QGridLayout();
@@ -461,10 +548,12 @@ BracketConfirmDialog::BracketConfirmDialog(const orders::BracketConfirmation& c,
         for (int k = 0; k < cells.size(); ++k) {
             auto* l = new QLabel(cells[k], body);
             l->setObjectName(QString("bracket_leg_%1_%2").arg(i).arg(k));
+            if (k == 6) l->setProperty(kWrapsLast, true);
             if (k == 2) l->setStyleSheet(QString("color: %1; font-weight: bold;").arg((sell ? tones.sell : tones.buy).name()));
             grid->addWidget(l, i + 1, k);
         }
     }
+    grid->setColumnStretch(int(heads.size()) - 1, 1);  // spare room goes to When, the longest column
     bv->addLayout(grid);
     const QString how_text =
         option ? QString("Orders 2 and 3 go to %1 with order 1 and stay inactive until it fills. Then each waits at %1 for %2's %3%4 to "
@@ -494,6 +583,7 @@ BracketConfirmDialog::BracketConfirmDialog(const orders::BracketConfirmation& c,
         auto* k = new QLabel(key, body);
         k->setStyleSheet(QString("color: %1;").arg(muted.name()));
         auto* val = new QLabel(value, body);
+        val->setProperty(kWrapsLast, true);
         val->setTextInteractionFlags(Qt::TextSelectableByMouse);
         rows->addWidget(k, row, 0, Qt::AlignTop);
         rows->addWidget(val, row, 1);
@@ -531,18 +621,22 @@ BracketConfirmDialog::BracketConfirmDialog(const orders::BracketConfirmation& c,
         l->setStyleSheet(QString("color: %1; font-weight: bold;").arg(QColor(tones.warn).name()));
         bv->addWidget(l);
     }
-    countdown_ = new QLabel(body);
+    auto* foot = confirm_footer(this, v);
+    auto* fv = new QVBoxLayout(foot);
+    fv->setContentsMargins(20, 0, 20, 16);
+    fv->setSpacing(10);
+    countdown_ = new QLabel(foot);
     countdown_->setObjectName("confirm_countdown");
     countdown_->setWordWrap(true);
     countdown_->setStyleSheet(QString("color: %1;").arg(muted.name()));
-    bv->addWidget(countdown_);
+    fv->addWidget(countdown_);
     auto* row_buttons = new QHBoxLayout();
     row_buttons->setSpacing(10);
-    auto* back = new QPushButton("Back", body);
+    auto* back = new QPushButton("Back", foot);
     back->setStyleSheet(QString("QPushButton { background: transparent; border: 1px solid %1; border-radius: 6px; padding: 8px 20px; }"
                                 "QPushButton:hover { border-color: %2; }")
                             .arg(border.name(), muted.name()));
-    place_ = new QPushButton("Place 3 orders", body);
+    place_ = new QPushButton("Place 3 orders", foot);
     place_->setObjectName("confirm_place");
     place_->setStyleSheet(action_button_style(e.side == Side::Sell ? tones.sell : tones.buy, palette()));
     place_->setAutoDefault(false);
@@ -550,9 +644,7 @@ BracketConfirmDialog::BracketConfirmDialog(const orders::BracketConfirmation& c,
     row_buttons->addStretch(1);
     row_buttons->addWidget(back);
     row_buttons->addWidget(place_);
-    bv->addLayout(row_buttons);
-    v->addWidget(body);
-    setMinimumWidth(560);
+    fv->addLayout(row_buttons);
     connect(back, &QPushButton::clicked, this, &QDialog::reject);
     connect(place_, &QPushButton::clicked, this, [this] {
         if (!expired()) accept();
@@ -561,6 +653,7 @@ BracketConfirmDialog::BracketConfirmDialog(const orders::BracketConfirmation& c,
     connect(&timer_, &QTimer::timeout, this, &BracketConfirmDialog::tick);
     timer_.start();
     tick();
+    fit_confirmation(this, 560);
 }
 
 bool BracketConfirmDialog::expired() const { return now_() > c_.expires_at; }
@@ -570,6 +663,7 @@ void BracketConfirmDialog::tick() {
         countdown_->setText("This confirmation expired. Nothing was transmitted: review the bracket again.");
         place_->setEnabled(false);
         timer_.stop();
+        fit_confirmation(this, 560);  // the text is longer
         return;
     }
     countdown_->setText(QString("Expires in %1 s").arg((c_.expires_at - now_() + 999) / 1000));
