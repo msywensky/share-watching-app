@@ -527,6 +527,10 @@ TEST_CASE("IB reconciliation reads open and completed orders and the executions"
     REQUIRE(wait_for([&] { return res.has_value(); }));
     CHECK(res->ok);
     CHECK(res->sources.size() == 3);
+    // The reports reach a subscriber one queued step after the answer (OrderService::reconcile waits for it too).
+    REQUIRE(wait_for([&] {
+        return std::any_of(rig.updates.begin(), rig.updates.end(), [](const auto& u) { return u.perm_ref == "7770001"; });
+    }));
     const auto* mine = rig.last_update("ref-old");
     REQUIRE(mine);
     CHECK(mine->app_owned);

@@ -2418,6 +2418,9 @@ TEST_CASE("Quick Trade screenshots for review", "[.screens]") {
         REQUIRE(wait_for([&] { return c.qt()->form()->contract().has_value(); }));
         spin(1200);
         c.p->grab().save(dir + "/quicktrade-narrow.png");
+        c.qt()->set_tpsl(true);  // QB4
+        spin(100);
+        c.p->grab().save(dir + "/quicktrade-narrow-tpsl.png");
     }
     const QFont font = qApp->font();
     QFont big = font;
@@ -3463,6 +3466,43 @@ TEST_CASE("in a short dock Quick Trade scrolls instead of squeezing its rows", "
     spin(50);
     CHECK_FALSE(area->verticalScrollBar()->isVisible());
     CHECK(area->width() == qt->width());
+}
+
+TEST_CASE("with TP / SL on in a narrow, short window Quick Trade stays whole and scrolls to its buttons", "[trading][ui][quicktrade][tpsl][narrow]") {
+    ChainUi c;
+    auto* view = c.p->view();
+    auto* qt = c.qt();
+    c.load_call_ask();
+    c.p->resize(640, 260);
+    spin(50);
+    const int off = qt->width();
+    qt->set_tpsl(true);
+    spin(50);
+    REQUIRE(qt->tp_box()->isVisibleTo(qt));
+    auto* area = qobject_cast<QScrollArea*>(qt->parentWidget()->parentWidget());
+    REQUIRE(area);
+    auto* bar = area->verticalScrollBar();
+    CHECK(bar->isVisible());
+    CHECK(qt->width() == qt->minimumSizeHint().width());
+    CHECK(area->width() >= qt->width() + bar->width());
+    CHECK(area->mapTo(c.p.get(), QPoint(area->width(), 0)).x() <= c.p->width());  // whole in the window
+    for (QWidget* w : {static_cast<QWidget*>(qt->tp_box()), static_cast<QWidget*>(qt->sl_box()), static_cast<QWidget*>(qt->buy_button()),
+                       static_cast<QWidget*>(qt->sell_button())}) {
+        CHECK(w->height() >= w->minimumSizeHint().height());
+        CHECK(w->mapTo(qt, QPoint(w->width(), 0)).x() <= qt->width());
+    }
+    // Every row can be scrolled to, BUY and the text under it included.
+    CHECK(bar->maximum() >= qt->height() - area->viewport()->height());
+    area->ensureWidgetVisible(qt->buy_button());
+    CHECK(area->viewport()->rect().contains(QRect(qt->buy_button()->mapTo(area->viewport(), QPoint(0, 0)), qt->buy_button()->size())));
+    // The chain keeps Strike in what is left of the window.
+    const QRect strike = view->visualRect(c.p->model()->index(0, c.p->model()->strike_column()));
+    CHECK(strike.left() >= 0);
+    CHECK(strike.right() <= view->viewport()->width());
+    // Off again: the panel gives the room back.
+    qt->set_tpsl(false);
+    spin(50);
+    CHECK(qt->width() == off);
 }
 
 TEST_CASE("Quick Trade's boxes hold a price of 999.99 and the panel is no wider than its rows", "[trading][ui][quicktrade][narrow]") {

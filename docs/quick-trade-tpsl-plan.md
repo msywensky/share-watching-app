@@ -294,6 +294,8 @@ the `trading-safety-reviewer`, and their key fixes are mutation-checked. Work is
 
 ### QB1. IB paper spike: premium exits
 
+**Closed 2026-12-24:** signed off by the owner from use; what stays unanswered is in 0020, "QB1 closed".
+
 Needs the owner's go-ahead: it places paper orders. Regular hours. It can share a session with B10's paper check, whose
 item 6 (a market parent) it also answers.
 
@@ -510,6 +512,9 @@ As built (2026-12-22, `feat/quick-trade-tpsl-qb3`):
     digit made a number, so a click into the box couldn't type a level at all.
 
 ### QB4. IB polish and the owner's paper check
+
+**Window and font checks done 2026-12-24** (0020, "QB4 as built"); the owner's checklist passed but for the held line and
+SELL's count, still to run.
 
 - Narrow window and font scaling with the two extra rows. Decision 0020 "as built", RUNTIME_MODEL (the panel's new
   state), traceability, USER_JOURNEYS, STATUS.

@@ -1,6 +1,7 @@
 # Plan: Trade entry and exit overlays on charts
 
-Status: **C0 done; C1 merged (#71); C2 merged (#73); C3 merged (#74); C4 not started.** Written 2026-12-14 and checked against `main` at `262ca7d`; brought
+Status: **C0 done; C1 merged (#71); C2 merged (#73); C3 merged (#74); C4 closed by the owner's
+sign-off on 2026-12-24, without its measurements or scripted paper check (0016, "C4 closed").** Written 2026-12-14 and checked against `main` at `262ca7d`; brought
 up to date with the merged trade history (H1 to H8, #70, `fc200dc`) on 2026-12-15. The owner answered O1 to
 O4 on 2026-12-14, then O5 to O10 the same day after reviewing the mockup
 ([`docs/mockups/chart-trade-overlays.html`](mockups/chart-trade-overlays.html)); O5 and O8 changed the proposal. The plan is
@@ -424,6 +425,9 @@ Agent: ui-dev. Review: code-reviewer.
 Commit: `feat: trade entry and exit markers on charts`. **Exit:** tests pass; the owner has reviewed the screenshots.
 
 ### C4: Hardening, documents and the owner's check
+
+**Closed 2026-12-24:** the owner signed off the Trades layer from use. The items below were not carried out (0016, "C4
+closed").
 
 Agents: qa, with the dev agents fixing what it finds; code-reviewer does a final pass.
 
