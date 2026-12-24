@@ -562,6 +562,31 @@ TEST_CASE("the request scheduler shares identical requests and serves priorities
     CHECK_FALSE(s.pending("chart"));
 }
 
+TEST_CASE("a scheduler destroyed with a reply on its way never sees it", "[scheduler]") {
+    // As a real transport's replies go with its network manager. FakeHttp's used to be held by the application: one
+    // still on its way when a test ended reached the destroyed scheduler in a later test (RequestScheduler::finish).
+    int answered = 0;
+    std::shared_ptr<FakeHttp::Shared> shared;
+    {
+        auto http = std::make_unique<FakeHttp>();
+        shared = http->shared;
+        shared->handler = [](const market::HttpRequest&) {
+            market::HttpResponse r;
+            r.status = 200;
+            return r;
+        };
+        shared->delay = [](const market::HttpRequest& r) { return r.url.path() == "/late" ? 40 : 0; };
+        qint64 clock = 1'000'000;
+        market::RequestScheduler s(std::move(http), market::SchedulerRules{}, [&clock] { return clock; });
+        s.submit(sched_req("soon"), [&](const market::HttpResponse& r) { answered += r.status == 200; });
+        REQUIRE(wait_until([&] { return answered == 1; }, 1000));  // a live transport answers
+        s.submit(sched_req("late"), [&](const market::HttpResponse&) { ++answered; });
+        REQUIRE(wait_until([&] { return shared->count() == 2; }, 1000));  // sent; its answer held for 40 ms
+    }  // the scheduler and its transport go, the answer still on its way
+    spin(100);
+    CHECK(answered == 1);
+}
+
 TEST_CASE("the request scheduler keeps to its rate and pauses after a 429", "[scheduler]") {
     auto t = std::make_unique<ManualTransport>();
     auto* tp = t.get();

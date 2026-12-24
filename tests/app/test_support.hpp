@@ -272,8 +272,10 @@ bool wait_until(F done, int ms = 4000) {
 }
 
 // A scripted HTTP transport: records every request; `handler` answers (default 404). Answers are
-// delivered from the event loop, as a real transport does. The test keeps `shared` after the
-// transport is moved into a provider.
+// delivered from the event loop, as a real transport does, and never after the transport is gone, as a
+// real transport's replies go with its network manager: a scheduler destroyed with a reply on its way
+// (a test that ends before a held or next-turn answer) never sees it in a later test. The test keeps
+// `shared` after the transport is moved into a provider.
 struct FakeHttp final : market::HttpTransport {
     struct Shared {
         std::mutex m;
@@ -309,10 +311,13 @@ struct FakeHttp final : market::HttpTransport {
         market::HttpResponse r;
         if (h) r = h(req);
         else r.status = 404;
-        QTimer::singleShot(d ? d(req) : 0, qApp, [done, r] { done(r); });
+        QTimer::singleShot(d ? d(req) : 0, &replies_, [done, r] { done(r); });
     }
     // Order traffic (POST, PATCH, DELETE) is recorded and answered the same way; the request keeps its method and body.
     void send(const market::HttpRequest& req, std::function<void(market::HttpResponse)> done) override { get(req, std::move(done)); }
+
+private:
+    QObject replies_;  // the pending answers' context: destroyed with the transport, they are never delivered
 };
 
 inline market::msgpack::Value mp(const QByteArray& b) {
