@@ -393,7 +393,7 @@ QVector<JournalOrder> replay(store::Db& db, store::Stmt ops, const QString& whic
         std::map<QString, std::map<QString, market::Execution>> execs;
         std::map<QString, std::map<QString, double>> commissions;
         QSet<QString> corrected;
-        std::map<QString, double> largest;  // per order: the largest quantity any op or report gave it
+        std::map<QString, double> largest;  // per order: the largest quantity any report gave it (max_quantity has the ops')
         while (s.step()) {
             const QString ref = s.text(0);
             auto it = orders.find(ref);
@@ -415,7 +415,10 @@ QVector<JournalOrder> replay(store::Db& db, store::Stmt ops, const QString& whic
                 const auto raw = obj_of(s.text(9));
                 x.symbol = raw["symbol"].toString();
                 x.side = raw["side"].toString() == "SELL" ? market::Side::Sell : market::Side::Buy;
-                if (!x.corrects.isEmpty()) corrected.insert(x.corrects);
+                if (!x.corrects.isEmpty()) {
+                    corrected.insert(x.corrects);
+                    o.corrected.insert(x.corrects);
+                }
                 execs[ref][x.exec_id] = x;
             } else if (source == "commission") {
                 commissions[ref][s.text(4)] = s.f64(7);
@@ -424,6 +427,10 @@ QVector<JournalOrder> replay(store::Db& db, store::Stmt ops, const QString& whic
                     if (auto st = market::order_state_from_key(s.text(2))) {
                         apply(o, *st, source);
                         if (!s.is_null(14)) o.status_filled = std::max(o.status_filled, s.f64(14));
+                        // As in the app: a state other than Unknown ends "resolved". An error's alone doesn't: if it didn't end
+                        // the order either, the app's own Unknown follows it.
+                        if (*st == OrderState::Unknown) o.resolved = o.resolved || (source == "local" && s.text(3) == "resolved");
+                        else if (source != "error") o.resolved = false;
                     }
                 if (!s.is_null(3)) o.broker_status = s.text(3);
                 const auto raw = obj_of(s.text(9));

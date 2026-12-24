@@ -18,6 +18,7 @@
 #include <functional>
 #include <deque>
 #include <map>
+#include <set>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -162,17 +163,24 @@ struct TrackedOrder {
     double status_filled{0};  // what the broker's status says (counts only while no execution has arrived)
     double status_restored{0};  // the part of it read from the journal (O4): the connection's position list has it already
     std::map<QString, market::Execution> executions;  // by exec id; corrections replace what they correct
+    std::set<QString> corrected;  // the exec ids a correction replaced: the broker may report one again, and it counts no more
     double filled() const;
     double avg_fill() const;
     // Filled by a status of this run whose execution hasn't arrived: perhaps not in the broker's positions either.
     double status_ahead() const;
+    // What the broker's status reported beyond the executions held, when there are some: `filled` is then short of it. Unlike
+    // status_ahead, also for what the journal restored: the execution may never come.
+    double fills_missing() const;
     std::optional<double> commission() const;
     double remaining() const { return std::max(0.0, request.quantity - filled()); }
     // An amend sent and not yet confirmed by the broker's own details. It stays (and counts in the netting, as the larger
     // quantity) after the wait for its acknowledgement ended in Unknown, until the details match it, the order ends, or an
     // error refuses it: the broker not having changed the order yet is not proof it won't (a TWS precaution dialog).
     std::optional<market::OrderRequest> pending_amend;
-    double net_floor{0};          // after a restart: the largest quantity any recorded op asked for, until the broker's details say
+    double net_floor{0};          // after a restart: the largest quantity any recorded op asked for, or the broker last reported
+    // The most the order can be for at the broker: its quantity, or a larger one while an amend isn't confirmed. What it can
+    // still fill, and whether its fills cover it, are measured against this.
+    double largest_quantity() const;
     bool amend_waiting{false};    // the wait for the amend's (or replace's) acknowledgement is running
     bool pending_cancel{false};   // a cancel was sent and the order isn't reported cancelled yet
     market::OrderState before_change{market::OrderState::Working};  // the state before the first pending change

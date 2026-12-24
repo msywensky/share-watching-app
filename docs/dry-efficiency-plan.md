@@ -176,7 +176,7 @@ the journal replay. **Not implemented.**" Today:
 Each local transition appears to be journaled; DE9's audit confirms it write by write. The next change is a risk: a new
 transition written in one path and not the other gives a different state after a restart.
 
-**The paths already disagree** in four cases (found 2026-12-24 by reading `cfc0f3c`, not by a test):
+**The paths already disagree** in five cases (found 2026-12-24 by reading `cfc0f3c`, not by a test):
 
 | Sequence | The running app | After a restart |
 |---|---|---|
@@ -184,6 +184,7 @@ transition written in one path and not the other gives a different state after a
 | The broker's Rejected, then an error's, on an order with a permanent reference | Unknown | Rejected |
 | A partial fill, then an error's Rejected before the permanent reference is known | Rejected | PartiallyFilled, so Unknown |
 | A fill known only from the broker's status (`status_filled`) | counted by `filled()` | 0: `from_journal` doesn't restore it |
+| An error refuses one change while another is pending (found by DE9's audit) | still waiting | Rejected |
 
 The rule for which states are final is also written a third time, in SQL: `startup_read_sql` (DE7).
 

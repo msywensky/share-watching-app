@@ -91,6 +91,17 @@ struct WorkRig {
         rig.svc->set_ack_timeout_ms(3000);
         demo1 = TradeRig::stock();
         demo1.id = master.ensure(demo1);
+        open_window();
+    }
+    // The app stops and starts again on the same journal, and asks the broker for its orders.
+    void restart() {
+        w.reset();
+        rig.restart();
+        ctx.orders = rig.svc.get();
+        rig.svc->reconcile();
+        open_window();
+    }
+    void open_window() {
         w = std::make_unique<ui::ChartWindow>(ctx, "chart-working");
         w->resize(1000, 520);
         w->set_instrument(demo1);
@@ -1547,6 +1558,34 @@ TEST_CASE("Flatten refuses, cancelling nothing, while the positions predate the 
     CHECK(c.rig.broker->dispatched() == before);
     CHECK(c.rig.order(a.order_refs[1]).state == OrderState::Working);
     CHECK(c.rig.order(a.order_refs[2]).state == OrderState::Working);
+}
+
+TEST_CASE("Flatten refuses while a fill the broker reported before a restart has no execution", "[chart][working][flatten]") {
+    WorkRig c;
+    const auto r = c.working_bracket();
+    const QString entry = r.order_refs[0];
+    c.fill_entry(r, 5);
+    auto u = update_for(c.rig, entry, OrderState::PartiallyFilled);
+    u.filled = 8;  // the execution of the other three was lost with the app
+    publish(c.rig, u);
+    REQUIRE(c.rig.order(entry).filled() == 5);
+    c.rig.broker->set_position("DEMO1", 8, 9.90);
+    c.restart();
+    c.rig.wait_position("DEMO1", 8);
+    REQUIRE(c.rig.spin_until([&] {
+        return c.rig.order(entry).state == OrderState::PartiallyFilled && c.rig.order(r.order_refs[1]).state == OrderState::Working &&
+               c.rig.order(r.order_refs[2]).state == OrderState::Working;
+    }));
+    REQUIRE(c.rig.order(entry).status_ahead() == 0);
+    const int before = c.rig.broker->dispatched();
+    c.w->flatten_bracket(c.bracket_id(r));
+    CHECK(c.asked == 0);
+    CHECK_FALSE(c.w->flattening());
+    CHECK(c.w->chart_status().startsWith("Not flattened: the broker reported 8 filled on the bracket's entry, but the app has the fills of only 5"));
+    spin(100);
+    CHECK(c.rig.broker->dispatched() == before);
+    CHECK(c.rig.order(r.order_refs[1]).state == OrderState::Working);
+    CHECK(c.rig.order(r.order_refs[2]).state == OrderState::Working);
 }
 
 TEST_CASE("Flatten checks again after its question, and cancels nothing when the positions went meanwhile", "[chart][working][flatten][b8]") {

@@ -111,7 +111,7 @@ private:
 
 // An openOrder message: a limit buy of 10 TESTA at 1.5 (field 14 is the quantity, 16 the limit price).
 inline QList<QByteArray> open_order_frame(int order_id, int client_id, const QByteArray& ref, const QByteArray& status, bool what_if = false,
-                                   qint64 perm_id = 5551234) {
+                                          qint64 perm_id = 5551234) {
     QList<QByteArray> f{QByteArray::number(order_id), "111", "TESTA", "STK", "", "0", "?", "", "SMART", "USD", "TESTA", "NMS",
                         "BUY", "10", "LMT", "1.5", "0.0", "DAY", "", "DU0000001", "", "0", ref, QByteArray::number(client_id), QByteArray::number(perm_id),
                         "0", "0", "0", "", "5551234.0/DU0000001/100",

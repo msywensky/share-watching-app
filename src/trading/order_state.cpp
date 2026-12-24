@@ -58,16 +58,16 @@ std::optional<OrderState> fill_state(double filled, double quantity) {
 
 Applied apply(TrackedOrder& o, OrderState event, const QString& source) {
     const StateFold folded = fold_state(o.state, o.final_from_error, event, source);
-    const StateFold f = settle(folded, o.filled(), o.request.quantity);
+    const StateFold f = settle(folded, o.filled(), o.largest_quantity());
     return assign(o, f, f.state != folded.state);
 }
 
 Applied apply_fills(TrackedOrder& o) {
     const StateFold now{o.state, o.final_from_error};
-    StateFold f = settle(now, o.filled(), o.request.quantity);
+    StateFold f = settle(now, o.filled(), o.largest_quantity());
     const bool settled = f.state != now.state;
     if (!settled && o.state != OrderState::PendingCancel && o.state != OrderState::PendingReplace)
-        if (const auto by_fills = fill_state(o.filled(), o.request.quantity)) f = fold_state(o.state, o.final_from_error, *by_fills, "execution");
+        if (const auto by_fills = fill_state(o.filled(), o.largest_quantity())) f = fold_state(o.state, o.final_from_error, *by_fills, "execution");
     return assign(o, f, settled);
 }
 

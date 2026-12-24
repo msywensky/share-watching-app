@@ -28,6 +28,7 @@ struct StateFold {
 //  - Except a Rejected that only came from an error report (source "error"): the broker's own evidence that the order
 //    is working or filled (any event that isn't an error), or cancelled (IB's 202, which arrives as an error), outranks
 //    it. Any other error can be about something else.
+//  - So does what the app decided after the error (a refused change undone, an acknowledged order set aside as Unknown).
 //  - The broker's own Rejected clears the error flag, and no later error reopens it (O5).
 //  - Inactive-style statuses arrive as Unknown, which is not final, so working evidence after them applies freely.
 StateFold fold_state(market::OrderState cur, bool cur_from_error, market::OrderState event, const QString& source);

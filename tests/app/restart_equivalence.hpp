@@ -22,7 +22,8 @@ inline void check_loaded(const swa::orders::OrderService& live, swa::orders::Ord
     using swa::market::order_state_key;
     journal.flush();
     swa::hub::DataHub quiet;
-    const swa::orders::OrderService loaded(quiet, journal);
+    swa::orders::OrderService loaded(quiet, journal);
+    loaded.show_earlier();  // the start-up read goes by the real clock's year, and a rig has its own
     for (const auto& a : live.orders()) {
         if (!a.app_owned) continue;  // an order from outside the app has no op: it comes back with the broker's report
         INFO("order " << a.order_ref.toStdString() << " " << order_state_key(a.state).toStdString() << " filled " << a.filled());
@@ -31,6 +32,10 @@ inline void check_loaded(const swa::orders::OrderService& live, swa::orders::Ord
         const bool final_state = swa::market::order_state_terminal(a.state);
         CHECK(order_state_key(b->state).toStdString() == order_state_key(final_state ? a.state : swa::market::OrderState::Unknown).toStdString());
         CHECK(b->final_from_error == (final_state && a.final_from_error));
+        CHECK(b->resolved == (!final_state && a.resolved));
+        CHECK(b->corrected == a.corrected);
+        // Never less than the running app counts on: fills that cover a smaller quantity would end the order too early.
+        if (!final_state) CHECK(b->largest_quantity() + 1e-9 >= a.largest_quantity());
         CHECK(b->filled() == Catch::Approx(a.filled()));
         CHECK(b->status_filled == Catch::Approx(a.status_filled));
         CHECK(b->status_ahead() == 0);  // the new connection's position list has every fill read back
@@ -151,7 +156,7 @@ inline void restart_equivalence(BrokerTarget& t) {
     // Both sides reconciled and nothing pending: the same states.
     auto reconciled = [&] {
         const Millis asked = QDateTime::currentMSecsSinceEpoch();
-        spin(5);
+        spin(20);  // more than a tick of a coarse clock
         svc->reconcile(id);
         REQUIRE(cf::wait([&] { return svc->last_reconcile(id) > asked; }, 15000));  // paced requests can wait their turn
         spin(50);
@@ -164,7 +169,7 @@ inline void restart_equivalence(BrokerTarget& t) {
     journal.reset();
     start();
     for (const auto& [ref, was] : before)
-        if (!market::order_state_terminal(was)) CHECK(state(ref) != OrderState::Filled);
+        if (!market::order_state_terminal(was)) CHECK_FALSE(market::order_state_terminal(state(ref)));
     reconciled();
     for (const auto& [ref, was] : before) {
         INFO(ref.toStdString());

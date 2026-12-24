@@ -93,19 +93,28 @@ TEST_CASE("the broker's own Rejected is final: it clears an error's, and a later
 TEST_CASE("an error's Rejected never ends an order with fills, whichever came first (O6)", "[trading][state][errors]") {
     TradeRig rig;
     const QString ref = unacked(rig, 10);
+    // The state the error's report left, before the demo broker answers the question it raises with the order as it has it.
+    QStringList states;
+    QObject::connect(rig.svc.get(), &swa::orders::OrderService::order_changed, rig.svc.get(), [&](const QString& r) {
+        if (r == ref) states << market::order_state_key(rig.svc->order(r)->state);
+    });
     SECTION("a partial fill, then the error") {
         execute(rig, ref, "x1", 4);
+        spin(20);
+        states.clear();
         publish(rig, update_for(rig, ref, S::Rejected, "error"));
-        // The demo broker may answer the question the error raises, with the order as it has it: never Rejected.
-        CHECK(key(rig.order(ref).state) != "rejected");
+        CHECK(states.value(0).toStdString() == "partially_filled");
+        CHECK_FALSE(states.contains("rejected"));
         CHECK(rig.order(ref).filled() == 4);
     }
     SECTION("a fill a status reported, then the error") {
         auto u = update_for(rig, ref, S::Submitting);
         u.filled = 3;
         publish(rig, u);
+        states.clear();
         publish(rig, update_for(rig, ref, S::Rejected, "error"));
-        CHECK(key(rig.order(ref).state) != "rejected");
+        CHECK(states.value(0).toStdString() == "partially_filled");
+        CHECK_FALSE(states.contains("rejected"));
         CHECK(rig.order(ref).filled() == 3);
     }
     SECTION("fills that cover a quantity the broker lowered, then the error: Filled, and the journal says so") {
@@ -157,7 +166,6 @@ TEST_CASE("rows from before the rule: an error's Rejected with fills that cover 
         qty = 4, want = "partially_filled";
         rig.journal->append_update(ref, update_for(rig, ref, S::Replaced));
     }
-    if (qty == 0) return;  // the pass that enters no section
     auto x = exec_for("old-1", {}, {}, qty);
     rig.journal->append_execution(ref, x);
     rig.journal->flush();
@@ -214,17 +222,168 @@ TEST_CASE("a refused change that leaves the order waiting for another isn't load
     check_loaded(*rig.svc, *rig.journal);
 }
 
+TEST_CASE("fills that cover only the smaller quantity of an unconfirmed amend don't end the order", "[trading][state][amend]") {
+    TradeRig rig;
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(r.sent);
+    const QString ref = r.order_ref;
+    REQUIRE(rig.order(ref).state == S::Working);
+    demo::DemoBroker::Faults hold;
+    hold.hold_dispatch = true;
+    // A restart whose broker hasn't said a word about the order yet: on connecting, IB sends the executions first.
+    auto restart_unheard = [&] {
+        rig.svc.reset();
+        rig.broker->stop();
+        demo::DemoBroker::Options o;
+        o.fill_interval_ms = 0;
+        rig.broker = std::make_unique<demo::DemoBroker>(rig.hub, o);
+        rig.broker->start();
+        rig.restart();
+        REQUIRE(rig.order(ref).state == S::Unknown);
+    };
+    SECTION("raised, and no answer: the first quantity fills") {
+        rig.svc->set_ack_timeout_ms(50);
+        rig.broker->set_faults(hold);
+        REQUIRE(rig.send(*rig.svc->amend_draft(ref, 20, 9.00)).sent);
+        REQUIRE(rig.spin_until([&] { return !rig.order(ref).amend_waiting; }));
+        REQUIRE(rig.order(ref).pending_amend);
+        execute(rig, ref, "a1", 10);
+    }
+    SECTION("lowered, and a restart: the fills arrive before the broker's word on the order") {
+        rig.broker->set_faults(hold);
+        REQUIRE(rig.send(*rig.svc->amend_draft(ref, 5, 9.00)).sent);
+        restart_unheard();
+        REQUIRE(rig.order(ref).request.quantity == 5);
+        execute(rig, ref, "a1", 5);
+    }
+    SECTION("raised outside the app, and a restart") {
+        auto u = update_for(rig, ref, S::Working);
+        u.details = details_of(15, 9.00);
+        publish(rig, u);
+        REQUIRE(rig.order(ref).request.quantity == 15);
+        restart_unheard();
+        execute(rig, ref, "a1", 10);
+    }
+    CHECK(key(rig.order(ref).state) == "partially_filled");
+    CHECK(rig.order(ref).cancellable());
+    check_loaded(*rig.svc, *rig.journal);
+    auto done = update_for(rig, ref, S::Filled);  // the broker's own word still ends it
+    done.filled = rig.order(ref).filled();
+    publish(rig, done);
+    CHECK(key(rig.order(ref).state) == "filled");
+    check_loaded(*rig.svc, *rig.journal);
+}
+
+TEST_CASE("an execution a correction replaced counts no more, though the broker reports it again", "[trading][state][executions]") {
+    TradeRig rig;
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(r.sent);
+    auto first = exec_for("c.01", rig.order(r.order_ref).broker_order_id, rig.order(r.order_ref).perm_ref, 6);
+    first.order_ref = r.order_ref;
+    first.cum_qty = 6;
+    auto second = first;
+    second.exec_id = "c.02";
+    second.qty = second.cum_qty = 5;
+    second.corrects = "c.01";
+    auto send = [&](const market::Execution& x) {
+        rig.hub.publish(market::ExecutionsTopic{"demo"}, x);
+        spin(30);
+    };
+    send(first);
+    send(second);
+    REQUIRE(rig.order(r.order_ref).filled() == 5);
+    SECTION("in the same run") {}
+    SECTION("after a restart") { rig.restart(); }
+    SECTION("with its commission") { first.commission = 1.0; }
+    auto again = first;  // as IB does on a new connection: the original with no word of its correction, then the correction
+    again.corrects.clear();
+    send(again);
+    CHECK(rig.order(r.order_ref).filled() == 5);
+    CHECK(key(rig.order(r.order_ref).state) != "filled");
+    send(second);
+    CHECK(rig.order(r.order_ref).filled() == 5);
+    CHECK(rig.order(r.order_ref).executions.size() == 1);
+    CHECK(key(rig.order(r.order_ref).state) != "filled");
+    check_loaded(*rig.svc, *rig.journal);
+}
+
+TEST_CASE("an order marked resolved that then filled isn't resolved again after a restart", "[trading][state]") {
+    TradeRig rig;
+    rig.svc->set_ack_timeout_ms(50);
+    demo::DemoBroker::Faults f;
+    f.drop_acks = true;
+    f.reconcile_incomplete = true;
+    rig.broker->set_faults(f);
+    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    REQUIRE(r.sent);
+    const QString ref = r.order_ref;
+    publish(rig, update_for(rig, ref, S::Unknown));
+    REQUIRE(rig.order(ref).state == S::Unknown);
+    rig.svc->mark_resolved(ref);
+    REQUIRE(rig.order(ref).resolved);
+    check_loaded(*rig.svc, *rig.journal);  // resolved, both ways
+    execute(rig, ref, "x1", 2);
+    REQUIRE_FALSE(rig.order(ref).resolved);
+    auto u = update_for(rig, ref, S::Unknown);
+    u.broker_status.clear();
+    publish(rig, u);
+    REQUIRE(rig.order(ref).state == S::Unknown);
+    CHECK_FALSE(rig.order(ref).resolved);
+    check_loaded(*rig.svc, *rig.journal);
+}
+
+TEST_CASE("a bracket's three orders load as the running app holds them, from the send to the exit's fill", "[trading][state][equivalence][bracket]") {
+    TradeRig rig;
+    swa::orders::BracketDraft d;
+    d.entry = rig.request(TradeRig::stock(), Side::Buy, 10, 9.90);
+    d.target_price = 10.40;
+    d.stop_type = market::OrderType::Stop;
+    d.stop_price = 9.60;
+    QVector<Issue> list;
+    const auto c = rig.svc->confirm_bracket(d, {}, &list);
+    INFO(codes(list).toStdString());
+    REQUIRE(c);
+    const auto r = rig.svc->submit_bracket(*c);
+    REQUIRE(r.sent);
+    check_loaded(*rig.svc, *rig.journal);
+    auto all = [&](std::array<S, 3> want) {
+        const bool there = rig.spin_until([&] {
+            for (int k = 0; k < 3; ++k)
+                if (rig.order(r.order_refs[k]).state != want[k]) return false;
+            return true;
+        });
+        spin(20);
+        check_loaded(*rig.svc, *rig.journal);
+        return there;
+    };
+    auto fill = [&](int k, double qty, double price) { rig.broker->fill(rig.order(r.order_refs[k]).broker_order_id, qty, price); };
+    CHECK(all({S::Working, S::Working, S::Working}));
+    fill(0, 4, 9.90);
+    CHECK(all({S::PartiallyFilled, S::Working, S::Working}));
+    rig.restart();
+    rig.svc->reconcile();
+    CHECK(all({S::PartiallyFilled, S::Working, S::Working}));
+    fill(0, 6, 9.90);
+    CHECK(all({S::Filled, S::Working, S::Working}));
+    fill(1, 10, 10.40);
+    CHECK(all({S::Filled, S::Filled, S::Cancelled}));
+    rig.restart();
+    rig.svc->reconcile();
+    CHECK(all({S::Filled, S::Filled, S::Cancelled}));
+}
+
 namespace {
 
 // Random events for one order at a time: the broker's reports and executions by hand, the app's own ops through the service
-// and what the demo broker itself does. Only what a broker module can deliver: an exec id keeps its values, and an
-// execution a correction replaced isn't reported again (the modules drop it).
+// and what the demo broker itself does. Only what a broker module can deliver: an exec id keeps its values. One a
+// correction replaced may be reported again, as IB does after a reconnect. Now and then the app restarts in between.
 struct RandomOrders {
     TradeRig& rig;
     std::mt19937 rng;
     QString prefix;
     QStringList refs;
     int execs{0};
+    std::map<QString, market::Execution> reported;  // by exec id, as first reported
     double px{8.00};
     std::map<std::string, int> seen;  // what was reached, so the test can say it covered the cases
 
@@ -293,6 +452,13 @@ struct RandomOrders {
                 if (!x.commission) x.commission = 1.25;
             }
         }
+        if (!o.corrected.empty() && one_in(3))
+            if (auto it = reported.find(*o.corrected.begin()); it != reported.end()) {
+                x = it->second;
+                x.corrects.clear();
+                ++seen["a corrected execution again"];
+            }
+        reported.emplace(x.exec_id, x);
         rig.hub.publish(market::ExecutionsTopic{"demo"}, x);
     }
     void step(const QString& ref) {
@@ -340,6 +506,10 @@ TEST_CASE("after any sequence of events a restart gives the state the running ap
             if (make.refs.isEmpty()) continue;
             for (int i = 4 + make.pick(12); i > 0; --i) {
                 const QString ref = make.refs[make.pick(int(make.refs.size()))];
+                if (make.one_in(20)) {
+                    rig.restart();
+                    ++make.seen["a restart in between"];
+                }
                 make.step(ref);
                 // Every step, the order alone; the whole journal once per seed.
                 rig.journal->flush();
@@ -357,12 +527,13 @@ TEST_CASE("after any sequence of events a restart gives the state the running ap
             }
             for (const auto& [what, n] : make.seen) seen[what] += n;
         }
-        CAPTURE(seed);
+        INFO("the seeds before " << seed);
         check_loaded(*rig.svc, *rig.journal);
     }
     // What the sequences reached: without these the test would say little.
     for (const auto* what : {"submitting", "working", "partially_filled", "pending_replace", "pending_cancel", "filled", "cancelled",
-                             "rejected", "rejected by an error", "unknown", "executions", "filled by a status alone"}) {
+                             "rejected", "rejected by an error", "unknown", "executions", "filled by a status alone", "a corrected execution again",
+                             "a restart in between"}) {
         INFO(what);
         CHECK(seen[what] > 0);
     }

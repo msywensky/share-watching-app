@@ -2658,14 +2658,22 @@ QString ChartWindow::flatten_blocker(const QString& bracket_id) const {
     // a status reported must have its execution here.
     Millis last = 0;
     bool status_ahead = false;
+    const orders::TrackedOrder* short_of = nullptr;
     for (const auto& ref : svc->bracket_orders(bracket_id))
         if (const auto* o = svc->order(ref)) {
+            if (o->fills_missing() > 0) short_of = o;
             for (const auto& [xid, x] : o->executions) last = std::max(last, x.received);
             status_ahead = status_ahead || o->status_ahead() > 0;
         }
     if (status_ahead || svc->positions_as_of(e->broker) < last)
         return "Not flattened: the broker's positions don't include the bracket's last fill yet, so the close can't be sized. "
                "Nothing was cancelled. Try again in a moment.";
+    // An execution that was lost (the app stopped before it came) may never arrive: what the bracket holds isn't known, and a
+    // close of the part that is would leave the rest with no exit.
+    if (short_of)
+        return QString("Not flattened: the broker reported %1 filled on the bracket's %2, but the app has the fills of only %3, so the "
+                       "close can't be sized. Nothing was cancelled. If this stays, cancel the exits and close the position from the "
+                       "order ticket.").arg(fmt::quantity(short_of->status_filled), role_name(*short_of), fmt::quantity(short_of->filled()));
     const auto p = svc->position(e->broker, e->account, sym);
     const double same_side = p ? (pos.side == market::Side::Buy ? *p : -*p) : 0;
     const double need = std::min(pos.held(), std::max(0.0, same_side));

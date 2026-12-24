@@ -11,6 +11,7 @@
 
 #include <functional>
 #include <optional>
+#include <set>
 
 #include "market/broker.hpp"
 
@@ -55,6 +56,8 @@ struct JournalOrder {
     bool last_op_dispatched{false};        // false: the process may have died before or during the transmit
     Millis created_at{0}, updated_at{0};
     QVector<market::Execution> executions;  // nothing a correction replaced
+    std::set<QString> corrected;           // the exec ids its corrections replaced
+    bool resolved{false};                  // marked resolved by the user, and nothing has said more of the order since
     // The broker's last description of the order (type, prices, quantity), from its status events' raw_json; none when no
     // event carried one. Restore compares its type with the request's to find an order changed outside the app.
     std::optional<market::OrderDetails> reported;

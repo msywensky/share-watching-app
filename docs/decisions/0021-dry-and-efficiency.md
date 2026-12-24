@@ -168,6 +168,7 @@ it:
 | `on_update`: a final state gives way (Unknown for a moment) | broker evidence over an error's Rejected | the report | the same |
 | `on_update`: the report's state | any other report | the report, before it is applied | **the error flag differed** when the broker's Rejected followed an error's; **the state differed** when an error's followed the broker's on an acknowledged order (O5) |
 | `on_execution`: a new outside order, Filled | a fill of an order the app doesn't know | the execution | not read |
+| `on_execution`: an error's Rejected gives way (Unknown for a moment) | a fill after it | the execution | the same |
 | `on_execution`: PartiallyFilled, Filled | the fills' total | a local event when the state moved | the same |
 | `from_journal`: a final state, or Unknown | a restart, or an order the broker reports that isn't in memory | nothing new | - |
 | `journal.cpp:448`: the fold | the replay | - | the rule |
@@ -177,7 +178,7 @@ The fields of `TrackedOrder`:
 
 | Class | Fields |
 |---|---|
-| Persisted, from the order's ops | `order_ref`, `broker`, `account`, `paper`, `request` (as last sent), `client_id`, `last_op`, `replaces`, `created`, `dispatched` |
+| Persisted, from the order's ops | `order_ref`, `broker`, `account`, `paper`, `request` (as last sent: see "Seen and left"), `client_id`, `last_op`, `replaces`, `created`, `dispatched` |
 | Persisted, from its events | `state` (Unknown when not final), `final_from_error`, `broker_status`, `message`, `broker_order_id`, `perm_ref`, `executions` (without `received`, the time this run got them), `updated`; `status_filled` was not restored (O4) |
 | Derived when read | `app_owned` (true: only the app's orders have ops), `changed_outside`, `conditions_outside` (the last report's details against the request), `maybe_sent` (not dispatched), `resolved` (the last status is the app's "resolved"), `pending_amend` and `net_floor` (an amend that may not have landed) |
 | Runtime only, reset | `warning` (its text is in the event's message), `amend_waiting`, `pending_cancel`, `before_change`, `replaced_by` (comes back with the broker's report), `checked`, `reconcile_mark` |
@@ -381,16 +382,35 @@ The closes above were left to the next full rebuild, which also showed a cash-se
 - **O4 needed one more field,** `status_restored`: the part of `status_filled` read from the journal. `TrackedOrder::status_ahead`
   (a status's fill whose execution hasn't arrived) leaves it out, for the shares free to close and for Flatten, which would
   otherwise have refused after every restart.
-- **One addition:** an order that an error rejected and its fills keep alive is asked about at the broker, as one set aside as
-  Unknown is.
+- **One addition:** when an error rejects an order that already has fills, the broker is asked about it, as for one set aside as
+  Unknown. When the error came first and a fill follows, nothing is asked: the fill is the broker's evidence.
 - **The start-up read** also keeps a rejected or replaced order whose events report a fill. It may read an order that turns out
-  final, as before. With 50,000 finished orders it took 203 to 209 ms in one run, against DE7's 180 to 188 ms (the same run's
+  final, as before. With 50,000 finished orders it took 190 to 224 ms over two runs, against DE7's 180 to 188 ms (the same run's
   read without the index was slower than DE7's too: 458 ms against 415 to 438 ms).
 - **Checked:** 1,000 seeds of random events (40 in the suite) in both amend models, the state compared after every event and the
   whole journal per rig; 100 seeds driven through the demo broker, restarted and reconciled; and one order life each on the
   scripted TWS and the Alpaca fake (`restart_equivalence.hpp`). Each rule taken out makes a test fail.
 - **A test changed with O5:** an error's Rejected, the broker's, then a fill replayed as partially filled; it is Rejected now, as
   the running app already said.
-- **Seen and left** (by reading, not reproduced): the IB module forgets at a restart which execution a correction replaced. If TWS
-  then sent the original again before its correction, and the correction had lowered the quantity, both would count for a moment,
-  and the order could be taken as Filled. The random test leaves such a repeat out.
+- **Fixed after the two reviews** (trading safety and code, 2026-12-24):
+  - **Whether the fills cover an order is measured against the most it can be for at the broker**
+    (`TrackedOrder::largest_quantity`: its quantity, or a larger one while an amend isn't confirmed), as the replay already did.
+    Before, fills that covered only the smaller quantity made a working order Filled for good: it couldn't be cancelled from the
+    app, and its shares counted as free to close. It needed an amend with no answer, or a restart in the middle of one. Older than
+    DE9. After a restart the floor also takes the quantity the broker last reported, for an order raised in TWS.
+  - **An execution that a correction replaced counts no more** (`TrackedOrder::corrected`, restored from the journal). The IB module
+    forgets corrections with each connection, and a late commission publishes the original again: counting both could make the
+    order Filled for good. Older than DE9; whether TWS sends the original before its correction isn't known.
+  - **Flatten also refuses while the broker reported more filled than the app has executions for**
+    (`TrackedOrder::fills_missing`), after a restart too. With `status_ahead` alone (new in DE9) it would have cancelled both exits
+    and closed only the part it knew.
+  - **"Resolved" comes back only when nothing followed it:** a later state that isn't Unknown ends it in the replay, as in the app.
+  - The tests' restart now starts with an empty hub, as a new process does.
+- **Seen and left** (older than DE9, by reading, not reproduced):
+  - **A finished order can show another quantity or price after a restart.** `request` is read as last sent, not as the broker last
+    reported it: after a refused amend from 10 to 12, a filled 10 shows as 10 of 12. The state and the fills are right. An order that
+    isn't finished is corrected by the broker's next report.
+  - A status's first fill on a working order, before its execution, isn't held back from the shares free to close for the moment
+    between the two.
+  - Alpaca: a replacement that a lookup doesn't find is Rejected for good; if Alpaca registered it just after, its reports would be
+    ignored.
