@@ -916,7 +916,8 @@ TEST_CASE("the start-up read keeps an old order whose fill outranks an error, wh
     orders::OrderJournal journal(*user);
     write_mixed_history(journal);
     const Millis year_start = QDateTime(QDate(2027, 1, 1), QTime(0, 0)).toMSecsSinceEpoch();
-    // Rejected by an error, then by a status, then a fill: the error said it first, so the fill still outranks it.
+    // Rejected by an error, then by the broker itself, then a fill: the broker's word is final (O5). The read, which only
+    // sees a rejected order with a fill, keeps it all the same: it may read too much, never too little.
     const Millis old = QDateTime(QDate(2026, 6, 1), QTime(12, 0)).toMSecsSinceEpoch();
     write_order(journal, "old-twice", old, std::nullopt);
     for (const char* source : {"error", "order_status"}) {
@@ -936,7 +937,8 @@ TEST_CASE("the start-up read keeps an old order whose fill outranks an error, wh
     journal.append_execution("old-twice", x);
     journal.flush();
     REQUIRE(journal.load_order("old-twice"));
-    REQUIRE(journal.load_order("old-twice")->state == OrderState::PartiallyFilled);
+    REQUIRE(journal.load_order("old-twice")->state == OrderState::Rejected);
+    CHECK_FALSE(journal.load_order("old-twice")->state_from_error);
     auto refs = [&] {
         QStringList out;
         for (const auto& o : journal.load(year_start)) out << o.order_ref;
@@ -1171,6 +1173,13 @@ TEST_CASE("a replacement the broker never took undoes the pending change on the 
     REQUIRE(rig.spin_until([&] { return rig.order(ref).state == OrderState::Working; }, 3000));
     CHECK_FALSE(rig.order(ref).pending_amend.has_value());
     CHECK(rig.order(ref).request.quantity == Catch::Approx(10));  // the change is not shown as made
+    CHECK(rig.order(new_ref).state == OrderState::Rejected);
+    // The lookup came too early: the replacement works after all, and the broker's word stands.
+    u.source = "order_status";
+    u.state = OrderState::Working;
+    u.message.clear();
+    rig.hub.publish(market::OrdersTopic{"demo"}, u);
+    CHECK(rig.spin_until([&] { return rig.order(new_ref).state == OrderState::Working; }, 3000));
 }
 
 // ================================================================ C5: a cancel the broker doesn't confirm

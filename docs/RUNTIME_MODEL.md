@@ -120,35 +120,46 @@ Each live struct is mapped to its `orm.json` entity, or marked ephemeral (not in
 ### 2.1 Order state is derived only from OrderOp and OrderEvent
 
 **Rule:** the in-memory order state is a function of the journal's `order_op` and `order_event` rows, and nothing else
-changes it. The state after a restart must equal the state the running app had.
+changes it. The state after a restart must equal the state the running app had, with one exception made on purpose: an order
+that isn't in a final state is **Unknown** after a restart until the broker reports it (the app doesn't claim that an order
+still works on its own word). Its fills are the same. A finished order's `request` is restored as the broker last described
+it; an unfinished one's as last sent, with the larger quantity kept in `net_floor` until the broker describes it.
 
-**Status: partly true.**
+**Status: true since DE9 (decision 0021, 2026-12-24).**
 - **Verified:** only `OrderService` mutates `TrackedOrder`. UI code gets `const` access (see the table above). No UI
-  file writes an order. Broker adapters only publish `OrderUpdate` and `Execution` on the hub (`ib_orders.cpp:640`,
-  `demo_broker.cpp:233` and `:398`, and Alpaca's `publish_update` and `publish_execution`, `alpaca_trading.cpp:893`, `:895`)
+  file writes an order. Broker adapters only publish `OrderUpdate` and `Execution` on the hub (`ib_orders.cpp`,
+  `DemoBroker::publish_order` and `publish_exec`, and Alpaca's `publish_update` and `publish_execution`)
   and never touch `TrackedOrder`.
-- **Verified:** the rule for how a state moves is `fold_state` (`src/trading/journal.hpp:44`, defined at
-  `src/trading/journal.cpp:43`). `OrderJournal::load` calls it, and so does the live path in `on_execution`
-  (`order_service.cpp:1376`) and in `on_update` (`:1211`). The live path also sets states directly in `set_state`.
-- **Not true:** `TrackedOrder` holds fields that no event carries: `pending_amend`, `amend_waiting`, `pending_cancel`,
-  `before_change`, `net_floor`, `maybe_sent`, `resolved`, `status_filled`, `checked`, `replaces`, `replaced_by`
-  (`order_service.hpp:77-119`). Some are transient and reset on restart; some are not reconstructed from the journal.
-  `client_id` and `last_op` are: a restart reads them from `order_op` (`journal.cpp:335-343`, `order_service.cpp:1482-1483`).
-- **Resolved for readers of the journal:** `OrderJournal::current` replays the events with `fold_state` (`journal.cpp:525`),
+- **Verified:** the state itself is assigned only in `src/trading/order_state.cpp`, for the running app (`TrackedOrder`) and for
+  the replay (`JournalOrder`), by one rule (`fold_state`): a final state stays, except a Rejected that only an error report, or a lookup that found nothing, said;
+  the broker's own Rejected is final (O5); an error's Rejected never ends an order that has fills (O6). `OrderService` decides
+  what an event is about, and journals each state it decides itself as a local event.
+- **The fields of `TrackedOrder`:**
+  - from the order's ops: `order_ref`, `broker`, `account`, `paper`, `request`, `client_id`, `last_op`, `replaces`, `created`,
+    `dispatched`;
+  - from its events: `state`, `final_from_error`, `broker_status`, `message`, `broker_order_id`, `perm_ref`, `executions`,
+    `corrected` (the exec ids its corrections replaced, which count no more), `status_filled` (the largest `order_event.filled` of a state event, O4), `updated`;
+  - derived when read: `app_owned`, `changed_outside`, `conditions_outside`, `maybe_sent`, `resolved`, `pending_amend`,
+    `net_floor`, and `status_restored` (the part of `status_filled` read from the journal: the connection's position list has it
+    already, so `status_ahead` leaves it out);
+  - runtime only, reset on restart: `warning`, `amend_waiting`, `pending_cancel`, `before_change`, `replaced_by`, `checked`,
+    `reconcile_mark`, and an execution's `received`.
+- **Resolved for readers of the journal:** `OrderJournal::current` replays the events with `fold_state` (`journal.cpp`),
   so it gives the app's state; only tests call it. The Orders dock reads no journal: it shows `TrackedOrder` from
   `OrderService::orders()` and follows `order_changed` (`src/ui/orders_panel.cpp`). The `order_current` view, which held
   the last reported status, is gone (§4.4(b)).
 
 **Enforcement required (Rule):**
-1. One `apply(TrackedOrder&, event)` function, called by the live path and by the journal replay. **Not implemented:**
-   the live path and `OrderJournal::load` each call `fold_state` in their own code.
+1. One `apply(TrackedOrder&, event)` function, called by the live path and by the journal replay. **Implemented** (DE9):
+   `apply`, `apply_fills` and `apply_restore` in `src/trading/order_state.{hpp,cpp}`. The start-up read has a copy of "which
+   states are final" in SQL (`startup_read_sql`): it may read too many orders, never too few.
 2. Every field of `TrackedOrder` is either derived from events, or listed here as runtime-only and reset on restart.
-   **Not implemented.**
-3. A test that replays a recorded event sequence and asserts that the replayed state (`OrderJournal::current`) equals `TrackedOrder.state`.
-   **Partly implemented:** `test_trading.cpp:1245` ("the journal reports an order's state as the app holds it, also
-   after a late status") checks the replay against the app's state for a late status after a fill.
+   **Implemented** (DE9): the list above. A new field goes into it.
+3. A test that replays a recorded event sequence and asserts that the replayed state equals `TrackedOrder.state`.
+   **Implemented** (DE9): `test_order_state.cpp` (`[equivalence]`, seeded random sequences) and `restart_equivalence.hpp`, over
+   the demo broker, the scripted TWS and the Alpaca fake.
 
-Items 1 and 2 are the consolidation work in §5.
+Items 1 and 2 were the consolidation work in §5 (D7).
 
 ### 2.2 Market data, scheduling and scripting owners
 
@@ -286,8 +297,8 @@ can't be amended" (`tests/app/test_trading.cpp:1213` and `:1230`).
 
 **(b) The order state and `order_current` could disagree. Fixed: the view is gone** (user version 6, 0021 D8). It took the
 latest state-bearing event. The app's state is the fold of the events
-(`fold_state`, `journal.hpp:44`). After `filled`, a late `working` status showed as `working` in the view and stays
-`filled` in the app. `OrderJournal::current` (`journal.cpp:525`) replays the events, so a reader of the journal gets the
+(`fold_state`, `src/trading/order_state.hpp`). After `filled`, a late `working` status showed as `working` in the view and stays
+`filled` in the app. `OrderJournal::current` (`journal.cpp`) replays the events, so a reader of the journal gets the
 app's state; only tests call it, and the Orders dock reads `OrderService::orders()`, not the journal. Test: "the journal reports an order's state as the app holds it, also after a late status"
 (`tests/app/test_trading.cpp:1245`).
 
@@ -309,7 +320,7 @@ value; **P3** = a copy that is allowed but should be documented.
 | D4 | Stock and option price | The portfolio's `MarkInputs` copy is removed; `inputs_of` reads `SnapshotTopic` when it makes a mark (`portfolio.cpp:345`). The snapshot subscription is the trigger. Options too (decision 0012): `QuoteService` takes an option's prices from its `OptionTickTopic` while held, and the order checks and the ticket read the same snapshot. | `QuoteService` → `SnapshotTopic` (commit `8aabce2`; options: decision 0012) | Greeks and model fields stay on `OptionTick` (not a copy of a price). `Feed::in` keeps only the delayed flag. | **P2: done** |
 | D5 | Instrument metadata | The portfolio no longer keeps its own instrument map (`resolve` asks the master each time). **Kept on purpose:** `HistoryService::instruments_` (`history.hpp:193`). It is also the set of instruments with an open series, and `on_live_bar` reads it on the hot path under the history lock. Replacing it needs a membership set and master lookups outside that lock. | `InstrumentMaster` | `HistoryService::instruments_` (open-series membership); the ticket and chain snapshots | **P3: partly done** |
 | D6 | Order request | `OrderOp::request` (`broker.hpp:200`); `TrackedOrder::request` (`order_service.hpp:81`); `payload_json` (`journal.cpp:173`); `JournalOrder::request` (`journal.hpp:56`) | `payload_json` and `TrackedOrder::request` (what was sent). `payload_hash` is the SHA-256 of `{kind, request, broker_order_id}` as confirmed (a place's request has no `order_ref` yet), checked again at submit (`order_service.cpp:641`, `:678`; `journal.cpp:155-161`): it pins what the user confirmed, not the stored `payload_json`, which adds the new `order_ref` and `replaces_ref` (DOC-03) | no change beyond §4.4(a). | **P3** |
-| D7 | Order state | `OrderJournal::current` replays the events (`load_order(ref)`), so it matches the app (only tests call it; the Orders dock reads `OrderService::orders()`). `on_execution`'s fill transition goes through `fold_state`, and the state it reaches is journaled as a `local` event (`OrderService::journal_local`), so an order filled by its executions alone replays as filled (`USER_JOURNEYS_FINDINGS.md` DEF-02). Local transitions (`set_state`, dispatch, timeouts) still assign state directly, and each one is journaled, so the replay covers them. | `TrackedOrder` (in memory); the journal's events | none (`order_current` dropped, user version 6) | **P1: partly done** |
+| D7 | Order state | `OrderJournal::current` replays the events (`load_order(ref)`), so it matches the app (only tests call it; the Orders dock reads `OrderService::orders()`). `on_execution`'s fill transition goes through `fold_state`, and the state it reaches is journaled as a `local` event (`OrderService::journal_local`), so an order filled by its executions alone replays as filled (`USER_JOURNEYS_FINDINGS.md` DEF-02). Every transition, local ones included (`set_state`, dispatch, timeouts), goes through `src/trading/order_state.cpp` (0021 DE9), and each local one is journaled, so the replay covers them. | `TrackedOrder` (in memory); the journal's events | none (`order_current` dropped, user version 6) | **P1: done** (DE9) |
 | D8 | Limits and switches | `OrderService::limits_` and `enabled_`; `Setting` rows (`order_service.cpp:148-157`, `:175-190`, `:277`, `:284`) | `Setting` (persisted) and the service (in memory) | not a duplicate: the setting is the stored form, read once at start-up and written on change. | none |
 | D9 | Latest quote per instrument | consumers read `SnapshotTopic` through `hub_.last` (done with D4). | `QuoteService` aggregate, published on the hub | hub last-value cache (generic) | **P2: done** |
 | D10 | Broker contract | `BrokerContractCache` (`registry.hpp:136`); `IbContracts::pending_` (`ib_contracts.hpp:76`) | the store row | not a duplicate: no in-memory map of contracts was found; `pending_` holds in-flight lookups only. | none |
@@ -319,10 +330,10 @@ value; **P3** = a copy that is allowed but should be documented.
 | D14 | Latest extended-hours price (chart Pre/Post tag) | each `ChartView::ext_` | `QuoteService` → `SnapshotTopic::last` and `time` (D4, D9) | allowed: a display copy for the price-axis tag, replaced on each snapshot (250 ms throttle) and cleared when the series closes; nothing reads it back. | **P3** |
 
 **Status at `7c90276`:**
-- **P1:** D1 done. D7 partly: the journal replays for `current()` and the fill transition uses `fold_state`; local transitions still assign directly, and are journaled.
+- **P1:** D1 done. D7 partly then (the journal replays for `current()`, the fill transition uses `fold_state`), and done since DE9: every transition goes through `order_state.cpp`.
 - **P2:** D2, D3, D4 and D9 done.
 - **P3:** D5 partly (the portfolio is done; history's map is kept, see the row). D6 unchanged.
 - **Done differently (#56):** §4.2: `op_id` is the last op recorded for the order when the event was written, not the event that answers a pending change (the reason is in §4.2).
-- **Not done:** §2.1 enforcement items 1 and 2 (one `apply` function, and every `TrackedOrder` field derived or listed as runtime-only).
+- **Done since** (0021 DE9, 2026-12-24): §2.1 enforcement items 1 to 3.
 
 Each step is a separate change, and each one updates this file and `orm.json` in the same change.

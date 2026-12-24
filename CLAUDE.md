@@ -77,11 +77,12 @@ build\bin\swa_tests.exe --list-tests
 - App tests are split by area: `tests/app/test_<area>.cpp` (`base`, `format`, `settings`, `columns`, `market`, `history`, `live`,
   `portfolio`, `scripting`, `ui`, `alpaca`, `alpaca_trading`, `options`, `ibproto`, `ib`, `ib_data`, `ib_options`, `ib_account`,
   `ib_orders`, `ib_measure`, `trading`, `trading_fixes`, `stop_orders`, `brackets`, `trading_ui`, `trading_bench`,
-  `broker_conformance`, `trades`, `trades_engine`, `trades_service`, `trades_rebuild`, `trades_ui`, `chart_trades`,
+  `broker_conformance`, `order_state`, `trades`, `trades_engine`, `trades_service`, `trades_rebuild`, `trades_ui`, `chart_trades`,
   `chart_orders`, `chart_bracket`, `chart_working`, `chart_feed`, `watchlist_chart`, `option_bracket`, `quick_trade_tpsl`, `perf`), with `test_main.cpp` (entry point,
   offscreen `QApplication`; it pins the locale to US English, and `SWA_TEST_LOCALE=de_DE` runs the suite in another: only
   comparisons with US number text may then fail). The broker
-  conformance suite is `tests/app/broker_conformance.hpp`: a new order router passes it over its own fake.
+  conformance suite is `tests/app/broker_conformance.hpp`: a new order router passes it over its own fake,
+  and `restart_equivalence.hpp` with it (what a restart reads from the journal equals what the app held).
   Sentence-style names and `[tag]`s. Shared fixtures are in `tests/app/test_support.hpp` (namespace
   `swa_test`, inline): `TempStores` (temp SQLite stores), `spin(ms)` (pump the Qt event loop), scripted
   history providers (`ScriptedHistory`, `NoMinuteHistory`, ...), `FakeLive` (an `ILiveProvider` that

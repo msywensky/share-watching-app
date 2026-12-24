@@ -107,6 +107,9 @@ struct TradeRig {
         svc.reset();
         journal->flush();
         journal.reset();
+        // A new process has an empty hub: the last report isn't given to the new service.
+        hub.clear_last(market::OrdersTopic{broker_id});
+        hub.clear_last(market::ExecutionsTopic{broker_id});
         make_service();
         spin_until([this] { return svc->paper_of(broker_id, account) != market::PaperFlag::Unknown; });
     }

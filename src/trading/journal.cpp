@@ -13,6 +13,7 @@
 
 #include "store/db.hpp"
 #include "store/stores.hpp"
+#include "trading/order_state.hpp"
 
 namespace swa::orders {
 
@@ -25,30 +26,6 @@ QString op_kind_name(market::OrderOp::Kind k) {
     case market::OrderOp::Cancel: return "cancel";
     }
     return "place";
-}
-
-
-
-bool is_working_evidence(OrderState s) {
-    return s == OrderState::Working || s == OrderState::PartiallyFilled || s == OrderState::Filled;
-}
-
-bool outranks_error_rejection(OrderState event, bool event_is_error) {
-    // IB's 202 ("Order Canceled") arrives as an error, but it is the broker's own word that the order ended.
-    if (event == OrderState::Cancelled) return true;
-    // Any other error can be about something else; broker evidence that the order exists is not an error.
-    return !event_is_error && is_working_evidence(event);
-}
-
-StateFold fold_state(OrderState cur, bool cur_from_error, OrderState event, const QString& source) {
-    if (market::order_state_terminal(cur)) {
-        if (cur == OrderState::Rejected && cur_from_error && outranks_error_rejection(event, source == "error")) return {event, false};
-        // The app itself putting the order back to something live (a refused change undone, or an error on an
-        // acknowledged order set aside as Unknown): what the app decided after the error stands over the error.
-        if (cur == OrderState::Rejected && cur_from_error && source == "local" && !market::order_state_terminal(event)) return {event, false};
-        return {cur, cur == OrderState::Rejected && cur_from_error};
-    }
-    return {event, event == OrderState::Rejected && source == "error"};
 }
 
 QString paper_name(market::PaperFlag p) {
@@ -393,7 +370,9 @@ QVector<JournalOrder> replay(store::Db& db, store::Stmt ops, const QString& whic
             o.paper = paper_from_name(s.text(5));
             if (!s.is_null(6)) o.broker_order_id = s.text(6);
             if (kind != "cancel") {
+                const bool first = o.max_quantity == 0;
                 o.request = request_from_json(obj_of(s.text(7))["request"].toObject());
+                if (first) o.placed = o.request;
                 o.max_quantity = std::max(o.max_quantity, o.request.quantity);
             }
             if (o.client_id.isEmpty() && !s.is_null(11)) o.client_id = s.text(11);
@@ -411,11 +390,12 @@ QVector<JournalOrder> replay(store::Db& db, store::Stmt ops, const QString& whic
     {
         auto s = db.prepare(
             "SELECT order_ref, source, state, broker_status, exec_id, qty, price, commission, at, raw_json, broker_order_id, "
-            "perm_ref, corrects, account FROM order_event WHERE " + which_events + " ORDER BY id");
+            "perm_ref, corrects, account, filled FROM order_event WHERE " + which_events + " ORDER BY id");
         bind_events(s, order);
         std::map<QString, std::map<QString, market::Execution>> execs;
         std::map<QString, std::map<QString, double>> commissions;
         QSet<QString> corrected;
+        std::map<QString, double> largest;  // per order: the largest quantity any report gave it (max_quantity has the ops')
         while (s.step()) {
             const QString ref = s.text(0);
             auto it = orders.find(ref);
@@ -437,20 +417,32 @@ QVector<JournalOrder> replay(store::Db& db, store::Stmt ops, const QString& whic
                 const auto raw = obj_of(s.text(9));
                 x.symbol = raw["symbol"].toString();
                 x.side = raw["side"].toString() == "SELL" ? market::Side::Sell : market::Side::Buy;
-                if (!x.corrects.isEmpty()) corrected.insert(x.corrects);
+                if (!x.corrects.isEmpty()) {
+                    corrected.insert(x.corrects);
+                    o.corrected.insert(x.corrects);
+                }
                 execs[ref][x.exec_id] = x;
             } else if (source == "commission") {
                 commissions[ref][s.text(4)] = s.f64(7);
             } else {
+                bool late = false;    // after a final state: kept in the log, and the order shows nothing of it
+                bool worked = false;  // a report of an order still working
                 if (!s.is_null(2))
                     if (auto st = market::order_state_from_key(s.text(2))) {
-                        const auto f = fold_state(o.state.value_or(OrderState::Submitting), o.state_from_error, *st, source);
-                        o.state = f.state;
-                        o.state_from_error = f.from_error;
+                        const auto was = o.state;
+                        const bool final_word = was == OrderState::Rejected && !o.state_from_error;
+                        apply(o, *st, source);
+                        late = was && market::order_state_terminal(*was) && o.state == was && (*st != *was || (final_word && source == "error"));
+                        worked = !late && (*st == OrderState::Working || *st == OrderState::PartiallyFilled || *st == OrderState::Submitting);
+                        if (!s.is_null(14)) o.status_filled = std::max(o.status_filled, s.f64(14));
+                        // As in the app: a state other than Unknown ends "resolved". An error's alone doesn't: if it didn't end
+                        // the order either, the app's own Unknown follows it.
+                        if (*st == OrderState::Unknown) o.resolved = o.resolved || (source == "local" && s.text(3) == "resolved");
+                        else if (source != "error") o.resolved = false;
                     }
                 if (!s.is_null(3)) o.broker_status = s.text(3);
                 const auto raw = obj_of(s.text(9));
-                if (raw.contains("message")) o.message = raw["message"].toString();
+                if (raw.contains("message") && !late) o.message = raw["message"].toString();
                 // The broker's own description, as append_update wrote it (a code it doesn't know is skipped).
                 if (const auto type = market::order_type_from_code(raw["type"].toString()); type && raw["quantity"].isDouble()) {
                     market::OrderDetails d;
@@ -461,6 +453,8 @@ QVector<JournalOrder> replay(store::Db& db, store::Stmt ops, const QString& whic
                     if (raw.contains("trigger")) d.trigger = trigger_from_json(raw["trigger"].toObject());
                     d.conditions_unread = raw["conditions"].toString() == "unread";
                     o.reported = d;
+                    if (worked) o.described = d;
+                    largest[ref] = std::max(largest[ref], d.quantity);
                 }
             }
         }
@@ -481,11 +475,10 @@ QVector<JournalOrder> replay(store::Db& db, store::Stmt ops, const QString& whic
             }
             o.filled = qty;
             o.avg_fill = qty > 0 ? value / qty : 0;
-            // An execution is broker evidence that the order exists: it outranks a Rejected that only an error report said.
-            if (qty > 0 && o.state == OrderState::Rejected && o.state_from_error && outranks_error_rejection(OrderState::PartiallyFilled, false)) {
-                o.state = OrderState::PartiallyFilled;
-                o.state_from_error = false;
-            }
+        }
+        for (auto& [ref, o] : orders) {
+            if (o.executions.isEmpty()) o.filled = o.status_filled;
+            apply_fills(o, std::max(o.max_quantity, largest[ref]));
         }
     }
     QVector<JournalOrder> out;
@@ -509,14 +502,16 @@ QVector<JournalOrder> twice(bool* failed, Read read) {
 QString startup_read_sql() {
     // ?1 = since. Kept: an order with no state or a state that is not final, or placed since then. "Final" is the last
     // state-bearing event's state, found with one pass over the index that holds those events alone (order_event_state).
-    // One such state may not be: a Rejected on an order with an execution, which the replay counts as working if an error
-    // report was the first to say it. The replay decides, so every such order is read. (An event with no ref, which the app never writes, would empty the NOT IN for every order.)
+    // This is a second copy of the replay's rule (order_state.hpp), so it may keep an order that turns out final and must
+    // never skip one the replay calls unfinished: a Rejected that an error report said first, on an order with a fill (an
+    // execution, or a status's filled quantity), counts as working, also under a later Replaced. The replay decides, so
+    // every such order is read. (An event with no ref, which the app never writes, would empty the NOT IN for every order.)
     // Only the ops are chosen here: the events are then read for the orders this kept (PERF-04).
     return op_read_sql("order_ref NOT IN (SELECT e.order_ref FROM order_event e "
                        "WHERE e.id IN (SELECT MAX(id) FROM order_event WHERE state IS NOT NULL GROUP BY order_ref) "
                        "AND e.state IN ('filled', 'cancelled', 'rejected', 'replaced') AND e.order_ref IS NOT NULL "
-                       "AND NOT (e.state = 'rejected' AND EXISTS "
-                       "(SELECT 1 FROM order_event x WHERE x.order_ref = e.order_ref AND x.source = 'execution'))) "
+                       "AND NOT (e.state IN ('rejected', 'replaced') AND EXISTS "
+                       "(SELECT 1 FROM order_event x WHERE x.order_ref = e.order_ref AND (x.source = 'execution' OR x.filled > 0)))) "
                        "OR order_ref IN (SELECT order_ref FROM order_op WHERE created_at >= ?1)");
 }
 
