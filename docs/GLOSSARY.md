@@ -234,6 +234,11 @@ set by a decision, the decision is named. The data model and runtime terms are d
 - **Setup.** The chart settings and layers saved for one symbol. Loaded whenever a window switches to that symbol. A
   default setup covers symbols that have none of their own.
 - **Study (`IStudy`).** The NTF class that defines an indicator: its inputs, its plots and its per-bar logic.
+- **Watchlist chart.** The one optional chart below the watchlist's table (`ui::WatchlistChart`, decision 0022), switched
+  on by the watchlist's Chart button. It shows the current row's symbol (an option row: its underlying) 250 ms after the
+  row stops changing, with the default setup's indicators, read-only. It has no triggers, never shows trades or bracket
+  orders, and isn't a chart window: it doesn't count toward the 20, and neither a link colour nor a "No link" send
+  reaches it. The workspace saves it with its height, interval, chart type, Volume and symbol.
 - **Workspace.** A saved set of chart windows and layers (File → Save as…).
 
 ## Project and process

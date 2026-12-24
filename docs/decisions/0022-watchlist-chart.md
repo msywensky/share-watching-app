@@ -64,7 +64,9 @@ Reviewed against [`dry-efficiency-plan.md`](../dry-efficiency-plan.md) on 2026-1
 - **Order:** W1 before DE1, DE2 and DE8 (all in `chart_window.cpp`), never alongside them; DE5 before W2 (the watchlist's
   constructor); W2 after DE1 if it can wait. DE3, DE4, DE6 and DE7 can run alongside W1.
   As it went: DE1 and DE2 were finished first and the owner merged them before W1 (2026-12-23); W1 was rebased onto
-  them, with its screenshots taken against that `main`. DE8 still follows W1.
+  them, with its screenshots taken against that `main`. DE8 waited for W1, then also for W2: it was built on `main` with
+  W2 merged (#117, 2026-12-24). DE9 shares no code file with W3 (both add rows to `STATUS.md` and `requirements-traceability.md`), so they can run
+  in either order.
 - **W2 takes three of 0021's points:** the default setup is kept in memory, never read on a row change (finding 11); the
   saved row is found by its symbol, not `WatchItem::instrument` (finding 12, DE6 and DE7); new number text goes through
   `swa::fmt` (finding 4, DE1).
@@ -102,3 +104,25 @@ Details the plan left open, settled while building W2:
 - **Test seams.** `WatchlistChart::setup_reads()` counts the reads of the default setup, and `study_attaches()` counts
   the chart's own attaches. `IndicatorHost` also re-attaches a failed study by itself when its series updates, so the
   host's attach count can't answer "once per row change".
+
+## As built in W3 (2026-12-24)
+
+- **A known limit of D8: a panel given too little height cuts the chart's bottom off.** W3's layout test found it. The
+  docking library gives every panel a 60 x 40 minimum, whatever its content, so a dock layout can give the watchlist
+  less height than the table's header and two rows plus the chart's 120 px. The splitter then still gives both their
+  minimum, and the chart's bottom (its time axis) is cut off. Measured with the chart on:
+  - in a 1000 x 700 window with the four side panels stacked, 28 px short;
+  - floated, 8 px short;
+  - a floating window dragged small, up to 138 px short.
+
+  The layout presets and the narrowest side column at 1400 x 900 keep the clamp, and the test checks those. A fix was
+  tried: the watchlist's dock taking the panel's minimum height (`MinimumSizeHintFromContent`), with the vendored
+  library's dock area reading that minimum when asked rather than caching it when a dock is added. The library asks a
+  dock area for its minimum while destroying it, so reading the minimum live crashed; the library's own borders (1 px on
+  each dock, 3 px on a floating window) would also have needed patches. The owner chose to record the limit and
+  leave it (2026-12-24). To get the chart back, give the watchlist more height, or switch the chart off.
+- **The load measured** (the hidden `[perf]` case, 60 s on the Linux build machine as CI runs it, five indicators on a
+  daily chart, VWAP's daily hiding switched off, while the demo load generator sends 5,000 messages a second): a key on
+  the table takes a median of 0.3 ms, 1.0 ms at the 95th percentile and at most 1.6 ms; from a row change to the five
+  indicators drawn takes a median of 268 ms, 301 ms at the 95th percentile and at most 315 ms, the 250 ms row delay (D2)
+  included; the GUI thread's longest stall is 65 ms; all 150,250 trades arrive, in order.
