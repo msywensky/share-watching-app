@@ -2,6 +2,13 @@
 // SWA tests: base utilities and demo provider. Synthetic fixtures only (P21).
 #include "test_support.hpp"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 
 TEST_CASE("demo generator is deterministic and session-aware", "[demo]") {
     TempStores s;
@@ -35,6 +42,28 @@ TEST_CASE("the log never shows a registered API key", "[base]") {
     base::add_secret("ab");  // too short to mask safely: ignored
     CHECK(base::redact("tab") == "tab");
 }
+
+#ifdef _WIN32
+TEST_CASE("a Windows console shows the log's masked account whatever its code page", "[base]") {
+    HANDLE screen = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                              CONSOLE_TEXTMODE_BUFFER, nullptr);
+    if (screen == INVALID_HANDLE_VALUE) SKIP("no console here");
+    const HANDLE before = GetStdHandle(STD_ERROR_HANDLE);
+    SetStdHandle(STD_ERROR_HANDLE, screen);
+    base::write_stderr("account " + base::mask_account("DU1234123"));
+    SetStdHandle(STD_ERROR_HANDLE, before);
+    wchar_t shown[17] = {};
+    DWORD n = 0;
+    const BOOL read = ReadConsoleOutputCharacterW(screen, shown, 16, COORD{0, 0}, &n);
+    CONSOLE_SCREEN_BUFFER_INFO at{};
+    GetConsoleScreenBufferInfo(screen, &at);
+    CloseHandle(screen);
+    REQUIRE(read);
+    CHECK(QString::fromWCharArray(shown) == QString::fromUtf8("account DU•••123"));
+    CHECK(at.dwCursorPosition.X == 0);  // the line ended
+    CHECK(at.dwCursorPosition.Y == 1);
+}
+#endif
 
 TEST_CASE("account numbers are masked and Alpaca credentials are redacted", "[base]") {
     CHECK(base::mask_account("DU1234123") == QString::fromUtf8("DU•••123"));

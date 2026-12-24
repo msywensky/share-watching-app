@@ -13,7 +13,9 @@
 #include <QStandardPaths>
 #include <QTextStream>
 #include <QEventLoop>
+#include <algorithm>
 #include <memory>
+#include <string>
 #include <QTimer>
 #include <QDebug>
 
@@ -67,7 +69,7 @@ void handler(QtMsgType type, const QMessageLogContext&, const QString& msg) {
         ts << line << '\n';
         ts.flush();
     }
-    fprintf(stderr, "%s\n", line.toLocal8Bit().constData());
+    write_stderr(line);
     if (type == QtFatalMsg) abort();
 }
 
@@ -109,6 +111,25 @@ QString redact(const QString& text) {
     QMutexLocker lock(&g_secret_mutex);
     for (const QString& secret : g_secrets) s.replace(secret, "<redacted>");
     return s;
+}
+
+void write_stderr(const QString& line) {
+#ifdef _WIN32
+    HANDLE console = GetStdHandle(STD_ERROR_HANDLE);
+    DWORD mode = 0;
+    if (console && console != INVALID_HANDLE_VALUE && GetConsoleMode(console, &mode)) {
+        const std::wstring text = (line + "\r\n").toStdWString();
+        size_t done = 0;
+        while (done < text.size()) {
+            DWORD n = 0;
+            const auto part = static_cast<DWORD>(std::min<size_t>(text.size() - done, 8000));  // older consoles cap one write
+            if (!WriteConsoleW(console, text.data() + done, part, &n, nullptr) || n == 0) break;
+            done += n;
+        }
+        if (done > 0) return;
+    }
+#endif
+    fprintf(stderr, "%s\n", line.toLocal8Bit().constData());
 }
 
 QString mask_account(const QString& account) {
