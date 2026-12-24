@@ -575,6 +575,14 @@ ChartWindow::ChartWindow(AppContext& ctx, const QString& id, QWidget* parent) : 
         connect(ctx_.orders, &orders::OrderService::order_changed, this, later);
         connect(ctx_.orders, &orders::OrderService::accounts_changed, this, later);
         connect(ctx_.orders, &orders::OrderService::positions_changed, this, later);  // the bracket's flag
+        // The bracket placed from this chart, rejected by the broker after it was sent.
+        connect(ctx_.orders, &orders::OrderService::order_changed, this, [this](const QString& ref) {
+            if (!placed_refs_.contains(ref)) return;
+            const QString now = sent_problem(*ctx_.orders, placed_refs_.values());
+            if (now == placed_said_) return;
+            placed_said_ = now;
+            if (!now.isEmpty()) status_->setText(now);
+        });
         // A cancel or a modify this chart asked for that the router refused later: said here, not only in the Orders panel.
         connect(ctx_.orders, &orders::OrderService::dispatch_failed, this, [this](const QString& ref, const QString& message) {
             if (ref == cancel_sent_ref_) status_->setText(QString("Not cancelled: ") + message);
@@ -2800,6 +2808,7 @@ void ChartWindow::start_bracket(market::Side side, std::optional<double> price, 
     connect(t, &BracketTicket::sent, this, [this](const QString& id) {
         // Its orders, so a refusal the router gives later (IB's last check at the write) is said here too (B8).
         placed_refs_.clear();
+        placed_said_.clear();
         if (ctx_.orders)
             for (const auto& ref : ctx_.orders->bracket_orders(id)) placed_refs_.insert(ref);
         discard_bracket();

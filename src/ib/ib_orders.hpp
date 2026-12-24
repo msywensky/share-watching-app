@@ -53,6 +53,9 @@ public:
                           std::function<void(QVector<market::DispatchResult>)> done) override;
 
     // IB's status names to the neutral state.
+    // A completed order's state: IB gives it as text ("Filled Size: 10", "Rejected by System:\n<reason>", "Cancelled by
+    // Trader"). `reason` (optional) gets the text after "Rejected ...:".
+    static market::OrderState map_completed(const QString& status, double filled, QString* reason = nullptr);
     static market::OrderState map_status(const QString& status, double filled);
     // An option contract IB describes is standard when it delivers 100 shares of the underlying the OCC root names.
     static bool standard_option(const ibproto::Contract& c, const QString& occ_symbol);

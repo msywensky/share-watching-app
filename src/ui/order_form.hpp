@@ -45,6 +45,12 @@ QColor mix_colour(const QColor& a, const QColor& b, qreal t);  // `a` towards `b
 // A filled action button in colour `c` (Buy green, Sell red), its disabled look muted from the palette.
 QString action_button_style(const QColor& c, const QPalette& pal);
 
+// ---- what became of an order a form sent
+// The sentence a form shows when the broker rejected one of `refs` (the entry first), or reported a problem with one it
+// hasn't settled (Unknown); empty otherwise. An order the router refused before it was written is not the broker's
+// rejection: dispatch_failed says that one.
+QString sent_problem(const orders::OrderService& svc, const QStringList& refs);
+
 // ---- the followed price
 enum class Follow : int { None = -1, Bid = 0, Mid = 1, Ask = 2 };
 // How a mid between two ticks is put on the ladder. Passive: down for a buy, up for a sell (the ticket, which knows the

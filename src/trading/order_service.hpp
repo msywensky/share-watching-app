@@ -560,6 +560,8 @@ private:
     void cancel_orphans(const QString& bracket_id);
     // What a bracket's legs in one role have filled, across a replace chain.
     double role_filled(const QString& bracket_id, market::BracketRole role) const;
+    // An open order on the other side of `r`'s contract, or nullptr (BrokerCapabilities::option_one_side).
+    const TrackedOrder* open_other_side(const QString& broker_id, const QString& account, const market::OrderRequest& r) const;
     QSet<QString> orphan_checks_;
     bool in_orphan_check_{false};  // the check's own changes don't queue it again (a refused cancel would retry each turn)
     quint64 reconcile_seq_{0};     // reconciles requested so far, all brokers (B3)

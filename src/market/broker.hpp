@@ -149,6 +149,10 @@ struct BrokerCapabilities {
     // never guesses one: an option order is refused while the positions aren't loaded, or are older than a fill on that
     // contract (Alpaca plan, decision 7).
     bool position_intent{false};
+    // The broker refuses an option order while an order on the other side of the same contract is open (IB, error 201:
+    // "Cannot have open orders on both sides of the same US Option contract"; seen on IB paper on 2026-12-24, a buy against
+    // a filled bracket's exits). The order service warns before such an order is sent.
+    bool option_one_side{false};
 };
 
 struct Position {

@@ -488,6 +488,22 @@ TEST_CASE("dragging a working line with ask off sends the modify on release", "[
     }
 }
 
+TEST_CASE("the chart says that the broker rejected the bracket placed from it", "[chart][working][sent]") {
+    WorkRig c;
+    const auto r = c.working_bracket();
+    c.w->start_bracket(Side::Buy, 9.80);
+    auto* t = c.w->bracket_ticket();
+    REQUIRE(t);
+    Q_EMIT t->sent(r.bracket_id);  // as the ticket does once its bracket is sent
+    spin(20);
+    auto up = update_for(c.rig, r.order_refs[0], OrderState::Rejected);
+    up.message = "Synthetic reason.";
+    publish(c.rig, up);
+    REQUIRE(c.rig.order(r.order_refs[0]).state == OrderState::Rejected);
+    CHECK(c.w->chart_status().startsWith("Rejected by the broker: BUY "));
+    CHECK(c.w->chart_status().endsWith("Synthetic reason."));
+}
+
 TEST_CASE("a modify refused by the broker puts the line back, for a leg and for a single order", "[chart][working][errors]") {
     WorkRig c;
     c.s.user->set_setting(store::keys::chart_order_drag_confirm.name, false);

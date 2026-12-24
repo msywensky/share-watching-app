@@ -105,7 +105,11 @@ struct RecRouter final : market::IOrderRouter {
         brackets.push_back({e, tp, sl});
         inner.dispatch_bracket(e, tp, sl, std::move(done));
     }
-    void reconcile(std::function<void(market::ReconcileResult)> done) override { inner.reconcile(std::move(done)); }
+    bool mute_reconcile{false};  // a reconcile reads nothing: the demo broker's own view of an order would answer the test's
+    void reconcile(std::function<void(market::ReconcileResult)> done) override {
+        if (mute_reconcile) done({false, {}, "not asked (test)"});
+        else inner.reconcile(std::move(done));
+    }
 };
 
 demo::DemoBroker::Options both_modes() {
@@ -1500,6 +1504,149 @@ TEST_CASE("the Orders dock says why a bracket whose orders don't fit together ca
     REQUIRE(row >= 0);
     CHECK(again.data(again.index(row, status), Qt::DisplayRole).toString().endsWith(" · cancel only"));
     CHECK(again.data(again.index(row, status), Qt::ToolTipRole).toString().contains("don't fit together"));
+}
+
+// ================================================================ a broker that takes one side of an option (IB's 201)
+namespace {
+bool warns_one_side(const TpslUi& u, Side side) {
+    orders::Draft d = u.qt->draft(side);
+    d.request.quantity = 1;  // the panel's own goes to 0 after an order
+    for (const auto& i : u.svc->validate(d))
+        if (i.code == "option.one_side") return i.level == Issue::Warning;
+    return false;
+}
+// What IB sent for a buy against a bracket's exits (paper, 2026-12-24): Inactive, the 201, then the completed order.
+void broker_says(TpslUi& u, const QString& ref, market::OrderState state, const QString& status, const QString& message, const QString& source) {
+    market::OrderUpdate up;
+    up.handle = {u.broker_id, ref, u.svc->order(ref)->broker_order_id};
+    up.account = u.account;
+    up.state = state;
+    up.broker_status = status;
+    up.message = message;
+    up.source = source;
+    up.perm_ref = "9001";
+    if (source == "error") up.warning_only = up.change_refused = true;
+    up.time = wall();
+    u.hub.publish(market::OrdersTopic{u.broker_id}, up);
+    spin(30);
+}
+}  // namespace
+
+TEST_CASE("a buy against an option's open sells is warned about where the broker takes one side only", "[quicktrade][tpsl][oneside]") {
+    TpslUi u;
+    auto caps = u.broker->capabilities();
+    caps.option_one_side = true;
+    u.router->caps = caps;
+    u.load(u.call);
+    CHECK_FALSE(warns_one_side(u, Side::Buy));
+    u.on(TpslBasis::Premium);
+    u.qt->quantity_box()->setValue(2);
+    TpslUi::type(u.qt->price_box(), 4.10);  // rests inside the spread
+    u.ack_all();
+    u.answer(true);
+    u.qt->buy_button()->click();
+    spin(50);
+    REQUIRE(u.router->brackets.size() == 1);
+    const QString entry = u.router->brackets[0][0].request.order_ref;
+    REQUIRE(wait_for([&] { return u.svc->order(entry) && !u.svc->order(entry)->broker_order_id.isEmpty(); }));
+    u.qt->set_tpsl(false);
+    // The entry is open and its exits are held for it: a sell is on the other side, another buy isn't.
+    CHECK_FALSE(warns_one_side(u, Side::Buy));
+    CHECK(warns_one_side(u, Side::Sell));
+    u.broker->fill(u.svc->order(entry)->broker_order_id, 2, 4.10);
+    REQUIRE(wait_for([&] { return u.svc->position(u.broker_id, u.account, u.call.code) == std::optional<double>(2); }));
+    REQUIRE(wait_for([&] { return u.svc->order(entry)->state == market::OrderState::Filled; }));
+    // Filled: the exits are open sells.
+    CHECK(warns_one_side(u, Side::Buy));
+    CHECK_FALSE(warns_one_side(u, Side::Sell));
+
+    SECTION("BUY waits for the warning's box") {
+        u.qt->quantity_box()->setValue(1);
+        spin(20);
+        CHECK(u.qt->status_text().contains("the broker refuses orders on both sides of one option"));
+        CHECK_FALSE(u.qt->buy_button()->isEnabled());
+        u.ack_all();
+        CHECK(u.qt->buy_button()->isEnabled());
+    }
+    SECTION("another bracket's entry too") {
+        u.on(TpslBasis::Premium);
+        u.qt->quantity_box()->setValue(1);
+        spin(20);
+        CHECK(u.codes().contains(QString::number(int(Issue::Warning)) + ":option.one_side"));
+    }
+    SECTION("not another contract, nor once the exits ended") {
+        orders::Draft d = u.qt->draft(Side::Buy);
+        d.request.instrument = u.put;
+        d.request.quantity = 1;
+        for (const auto& i : u.svc->validate(d)) CHECK(i.code != "option.one_side");
+        u.svc->cancel(u.router->brackets[0][1].request.order_ref);
+        u.svc->cancel(u.router->brackets[0][2].request.order_ref);
+        REQUIRE(wait_for([&] { return !warns_one_side(u, Side::Buy); }));
+    }
+    SECTION("nor where the broker takes both sides") {
+        u.router->caps.reset();
+        CHECK_FALSE(warns_one_side(u, Side::Buy));
+    }
+}
+
+TEST_CASE("Quick Trade says that the broker rejected the order it sent, and why", "[quicktrade][sent]") {
+    TpslUi u;
+    u.load(u.call);
+    u.qt->quantity_box()->setValue(3);
+    TpslUi::type(u.qt->price_box(), 4.10);
+    u.qt->on_confirm_dialog = [](ui::OrderConfirmDialog* d) { QTimer::singleShot(0, d, [d] { d->place_button()->click(); }); };
+    REQUIRE(u.qt->buy_button()->isEnabled());
+    u.qt->buy_button()->click();
+    REQUIRE(wait_for([&] { return u.qt->status_text() == "Order sent. Follow it in the Orders panel."; }));
+    const QString ref = u.qt->last_order_ref();
+    REQUIRE(wait_for([&] { return u.svc->order(ref)->state == market::OrderState::Working; }));
+    u.router->mute_reconcile = true;
+    const QString why = "Cannot have open orders on both sides of the same US Option contract.";
+    broker_says(u, ref, market::OrderState::Unknown, "Inactive", "Inactive: TWS isn't working this order. Check it in TWS.", "order_status");
+    CHECK(u.qt->status_text() == "Order sent. Follow it in the Orders panel.");
+    broker_says(u, ref, market::OrderState::Unknown, {}, "Order rejected - reason:" + why + " (201)", "error");
+    CHECK(u.qt->status_text().startsWith("The broker reported a problem with BUY 3 "));
+
+    SECTION("rejected") {
+        broker_says(u, ref, market::OrderState::Rejected, "Rejected by System:\n" + why, why, "completed_order");
+        REQUIRE(u.svc->order(ref)->state == market::OrderState::Rejected);
+        CHECK(u.qt->status_text() == "Rejected by the broker: BUY 3 " + u.call.display_name() + ". " + why);
+        // Said once: a change to the form clears it, and a repeat doesn't bring it back.
+        u.qt->quantity_box()->setValue(1);
+        spin(20);
+        CHECK_FALSE(u.qt->status_text().contains("Rejected"));
+        broker_says(u, ref, market::OrderState::Rejected, "Rejected by System: " + why, why, "completed_order");
+        CHECK_FALSE(u.qt->status_text().contains("Rejected"));
+
+        // The Orders window: the reason is in every column's tooltip, not only Status.
+        ui::OrdersModel m(u.svc.get());
+        m.set_view(ui::OrdersModel::Closed, {});
+        REQUIRE(m.rowCount() == 1);
+        CHECK(m.data(m.index(0, int(m.columns().indexOf("Status"))), Qt::DisplayRole).toString() == "Rejected");
+        for (int c = 0; c < m.columnCount(); ++c) {
+            INFO(m.columns()[c].toStdString());
+            CHECK(m.data(m.index(0, c), Qt::ToolTipRole).toString().contains(why));
+        }
+    }
+    SECTION("it works after all") {
+        broker_says(u, ref, market::OrderState::Working, "Submitted", {}, "order_status");
+        CHECK(u.qt->status_text() == "Order sent. Follow it in the Orders panel.");
+    }
+}
+
+TEST_CASE("Quick Trade names the leg of a bracket the broker rejected", "[quicktrade][tpsl][sent]") {
+    TpslUi u;
+    u.load(u.call);
+    u.on(TpslBasis::Premium);
+    TpslUi::type(u.qt->price_box(), 4.10);
+    u.ack_all();
+    u.answer(true);
+    u.qt->buy_button()->click();
+    REQUIRE(wait_for([&] { return u.qt->status_text().startsWith("Bracket sent"); }));
+    const QString entry = u.router->brackets[0][0].request.order_ref;
+    REQUIRE(wait_for([&] { return u.svc->order(entry)->state == market::OrderState::Working; }));
+    broker_says(u, entry, market::OrderState::Rejected, "Rejected by System:\nno", "no", "completed_order");
+    CHECK(u.qt->status_text().startsWith("Rejected by the broker: BUY "));
 }
 
 TEST_CASE("Quick Trade TP / SL screenshots for review", "[.screenshot]") {

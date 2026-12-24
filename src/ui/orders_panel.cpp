@@ -175,10 +175,12 @@ QString OrdersModel::cell_text(int row, const QString& col) const {
 QString OrdersModel::tool_tip(int row, const QString& col) const {
     const auto* o = order(row);
     if (!o) return {};
-    if (col == "Status") {
+    // The same on every column: what the order's state means, and why. Source adds what it means itself.
+    {
         QStringList lines;
+        if (col == "Source" && !o->app_owned) lines << "Placed outside this app (e.g. in TWS): shown read-only.";
         if (!o->broker_status.isEmpty()) lines << "Broker status: " + o->broker_status;
-        if (!o->message.isEmpty()) lines << o->message;
+        if (!o->message.isEmpty() && !o->broker_status.simplified().contains(o->message)) lines << o->message;
         if (!o->warning.isEmpty()) lines << "Warning: " + o->warning;
         if (!o->request.bracket_id.isEmpty() && svc_)
             if (const QString p = svc_->bracket_problem(o->request.bracket_id); !p.isEmpty())
@@ -191,8 +193,6 @@ QString OrdersModel::tool_tip(int row, const QString& col) const {
         }
         return lines.join("\n");
     }
-    if (col == "Source" && !o->app_owned) return "Placed outside this app (e.g. in TWS): shown read-only.";
-    return {};
 }
 
 QVariant OrdersModel::data(const QModelIndex& idx, int role) const {

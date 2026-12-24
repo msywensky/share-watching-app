@@ -804,6 +804,24 @@ TEST_CASE("the Orders panel lists, amends, cancels and resolves orders", "[tradi
     }
 }
 
+TEST_CASE("the ticket says that the broker rejected the order it sent, and why", "[trading][ui][sent]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Buy, 2, 9.50);
+    u.submit(true);
+    REQUIRE(wait_for([&] { return u.only_order() && u.only_order()->state == market::OrderState::Working; }));
+    CHECK(u.ticket->status_text() == "Order sent. Follow it in the Orders panel.");
+    market::OrderUpdate up;
+    up.handle = {"demo", u.only_order()->order_ref, u.only_order()->broker_order_id};
+    up.account = "DEMO001";
+    up.state = market::OrderState::Rejected;
+    up.message = "Synthetic reason.";
+    up.source = "order_status";
+    up.time = QDateTime::currentMSecsSinceEpoch();
+    u.hub.publish(market::OrdersTopic{"demo"}, up);
+    REQUIRE(wait_for([&] { return u.only_order()->state == market::OrderState::Rejected; }));
+    CHECK(u.ticket->status_text() == "Rejected by the broker: BUY 2 AAA. Synthetic reason.");
+}
+
 TEST_CASE("Cancel all working counts and enables on the app's own orders only", "[trading][ui]") {
     TradeUi u;
     ui::OrdersPanel p(u.ctx);

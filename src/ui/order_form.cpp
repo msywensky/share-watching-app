@@ -4,6 +4,7 @@
 #include <QDateTime>
 #include <QDialog>
 #include <QLocale>
+#include <QRegularExpression>
 
 #include <algorithm>
 #include <cmath>
@@ -213,6 +214,32 @@ void OrderFormCore::release_quote() {
 }
 
 std::optional<market::MarketQuote> OrderFormCore::quote() const { return svc_ ? svc_->quote(in_) : std::nullopt; }
+
+QString sent_problem(const orders::OrderService& svc, const QStringList& refs) {
+    const orders::TrackedOrder* worst = nullptr;
+    auto rank = [](const orders::TrackedOrder& o) {
+        const bool exit = market::is_exit(o.request.bracket_role);
+        if (o.state == market::OrderState::Rejected) return exit ? 3 : 4;
+        return exit ? 1 : 2;
+    };
+    for (const auto& ref : refs) {
+        const auto* o = svc.order(ref);
+        if (!o || !o->dispatched) continue;
+        if (o->state != market::OrderState::Rejected && !(o->state == market::OrderState::Unknown && !o->warning.isEmpty())) continue;
+        if (!worst || rank(*o) > rank(*worst)) worst = o;
+    }
+    if (!worst) return {};
+    const auto& r = worst->request;
+    const bool rejected = worst->state == market::OrderState::Rejected;
+    QString why = !rejected || worst->message.isEmpty() ? worst->warning : worst->message;
+    if (why.isEmpty()) why = worst->broker_status;
+    static const QRegularExpression lead("^Order rejected\\s*-\\s*reason:\\s*", QRegularExpression::CaseInsensitiveOption);  // IB's
+    why = why.simplified().remove(lead);
+    const QString what = QString("%1 %2 %3").arg(r.side == market::Side::Sell ? "SELL" : "BUY", fmt::quantity(r.quantity, fmt::kShareDecimals),
+                                                 r.instrument.display_name());
+    if (rejected) return QString("Rejected by the broker: %1.").arg(what) + (why.isEmpty() ? QString() : " " + why);
+    return QString("The broker reported a problem with %1: %2 Check it in the Orders panel.").arg(what, why);
+}
 
 QString OrderFormCore::not_ready_text(const QVector<Issue>& issues, const QSet<QString>& acks) {
     QString why;
