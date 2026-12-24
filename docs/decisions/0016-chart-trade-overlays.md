@@ -222,7 +222,7 @@ All three were built in H1 to H3 (merged 2026-12-15, #70).
     hours before it). An earlier time is placed by extrapolation, off the left edge, so older trades in All don't pile
     up on the first bar. The view has no New York calendar, so the rule is a span, not a date.
   - Every mark, line and tick is placed on each paint, and clipping removes what is off screen: the plan's binary
-    search for the visible range wasn't built. C4 measures 2,000 marks and adds it if the paint is too slow.
+    search for the visible range wasn't built. (C4 was to measure 2,000 marks first; it closed without that: "C4 closed".)
   - Labels go right of their mark, else left of it, inside the plot and clear of the other marks, the "+N" chips and the
     labels drawn; else none (the card lists every fill). The plan said only "skip one that overlaps another label"; the
     smoke screenshot showed labels over the neighbouring bars' marks.
@@ -259,7 +259,14 @@ All three were built in H1 to H3 (merged 2026-12-15, #70).
   and the time held). "A new fill is drawn on the next turn" adds a journal row and calls the service's
   `on_executions_changed`, as the order service's signal does, rather than filling an order at the demo broker.
 
-## To be measured (recorded here as each phase measures it)
+## C4 closed (owner, 2026-12-24)
 
-- C4: the time to paint 2,000 marks in view (a hidden `[perf][chart]` test), and the `[perf]` run with eight charts
-  showing trades.
+The owner used the Trades layer, is happy with its performance, and signed it off without the rest of C4. C4 changed no
+code.
+
+- **Not measured:** the time to paint 2,000 marks in view, and the `[perf]` run with eight charts showing trades. If a
+  chart with many trades is ever slow to pan or zoom, start with the binary search for the visible range ("As built in
+  C3", "The view").
+- **Not run as a scripted check:** C4's four paper cases on IB and Alpaca (a partial exit, a stock bought in two parts, a
+  position left open, a 0DTE option left to expire), comparing the badges with the trade history page.
+- **Not written:** the "See my trades on a chart" journey in `USER_JOURNEYS.md`.
