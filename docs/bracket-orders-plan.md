@@ -299,6 +299,7 @@ After the code review:
 - **An amend that keeps the stop** isn't checked against the market again, so a triggered stop-limit's limit can still
   change.
 - **Modify** is off in the Orders dock for stop types: the ticket edits limit and market orders only. Cancel works.
+  (Since 2026-12-24 the ticket places and modifies single stops; a bracket's stop still can't be modified there: 0014.)
 - **Order events** (`order_event.raw_json`) record the type code and the stop.
 - **The demo broker** triggers a stop on its quote: a buy stop when the ask reaches it, a sell stop when the bid does.
 - **Alpaca** applies the live feed rule to an amend of a stop too: an amend there is a replace, which makes a new order.

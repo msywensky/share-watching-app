@@ -16,6 +16,7 @@
 
 namespace swa::ui {
 
+using market::OrderType;
 using market::Side;
 using orders::Issue;
 
@@ -280,7 +281,8 @@ OrderFormCore::SendResult OrderFormCore::send(const orders::Draft& d, const QSet
     details.broker_name = entry ? entry->name : broker_id;
     {
         const auto& r = c->draft.request;
-        double price = r.limit_price;
+        // The value the size limit was checked with: a stop's at its stop.
+        double price = r.type == OrderType::Stop ? r.stop_price : r.limit_price;
         if (!std::isfinite(price)) price = svc_->estimate_price(in_, r.side).value_or(kNaN);
         const double mult = r.contract.multiplier > 0 ? r.contract.multiplier : 1;
         if (std::isfinite(price)) details.notional = fmt::money(r.quantity * price * mult);
@@ -293,7 +295,20 @@ OrderFormCore::SendResult OrderFormCore::send(const orders::Draft& d, const QSet
     }
     // From the checks confirm() just ran: a limit far through the market, and a wide option spread (decision 0014).
     for (const auto& i : res.issues)
-        if (i.level == Issue::Notice && (i.code == "price.through" || (i.code == "spread" && i.highlight))) details.cautions << i.text;
+        if (i.level == Issue::Notice && (i.code == "price.through" || i.code == "stop.quote" || (i.code == "spread" && i.highlight)))
+            details.cautions << i.text;
+    // What a stop can do that its price doesn't say, as the bracket's confirmation has it.
+    if (const auto& r = c->draft.request; r.type == OrderType::Stop)
+        details.cautions << QString("A stop becomes a market order when touched and can fill %1 %2 in a fast or thin market.")
+                                .arg(r.side == Side::Sell ? "below" : "above", fmt::price(r.stop_price));
+    else if (r.type == OrderType::StopLimit)
+        details.cautions << QString("A stop-limit may not fill if the price gaps %1 its limit of %2.")
+                                .arg(r.side == Side::Sell ? "below" : "above", fmt::price(r.limit_price));
+    // The market may have touched the old stop and come back, which the service can't see (its "amend.triggered").
+    if (const auto& r = c->draft.request; r.type == OrderType::StopLimit && c->draft.kind == market::OrderOp::Amend)
+        if (const auto* o = svc_->order(c->draft.target_ref); o && std::abs(o->request.stop_price - r.stop_price) > 1e-9)
+            details.cautions << QString("If the market already touched the old stop (%1), this is a working limit order and can fill at once.")
+                                    .arg(fmt::price(o->request.stop_price));
     // On the heap, watched: the form or the dialog's parent may be deleted inside exec()'s event loop (the dialog with it).
     QPointer<OrderFormCore> self(this);
     QPointer<QWidget> parent_alive(dialog_parent);

@@ -474,11 +474,10 @@ QString OrdersPanel::selected_ref() const {
 void OrdersPanel::update_actions() {
     const auto* o = svc_ ? svc_->order(selected_ref()) : nullptr;
     const bool own_working = o && o->app_owned && o->working() && o->state != OrderState::Unknown;
-    // The ticket edits limit and market orders only. A stop or stop-limit is changed from the chart (bracket plan B7)
-    // and cancelled here; until then Modify is off for it, so the ticket never shows one as a limit order.
+    // A bracket's stop is changed from the chart (bracket plan B7) and cancelled here: Modify is off for it.
     // QB3: nor a leg of a bracket whose orders don't fit together (OrderService::bracket_problem).
     const bool odd_bracket = o && !o->request.bracket_id.isEmpty() && !svc_->bracket_problem(o->request.bracket_id).isEmpty();
-    amend_->setEnabled(own_working && !o->pending_amend && ctx_.open_ticket && !market::has_stop(o->request.type) &&
+    amend_->setEnabled(own_working && !o->pending_amend && ctx_.open_ticket && ticket_modifies(*o) &&
                        !o->changed_outside && !odd_bracket);  // changed in TWS: only cancelled from here
     amend_->setToolTip(odd_bracket ? QString("This bracket's orders don't fit together: they can only be cancelled.") : QString());
     cancel_->setEnabled(o && o->cancellable());

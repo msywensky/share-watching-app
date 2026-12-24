@@ -64,8 +64,8 @@ set by a decision, the decision is named. The data model and runtime terms are d
   time, an unclassified error, or a broker status that could still change. Unknown is not final. It blocks a duplicate of
   the same order until the owner marks it resolved.
 - **Order type.** `market::OrderType`: Limit, Market, Stop or StopLimit, stored by IB's codes LMT, MKT, STP and STP LMT
-  (`order_type_code`). The ticket and Quick Trade's single orders offer Limit and Market; stops and stop-limits are a
-  bracket's stop loss (decision 0018, B1).
+  (`order_type_code`). The ticket offers all four (decision 0014, 2026-12-24), Quick Trade's single orders Limit and Market.
+  A stop or stop-limit is also a bracket's stop loss (decision 0018, B1).
 - **Position effect.** Whether an order opens or closes a position (`market::PositionEffect`), decided by the order
   service at the confirmation (`OrderService::position_effect`) and bound by its hash. A sale that could leave the
   account short is an open, and an option one shows the uncovered-short warning (Alpaca A4, decision 0013).

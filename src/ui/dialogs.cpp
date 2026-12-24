@@ -1592,10 +1592,10 @@ TradingPage::TradingPage(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
         bracket_stop_limit_ticks_->setValue(d.stop_limit_ticks);
         bracket_stop_atr_->setToolTip("A new bracket's stop loss starts this far from the entry, in ATR(14) of the chart's bars.");
         bracket_target_atr_->setToolTip("A new bracket's take profit starts this far from the entry, in ATR(14) of the chart's bars.");
-        bracket_stop_limit_ticks_->setToolTip("A stop-limit stop loss's limit starts this many ticks past its stop.");
+        bracket_stop_limit_ticks_->setToolTip("The limit of a stop-limit starts this many ticks past its stop: a bracket's stop loss, and the order ticket's Stop limit.");
         lf->addRow("Bracket stop loss starts at", bracket_stop_atr_);
         lf->addRow("Bracket take profit starts at", bracket_target_atr_);
-        lf->addRow("Bracket stop-limit's limit", bracket_stop_limit_ticks_);
+        lf->addRow("Stop-limit's limit starts at", bracket_stop_limit_ticks_);
         // Option brackets (B10): what a new bracket's exits watch on the underlying, and when.
         bracket_trigger_method_ = new QComboBox(lim);
         bracket_trigger_method_->setObjectName(store::keys::bracket_trigger_method.name);
@@ -1641,7 +1641,7 @@ TradingPage::TradingPage(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
             qt_stop_type_->addItem(t == market::OrderType::StopLimit ? "Stop limit" : "Stop", int(t));
         qt_stop_type_->setCurrentIndex(qt_stop_type_->findData(int(q.stop_type)));
         qt_stop_type_->setToolTip("The stop loss of a Quick Trade bracket on the option's own price. A stop-limit's limit is the "
-                                  "bracket stop-limit's ticks below its stop.");
+                                  "stop-limit ticks (above) below its stop.");
         lf->addRow("Quick Trade TP starts at", qt_tp_pct_);
         lf->addRow("Quick Trade SL starts at", qt_sl_pct_);
         lf->addRow("Quick Trade SL type", qt_stop_type_);

@@ -101,3 +101,28 @@ Owner's request.
 - **The position pill is a button** when the position isn't zero: it sets Quantity to the size of the position, rounded
   down to what the box takes. It changes neither side nor price. It is off in a Modify ticket, whose quantity is the
   order's new total. The pill now also updates when a fill arrives.
+
+## Amendment (2026-12-24): Stop and Stop limit
+
+Owner's request. The order path has taken both types since B1 (0018); the ticket now places and modifies them, for stocks
+and options. Quick Trade's single orders stay Limit and Market. Orders stay Day only.
+
+- **A stop has its own field.** Stop Price shows above Limit Price for the two stop types only and starts empty: the owner
+  chooses the trigger. One shared box would let a price change its meaning with the type.
+- **A type change never carries a price over.** A stop-limit's limit and a limit order's limit are kept apart, and each
+  comes back with its type: a sell stop-limit's limit is below the market, where a limit order would sell at once. A new
+  ticket starts as a limit order without a stop, whatever the last one was.
+- **A stop-limit's limit starts past its stop** by the saved ticks (`bracket_stop_limit_ticks`, now labelled "Stop-limit's
+  limit starts at") and follows the stop and the side until the owner changes it. When the ticks reach zero or less, the
+  limit stays empty. Bid, Mid and Ask are for limit orders only.
+- **The confirmation** values a stop at its stop, as the size limit does, and says what a stop can do: fill past its price,
+  or not at all for a stop-limit. It repeats the notice that there was no quote to check the stop against.
+- **Modify** takes a single stop or stop-limit, from the Orders window too. Neither price moves the other. A bracket's stop
+  is still moved on the chart only (B7).
+- **A stop-limit the market has reached** is a working limit order, and a new stop wouldn't make it wait. The order service
+  refuses a changed stop once the market is at or past the old one (`amend.triggered`, for the chart's drag too); the limit
+  and the quantity can still change. A market that touched the stop and came back isn't visible to the app, so the
+  confirmation says it.
+- **A Modify ticket follows its order.** A price or quantity changed elsewhere is taken into the ticket unless the owner
+  has changed that field, so a later send can't undo it.
+- **When the account leaves the login** the type stays as chosen, so a stop never turns into a limit order meanwhile.
