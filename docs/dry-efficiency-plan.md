@@ -10,6 +10,9 @@ Amended 2026-12-23 after a second review ([`dry-efficiency-plan-review.md`](dry-
 checked in the code first. D1 to D12 stand. The amendments raised three questions, which the owner answered the same day:
 see [O1 to O3](#questions-from-the-second-review-owner-2026-12-23).
 
+DE9 amended 2026-12-24, before it starts: its restart-equivalence test asked for things the code doesn't do, and DE7 had
+moved the replay. The owner accepted three rules: see [O4 to O6](#questions-from-the-review-before-de9-owner-2026-12-24).
+
 The earlier [`trading-cleanup-plan.md`](trading-cleanup-plan.md) (2026-12-11) covered the Phase 8 order code. Several
 of its fixes have come apart since: helpers it merged were copied again in the later forms, and its decision B
 (the number format) was never carried through. This plan picks those up and adds what the bracket, Quick Trade and
@@ -170,8 +173,19 @@ the journal replay. **Not implemented.**" Today:
   can reach Filled;
 - `TrackedOrder` holds 33 fields (`order_service.hpp:144-193`), several of which no event carries (§2.1 lists them).
 
-Each local transition appears to be journaled, so the replay covers it today; DE9's audit confirms it write by write. The
-risk is the next change: a new transition written in one path and not the other gives a different state after a restart.
+Each local transition appears to be journaled; DE9's audit confirms it write by write. The next change is a risk: a new
+transition written in one path and not the other gives a different state after a restart.
+
+**The paths already disagree** in four cases (found 2026-12-24 by reading `cfc0f3c`, not by a test):
+
+| Sequence | The running app | After a restart |
+|---|---|---|
+| An error's Rejected, then the broker's own Rejected | Rejected, error flag clear | Rejected, error flag set |
+| The broker's Rejected, then an error's, on an order with a permanent reference | Unknown | Rejected |
+| A partial fill, then an error's Rejected before the permanent reference is known | Rejected | PartiallyFilled, so Unknown |
+| A fill known only from the broker's status (`status_filled`) | counted by `filled()` | 0: `from_journal` doesn't restore it |
+
+The rule for which states are final is also written a third time, in SQL: `startup_read_sql` (DE7).
 
 ### 9. The trade history after a fill
 
@@ -245,6 +259,14 @@ Recorded in 0021. "Not chosen" is the other option the owner was offered.
 | O1 | D2 names the two forms. Does its rule also apply to the "≈" on the chart's **order lines** (finding 1)? | **No, a looser rule.** The lines keep today's inputs and keep showing "≈"; it is hidden only when the option's or the underlying's data is delayed, or the options market is closed. A snapshot, or a quote more than a few seconds old, still counts: a quote's time moves only when the broker sends one, so D2's rule would hide good estimates of quiet options. Nothing is sent from a line's "≈". | DE2 |
 | O2 | D2 was put to the owner as a display change. It also decides where the chart ticket's **limit exits** start (finding 1): without a live quote, outside market hours for example, the two limit boxes no longer fill in and must be typed. Is that wanted? | **Yes, D2's strict rule**: a limit that will be sent shouldn't start from a stale price. | DE2 |
 | O3 | `link_intervals` has a reader and no writer (finding 6). Add a checkbox in Settings, or delete it? | **Delete it**, the reader and the code behind it: no page has ever offered it. | DE3 |
+
+### Questions from the review before DE9 (owner, 2026-12-24)
+
+| ID | Question | Decided | Phase |
+|---|---|---|---|
+| O4 | A fill known only from the broker's status is lost at a restart. Restore it? | **Yes**, from `order_event.filled`, which is already written. It counts in the order's filled quantity, and not a second time against the shares free to close. | DE9 |
+| O5 | Which wins, the broker's own Rejected or an error's? | **The broker's.** It is final and clears the error flag, and a later error can't reopen it. | DE9 |
+| O6 | An error says Rejected on an order that has fills. Is it final? | **Never.** It is PartiallyFilled, or Filled when the fills cover the quantity. This also answers the question DE7 left in 0021. | DE9 |
 
 ## Phases
 
@@ -512,25 +534,63 @@ Built without a measurement gate (D11). The numbers are recorded before and afte
 
 ### DE9. One rule for order state (finding 8)
 
-1. **Audit, no code.** A table in 0021 of every write of `TrackedOrder::state`, of `JournalOrder::state`
-   (`journal.cpp:478`, `:515`) and of the 33 fields of `TrackedOrder`: what triggers it, whether it is journaled, and
-   whether the replay reproduces it. The replay's PartiallyFilled at `:515`, where the live path can say Filled, gets its own
-   row. Each field is classed as transient
-   (rebuilt or reset on restart) or persisted.
+Amended 2026-12-24, after DE7 and DE8, against `main` `cfc0f3c` (line numbers in this section are as of that commit). It is
+more than a refactor: O5 and O6 change what the running app does with an order, and O4 what a restart restores. The safety
+review covers all three.
+
+1. **Audit, no code.** A table in 0021 of every write of `TrackedOrder::state` (eleven, as finding 8 lists), of
+   `JournalOrder::state` (`journal.cpp:448`, `:486`) and of the 33 fields of `TrackedOrder`: what triggers it, whether it is
+   journaled, and whether the replay reproduces it. The replay's PartiallyFilled at `:486`, where the live path can say
+   Filled, gets its own row, and so does each case under O4 to O6. Each field is classed as transient (rebuilt or reset on
+   restart) or persisted.
 2. **The function.** `src/trading/order_state.{hpp,cpp}`: one `apply` that takes a broker update, an execution, a local
    transition (dispatch, ack timeout, cancel or amend request, reconcile) or a restore, and returns the new state and
-   the event to journal. The live path and `OrderJournal::load` both call it; `fold_state` becomes its internal rule.
-   (The earlier cleanup plan's Phase 6 proposed this file; `order_service.cpp` was never split.)
-3. **The equivalence test.** Seeded random sequences of updates, executions and local transitions through `TradeRig`;
-   then a fresh `OrderService` loads the journal. It runs over the broker conformance suite's fakes too. What must be equal:
-   - for every order: the filled quantity, the average price and the executions;
-   - for an order in a final state: the state and the error flag;
+   the event to journal. The live path calls it, and so does `replay` (`journal.cpp:373`), the one replay behind
+   `OrderJournal::load` and `load_order` since DE7 (`load_order` also runs while the app does, from `restore`); `fold_state`
+   becomes its internal rule. (The earlier cleanup plan's Phase 6 proposed this file; `order_service.cpp` was never split.)
+3. **The three rules** (O4 to O6), in `apply`, so the live path and the replay share them:
+   - **O4, fills known only from a status.** The replay restores `status_filled`: the largest `order_event.filled` among the
+     order's events that carry a state (a warning's doesn't count, as live). The column is already written, so there is no
+     migration. **A restored one must not count in `available_to_close`'s hold-back for finished orders**
+     (`order_service.cpp:463-470`): the position list of the new connection already has that fill, as it has a journal
+     execution's, and holding it back again would refuse a covered close.
+   - **O5, the broker's own Rejected** (from any source but "error") is final and clears the error flag, also over a
+     Rejected that an error reported first. A later error doesn't reopen it.
+   - **O6, an error's Rejected on an order with fills** is never final: the order is PartiallyFilled, or Filled when the
+     fills cover its quantity, whichever came first. An order with a permanent reference still goes Unknown and is asked
+     about, as now. In the replay "its quantity" is the largest one recorded (`max_quantity`), so an order whose amend may
+     not have landed isn't called Filled too early.
+4. **The start-up read's own copy of the rule.** `startup_read_sql` (`journal.cpp:509`) says in SQL which orders are final. It
+   may read an order that turns out final, and must never skip one that the replay would call unfinished. Its exception for
+   a Rejected order with an execution must then also cover one whose events report a fill (O4 with O6). It keeps using
+   `order_event_state` (DE7's query-plan test).
+5. **The equivalence test.** Seeded random sequences of updates, executions and local transitions through `TradeRig`;
+   then a fresh `OrderService` loads the journal. It runs over the broker conformance suite's fakes too. It covers the
+   **app's own orders**: one from outside the app has no op, isn't loaded from the journal, and comes back only when the
+   broker reports it. What must be equal:
+   - for every app order: the filled quantity (O4), the average price and the executions;
+   - for an order in a final state: the state and the error flag (O5, O6);
    - for any other order: the state is **Unknown** after the load, not the live one. That is deliberate (`from_journal`,
-     `order_service.cpp:3141-3158`): the app doesn't claim that an order still works until the broker says so. After a
-     reconcile with the same fake broker, its state equals the live one.
+     `order_service.cpp:3157`): the app doesn't claim that an order still works until the broker says so;
+   - after a reconcile with the same fake broker, the state again, once **both** services have reconciled and nothing is
+     pending: a cancel or an amend still waited on, or an order that timed out to Unknown, is only the running app's
+     knowledge. This part is driven through the fake broker (its faults and fills), because an update published by hand never
+     reaches it.
 
-- **Documents:** `RUNTIME_MODEL.md` §2.1's enforcement rule 1 is marked implemented, with the function's place. Its rule "the
-  state after a restart must equal the state the running app had" gains the exception above, which the code already makes.
+- **Tests, besides the equivalence test:** each of these live and after a restart, by name:
+  - an error's Rejected, then the broker's own: Rejected, the error flag clear;
+  - the broker's Rejected, then an error's, with and without a permanent reference: stays Rejected, the error flag clear;
+  - a partial fill, then an error's Rejected before the permanent reference is known: PartiallyFilled, Unknown after the load;
+  - the same with fills that cover the quantity: Filled;
+  - a fill known only from the status: the filled quantity is the same after the load, and `available_to_close` isn't
+    reduced by it;
+  - the start-up read against `load(0)`: every order the replay calls unfinished is in both.
+- **Documents:**
+  - `RUNTIME_MODEL.md` §2.1's enforcement rule 1 is marked implemented, with the function's place, and rule 2 gets the
+    audit's classes. Its rule "the state after a restart must equal the state the running app had" gains the exception above
+    (Unknown until the broker reports), which the code already makes. `status_filled` leaves its list of fields no event
+    carries, and its line numbers in §2.1 are brought up to date;
+  - `orm.json`: `order_event.filled` leaves "Columns that nothing reads", and so does 0021's note of it in DE6.
 - **Exit:**
   - no assignment to `TrackedOrder::state` or `JournalOrder::state` outside `order_state.cpp`;
   - the equivalence test passes for 1,000 seeds;
@@ -550,8 +610,8 @@ Built without a measurement gate (D11). The numbers are recorded before and afte
 - **DE7: the migration.** Older builds refuse trading on the migrated store. Coordinate the version number with AB3.
 - **DE8: a partial result that differs from a full one.** The equality test gates the merge; Refresh still runs a full
   rebuild.
-- **DE9: the order path.** The largest change in the plan. The equivalence test, the conformance suite, the safety
-  review and the owner's paper check each gate the merge.
+- **DE9: the order path.** The largest change in the plan, and O4 to O6 change behaviour with it. The equivalence test,
+  the conformance suite, the safety review and the owner's paper check each gate the merge.
 
 ## Not in this plan
 
@@ -565,6 +625,6 @@ Built without a measurement gate (D11). The numbers are recorded before and afte
 - Build on Windows (MinGW or MSVC); `ctest --test-dir build --output-on-failure -LE perf`. CI runs Linux, macOS and
   Windows.
 - UI phases (DE1, DE2, DE5): the `--screenshot` smoke test of the views they touch.
-- Store phases (DE4, DE6, DE7): `orm.json` updated in the same change, with the commit in `source`.
+- Store phases (DE4, DE6, DE7) and DE9 (it reads `order_event.filled`): `orm.json` updated in the same change, with the commit in `source`.
 - Runtime state (DE4, DE9): `RUNTIME_MODEL.md` updated in the same change.
 - `STATUS.md` and `requirements-traceability.md` updated where a phase or a requirement's test moves.

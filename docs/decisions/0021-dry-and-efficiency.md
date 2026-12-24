@@ -79,6 +79,20 @@ The owner's answers to the three questions it raised (2026-12-23):
   typed, because they are sent.
 - **O3, `link_intervals`: deleted.** Nothing could ever switch it on.
 
+## Amended before DE9 (2026-12-24)
+
+A review of DE9 against `main` `cfc0f3c` found that its restart-equivalence test could not pass as written: the running app and
+the replay already disagree in four cases (the plan's finding 8 lists them). D12 stands. The owner's answers:
+- **O4, a fill known only from the broker's status is restored** from `order_event.filled` (no migration). It must not be held
+  back again from the shares free to close: after a restart the broker's position list already has it.
+- **O5, the broker's own Rejected is final** and clears the error flag, also over an error's Rejected; a later error doesn't
+  reopen it. Before, such an error made an acknowledged order Unknown until a restart.
+- **O6, an error's Rejected never ends an order with fills:** it is PartiallyFilled, or Filled when the fills cover the
+  quantity.
+
+So DE9 changes order behaviour and is not only a refactor. The equivalence test covers the app's own orders, and compares the
+states of unfinished ones only once both sides have reconciled and nothing is pending.
+
 ## Consequences
 
 - One formatting module and one settings catalogue become the places new UI code takes these from. `code-reviewer`
@@ -143,9 +157,9 @@ The owner's answers to the three questions it raised (2026-12-23):
 Every write of `TrackedOrder::state`, of `JournalOrder::state` and of `TrackedOrder`'s 33 fields: what triggers it, whether
 it is journaled, whether the replay reproduces it, and whether it is transient or persisted.
 
-To decide there, from DE7's second review: an order that an error rejected and that then filled replays as partially filled
-even when its fills cover the whole quantity, so it shows as Unknown at every start until it is marked resolved. The replay
-could say Filled then.
+From DE7's second review: an order that an error rejected and that then filled replays as partially filled even when its fills
+cover the whole quantity, so it shows as Unknown at every start until it is marked resolved. Decided 2026-12-24 (O6): the replay
+says Filled then. The running app already journals Filled after such an execution, so this is for rows without that event.
 
 ## As built in DE1 (2026-12-23)
 
