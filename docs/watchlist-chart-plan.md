@@ -4,7 +4,9 @@ Status: **Accepted by the owner, 2026-12-23** (decision 0022). D1 to D9 are answ
 recommended, which brought two more questions (D5a, D5b). Amended the same day after a review against the DRY and
 efficiency plan (0021): see [Order with the DRY plan](#order-with-the-dry-and-efficiency-plan-0021). Checked against `main`
 at `d46c60f`. The mockup was approved on 2026-12-23, and DE1 and DE2 merged before W1 the same day (the owner's choice;
-W1 is built on `a79a510`). Phases are numbered
+W1 is built on `a79a510`). W1 (#112) and W2 (#116) merged on 2026-12-23. Before W3 started, the rest of the plan was
+checked again against `main` at `cfc0f3c` (W2, DE8 and the test transport's fix merged) on 2026-12-24, and
+[W3](#w3-hardening-documents-and-the-owners-check) was amended. Phases are numbered
 **W0 to W3**. Decisions go in `docs/decisions/0022-watchlist-chart.md`. When a phase starts, `STATUS.md` changes in the
 same change.
 
@@ -127,10 +129,15 @@ Both plans start from the same `main`, and three of their files are shared: `cha
    *As it went (2026-12-23):* DE1 (#107) and DE2 (#109) were finished first, and the owner merged them before W1. Their
    overlap with W1 was small (DE1: the Renko box in the badges, which stays in `ChartWindow`; DE2: `rebuild_orders` and
    `start_bracket`, which W1 leaves alone), so W1 was rebased onto them and its screenshots were taken against `main`
-   with both. DE8 still waits for W1.
+   with both. DE8 waited for W1, then also for W2: it was built on `main` with W2 merged (#117).
 3. **DE5 before W2.** DE5 replaces the watchlist's own column-width code (`panels.cpp:456-503`) with `ColumnChooser`, in
    the constructor where W2 puts its splitter (`panels.cpp:501`). W2 builds on the new code instead of the old.
 4. **W2 after DE5**, and after DE1 if it can wait, so its new text uses `swa::fmt` from the start.
+
+   *As it went (2026-12-23):* W2 was built on `main` with DE1 to DE6 merged (`10665f8`), then merged with DE7 (#115)
+   before it merged itself (#116).
+5. **W3 and DE9 in either order.** DE9, the last phase of 0021, changes only the order state (`swa_trading`, and
+   `RUNTIME_MODEL.md` §2.1). W3 changes tests, `USER_JOURNEYS.md` and `GLOSSARY.md`, so the two share no file.
 
 What the watchlist chart takes from 0021's findings is in W2: the default setup kept in memory (finding 11), the row found
 by symbol (finding 12), and the shared formatter (finding 4). It adds no `Setting` key (DE3, DE4), no table (DE5), no
@@ -299,17 +306,46 @@ It goes in before DE1, DE2 and DE8, never alongside them (see "Order with the DR
   - suite green;
   - `--demo --watchlist-chart --screenshot` in the dark and light themes, with a default setup holding two indicators,
     reviewed by the owner.
+  - *As it went (2026-12-23):* suite green; code review done, and its findings fixed in the PR; merged (#116). The
+    details settled while building it are in 0022, "As built in W2". The owner's look at the pictures is still open
+    (`STATUS.md`).
 
 ### W3. Hardening, documents and the owner's check
 
-- **Load:**
-  - the `[perf]` load test with the chart on and a default setup of five indicators;
-  - a 200-row watchlist arrowed through at key-repeat speed opens one series and attaches the indicators once, at the
-    end, and the panel spends under 16 ms on each row change;
-  - the time from a row change to the indicators drawn, with five indicators, recorded in the PR.
-- **Layouts:** the layout presets (`main_window.cpp:1114`, which size the side panels), floating the watchlist and the
-  side column at its narrowest keep the chart within its clamp, with an indicator pane.
-- **Documents:** `USER_JOURNEYS.md` gains the journey; `GLOSSARY.md` gains "Watchlist chart".
+*Amended 2026-12-24, after checking against `main` at `cfc0f3c`:* the load test is a new case, the timing check moved
+out of the default run, the layout code is named by function, and the documents' places are given.
+
+- **Load** (`tests/app/test_watchlist_chart.cpp`):
+  - **A new hidden `[perf]` case**, with the chart on and a default setup of five indicators. The `[perf]` cases in
+    `test_perf.cpp` drive the hub alone, with no window, so the chart can't be switched on in them. The new case follows
+    the trade history page's (`test_trades_ui.cpp`, "keeps the GUI thread free under the load"):
+    - the demo load generator sends its 5,000 messages a second;
+    - the watchlist holds the generator's 200 stocks, and the chart streams the row shown while the list is arrowed
+      through;
+    - it checks that every trade arrives in order, that the GUI thread's longest stall stays under the other cases'
+      bound (500 ms), and the 16 ms below.
+
+    The chart is on a daily interval: the history merges a daily chart's live bars at any hour, but drops an intraday
+    chart's outside regular hours, so the case does the same work whenever it runs. `ctest -L perf` runs it for 60 s
+    with the others; the `swa_perf` comment in `tests/app/CMakeLists.txt` counts it.
+  - **A 200-row watchlist arrowed through at key-repeat speed** (a key every 30 ms) opens one series and attaches the
+    indicators once, at the end. The count doesn't depend on the machine's speed, so this test is in the default run.
+    It is skipped, not failed, when a pause between two keys reached the row delay (250 ms).
+  - **The time the panel spends on each row change** (under 16 ms) is checked only in the `[perf]` case. A timing
+    check in the default run would fail at random on CI's shared runners.
+  - **The time from a row change to the indicators drawn**, with five indicators: the `[perf]` case prints it, and the
+    PR records it.
+- **Layouts** (a default-run test), with an indicator in a pane of its own: these keep the chart within its clamp (D8:
+  at least 120 px, and the table at least its header and two rows):
+  - every layout preset (`MainWindow::apply_layout_preset`, which sizes the side panels through `size_side_panels`);
+  - the watchlist floated;
+  - the side column at its narrowest.
+- **Documents:**
+  - `USER_JOURNEYS.md`: a new section, "Journey 10: the watchlist's chart", a step table as Journey 9's (no
+    `user2.db` rows; the workspace on save). Like Journey 6 it trades nothing. The scope paragraph names it, and §6
+    lists its tests;
+  - `GLOSSARY.md`: "Watchlist chart", under "Charts and indicators";
+  - `requirements-traceability.md`: the new tests in the watchlist chart's row.
 - **The owner's check, on IB and on Alpaca:**
   - switch the chart on and arrow through the list in market hours: the chart follows, streams and shows the default
     setup's indicators;
