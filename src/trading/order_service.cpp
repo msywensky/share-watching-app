@@ -1092,6 +1092,14 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
         } else {
             add(Issue::Pass, "stop.side", tr("Stop on the right side of the market"));
         }
+        // A stop-limit the market has reached is a working limit order: its new limit, past the new stop, would trade at
+        // once instead of waiting. The app isn't told of the trigger, so the market at or past the old stop stands for it.
+        if (target && target->request.type == market::OrderType::StopLimit && mkt &&
+            (r.side == Side::Buy ? *mkt >= target->request.stop_price - kEps : *mkt <= target->request.stop_price + kEps))
+            add(Issue::Refusal, "amend.triggered",
+                tr("The market (%1) has reached this order's stop (%2), so it may be a working limit order already, and a new "
+                   "stop would not make it wait. Change only its limit or quantity, or cancel it.")
+                    .arg(fmt::price(*mkt), fmt::price(target->request.stop_price)));
     }
     // A market order that waits for another price (an option bracket's exit, B10) doesn't trade now: the session and the
     // quote it would trade at are the broker's when the price is reached (the trigger's regular-hours flag says when).

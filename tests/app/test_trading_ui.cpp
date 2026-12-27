@@ -595,11 +595,9 @@ TEST_CASE("capabilities drive the ticket: a replacing broker has no preview", "[
     u.open(ui::TicketRequest::Side::Buy, 1);
     CHECK_FALSE(u.ticket->preview_button()->isVisible());
     const auto caps = u.broker->capabilities();
-    // The ticket offers the broker's limit and market types only: stop types are for brackets on the chart (B1), not the ticket.
-    int ticket_types = 0;
-    for (auto t : {market::OrderType::Limit, market::OrderType::Market}) ticket_types += caps.order_types.contains(t) ? 1 : 0;
-    CHECK(u.ticket->type_box()->count() == ticket_types);
-    CHECK(caps.order_types.contains(market::OrderType::Stop));
+    // The ticket offers every type the broker takes (0014, 2026-12-24).
+    CHECK(u.ticket->type_box()->count() == caps.order_types.size());
+    for (const auto t : caps.order_types) CHECK(u.ticket->type_box()->findData(int(t)) >= 0);
     CHECK(u.ticket->tif_box()->count() == caps.tifs.size());
 }
 
@@ -713,7 +711,7 @@ TEST_CASE("the confirmation shows a limit far through the market as a caution li
     CHECK(u.ticket->submit_button()->toolTip().contains("through the market"));
 }
 
-TEST_CASE("the Orders panel shows a stop with its price and doesn't offer Modify for it", "[trading][ui][stop]") {
+TEST_CASE("the Orders panel shows a stop with its price, and Modify opens the ticket on it", "[trading][ui][stop]") {
     TradeUi u;
     ui::OrdersPanel p(u.ctx);
     p.resize(900, 400);
@@ -735,8 +733,494 @@ TEST_CASE("the Orders panel shows a stop with its price and doesn't offer Modify
     CHECK(p.model()->cell_text(0, "Type") == "STP 11.00");
     CHECK(p.model()->cell_text(0, "Limit").isEmpty());
     p.select_row(0);
-    CHECK_FALSE(p.amend_button()->isEnabled());
     CHECK(p.cancel_button()->isEnabled());
+    REQUIRE(p.amend_button()->isEnabled());
+    p.amend_selected();
+    REQUIRE(u.ticket->amending());
+    CHECK(u.ticket->draft().request.type == market::OrderType::Stop);
+    CHECK(u.ticket->type_box()->currentText() == "Stop");
+    CHECK_FALSE(u.ticket->type_box()->isEnabled());
+    CHECK(u.ticket->stop_box()->value() == Catch::Approx(11.00));
+    CHECK_FALSE(u.ticket->limit_field()->isEnabled());
+    CHECK_FALSE(u.ticket->submit_button()->isEnabled());  // nothing changed yet
+    u.ticket->stop_box()->setValue(11.20);
+    u.submit(true);
+    REQUIRE(wait_for([&] { return p.model()->cell_text(0, "Type") == "STP 11.20"; }));
+    CHECK(u.only_order()->request.quantity == Catch::Approx(2));
+}
+
+namespace {
+
+void choose_type(TradeUi& u, market::OrderType t) {
+    const int k = u.ticket->type_box()->findData(int(t));
+    REQUIRE(k >= 0);
+    u.ticket->type_box()->setCurrentIndex(k);
+}
+
+// What the confirmation says when the action button is pressed; nothing is placed.
+struct Confirmed {
+    QString text;
+    QStringList cautions;
+};
+Confirmed confirm_text(TradeUi& u) {
+    Confirmed out;
+    u.ticket->on_confirm_dialog = [&](ui::OrderConfirmDialog* d) {
+        for (auto* l : d->findChildren<QLabel*>()) out.text += l->text() + "\n";
+        for (auto* l : d->findChildren<QLabel*>("confirm_caution")) out.cautions << l->text();
+        QTimer::singleShot(0, d, [d] { d->reject(); });
+    };
+    REQUIRE(u.ticket->submit_button()->isEnabled());
+    u.ticket->submit_button()->click();
+    REQUIRE_FALSE(out.text.isEmpty());
+    return out;
+}
+
+Instrument make_option(TradeUi& u) {
+    Instrument opt;
+    opt.code = market::symbology::occ_compact({"AAA", QDate(2099, 12, 18), QChar('C'), 100.0});
+    opt.exchange = "USOPT";
+    opt.kind = InstrumentKind::Option;
+    opt.expiry = QDate(2099, 12, 18);
+    opt.strike = 100;
+    opt.right = 'C';
+    opt.multiplier = 100;
+    opt.option_root = "AAA";
+    opt.synthetic = true;
+    opt.id = u.master.ensure(opt);
+    return opt;
+}
+
+}  // namespace
+
+TEST_CASE("the ticket shows the price fields its order type uses", "[trading][ui][stop]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Buy, 1, 10.00);
+    CHECK_FALSE(u.ticket->stop_field()->isVisible());
+    const int short_height = u.ticket->height();
+    choose_type(u, market::OrderType::Stop);
+    CHECK(u.ticket->stop_field()->isVisible());
+    CHECK(u.ticket->stop_box()->text().isEmpty());  // the owner chooses the trigger
+    CHECK_FALSE(u.ticket->limit_field()->isEnabled());
+    CHECK(u.ticket->height() > short_height);
+    CHECK_FALSE(u.ticket->submit_button()->isEnabled());
+    CHECK(u.ticket->submit_button()->toolTip().contains("Enter a stop price above zero"));
+    choose_type(u, market::OrderType::StopLimit);
+    CHECK(u.ticket->stop_field()->isVisible());
+    CHECK(u.ticket->limit_box()->isEnabled());
+    CHECK(u.ticket->limit_box()->text().isEmpty());
+    CHECK_FALSE(u.ticket->bid_button()->isEnabled());
+    CHECK_FALSE(u.ticket->mid_button()->isEnabled());
+    CHECK_FALSE(u.ticket->ask_button()->isEnabled());
+    choose_type(u, market::OrderType::Market);
+    CHECK_FALSE(u.ticket->stop_field()->isVisible());
+    CHECK_FALSE(u.ticket->limit_field()->isEnabled());
+    choose_type(u, market::OrderType::Limit);
+    CHECK_FALSE(u.ticket->stop_field()->isVisible());
+    CHECK(u.ticket->bid_button()->isEnabled());
+    CHECK(u.ticket->height() == short_height);
+}
+
+TEST_CASE("changing the order type never carries a price over to another meaning", "[trading][ui][stop]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Sell, 1, 10.20);
+    choose_type(u, market::OrderType::StopLimit);
+    u.ticket->stop_box()->setValue(9.50);
+    CHECK(u.ticket->limit_box()->value() == Catch::Approx(9.40));  // ten ticks past the stop
+    auto r = u.ticket->draft().request;
+    CHECK(r.type == market::OrderType::StopLimit);
+    CHECK(r.stop_price == Catch::Approx(9.50));
+    CHECK(r.limit_price == Catch::Approx(9.40));
+    // A Limit order at 9.40 would sell at once: the limit order's own price comes back.
+    choose_type(u, market::OrderType::Limit);
+    r = u.ticket->draft().request;
+    CHECK(r.type == market::OrderType::Limit);
+    CHECK(r.limit_price == Catch::Approx(10.20));
+    CHECK(std::isnan(r.stop_price));
+    choose_type(u, market::OrderType::Stop);
+    r = u.ticket->draft().request;
+    CHECK(r.stop_price == Catch::Approx(9.50));
+    CHECK(std::isnan(r.limit_price));
+    choose_type(u, market::OrderType::Market);
+    r = u.ticket->draft().request;
+    CHECK(std::isnan(r.stop_price));
+    CHECK(std::isnan(r.limit_price));
+    // The next ticket starts as a limit order without a stop.
+    choose_type(u, market::OrderType::StopLimit);
+    u.open(ui::TicketRequest::Side::Buy, 1, 10.00);
+    r = u.ticket->draft().request;
+    CHECK(r.type == market::OrderType::Limit);
+    CHECK(r.limit_price == Catch::Approx(10.00));
+    CHECK(u.ticket->stop_box()->value() == 0);
+}
+
+TEST_CASE("a followed Bid waits while the type is Stop limit and goes on when it is Limit again", "[trading][ui][stop]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Buy, 1, 9.00);
+    u.ticket->bid_button()->click();
+    CHECK(u.ticket->limit_box()->value() == Catch::Approx(10.00));
+    choose_type(u, market::OrderType::StopLimit);
+    u.ticket->stop_box()->setValue(11.00);
+    u.bid = 10.01;
+    REQUIRE(wait_for([&] { return u.ticket->bid_value()->text() == "10.01"; }));
+    CHECK(u.ticket->limit_box()->value() == Catch::Approx(11.10));  // the bid moved, the stop didn't
+    choose_type(u, market::OrderType::Limit);
+    CHECK(u.ticket->limit_box()->value() == Catch::Approx(10.01));
+}
+
+TEST_CASE("a stop-limit's limit follows its stop and side until it is changed by hand", "[trading][ui][stop]") {
+    TradeUi u;
+    u.s.user->set_setting("bracket_stop_limit_ticks", 5);
+    u.open(ui::TicketRequest::Side::Buy, 1, 10.00);
+    choose_type(u, market::OrderType::StopLimit);
+    u.ticket->stop_box()->setValue(11.00);
+    CHECK(u.ticket->limit_box()->value() == Catch::Approx(11.05));
+    u.ticket->sell_button()->click();
+    u.ticket->stop_box()->setValue(9.00);
+    CHECK(u.ticket->limit_box()->value() == Catch::Approx(8.95));
+    CHECK(u.ticket->submit_button()->isEnabled());
+    u.ticket->limit_box()->setValue(8.50);
+    u.ticket->stop_box()->setValue(9.10);
+    CHECK(u.ticket->limit_box()->value() == Catch::Approx(8.50));
+    // A stop too low for the ticks leaves the limit to the owner instead of a price of nothing.
+    choose_type(u, market::OrderType::Stop);
+    choose_type(u, market::OrderType::StopLimit);
+    u.ticket->stop_box()->setValue(0.0003);  // a tick is 0.0001 below a dollar
+    CHECK(u.ticket->limit_box()->text().isEmpty());
+    CHECK_FALSE(u.ticket->submit_button()->isEnabled());
+}
+
+TEST_CASE("a stop is taken as it is typed, so the action button is on for the click", "[trading][ui][stop]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Sell, 1, 10.00);
+    choose_type(u, market::OrderType::StopLimit);
+    CHECK_FALSE(u.ticket->submit_button()->isEnabled());
+    auto* edit = u.ticket->stop_box()->findChild<QLineEdit*>();
+    REQUIRE(edit);
+    edit->setFocus();
+    for (const QChar c : QLocale().toString(9.5, 'f', 2)) {
+        QKeyEvent press(QEvent::KeyPress, 0, Qt::NoModifier, QString(c));
+        qApp->sendEvent(edit, &press);
+    }
+    CHECK(u.ticket->stop_box()->value() == Catch::Approx(9.50));
+    CHECK(u.ticket->limit_box()->value() == Catch::Approx(9.40));
+    CHECK(u.ticket->submit_button()->isEnabled());
+}
+
+TEST_CASE("the ticket refuses a stop on the wrong side of the market and a limit on the wrong side of the stop", "[trading][ui][stop]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Sell, 1, 10.00);
+    choose_type(u, market::OrderType::Stop);
+    u.ticket->stop_box()->setValue(10.50);
+    CHECK_FALSE(u.ticket->submit_button()->isEnabled());
+    CHECK(u.ticket->submit_button()->toolTip().contains("trigger at once"));
+    u.ticket->buy_button()->click();
+    CHECK(u.ticket->submit_button()->isEnabled());
+    u.ticket->stop_box()->setValue(9.50);
+    CHECK_FALSE(u.ticket->submit_button()->isEnabled());
+    choose_type(u, market::OrderType::StopLimit);
+    u.ticket->stop_box()->setValue(10.50);
+    CHECK(u.ticket->submit_button()->isEnabled());
+    u.ticket->limit_box()->setValue(10.40);
+    CHECK_FALSE(u.ticket->submit_button()->isEnabled());
+    CHECK(u.ticket->submit_button()->toolTip().contains("can't be below its stop"));
+}
+
+TEST_CASE("the confirmation values a stop at its stop and says what a stop can do", "[trading][ui][stop]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Sell, 10, 10.00);
+    choose_type(u, market::OrderType::Stop);
+    u.ticket->stop_box()->setValue(8.00);
+    CHECK(u.ticket->notional_label()->text().contains(cur(80)));
+    auto c = confirm_text(u);
+    CHECK(c.text.contains("Stop 8.00 · DAY"));
+    CHECK(c.text.contains(cur(80)));
+    CHECK_FALSE(c.text.contains(cur(100)));  // not the market's price
+    REQUIRE(c.cautions.size() == 1);
+    CHECK(c.cautions.first().contains("can fill below 8.00"));
+    choose_type(u, market::OrderType::StopLimit);
+    c = confirm_text(u);
+    CHECK(c.text.contains("Stop 8.00, limit 7.90 · DAY"));
+    CHECK(c.text.contains(cur(79)));
+    REQUIRE(c.cautions.size() == 1);
+    CHECK(c.cautions.first().contains("may not fill if the price gaps below its limit of 7.90"));
+    CHECK(u.svc->orders().empty());
+}
+
+TEST_CASE("the confirmation says when no quote checked the stop", "[trading][ui][stop]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Buy, 1, 10.00);
+    orders::OrderService::Env env;
+    env.quote = [](const Instrument&) -> std::optional<market::MarketQuote> { return std::nullopt; };
+    env.regular_session = [](const Instrument&, Millis) { return std::optional<bool>(true); };
+    u.svc->set_env(env);
+    choose_type(u, market::OrderType::Stop);
+    u.ticket->stop_box()->setValue(11.00);
+    const auto c = confirm_text(u);
+    CHECK(c.cautions.join("\n").contains("No quote to check the stop price against"));
+}
+
+TEST_CASE("stop orders go from the ticket to the broker, for a stock and an option", "[trading][ui][stop]") {
+    const bool option = GENERATE(false, true);
+    const auto side = GENERATE(ui::TicketRequest::Side::Buy, ui::TicketRequest::Side::Sell);
+    const auto type = GENERATE(market::OrderType::Stop, market::OrderType::StopLimit);
+    const bool buy = side == ui::TicketRequest::Side::Buy;
+    CAPTURE(option, buy, int(type));
+    TradeUi u;
+    if (option) {
+        // 0.50 on a contract of 100: inside the default value limit.
+        u.bid = 0.50;
+        u.ask = 0.55;
+        u.aaa = make_option(u);
+    }
+    u.open(side, 1);
+    choose_type(u, type);
+    const double stop = option ? (buy ? 0.90 : 0.30) : (buy ? 11.00 : 9.00);
+    const double limit = option ? (buy ? 1.00 : 0.20) : (buy ? 11.50 : 8.50);
+    u.ticket->stop_box()->setValue(stop);
+    if (type == market::OrderType::StopLimit) u.ticket->limit_box()->setValue(limit);
+    // An option sold with none held can leave the account short: that warning is the ticket's, acknowledged here.
+    const auto issues = u.ticket->issues();
+    for (const auto& i : issues)
+        if (i.level == orders::Issue::Warning) {
+            INFO(i.code.toStdString());
+            REQUIRE(u.ticket->ack_box(i.code));
+            u.ticket->ack_box(i.code)->setChecked(true);
+        }
+    spin(20);  // the order is checked again after the box
+    INFO(u.ticket->submit_button()->toolTip().toStdString());
+    u.submit(true);
+    REQUIRE(wait_for([&] { return u.only_order() && u.only_order()->state == market::OrderState::Working; }));
+    const auto& r = u.only_order()->request;
+    CHECK(r.type == type);
+    CHECK(r.side == (buy ? market::Side::Buy : market::Side::Sell));
+    CHECK(r.stop_price == Catch::Approx(stop));
+    if (type == market::OrderType::StopLimit) CHECK(r.limit_price == Catch::Approx(limit));
+    else CHECK(std::isnan(r.limit_price));
+}
+
+TEST_CASE("modifying a stop-limit changes one price and leaves the other", "[trading][ui][stop]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Sell, 3, 10.00);
+    choose_type(u, market::OrderType::StopLimit);
+    u.ticket->stop_box()->setValue(9.00);
+    u.submit(true);
+    REQUIRE(wait_for([&] { return u.only_order() && u.only_order()->state == market::OrderState::Working; }));
+    ui::TicketRequest r;
+    r.amend_ref = u.only_order()->order_ref;
+    u.ctx.open_ticket(r);
+    REQUIRE(u.ticket->amending());
+    CHECK(u.ticket->stop_field()->isVisible());
+    CHECK(u.ticket->stop_box()->value() == Catch::Approx(9.00));
+    CHECK(u.ticket->limit_box()->value() == Catch::Approx(8.90));
+    CHECK_FALSE(u.ticket->bid_button()->isEnabled());
+    u.ticket->stop_box()->setValue(9.20);
+    CHECK(u.ticket->limit_box()->value() == Catch::Approx(8.90));
+    u.submit(true);
+    REQUIRE(wait_for([&] { return u.only_order()->request.stop_price == Catch::Approx(9.20) && !u.only_order()->pending_amend; }));
+    CHECK(u.only_order()->request.limit_price == Catch::Approx(8.90));
+    u.ticket->limit_box()->setValue(8.70);
+    CHECK(u.ticket->stop_box()->value() == Catch::Approx(9.20));
+    u.submit(true);
+    REQUIRE(wait_for([&] { return u.only_order()->request.limit_price == Catch::Approx(8.70) && !u.only_order()->pending_amend; }));
+    CHECK(u.only_order()->request.stop_price == Catch::Approx(9.20));
+    CHECK(u.only_order()->request.type == market::OrderType::StopLimit);
+}
+
+TEST_CASE("the stop of a stop-limit the market has reached can't be changed, its limit can", "[trading][ui][stop]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Sell, 1, 10.00);
+    choose_type(u, market::OrderType::StopLimit);
+    u.ticket->stop_box()->setValue(9.00);
+    u.submit(true);
+    REQUIRE(wait_for([&] { return u.only_order() && u.only_order()->state == market::OrderState::Working; }));
+    ui::TicketRequest r;
+    r.amend_ref = u.only_order()->order_ref;
+    u.ctx.open_ticket(r);
+    // Not reached: the change is offered, with what the app can't see said in the confirmation.
+    u.ticket->stop_box()->setValue(8.95);
+    CHECK(confirm_text(u).cautions.join("\n").contains("already touched the old stop (9.00)"));
+    // The bid gaps through the stop and the limit: it rests as a limit order at 8.90.
+    u.bid = 8.80;
+    u.ask = 8.85;
+    u.ticket->stop_box()->setValue(8.50);
+    u.ticket->limit_box()->setValue(8.40);
+    CHECK_FALSE(u.ticket->submit_button()->isEnabled());
+    CHECK(u.ticket->submit_button()->toolTip().contains("has reached this order's stop"));
+    u.ticket->stop_box()->setValue(9.00);
+    u.ticket->limit_box()->setValue(8.85);
+    CHECK(u.ticket->submit_button()->isEnabled());
+    CHECK(confirm_text(u).cautions.size() == 1);  // the stop is unchanged
+}
+
+TEST_CASE("an emptied stop box holds no price", "[trading][ui][stop]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Sell, 1, 10.00);
+    choose_type(u, market::OrderType::StopLimit);
+    auto* edit = u.ticket->stop_box()->findChild<QLineEdit*>();
+    REQUIRE(edit);
+    for (const QChar c : QLocale().toString(9.5, 'f', 2)) {
+        QKeyEvent press(QEvent::KeyPress, 0, Qt::NoModifier, QString(c));
+        qApp->sendEvent(edit, &press);
+    }
+    REQUIRE(u.ticket->submit_button()->isEnabled());
+    for (int i = 0; i < 4; ++i) {
+        QKeyEvent back(QEvent::KeyPress, Qt::Key_Backspace, Qt::NoModifier);
+        qApp->sendEvent(edit, &back);
+    }
+    CHECK(edit->text().isEmpty());
+    CHECK(u.ticket->stop_box()->value() == 0);
+    CHECK(u.ticket->limit_box()->value() == 0);
+    CHECK_FALSE(u.ticket->submit_button()->isEnabled());
+}
+
+TEST_CASE("a finer tick rule that arrives while a price is typed keeps the text", "[trading][ui][stop]") {
+    const bool tracking = GENERATE(false, true);
+    ui::LadderSpinBox b;
+    b.setKeyboardTracking(tracking);
+    b.set_blank_at_minimum(tracking);
+    auto* edit = b.findChild<QLineEdit*>();
+    REQUIRE(edit);
+    edit->clear();
+    auto type = [&](const QString& t) {
+        for (const QChar c : t) {
+            QKeyEvent press(QEvent::KeyPress, 0, Qt::NoModifier, QString(c));
+            qApp->sendEvent(edit, &press);
+        }
+    };
+    type("12");
+    market::TickLadder l;
+    l.tiers = {{0, 0.0001}, {1, 0.01}};
+    b.set_ladder(l);
+    CHECK(b.decimals() == 4);
+    type(QString(QLocale().decimalPoint()) + "50");
+    b.interpretText();
+    CHECK(b.value() == Catch::Approx(12.50));
+}
+
+TEST_CASE("an open Modify ticket takes a price changed elsewhere, and keeps the owner's own", "[trading][ui][stop]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Sell, 2, 10.00);
+    choose_type(u, market::OrderType::StopLimit);
+    u.ticket->stop_box()->setValue(9.00);
+    u.submit(true);
+    REQUIRE(wait_for([&] { return u.only_order() && u.only_order()->state == market::OrderState::Working; }));
+    const QString ref = u.only_order()->order_ref;
+    ui::TicketRequest r;
+    r.amend_ref = ref;
+    u.ctx.open_ticket(r);
+    u.ticket->limit_box()->setValue(8.70);  // the owner's, not sent yet
+    const auto d = u.svc->amend_draft(ref, 2, 8.80, 9.30);  // as a drag on the chart
+    REQUIRE(d);
+    const auto c = u.svc->confirm(*d, {});
+    REQUIRE(c);
+    REQUIRE(u.svc->submit(*c).sent);
+    REQUIRE(wait_for([&] { return u.only_order()->request.stop_price == Catch::Approx(9.30) && !u.only_order()->pending_amend; }));
+    REQUIRE(wait_for([&] { return u.ticket->stop_box()->value() == Catch::Approx(9.30); }));
+    CHECK(u.ticket->limit_box()->value() == Catch::Approx(8.70));
+    CHECK(u.ticket->draft().request.stop_price == Catch::Approx(9.30));
+}
+
+TEST_CASE("a new ticket after a Modify of a stop-limit starts as a limit order", "[trading][ui][stop]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Sell, 1, 10.00);
+    choose_type(u, market::OrderType::StopLimit);
+    u.ticket->stop_box()->setValue(9.00);
+    u.submit(true);
+    REQUIRE(wait_for([&] { return u.only_order() && u.only_order()->state == market::OrderState::Working; }));
+    ui::TicketRequest r;
+    r.amend_ref = u.only_order()->order_ref;
+    SECTION("with the broker there") {
+        u.ctx.open_ticket(r);
+        u.open(ui::TicketRequest::Side::Buy, 1, 9.80);
+        const auto q = u.ticket->draft().request;
+        CHECK(q.type == market::OrderType::Limit);
+        CHECK(q.limit_price == Catch::Approx(9.80));
+        CHECK(std::isnan(q.stop_price));
+        CHECK_FALSE(u.ticket->stop_field()->isVisible());
+    }
+    SECTION("the Modify ticket names its type while the broker is away") {
+        u.broker->stop();
+        spin(30);
+        u.ctx.open_ticket(r);
+        CHECK(u.ticket->type_box()->currentText() == "Stop limit");
+        CHECK(u.ticket->stop_field()->isVisible());
+        CHECK_FALSE(u.ticket->submit_button()->isEnabled());
+    }
+}
+
+TEST_CASE("a live stop from the ticket needs a fresh quote", "[trading][ui][stop]") {
+    TradeUi u;
+    u.broker->set_paper_flag(market::PaperFlag::Live);
+    u.svc->set_live_signed_off(true);
+    REQUIRE(wait_for([&] { return u.svc->paper_of("demo", "DEMO001") == market::PaperFlag::Live; }));
+    u.open(ui::TicketRequest::Side::Sell, 1, 10.00);
+    choose_type(u, market::OrderType::Stop);
+    u.ticket->stop_box()->setValue(9.00);
+    CHECK(u.ticket->submit_button()->isEnabled());
+    orders::OrderService::Env env;
+    env.quote = [](const Instrument&) -> std::optional<market::MarketQuote> { return std::nullopt; };
+    env.regular_session = [](const Instrument&, Millis) { return std::optional<bool>(true); };
+    u.svc->set_env(env);
+    u.ticket->revalidate();
+    CHECK_FALSE(u.ticket->submit_button()->isEnabled());
+    CHECK(u.ticket->submit_button()->toolTip().contains("needs a fresh real-time quote"));
+}
+
+TEST_CASE("a bracket's stop isn't modified in the ticket", "[trading][ui][stop]") {
+    TradeUi u;
+    orders::TrackedOrder o;
+    o.request.type = market::OrderType::Stop;
+    CHECK(ui::ticket_modifies(o));
+    o.request.bracket_id = "b1";
+    CHECK_FALSE(ui::ticket_modifies(o));
+    o.request.type = market::OrderType::StopLimit;
+    CHECK_FALSE(ui::ticket_modifies(o));
+    o.request.type = market::OrderType::Limit;  // its take profit is, as before
+    CHECK(ui::ticket_modifies(o));
+
+    ui::OrdersPanel p(u.ctx);
+    p.resize(900, 400);
+    p.show();
+    orders::BracketDraft b;
+    b.entry.broker = u.broker->broker_id();
+    b.entry.account = demo::DemoBroker::Options{}.account;
+    b.entry.instrument = u.aaa;
+    u.broker->resolve(b.entry.instrument, [&](market::BrokerContract c) { b.entry.contract = c; });
+    b.entry.side = market::Side::Buy;
+    b.entry.quantity = 1;
+    b.entry.type = market::OrderType::Limit;
+    b.entry.limit_price = 9.50;
+    b.target_price = 11.00;
+    b.stop_price = 9.00;
+    QVector<orders::Issue> issues;
+    auto c = u.svc->confirm_bracket(b, {}, &issues);
+    REQUIRE(c);
+    REQUIRE(u.svc->submit_bracket(*c).sent);
+    REQUIRE(wait_for([&] { return p.model()->rowCount() == 3; }));
+    int stops = 0;
+    for (int row = 0; row < 3; ++row) {
+        const auto* x = p.model()->order(row);
+        REQUIRE(x);
+        if (!market::has_stop(x->request.type)) continue;
+        ++stops;
+        p.select_row(row);
+        CHECK_FALSE(p.amend_button()->isEnabled());
+        u.ticket->open_amend(x->order_ref);
+        CHECK_FALSE(u.ticket->amending());
+    }
+    CHECK(stops == 1);
+}
+
+TEST_CASE("a stop stays a stop when its account leaves the login", "[trading][ui][stop]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Sell, 1, 10.00);
+    choose_type(u, market::OrderType::Stop);
+    u.ticket->stop_box()->setValue(9.00);
+    u.broker->stop();
+    REQUIRE(wait_for([&] { return u.ticket->account_lost(); }));
+    CHECK(u.ticket->draft().request.type == market::OrderType::Stop);
+    CHECK(u.ticket->stop_field()->isVisible());
+    CHECK(u.ticket->stop_box()->value() == Catch::Approx(9.00));
 }
 
 TEST_CASE("the Orders panel lists, amends, cancels and resolves orders", "[trading][ui]") {
@@ -1408,6 +1892,23 @@ TEST_CASE("ticket screenshots for review", "[.screens]") {
         u.ctx.open_ticket(r);
         u.ticket->limit_box()->setValue(9.60);
         shot(u.ticket.get(), "ticket-dark-amend.png");
+        // the stop types: new, and the confirmation
+        u.open(ui::TicketRequest::Side::Sell, 1, 10.03);
+        choose_type(u, market::OrderType::Market);
+        shot(u.ticket.get(), "ticket-dark-market.png");
+        choose_type(u, market::OrderType::Stop);
+        shot(u.ticket.get(), "ticket-dark-stop-empty.png");
+        choose_type(u, market::OrderType::StopLimit);
+        u.ticket->stop_box()->setValue(9.50);
+        shot(u.ticket.get(), "ticket-dark-stop-limit.png");
+        u.ticket->on_confirm_dialog = [&](ui::OrderConfirmDialog* d) {
+            spin(60);
+            d->grab().save(dir + "/ticket-confirm-stop-limit.png");
+            QTimer::singleShot(0, d, [d] { d->reject(); });
+        };
+        u.ticket->submit_button()->click();
+        choose_type(u, market::OrderType::Limit);
+        shot(u.ticket.get(), "ticket-dark-stop-back-to-limit.png");
         // the confirmation (paper buy)
         u.open(ui::TicketRequest::Side::Buy, 2, 10.03);
         u.ticket->on_confirm_dialog = [&](ui::OrderConfirmDialog* d) {

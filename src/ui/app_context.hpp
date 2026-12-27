@@ -59,7 +59,7 @@ struct TicketRequest {
     double price{kNaN};    // a limit price to start from (the bid or ask clicked); NaN: the ticket picks one
     double quantity{0};    // 0: the ticket's default (1)
     QString broker, account;  // an account to start in (a position's); empty: the first enabled one
-    QString amend_ref;        // set: amend this working order instead (quantity and price only)
+    QString amend_ref;        // set: amend this working order instead (quantity and its type's prices only)
 };
 
 struct AppContext {

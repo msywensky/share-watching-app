@@ -34,6 +34,7 @@
 #include "market/registry.hpp"
 #include "store/setting_keys.hpp"
 #include "store/stores.hpp"
+#include "ui/chart_bracket.hpp"
 #include "ui/ui_font.hpp"
 
 namespace swa::ui {
@@ -126,6 +127,10 @@ LadderSpinBox::LadderSpinBox(QWidget* parent) : QDoubleSpinBox(parent) {
     setSingleStep(0.01);
     setKeyboardTracking(false);
     connect(lineEdit(), &QLineEdit::textEdited, this, &LadderSpinBox::user_edited);
+    // Qt keeps the last value while the box is empty: with every key taken, deleting "9.50" would leave a 9 nobody sees.
+    connect(lineEdit(), &QLineEdit::textEdited, this, [this](const QString& t) {
+        if (blank_at_minimum_ && keyboardTracking() && t.trimmed().isEmpty()) setValue(minimum());
+    });
 }
 
 void LadderSpinBox::set_ladder(const market::TickLadder& l) {
@@ -134,7 +139,17 @@ void LadderSpinBox::set_ladder(const market::TickLadder& l) {
     for (const auto& t : l.tiers)
         if (t.second > 0) smallest = std::min(smallest, t.second);
     const int d = smallest < 0.01 - 1e-12 ? 4 : 2;
-    if (decimals() != d) setDecimals(d);  // setDecimals re-sets the value, dropping text being typed
+    if (decimals() == d) return;
+    // setDecimals re-sets the value and rewrites the text. More decimals keep what is being typed: "12" turned into "12.00"
+    // under the cursor would make the rest of it another price.
+    const bool typing = d > decimals() && lineEdit()->isModified();
+    const QString text = lineEdit()->text();
+    const int cursor = lineEdit()->cursorPosition();
+    setDecimals(d);
+    if (!typing) return;
+    lineEdit()->setText(text);
+    lineEdit()->setCursorPosition(cursor);
+    lineEdit()->setModified(true);
 }
 
 void LadderSpinBox::stepBy(int steps) {
@@ -421,7 +436,8 @@ OrderConfirmDialog::OrderConfirmDialog(const orders::Confirmation& c, const Conf
         bv->addWidget(l);
     }
     if (amend) {
-        auto* note = new QLabel("Modifies the working order: the new total quantity and price.", body);
+        auto* note = new QLabel(r.type == OrderType::StopLimit ? "Modifies the working order: the new total quantity and prices."
+                                                           : "Modifies the working order: the new total quantity and price.", body);
         note->setWordWrap(true);
         note->setStyleSheet(QString("color: %1;").arg(muted.name()));
         bv->addWidget(note);
@@ -686,6 +702,7 @@ OrderTicket::OrderTicket(AppContext& ctx, QWidget* parent)
     connect(buy_, &QPushButton::toggled, this, [this] {  // fires once whenever the side changes (both buttons are exclusive)
         if (loading_) return;
         follow_price();  // the mid rounds towards the order's passive side
+        follow_stop();   // a stop-limit's limit is on the other side of its stop
         field_changed();
     });
     connect(qty_, &QDoubleSpinBox::valueChanged, this, [this] {
@@ -693,8 +710,8 @@ OrderTicket::OrderTicket(AppContext& ctx, QWidget* parent)
         if (!loading_) field_changed();
     });
     connect(type_, &QComboBox::currentIndexChanged, this, [this] {
-        limit_frame_->setEnabled(type_->currentData().toInt() == int(OrderType::Limit));
-        if (loading_) return;
+        if (loading_) return;  // what is loading shows the fields when the type is final
+        type_changed();
         follow_price();
         field_changed();
     });
@@ -708,10 +725,16 @@ OrderTicket::OrderTicket(AppContext& ctx, QWidget* parent)
             clear_preview();  // the price moved; what the last send said stays
             return;           // the caller revalidates
         }
-        release_follow();
+        limit_by_hand();
         field_changed();
     });
-    connect(limit_, &LadderSpinBox::user_edited, this, [this] { release_follow(); });
+    connect(limit_, &LadderSpinBox::user_edited, this, [this] { limit_by_hand(); });
+    connect(stop_, &QDoubleSpinBox::valueChanged, this, [this] {
+        update_enabled_arrows();
+        if (loading_ || following_) return;
+        follow_stop();
+        field_changed();
+    });
     connect(bid_btn_, &QPushButton::clicked, this, [this] { toggle_follow(0); });
     connect(mid_btn_, &QPushButton::clicked, this, [this] { toggle_follow(1); });
     connect(ask_btn_, &QPushButton::clicked, this, [this] { toggle_follow(2); });
@@ -725,6 +748,12 @@ OrderTicket::OrderTicket(AppContext& ctx, QWidget* parent)
     });
     connect(limit_down_, &QToolButton::clicked, this, [this] {
         if (limit_->can_step(-1)) limit_->stepBy(-1);
+    });
+    connect(stop_up_, &QToolButton::clicked, this, [this] {
+        if (stop_->can_step(1)) stop_->stepBy(1);
+    });
+    connect(stop_down_, &QToolButton::clicked, this, [this] {
+        if (stop_->can_step(-1)) stop_->stepBy(-1);
     });
     connect(preview_btn_, &QPushButton::clicked, this, &OrderTicket::on_preview);
     connect(submit_, &QPushButton::clicked, this, &OrderTicket::on_submit);
@@ -751,7 +780,9 @@ OrderTicket::OrderTicket(AppContext& ctx, QWidget* parent)
             else revalidate();
         });
         connect(svc_, &orders::OrderService::orders_changed, this, [this] {
-            if (isVisible()) revalidate();
+            if (!isVisible()) return;
+            follow_order();
+            revalidate();
         });
         connect(svc_, &orders::OrderService::dispatch_failed, this, [this](const QString& ref, const QString& msg) {
             if (ref == last_ref_) set_transient(msg, Kind::Err);
@@ -765,8 +796,10 @@ OrderTicket::OrderTicket(AppContext& ctx, QWidget* parent)
     connect(core_, &OrderFormCore::contract_resolved, this, [this] {
         following_ = true;  // a change of decimals is not the owner's edit
         limit_->set_ladder(core_->contract()->ladder);
+        stop_->set_ladder(core_->contract()->ladder);
         following_ = false;
         follow_price();  // the mid rounds to this ladder
+        follow_stop();   // and the ticks past the stop are this ladder's
         revalidate();
         update_status();  // also while hidden or loading: revalidate returns early then
     });
@@ -952,8 +985,10 @@ void OrderTicket::build_ui() {
     qfl->addWidget(qty_, 1);
     qfl->addLayout(arrows(qf, qty_up_, qty_down_));
     auto* qcol = new QVBoxLayout();
-    qcol->setSpacing(6);
+    qcol->setSpacing(4);
+    qcol->addWidget(qty_caption_);
     qcol->addWidget(qf);
+    qcol->addSpacing(2);
     auto* qrow = new QHBoxLayout();
     qrow->setSpacing(6);
     for (int i = 0; i < 4; ++i) {
@@ -970,8 +1005,7 @@ void OrderTicket::build_ui() {
         });
     }
     qcol->addLayout(qrow);
-    grid->addWidget(qty_caption_, 2, 0);
-    grid->addLayout(qcol, 3, 0, Qt::AlignTop);
+    grid->addLayout(qcol, 2, 0, Qt::AlignTop);
 
     limit_ = new LadderSpinBox(this);
     limit_->setButtonSymbols(QAbstractSpinBox::NoButtons);
@@ -997,8 +1031,30 @@ void OrderTicket::build_ui() {
         lfl->addWidget(b);
     }
     lfl->addLayout(arrows(limit_frame_, limit_up_, limit_down_));
-    grid->addWidget(caption("Limit Price"), 2, 1);
-    grid->addWidget(limit_frame_, 3, 1, Qt::AlignTop);
+    stop_frame_ = card("field");
+    auto* stl = new QHBoxLayout(stop_frame_);
+    stl->setContentsMargins(6, 3, 6, 3);
+    stl->setSpacing(4);
+    stop_ = new LadderSpinBox(stop_frame_);
+    stop_->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    stop_->setFrame(false);
+    stop_->set_blank_at_minimum(true);  // the owner always chooses the trigger: no price is suggested
+    // Taken as typed: with an empty stop the action button is off, and a button that is off can't take the focus that would
+    // commit the text.
+    stop_->setKeyboardTracking(true);
+    stop_->setToolTip("The order waits at the broker until the market touches this price.");
+    stl->addWidget(stop_, 1);
+    stl->addLayout(arrows(stop_frame_, stop_up_, stop_down_));
+    stop_caption_ = caption("Stop Price");
+    auto* pcol = new QVBoxLayout();
+    pcol->setSpacing(4);
+    pcol->addWidget(stop_caption_);
+    pcol->addWidget(stop_frame_);
+    pcol->addWidget(caption("Limit Price"));
+    pcol->addWidget(limit_frame_);
+    stop_caption_->hide();
+    stop_frame_->hide();
+    grid->addLayout(pcol, 2, 1, Qt::AlignTop);
     grid->setColumnStretch(0, 1);
     grid->setColumnStretch(1, 1);
     root->addLayout(grid);
@@ -1057,7 +1113,7 @@ void OrderTicket::build_ui() {
     setTabOrder(account_, buy_);
 }
 
-// No rule may match the quantity and limit spin boxes: with NoButtons, a styled border or padding shrinks their text
+// No rule may match the quantity, stop and limit spin boxes: with NoButtons, a styled border or padding shrinks their text
 // box to 1 px on Qt 6.11, hiding the value. setFrame(false) already leaves them bare inside their framed field.
 // The stylesheet comes from the palette's roles (cards from Base, borders and muted text mixed from Window and
 // WindowText) plus the few semantic colours, so it follows a theme change; fonts follow the widget font.
@@ -1119,11 +1175,12 @@ QPushButton#btn_preview:disabled { border-color: %4; }
     static_cast<FitLabel*>(contract_lbl_)->set_fit_fonts(scaled(base, 1.5, true), scaled(base, 1.0, true));
     price_->setFont(with_tabular_figures(scaled(base, 2.0, true)));
     for (auto* l : {bid_val_, mid_val_, ask_val_}) l->setFont(with_tabular_figures(scaled(base, 1.25, true)));
-    for (auto* w : {static_cast<QWidget*>(limit_), static_cast<QWidget*>(qty_), static_cast<QWidget*>(notional_)})
+    for (auto* w : {static_cast<QWidget*>(limit_), static_cast<QWidget*>(stop_), static_cast<QWidget*>(qty_),
+                    static_cast<QWidget*>(notional_)})
         w->setFont(with_tabular_figures(base));
     for (auto* b : {bid_btn_, mid_btn_, ask_btn_}) b->setFont(scaled(base, 0.92, true));
     // A disabled box sits flat in its greyed field (a palette, not a stylesheet rule: see above).
-    for (auto* w : {static_cast<QWidget*>(limit_), static_cast<QWidget*>(qty_)}) {
+    for (auto* w : {static_cast<QWidget*>(limit_), static_cast<QWidget*>(stop_), static_cast<QWidget*>(qty_)}) {
         QPalette bp = w->palette();
         bp.setColor(QPalette::Disabled, QPalette::Base, dis_bg);
         w->setPalette(bp);
@@ -1228,7 +1285,13 @@ void OrderTicket::open(const TicketRequest& r) {
     set_side(r.side == TicketRequest::Side::Sell ? Side::Sell : Side::Buy);
     qty_->setValue(r.quantity > 0 ? r.quantity : 1);
     core_->reset_contract();
+    // A stop is for one order: the next ticket starts as a limit order with no stop.
+    if (market::has_stop(OrderType(type_->currentData().toInt()))) type_->setCurrentIndex(type_->findData(int(OrderType::Limit)));
     apply_capabilities();
+    limit_is_stops_ = limit_follows_stop_ = false;
+    show_type_fields();
+    stop_->set_ladder({});
+    stop_->setValue(0);
     limit_->set_ladder({});
     limit_->setValue(std::isfinite(r.price) && r.price > 0 ? r.price : 0);
     submit_->setText(side() == Side::Sell ? "Sell…" : "Buy…");
@@ -1253,9 +1316,7 @@ void OrderTicket::open_amend(const QString& order_ref) {
     if (!svc_) return;
     const auto* o = svc_->order(order_ref);
     if (!o) return;
-    // The ticket edits only the types it offers, limit and market. A stop is changed from the chart (bracket plan B7);
-    // opening one here would show it under another type.
-    if (o->request.type != OrderType::Limit && o->request.type != OrderType::Market) return;
+    if (!ticket_modifies(*o)) return;
     loading_ = true;
     target_ref_ = order_ref;
     release_follow();
@@ -1274,9 +1335,17 @@ void OrderTicket::open_amend(const QString& order_ref) {
     core_->set_contract(o->request.contract, o->broker);
     apply_capabilities();
     type_->setCurrentIndex(std::max(0, type_->findData(int(o->request.type))));
+    // The order's own prices: changing one never moves the other.
+    limit_is_stops_ = limit_follows_stop_ = false;
+    show_type_fields();
     limit_->set_ladder(o->request.contract.ladder);
     limit_->setValue(std::isfinite(o->request.limit_price) ? o->request.limit_price : 0);
+    stop_->set_ladder(o->request.contract.ladder);
+    stop_->setValue(std::isfinite(o->request.stop_price) ? o->request.stop_price : 0);
     qty_->setValue(o->request.quantity);
+    seen_qty_ = qty_->value();
+    seen_limit_ = limit_->value();
+    seen_stop_ = stop_->value();
     const double filled = o->filled();
     qty_caption_->setText(filled > 0 ? QString("New total quantity (%1 already filled)").arg(fmt::quantity(filled, fmt::kShareDecimals))
                                      : QString("New total quantity"));
@@ -1337,11 +1406,18 @@ void OrderTicket::apply_capabilities() {
     loading_ = true;
     const auto* r = router();
     const auto caps = r ? r->capabilities() : market::BrokerCapabilities{};
-    const int type_was = type_->currentData().isValid() ? type_->currentData().toInt() : int(OrderType::Limit);
-    type_->clear();
-    if (caps.order_types.contains(OrderType::Limit)) type_->addItem("Limit", int(OrderType::Limit));
-    if (caps.order_types.contains(OrderType::Market)) type_->addItem("Market", int(OrderType::Market));
-    type_->setCurrentIndex(std::max(0, type_->findData(type_was)));
+    const bool modify = !target_ref_.isEmpty();
+    // Without a router (the account left the login) a new order's type stays, so a stop never turns into a limit order
+    // meanwhile. A modification always lists its order's own type.
+    if (r || modify) {
+        const int type_was = modify || type_->currentData().isValid() ? int(type()) : int(OrderType::Limit);
+        type_->clear();
+        const std::pair<OrderType, const char*> names[] = {
+            {OrderType::Limit, "Limit"}, {OrderType::Market, "Market"}, {OrderType::Stop, "Stop"}, {OrderType::StopLimit, "Stop limit"}};
+        for (const auto& [t, name] : names)
+            if (caps.order_types.contains(t) || (modify && int(t) == type_was)) type_->addItem(name, int(t));
+        type_->setCurrentIndex(std::max(0, type_->findData(type_was)));
+    }
     tif_->clear();
     if (caps.tifs.contains(market::Tif::Day)) tif_->addItem("DAY", int(market::Tif::Day));
     // setDecimals always re-sets the value, which throws away text being typed: only when it changes (a broker's status
@@ -1349,8 +1425,8 @@ void OrderTicket::apply_capabilities() {
     const int qty_decimals = caps.fractional_shares && !in().is_option() ? 4 : 0;
     if (qty_->decimals() != qty_decimals) qty_->setDecimals(qty_decimals);
     preview_btn_->setVisible(caps.preview && target_ref_.isEmpty());
-    limit_frame_->setEnabled(type_->currentData().toInt() == int(OrderType::Limit));
     loading_ = was;
+    type_changed();  // the type chosen may not be one of this broker's
 }
 
 void OrderTicket::resolve_contract() { core_->resolve_contract(selected_broker()); }
@@ -1447,10 +1523,12 @@ void OrderTicket::refresh_position() {
 }
 
 void OrderTicket::refresh_notional() {
-    const bool limit = type_->currentData().toInt() == int(OrderType::Limit);
+    const OrderType t = type();
     double price = kNaN;
-    if (limit) {
+    if (market::has_limit(t)) {
         if (limit_->value() > 0) price = limit_->value();
+    } else if (t == OrderType::Stop) {  // valued at its stop, as the order service values it
+        if (stop_->value() > 0) price = stop_->value();
     } else if (svc_) {
         price = svc_->estimate_price(in(), side()).value_or(kNaN);
     }
@@ -1487,6 +1565,79 @@ void OrderTicket::refresh_badge() {
     }
 }
 
+OrderType OrderTicket::type() const {
+    if (!target_ref_.isEmpty() && svc_)
+        if (const auto* o = svc_->order(target_ref_)) return o->request.type;  // also while its broker offers no types (away)
+    return OrderType(type_->currentData().toInt());
+}
+
+void OrderTicket::show_type_fields() {
+    const OrderType t = type();
+    limit_frame_->setEnabled(market::has_limit(t));
+    // A stop-limit's limit belongs to its stop, not to the market now.
+    for (auto* b : {bid_btn_, mid_btn_, ask_btn_}) b->setEnabled(t == OrderType::Limit);
+    limit_->set_blank_at_minimum(t == OrderType::StopLimit);  // no stop yet: no limit either, rather than 0.00
+    const bool stop = market::has_stop(t);
+    if (stop == !stop_frame_->isHidden()) return;
+    // The window takes the field's height, and gives it back.
+    const int height_was = height(), hint_was = sizeHint().height();
+    stop_caption_->setVisible(stop);
+    stop_frame_->setVisible(stop);
+    layout()->activate();
+    resize(width(), height_was + sizeHint().height() - hint_was);
+}
+
+void OrderTicket::type_changed() {
+    show_type_fields();
+    if (!target_ref_.isEmpty()) return;  // a modification keeps its type and its prices
+    const bool stops = type() == OrderType::StopLimit;
+    if (stops == limit_is_stops_) return;
+    limit_is_stops_ = stops;
+    if (stops) {
+        own_limit_ = limit_->value();
+        limit_follows_stop_ = true;
+        follow_stop();
+    } else {
+        limit_follows_stop_ = false;
+        set_limit(own_limit_);
+    }
+}
+
+void OrderTicket::set_limit(double v) {
+    const bool was = following_;
+    following_ = true;
+    limit_->setValue(std::isfinite(v) && v > 0 ? v : 0);
+    following_ = was;
+}
+
+void OrderTicket::follow_stop() {
+    if (loading_ || !limit_follows_stop_) return;
+    const int ticks = store::get_setting(ctx_.user, store::keys::bracket_stop_limit_ticks);
+    set_limit(stop_->value() > 0 ? stop_limit_price(side(), stop_->value(), ticks, stop_->ladder()) : kNaN);
+}
+
+void OrderTicket::follow_order() {
+    const auto* o = target_ref_.isEmpty() ? nullptr : svc_->order(target_ref_);
+    if (!o) return;
+    const bool was = loading_;
+    loading_ = true;
+    auto take = [](QDoubleSpinBox* box, double& seen, double now) {
+        if (!std::isfinite(now)) now = 0;
+        if (std::fabs(now - seen) < 1e-9) return;
+        if (std::fabs(box->value() - seen) < 1e-9) box->setValue(now);
+        seen = now;
+    };
+    take(qty_, seen_qty_, o->request.quantity);
+    take(limit_, seen_limit_, o->request.limit_price);
+    take(stop_, seen_stop_, o->request.stop_price);
+    loading_ = was;
+}
+
+void OrderTicket::limit_by_hand() {
+    limit_follows_stop_ = false;
+    if (!limit_is_stops_) release_follow();  // a limit order's Bid, Mid or Ask waits for its type to come back
+}
+
 void OrderTicket::toggle_follow(int which) {
     QPushButton* const buttons[] = {bid_btn_, mid_btn_, ask_btn_};
     const bool on = buttons[which]->isChecked();
@@ -1502,7 +1653,7 @@ void OrderTicket::release_follow() {
 }
 
 void OrderTicket::follow_price() {
-    if (loading_ || type_->currentData().toInt() != int(OrderType::Limit)) return;
+    if (loading_ || type() != OrderType::Limit) return;
     const int which = bid_btn_->isChecked() ? 0 : mid_btn_->isChecked() ? 1 : ask_btn_->isChecked() ? 2 : -1;
     if (which < 0) return;
     following_ = true;
@@ -1524,6 +1675,8 @@ void OrderTicket::update_enabled_arrows() {
     qty_down_->setEnabled(qty_->value() > qty_->minimum());
     limit_up_->setEnabled(limit_->can_step(1));
     limit_down_->setEnabled(limit_->can_step(-1));
+    stop_up_->setEnabled(stop_->can_step(1));
+    stop_down_->setEnabled(stop_->can_step(-1));
 }
 
 void OrderTicket::update_submit() {
@@ -1535,9 +1688,10 @@ void OrderTicket::update_submit() {
 }
 
 orders::Draft OrderTicket::draft() const {
-    const bool limit = type_->currentData().toInt() == int(OrderType::Limit);
+    const OrderType t = type();
+    const double limit = market::has_limit(t) ? limit_->value() : kNaN, stop = market::has_stop(t) ? stop_->value() : kNaN;
     if (!target_ref_.isEmpty() && svc_) {
-        if (auto d = svc_->amend_draft(target_ref_, qty_->value(), limit ? limit_->value() : kNaN)) return *d;
+        if (auto d = svc_->amend_draft(target_ref_, qty_->value(), limit, stop)) return *d;
         orders::Draft d;
         d.kind = market::OrderOp::Amend;
         d.target_ref = target_ref_;
@@ -1552,8 +1706,9 @@ orders::Draft OrderTicket::draft() const {
     if (core_->contract()) r.contract = *core_->contract();
     r.side = side();
     r.quantity = qty_->value();
-    r.type = limit ? OrderType::Limit : OrderType::Market;
-    r.limit_price = limit ? limit_->value() : kNaN;
+    r.type = t;
+    r.limit_price = limit;
+    r.stop_price = stop;
     r.tif = market::Tif::Day;
     return d;
 }

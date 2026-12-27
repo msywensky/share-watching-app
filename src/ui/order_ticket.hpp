@@ -169,6 +169,12 @@ private:
     QTimer timer_;
 };
 
+// Whether the ticket's Modify takes this order: every type it offers, but not a bracket's stop (a bracket's stops are moved
+// on the chart, bracket plan B7).
+inline bool ticket_modifies(const orders::TrackedOrder& o) {
+    return !market::has_stop(o.request.type) || o.request.bracket_id.isEmpty();
+}
+
 class OrderTicket : public QWidget {
     Q_OBJECT
 public:
@@ -176,7 +182,8 @@ public:
     ~OrderTicket() override;
     // A new order; reuses the window if it is open.
     void open(const TicketRequest& r);
-    // An amend of a working app-owned order: quantity (new total) and limit price only.
+    // An amend of a working app-owned order: its quantity (the new total) and its type's prices only. Does nothing for an
+    // order ticket_modifies refuses.
     void open_amend(const QString& order_ref);
 
     // The quantity buttons follow Settings → Trading (called by the main window after Settings is saved).
@@ -197,6 +204,8 @@ public:
     QDoubleSpinBox* quantity_box() const { return qty_; }
     const QVector<QPushButton*>& qty_buttons() const { return qty_buttons_; }
     LadderSpinBox* limit_box() const { return limit_; }
+    LadderSpinBox* stop_box() const { return stop_; }
+    QWidget* stop_field() const { return stop_frame_; }  // the framed field: shown for the stop types only
     QWidget* limit_field() const { return limit_frame_; }  // the framed field: limit box, Bid/Mid/Ask and the arrows
     QPushButton* bid_button() const { return bid_btn_; }
     QPushButton* mid_button() const { return mid_btn_; }
@@ -252,6 +261,13 @@ private:
     void refresh_notional();
     void refresh_qty_buttons();
     void refresh_badge();
+    market::OrderType type() const;  // the working order's own when modifying, else the chosen one
+    void show_type_fields();         // which price fields the type uses
+    void type_changed();             // a new order's type: puts the limit box on that type's own limit
+    void set_limit(double v);        // by the ticket itself, not by the owner; nothing (0) for no price
+    void follow_stop();              // a new stop-limit's limit, the saved ticks past its stop, until the owner sets it
+    void follow_order();             // Modify: a price or quantity changed elsewhere is taken, unless the owner changed it here
+    void limit_by_hand();            // the owner set the limit: it follows nothing any more
     void toggle_follow(int which);  // 0 bid, 1 mid, 2 ask: on, the limit price follows that side of the quote
     void release_follow();          // all of Bid/Mid/Ask off
     void follow_price();            // puts the limit at the followed price, if one is on and the order is a limit order
@@ -278,7 +294,14 @@ private:
     QString target_ref_;  // amend
     quint64 preview_seq_{0};  // a preview answer for an older draft is dropped
     bool loading_{false};
-    bool following_{false};  // the limit box is being set by the followed price, not by the owner
+    bool following_{false};  // the limit box is being set by the ticket (a followed price or stop), not by the owner
+    // The limit box holds a stop-limit's limit. It is another price than a limit order's, which waits in own_limit_ and comes
+    // back with its type: a sell stop-limit's limit, kept for a Limit order, would sell at once.
+    bool limit_is_stops_{false};
+    double own_limit_{0};
+    bool limit_follows_stop_{false};
+    // The working order's values the Modify ticket last saw: a box still at its value here was not changed by the owner.
+    double seen_qty_{0}, seen_limit_{0}, seen_stop_{0};
     bool account_lost_{false};  // the chosen account left the list: nothing is chosen until the owner picks one
     QSet<QString> acks_;
     QVector<orders::Issue> issues_;
@@ -312,6 +335,9 @@ private:
     QComboBox* type_{nullptr};
     QComboBox* tif_{nullptr};
     LadderSpinBox* limit_{nullptr};
+    LadderSpinBox* stop_{nullptr};
+    QLabel* stop_caption_{nullptr};
+    QWidget* stop_frame_{nullptr};
     QWidget* limit_frame_{nullptr};
     QPushButton* bid_btn_{nullptr};
     QPushButton* mid_btn_{nullptr};
@@ -328,6 +354,8 @@ private:
     QToolButton* qty_down_{nullptr};
     QToolButton* limit_up_{nullptr};
     QToolButton* limit_down_{nullptr};
+    QToolButton* stop_up_{nullptr};
+    QToolButton* stop_down_{nullptr};
     QString applied_style_, status_style_;
     bool styling_{false};
 };
