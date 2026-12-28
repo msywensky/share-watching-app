@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "history/history.hpp"
+
 namespace swa::history {
 
 QVector<BarRec> heikin_ashi(const QVector<BarRec>& bars) {
@@ -18,6 +20,7 @@ QVector<BarRec> heikin_ashi(const QVector<BarRec>& bars) {
             continue;
         }
         BarRec h = b;
+        if (!std::isfinite(h.vw)) h.vw = typical_price(b);  // VWAP is of the prices traded, not the smoothed ones
         h.c = (b.o + b.h + b.l + b.c) / 4.0;
         h.o = first ? (b.o + b.c) / 2.0 : (prev_o + prev_c) / 2.0;
         first = false;

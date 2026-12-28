@@ -79,6 +79,11 @@ struct BarRec {
     double o{0}, h{0}, l{0}, c{0};
     double v{kNaN};
     quint16 status{0};  // kBar* bits; 0 = final
+    // Set on intraday chart bars built from finer ones, never stored: the volume-weighted average price of the
+    // source bars (NaN = not known, use HLC3) and its variance inside the bar. reg_* are the same for the part of
+    // the bar inside the regular session, only when that is not all of it (09:00-10:00 with pre-market shown).
+    double vw{kNaN}, vvar{0};
+    double reg_v{kNaN}, reg_vw{kNaN}, reg_vvar{0};
     bool has_volume() const { return std::isfinite(v); }
 };
 

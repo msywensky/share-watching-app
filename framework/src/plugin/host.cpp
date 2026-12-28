@@ -137,6 +137,16 @@ public:
         if (ie.bar.vwap.has_value()) {
             b.vwap = ie.bar.vwap.value();
             b.flags |= NTF_BAR_VWAP_PRESENT;
+            if (ie.bar.vwap_variance.has_value()) {
+                b.vwap_variance = ie.bar.vwap_variance.value();
+                b.flags |= NTF_BAR_VWAP_VARIANCE_PRESENT;
+            }
+        }
+        if (ie.bar.regular_volume.has_value()) {
+            b.regular_volume = ie.bar.regular_volume.value();
+            b.regular_vwap = ie.bar.regular_vwap.has_value() ? ie.bar.regular_vwap.value() : 0.0;
+            b.regular_variance = ie.bar.regular_variance.has_value() ? ie.bar.regular_variance.value() : 0.0;
+            b.flags |= NTF_BAR_REGULAR_PART_PRESENT;
         }
         if (ie.type == runtime::InputEventType::BarClose) b.flags |= NTF_BAR_CONFIRMED;
         if (ie.bar.missing) b.flags |= NTF_BAR_MISSING;

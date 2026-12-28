@@ -36,6 +36,58 @@ BarRec merge(BarRec a, const BarRec& b) {
     return a;
 }
 
+// The volume-weighted mean and variance of the prices of some bars (each counts with its own, or as its HLC3).
+struct PriceMoments {
+    double v{0}, mean{0}, m2{0};
+    void add(double volume, double price, double variance) {
+        if (!std::isfinite(volume) || !(volume > 0) || !std::isfinite(price)) return;
+        const double total = v + volume, d = price - mean;
+        m2 += volume * variance + d * d * v * volume / total;
+        mean += d * volume / total;
+        v = total;
+    }
+    void add(const BarRec& b) {
+        if (std::isfinite(b.vw)) add(b.v, b.vw, b.vvar);
+        else add(b.v, typical_price(b), 0);
+    }
+};
+
+// What an intraday bar carries for VWAP (BarRec::vw, reg_v, ...), collected from its source bars.
+struct BucketPrices {
+    PriceMoments all, reg;
+    std::optional<Range> part;  // the regular session's part of the bucket, when that is only some of it
+
+    BucketPrices() = default;
+    BucketPrices(Millis start, Millis end, const trading::time::SessionCalendar* regular) {
+        if (!regular || !regular->valid()) return;
+        auto inst = regular->instance_at(start);
+        if (!inst) inst = regular->next_start_at_or_after(start);
+        if (!inst) return;
+        const Range r{std::max<Millis>(start, inst->start), std::min<Millis>(end, inst->end)};
+        if (r.from < r.to && (r.from > start || r.to < end)) part = r;
+    }
+    void add(const BarRec& b) {
+        all.add(b);
+        if (part && b.t >= part->from && b.t < part->to) reg.add(b);
+    }
+    // The start of the bucket as history built it, before live minutes are added.
+    void add_base(const BarRec& b) {
+        all.add(b);
+        if (!part) return;
+        if (std::isfinite(b.reg_v)) reg.add(b.reg_v, b.reg_vw, b.reg_vvar);
+        else part.reset();  // built from bars too coarse to split
+    }
+    void store(BarRec& b) const {
+        const bool any = all.v > 0;
+        b.vw = any ? all.mean : kNaN;
+        b.vvar = any ? all.m2 / all.v : 0;
+        const bool some = part && reg.v > 0;
+        b.reg_v = part ? reg.v : kNaN;
+        b.reg_vw = some ? reg.mean : kNaN;
+        b.reg_vvar = some ? reg.m2 / reg.v : 0;
+    }
+};
+
 std::int64_t civil_day(const QDate& d) { return trading::time::days_from_civil(d.year(), unsigned(d.month()), unsigned(d.day())); }
 
 QDate date_of_day(std::int64_t day) {
@@ -90,8 +142,10 @@ QVector<BarRec> filter_session(const QVector<BarRec>& src, const trading::time::
 }
 
 QVector<BarRec> aggregate_intraday(const QVector<BarRec>& src, int minutes, const trading::time::SessionCalendar& cal,
-                                   bool clock_aligned, const trading::time::TimeZone* zone) {
+                                   bool clock_aligned, const trading::time::TimeZone* zone,
+                                   const trading::time::SessionCalendar* regular) {
     QVector<BarRec> out;
+    BucketPrices prices;
     const qint64 len = qint64(minutes) * 60000;
     std::optional<trading::time::SessionInstance> inst;
     for (const auto& b : src) {
@@ -114,9 +168,17 @@ QVector<BarRec> aggregate_intraday(const QVector<BarRec>& src, int minutes, cons
             n.t = start;
             n.t_end = end;
             out.push_back(n);
+            prices = BucketPrices(start, end, regular);
         }
+        prices.add(b);
+        prices.store(out.back());
     }
     return out;
+}
+
+double typical_price(const BarRec& b) {
+    // As the indicators see the bar (HistoryService::to_ntf): the high and low include the open and close.
+    return (std::max({b.h, b.o, b.c}) + std::min({b.l, b.o, b.c}) + b.c) / 3.0;
 }
 
 QVector<BarRec> aggregate_calendar(const QVector<BarRec>& daily, bool weekly, const trading::time::TimeZone* zone) {
@@ -376,7 +438,19 @@ trading::data::Bar HistoryService::to_ntf(const BarRec& b, bool confirmed) {
     n.high = std::max({b.h, b.o, b.c});
     n.low = std::min({b.l, b.o, b.c});
     n.close = b.c;
-    if (std::isfinite(b.v)) n.volume = trading::Value<double>::of(b.v);
+    const auto value = [](double x) { return trading::Value<double>::of(x); };
+    if (std::isfinite(b.v)) n.volume = value(b.v);
+    if (std::isfinite(b.vw)) {
+        n.vwap = value(b.vw);
+        n.vwap_variance = value(b.vvar);
+    }
+    if (std::isfinite(b.reg_v)) {
+        n.regular_volume = value(b.reg_v);
+        if (std::isfinite(b.reg_vw)) {
+            n.regular_vwap = value(b.reg_vw);
+            n.regular_variance = value(b.reg_vvar);
+        }
+    }
     n.confirmed = confirmed;
     return n;
 }
@@ -752,7 +826,9 @@ BarSeriesPtr HistoryService::build(const SeriesKey& key, Millis from, const Inst
         } else if (src == SourceInterval::H1) {
             bars = minutes == 60 ? bars : aggregate_intraday(bars, minutes, grid, true, zone.get());
         } else if (minutes != source_minutes(src)) {
-            bars = aggregate_intraday(bars, minutes, grid, false, zone.get());
+            // With pre-market shown a bar can start before the regular open and end after it.
+            const auto reg = cal_.calendar(in.exchange, SessionMode::Regular);
+            bars = aggregate_intraday(bars, minutes, grid, false, zone.get(), key.session == SessionMode::Extended ? &reg : nullptr);
         } else {
             for (auto& b : bars)
                 if (auto inst = grid.instance_at(b.t)) b.t_end = std::min<Millis>(b.t_end, inst->end);
@@ -1227,6 +1303,14 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
         BarRec& cur = lbs[idx];
         const bool has_base = e.bucket_base_valid && e.bucket_base.t == start;
         bool first = true;
+        // VWAP's prices, from the same minutes as the volume. A 1-minute bar is its own.
+        const bool finer = intraday && interval_minutes(e.key.interval) > 1;
+        BucketPrices prices;
+        if (finer && e.key.session == SessionMode::Extended && !e.snap->clock_aligned) {
+            const auto reg = cal_.calendar(in.exchange, SessionMode::Regular);
+            prices = BucketPrices(start, end, &reg);
+        }
+        if (has_base) prices.add_base(e.bucket_base);
         if (has_base) {
             cur.o = e.bucket_base.o;
             cur.h = e.bucket_base.h;
@@ -1244,16 +1328,21 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
                 cur.l = x.l;
                 cur.v = x.v;
                 first = false;
+                prices.add(x);
             } else {
                 cur.h = std::max(cur.h, x.h);
                 cur.l = std::min(cur.l, x.l);
                 // The minute the history ends in is partly in the base bar already: its prices
                 // count, its volume doesn't (it would be counted twice).
                 const bool in_history = intraday && x.t < e.history_cutoff;
-                if (add_volume && !in_history && std::isfinite(x.v)) cur.v = (std::isfinite(cur.v) ? cur.v : 0) + x.v;
+                if (add_volume && !in_history && std::isfinite(x.v)) {
+                    cur.v = (std::isfinite(cur.v) ? cur.v : 0) + x.v;
+                    prices.add(x);
+                }
             }
             cur.c = x.c;
         }
+        if (finer) prices.store(cur);
         // Indicators follow the newest bar; a correction of an older live bar shows on the chart and
         // reaches them with the next rebuild.
         if (is_new) evs.push_back({trading::data::DataEventType::BarOpen, to_ntf(cur, false)});

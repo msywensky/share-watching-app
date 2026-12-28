@@ -26,7 +26,15 @@ struct Bar {
     double open{0}, high{0}, low{0}, close{0};
     Value<double> volume;      // missing = not supplied (never 0)
     Value<std::uint64_t> trade_count;
+    // The bar's volume-weighted average price from finer bars (missing: only OHLC are known), and the
+    // volume-weighted variance of the price inside the bar about it.
     Value<double> vwap;
+    Value<double> vwap_variance;
+    // Only for a bar that is partly inside the regular session (09:00-10:00 with pre-market shown): the same
+    // for its regular part. regular_volume is 0, and the others missing, when nothing traded in that part.
+    Value<double> regular_volume;
+    Value<double> regular_vwap;
+    Value<double> regular_variance;
     bool confirmed{true};
     std::uint64_t provider_sequence{0};
     // A slot of trading time for which the provider has no data (NTF §5.1, §10.4 GapPolicy::Preserve):
