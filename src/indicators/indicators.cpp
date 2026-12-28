@@ -175,6 +175,8 @@ trading::Result<trading::SubscriptionId> StoreMarketDataProvider::subscribe(cons
         f = [sink, state](const trading::data::DataEvent& ev) {
             trading::data::DataEvent e = ev;
             auto& b = e.bar;
+            if (!b.vwap.has_value() && !b.missing)  // as history::heikin_ashi: VWAP is of the prices traded
+                b.vwap = trading::Value<double>::of((b.high + b.low + b.close) / 3.0);
             const double c = (b.open + b.high + b.low + b.close) / 4.0;
             const double o = std::isfinite(state->first) ? (state->first + state->second) / 2.0 : (b.open + b.close) / 2.0;
             b.high = std::max({b.high, o, c});

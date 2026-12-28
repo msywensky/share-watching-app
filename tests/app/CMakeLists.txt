@@ -7,7 +7,7 @@ add_executable(swa_tests
   test_settings.cpp
   test_columns.cpp
   test_market.cpp
-  test_history.cpp
+  test_history.cpp test_vwap.cpp
   test_live.cpp
   test_portfolio.cpp
   test_scripting.cpp

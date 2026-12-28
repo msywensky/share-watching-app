@@ -91,6 +91,13 @@ typedef uint32_t ntf_input_event_type_v1;
 #define NTF_BAR_CONFIRMED           (1u << 3)
 /* A slot of trading time with no data: OHLC are NaN, every price source is missing (NTF section 5.1). */
 #define NTF_BAR_MISSING             (1u << 4)
+/* vwap_variance is set (only with NTF_BAR_VWAP_PRESENT). */
+#define NTF_BAR_VWAP_VARIANCE_PRESENT (1u << 5)
+/* The bar is only partly inside the regular session and regular_* describe that part. */
+#define NTF_BAR_REGULAR_PART_PRESENT  (1u << 6)
+
+/* The size of ntf_bar_v1 before the fields after provider_sequence were added: a host built with it is accepted. */
+#define NTF_BAR_V1_MIN_SIZE 96u
 
 typedef struct ntf_bar_v1 {
     uint32_t struct_size;
@@ -107,6 +114,10 @@ typedef struct ntf_bar_v1 {
     uint32_t flags;
     uint32_t reserved0;
     uint64_t provider_sequence;
+    double vwap_variance;     /* volume-weighted variance of the price inside the bar, about vwap */
+    double regular_volume;    /* 0 when nothing traded in the regular part; the next two are then 0 */
+    double regular_vwap;
+    double regular_variance;
 } ntf_bar_v1;
 
 #define NTF_TICK_BID_PRESENT               (1u << 0)
@@ -552,7 +563,7 @@ NTF_EXTERN_C NTF_API int32_t NTF_CALL ntf_get_plugin_api_v1(
   #define NTF_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
 #endif
 NTF_STATIC_ASSERT(sizeof(ntf_string_view_v1) == 24, "ntf_string_view_v1 layout");
-NTF_STATIC_ASSERT(sizeof(ntf_bar_v1) == 96, "ntf_bar_v1 layout");
+NTF_STATIC_ASSERT(sizeof(ntf_bar_v1) == 128, "ntf_bar_v1 layout");
 NTF_STATIC_ASSERT(sizeof(ntf_error_v1) == 64, "ntf_error_v1 layout");
 NTF_STATIC_ASSERT(sizeof(ntf_tick_v1) == 72, "ntf_tick_v1 layout");
 NTF_STATIC_ASSERT(sizeof(ntf_input_payload_v1) == 128, "ntf_input_payload_v1 layout");

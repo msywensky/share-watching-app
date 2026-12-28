@@ -365,7 +365,7 @@ std::int32_t NTF_CALL on_event(ntf_study_handle* h, const ntf_event_v1* ev, ntf_
         ie.sequence = ev->sequence_number;
         if (ie.type == runtime::InputEventType::Tick) return ok(err);
         const auto& b = ev->payload.bar;
-        if (!valid_header(b.struct_size, b.abi_version, sizeof(ntf_bar_v1)))
+        if (!valid_header(b.struct_size, b.abi_version, NTF_BAR_V1_MIN_SIZE))
             return fail(err, h, NTF_ERROR_INVALID_ARGUMENT, "malformed bar payload");
         const bool confirmed_flag = (b.flags & NTF_BAR_CONFIRMED) != 0;
         if (confirmed_flag != (ie.type == runtime::InputEventType::BarClose))
@@ -379,6 +379,16 @@ std::int32_t NTF_CALL on_event(ntf_study_handle* h, const ntf_event_v1* ev, ntf_
         if (b.flags & NTF_BAR_VOLUME_PRESENT) ie.bar.volume = Value<double>::of(b.volume);
         if (b.flags & NTF_BAR_TRADE_COUNT_PRESENT) ie.bar.trade_count = Value<std::uint64_t>::of(b.trade_count);
         if (b.flags & NTF_BAR_VWAP_PRESENT) ie.bar.vwap = Value<double>::of(b.vwap);
+        if (b.struct_size >= sizeof(ntf_bar_v1)) {
+            if (b.flags & NTF_BAR_VWAP_VARIANCE_PRESENT) ie.bar.vwap_variance = Value<double>::of(b.vwap_variance);
+            if (b.flags & NTF_BAR_REGULAR_PART_PRESENT) {
+                ie.bar.regular_volume = Value<double>::of(b.regular_volume);
+                if (b.regular_volume > 0) {
+                    ie.bar.regular_vwap = Value<double>::of(b.regular_vwap);
+                    ie.bar.regular_variance = Value<double>::of(b.regular_variance);
+                }
+            }
+        }
         ie.bar.confirmed = confirmed_flag;
         ie.bar.missing = (b.flags & NTF_BAR_MISSING) != 0;
         ie.bar.provider_sequence = b.provider_sequence;

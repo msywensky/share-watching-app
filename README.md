@@ -122,7 +122,8 @@ written from IB's public protocol documentation; it contains no IB SDK code.
   a scripting environment like other commercial scripting interfaces, and every built-in indicator
   is itself an editable script built by the same pipeline as yours.
   MA (SMA, EMA, SMMA, WMA or VWMA; offset; one line — add a second MA for a signal line), VWAP
-  (session, week, month, quarter, year, decade or century anchor;
+  (session, week, month, quarter, year, decade or century anchor; from 1-minute prices, so the same on every
+  intraday chart;
   standard-deviation or percentage bands), ATR (RMA/SMA/EMA/WMA), RSI (one line, optional smoothing,
   editable levels, divergence), session open levels and volume profile (rows or ticks per row,
   up/down, total or delta, POC, value area). **Fill items** shade between any two lines or levels

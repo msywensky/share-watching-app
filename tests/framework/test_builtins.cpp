@@ -86,6 +86,55 @@ TEST_CASE("VWAP week anchor includes every bar of the week and resets on Monday"
     CHECK(ntf_test::plot_values(mo, 1)[3] == Approx((10 + 20 + 60 + 50) / 5.0));  // July throughout
 }
 
+TEST_CASE("VWAP takes a bar's own volume-weighted price, also through the plugin interface", "[builtin][vwap][plugin]") {
+    // Hourly bars with pre-market shown: 09:00 to 10:00 is only partly in the regular session.
+    auto hour = [](int h, double hlc3, double vol, double vwap, double variance) {
+        auto b = ntf_test::bar(et(h, 0), hlc3, hlc3, hlc3, hlc3, vol, 3600000);
+        b.vwap = Value<double>::of(vwap);
+        b.vwap_variance = Value<double>::of(variance);
+        return b;
+    };
+    std::vector<data::Bar> bars = {hour(8, 50, 10, 51, 1), hour(9, 60, 40, 62, 2), hour(10, 70, 10, 71, 4)};
+    bars[1].regular_volume = Value<double>::of(30);
+    bars[1].regular_vwap = Value<double>::of(63);
+    bars[1].regular_variance = Value<double>::of(3);
+    const double vwap = (30 * 63 + 10 * 71) / 40.0;
+    const double stdev = std::sqrt((30 * (3 + 63 * 63) + 10 * (4 + 71 * 71)) / 40.0 - vwap * vwap);
+
+    const std::string path = std::string(NTF_TEST_PLUGIN_DIR) + "/test_swa_vwap.ntfplugin" NTF_TEST_MODULE_SUFFIX;
+    auto mod = plugin::PluginModule::load(path, plugin::TrustDecision{true, "test"});
+    REQUIRE(mod);
+    EngineConfig ec;
+    ec.tzdata_path = NTF_TEST_TZDATA;
+    auto engine = Engine::create(ec).value();
+    auto prov = std::make_shared<ntf_test::VectorProvider>();
+    prov->bars = bars;
+    prov->info = ntf_test::us_equity();
+    REQUIRE(engine.add_market_data_provider(prov));
+    StudyConfig cfg;
+    cfg.data_context.provider_id = "test";
+    cfg.data_context.symbol = "TEST";
+    cfg.data_context.timeframe = Timeframe::minutes(60);
+    auto h = plugin::create_plugin_study(engine, mod.value(), cfg);
+    REQUIRE(h);
+    auto loaded = engine.run_to_completion(h.value());
+    REQUIRE(loaded);
+    const auto direct = ntf_test::run_static<VwapStudy>(bars, "{}", ntf_test::us_equity(), "1h");
+    for (const chart::OutputModel* m : {static_cast<const chart::OutputModel*>(&direct), static_cast<const chart::OutputModel*>(&loaded.value())}) {
+        const auto& v = ntf_test::plot_values(*m, 1);
+        REQUIRE(v.size() == 3);
+        CHECK(std::isnan(v[0]));
+        CHECK(v[1] == Approx(63));
+        CHECK(v[2] == Approx(vwap));
+        CHECK(ntf_test::plot_values(*m, 2)[2] == Approx(vwap + stdev));
+    }
+    // From the pre-market open the whole bars count.
+    const auto ext = ntf_test::run_static<VwapStudy>(bars, R"({"anchor":"extended"})", ntf_test::us_equity(), "1h");
+    CHECK(ntf_test::plot_values(ext, 1)[2] == Approx((10 * 51 + 40 * 62 + 10 * 71) / 60.0));
+    REQUIRE(engine.destroy_study(h.value()));
+    REQUIRE(engine.shutdown());
+}
+
 TEST_CASE("MA: one line; the type chooses the average; offset", "[builtin][ma]") {
     std::string desc;
     auto plain = ntf_test::run_static<MaStudy>(ntf_test::closes({1, 2, 3, 4, 5}), R"({"length":2})", {}, "1m", &desc);

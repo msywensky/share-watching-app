@@ -13,6 +13,11 @@
 //   Week, Month, Quarter, Year, Decade, Century  reset at the first bar of each period, in the
 //                      exchange's time zone (weeks start on Monday)
 // On daily and longer bars a session anchor resets on every bar.
+// Prices: with the HLC3 source, a chart bar counts with the volume-weighted HLC3 of the 1-minute bars it was built
+// from, so VWAP is the same on every intraday chart; a bar without that (1-minute charts, history the provider only
+// has in coarser bars) counts as its own HLC3. Any other source is the chart bar's.
+// A bar that starts before the regular open and ends after it (09:00-10:00 with pre-market shown) counts in the
+// regular session with its part after the open.
 // Bands: Standard Deviation = VWAP +/- multiplier x volume-weighted standard deviation since the
 // anchor; Percentage = VWAP +/- multiplier % of VWAP.
 #pragma once
@@ -61,6 +66,7 @@ public:
         needs_extended_data_ = intraday_ && a == "extended" && b.context().session != SessionSelection::Extended;
         anchor_ = a;
         source_ = source;
+        minutes_ = source.value().raw_id() == b.market().hlc3().raw_id();
 
         // VWAP and its volume-weighted standard deviation since the anchor.
         Series<double> vwap, sd;
@@ -71,11 +77,16 @@ public:
             sd = cs;
         } else if (session && intraday_) {
             TRADING_TRY_ASSIGN(an, b.time().anchor(a == "extended" ? SessionSelection::Extended : SessionSelection::Regular));
-            TRADING_TRY_ASSIGN(v, b.ta().session_vwap_bands(source, an));
-            vwap = v.vwap;
-            sd = v.stdev;
-        } else {
-            computed_ = true;  // period anchors, and session anchors on daily bars: on_bar()
+            if (minutes_) {
+                session_ = an.calendar;
+            } else {
+                TRADING_TRY_ASSIGN(v, b.ta().session_vwap_bands(source, an));
+                vwap = v.vwap;
+                sd = v.stdev;
+            }
+        }
+        if (!hidden_ && (!session || !intraday_ || minutes_)) {
+            computed_ = true;  // from the 1-minute prices, period anchors, and session anchors on daily bars: on_bar()
             vwap = cv;
             sd = cs;
             vwap_out_ = cv;
@@ -118,16 +129,34 @@ public:
         }
         if (!computed_) return {};
         const auto& bar = ctx.market().bar();
-        if (bar.missing) return {};  // no data for this slot: VWAP and its bands are missing here
-        const std::int64_t key = period_key(ctx, bar.time_open);
+        Value<double> price = ctx.value(source_), volume = bar.volume;
+        double variance = 0;  // of the price inside the bar
+        if (minutes_ && bar.vwap.has_value()) {
+            price = bar.vwap;
+            if (bar.vwap_variance.has_value()) variance = bar.vwap_variance.value();
+        }
+        std::int64_t key;
+        if (session_.valid()) {
+            auto inst = session_.instance_at(bar.time_open);
+            if (anchor_ == "regular" && bar.regular_volume.has_value()) {
+                if (!inst) inst = session_.instance_at(bar.time_close - 1);
+                price = bar.regular_vwap;
+                volume = bar.regular_volume;
+                variance = bar.regular_variance.has_value() ? bar.regular_variance.value() : 0;
+            }
+            if (!inst) return {};  // outside the anchored session
+            key = inst->start;
+        } else {
+            if (bar.missing) return {};  // no data for this slot: VWAP and its bands are missing here
+            key = period_key(ctx, bar.time_open);
+        }
         Acc& acc = ctx.state().modify(acc_);
         if (key != acc.key) acc = Acc{key};
-        const auto price = ctx.value(source_);
-        if (price.has_value() && bar.volume.has_value() && bar.volume.value() > 0) {
-            const double p = price.value(), v = bar.volume.value();
+        if (price.has_value() && volume.has_value() && volume.value() > 0) {
+            const double p = price.value(), v = volume.value();
             acc.pv += p * v;
             acc.v += v;
-            acc.p2v += p * p * v;
+            acc.p2v += (p * p + variance) * v;
         }
         if (acc.v > 0) {
             const double vw = acc.pv / acc.v;
@@ -158,6 +187,8 @@ private:
 
     std::string anchor_;
     trading::Series<double> source_;
+    trading::time::SessionCalendar session_;  // session anchors with the HLC3 source on intraday bars
+    bool minutes_{false};                     // the HLC3 source: the 1-minute prices behind each bar
     trading::ComputedSeries<double> vwap_out_, sd_out_;
     trading::StateCell<Acc> acc_;
     bool computed_{false};

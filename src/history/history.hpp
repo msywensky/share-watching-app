@@ -44,9 +44,12 @@ struct Range {
 QVector<Range> subtract(Range want, QVector<Range> covered);
 QVector<Range> split_range(Range r, qint64 max_len);
 
-// Session-anchored intraday aggregation; bars outside every segment are dropped.
+// Session-anchored intraday aggregation; bars outside every segment are dropped. Each bar gets the volume-weighted
+// price of its source bars (BarRec::vw) and, with `regular`, that of its regular-session part where it has only one.
 QVector<BarRec> aggregate_intraday(const QVector<BarRec>& src, int minutes, const trading::time::SessionCalendar& cal,
-                                   bool clock_aligned, const trading::time::TimeZone* zone);
+                                   bool clock_aligned, const trading::time::TimeZone* zone,
+                                   const trading::time::SessionCalendar* regular = nullptr);
+double typical_price(const BarRec& b);  // HLC3
 // ISO-week (Mon–Sun) or calendar-month aggregation of daily bars in exchange time.
 QVector<BarRec> aggregate_calendar(const QVector<BarRec>& daily, bool weekly, const trading::time::TimeZone* zone);
 QVector<BarRec> filter_session(const QVector<BarRec>& src, const trading::time::SessionCalendar& cal);
