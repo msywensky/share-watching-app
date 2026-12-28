@@ -183,6 +183,7 @@ void IbAccount::subscribe_all(ibproto::Connection& c) {
         exec_latest_.clear();
         live_exec_at_.clear();
         held_execs_.clear();
+        early_changes_.clear();
         for (auto& s : summaries_) s = empty_summary(s.account);
         loaded_ = false;
         summary_req_ = summary = c.next_request_id();
@@ -225,6 +226,7 @@ void IbAccount::clear_state() {
     exec_latest_.clear();
     live_exec_at_.clear();
     held_execs_.clear();
+    early_changes_.clear();
     for (auto& s : summaries_) s = empty_summary(s.account);
     loaded_ = false;
 }
@@ -240,6 +242,7 @@ void IbAccount::resync_positions() {
         pnl_single_.clear();
         positions_.clear();
         held_execs_.clear();
+        early_changes_.clear();
         loaded_ = false;
         // Read here, with the clearing, under the same lock: a list published before this point can't carry the new
         // generation (the epoch was counted before this callback), and the one after it is the new request's.
@@ -287,13 +290,17 @@ void IbAccount::publish_now() {
             list.time = t;
             for (auto it = held_execs_.begin(); it != held_execs_.end();) {
                 auto& q = it->second;
-                while (!q.empty() && t - q.front().received > kExecHoldCapMs) q.pop_front();  // the cap
+                drop_expired(q, t);
                 if (q.empty()) {
                     it = held_execs_.erase(it);
                     continue;
                 }
-                list.time = std::min(list.time, q.front().received - 1);
-                held = true;
+                for (const auto& x : q) {
+                    if (t - x.received > exec_hold_cap_ms_) continue;  // the cap: it only waits for a late position message
+                    list.time = std::min(list.time, x.received - 1);
+                    held = true;
+                    break;  // the oldest first
+                }
                 ++it;
             }
         }
@@ -309,7 +316,7 @@ void IbAccount::publish_now() {
     // A fill still waiting for its position message is released at the cap even if nothing else makes the list publish.
     if (held) {
         QPointer<IbAccount> self(this);
-        QTimer::singleShot(kExecHoldCapMs + 100, this, [self] {
+        QTimer::singleShot(exec_hold_cap_ms_ + 100, this, [self] {
             if (self) self->schedule_publish();
         });
     }
@@ -429,22 +436,21 @@ void IbAccount::on_position(const ibproto::Position& p) {
         if (!active_) return;
         loaded = loaded_;
         auto it = positions_.find(key);
-        // What this message says the position changed by takes the fills it reflects off the hold, oldest first. A message
-        // for an earlier fill leaves the later ones held (a fill of 40 then one of 60: the position message for the first
-        // doesn't release the second).
+        // What this message says the position changed by (since the last such message: updatePortfolio may have shown it
+        // already) takes the fills it reflects off the hold, oldest first. A message for an earlier fill leaves the later
+        // ones held (a fill of 40 then one of 60: the position message for the first doesn't release the second).
+        double change = p.quantity - (it != positions_.end() ? it->second.reported : 0.0);
         if (auto h = held_execs_.find(key); h != held_execs_.end()) {
-            double change = p.quantity - (it != positions_.end() ? it->second.pos.qty : 0.0);
-            auto& q = h->second;
-            while (!q.empty() && std::abs(change) > 1e-9 && (change > 0) == (q.front().qty > 0)) {
-                if (std::abs(change) + 1e-9 >= std::abs(q.front().qty)) {
-                    change -= q.front().qty;
-                    q.pop_front();
-                } else {
-                    q.front().qty -= change;
-                    change = 0;
-                }
-            }
-            if (q.empty()) held_execs_.erase(h);
+            drop_expired(h->second, now_ms());
+            change -= take(h->second, change);
+            if (h->second.empty()) held_execs_.erase(h);
+        }
+        // What is left may be a fill whose execution is still to come (not in the first list: its quantities are no change).
+        if (loaded_ && std::abs(change) > 1e-9) {
+            auto& q = early_changes_[key];
+            const Millis t = now_ms();
+            while (!q.empty() && t - q.front().received > kExecRecheckMs) q.pop_front();
+            q.push_back({t, change});
         }
         if (p.quantity == 0) {  // closed: IB sends the position once more with no quantity
             if (it != positions_.end()) {
@@ -459,6 +465,7 @@ void IbAccount::on_position(const ibproto::Position& p) {
                 changed = true;
                 Entry e;
                 e.pos = fresh;
+                e.reported = fresh.qty;
                 e.con_id = p.contract.con_id;
                 if (pnl_single_.size() < kMaxPnlSingle && p.contract.con_id > 0) want_single = -1;  // asked below
                 it = positions_.emplace(key, e).first;
@@ -467,6 +474,7 @@ void IbAccount::on_position(const ibproto::Position& p) {
                 // Keep what other messages supplied (market values, P&L); the quantity and cost are reqPositions'.
                 it->second.pos.qty = fresh.qty;
                 it->second.pos.avg_cost = fresh.avg_cost;
+                it->second.reported = fresh.qty;
             }
         }
     }
@@ -499,6 +507,26 @@ void IbAccount::on_position(const ibproto::Position& p) {
         }, Qt::QueuedConnection);
     }
     schedule_publish();
+}
+
+void IbAccount::drop_expired(std::deque<HeldExec>& q, Millis now) const {
+    std::erase_if(q, [&](const HeldExec& x) { return now - x.received > (x.passed ? exec_hold_cap_ms_ : late_hold_ms_); });
+}
+
+double IbAccount::take(std::deque<HeldExec>& q, double qty) {
+    double left = qty;
+    for (auto c = q.begin(); c != q.end() && std::abs(left) > 1e-9;) {
+        if ((c->qty > 0) != (left > 0)) {
+            ++c;
+        } else if (std::abs(c->qty) <= std::abs(left) + 1e-9) {
+            left -= c->qty;
+            c = q.erase(c);
+        } else {
+            c->qty -= left;
+            left = 0;
+        }
+    }
+    return qty - left;
 }
 
 void IbAccount::on_position_end() {
@@ -604,6 +632,8 @@ void IbAccount::on_pnl_single(const ibproto::PnlSingle& p) {
 void IbAccount::on_execution(const ibproto::Execution& e) {
     auto x = execution_from(e, client_.config().client_id);
     if (!x) return;
+    double already_in = 0;  // the part of a live fill the position already shows
+    Millis ahead_ms = -1;
     {
         std::lock_guard l(m_);
         if (!active_) return;
@@ -625,7 +655,23 @@ void IbAccount::on_execution(const ibproto::Execution& e) {
             const QString replaced = !x->corrects.isEmpty() ? x->corrects : x->exec_id;
             if (auto old = execs_.constFind(replaced); old != execs_.cend()) prior = signed_qty(*old);
             const double delta = signed_qty(*x) - prior;
-            if (std::abs(delta) > 1e-9) held_execs_[Key{e.account, e.contract.con_id}].push_back({x->received, delta});
+            const Key key{e.account, e.contract.con_id};
+            bool passed = false;
+            if (auto it = early_changes_.find(key); it != early_changes_.end() && std::abs(delta) > 1e-9) {
+                auto& q = it->second;
+                // The change it is taken from, or the newest one too long before for that.
+                for (const auto& c : q) {
+                    if ((c.qty > 0) != (delta > 0) || x->received - c.received > kExecRecheckMs) continue;
+                    ahead_ms = x->received - c.received;
+                    passed = ahead_ms > early_position_ms_;
+                    if (!passed) break;
+                }
+                while (!q.empty() && x->received - q.front().received > early_position_ms_) q.pop_front();
+                already_in = take(q, delta);
+                if (q.empty()) early_changes_.erase(it);
+            }
+            if (const double held = delta - already_in; std::abs(held) > 1e-9)
+                held_execs_[key].push_back({x->received, held, passed});
         }
         exec_latest_.insert(prefix, x->exec_id);
         if (early_commissions_.contains(x->exec_id)) x->commission = early_commissions_.take(x->exec_id);
@@ -633,6 +679,11 @@ void IbAccount::on_execution(const ibproto::Execution& e) {
         execs_.insert(x->exec_id, *x);
     }
     hub_.publish(market::ExecutionsTopic{kId}, *x);
+    const bool early = std::abs(already_in) > 1e-9;
+    if (ahead_ms >= 0)
+        qInfo().noquote() << "IB account: the position for" << x->symbol << "changed" << ahead_ms << "ms before an execution report"
+                          << (early ? "(taken as that fill)" : "(too long before to be taken as that fill)");
+    if (early) schedule_publish();  // the list that shows this fill is dated before it: again, as of now
 }
 
 void IbAccount::on_commission(const ibproto::CommissionReport& c) {

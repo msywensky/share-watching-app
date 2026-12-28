@@ -674,6 +674,22 @@ outgoing hook (so the rate limit stays out of the protocol layer) and `raise_nex
     come (receipt time and signed quantity, oldest first), not one time. Each position message takes the change in the position
     off them, oldest first; the list's as-of time stays before the oldest left, and the hold ends only when nothing is left
     (the 15 s cap still ends it). A sell of 100 that fills 40 then 60 is not released by the message for the 40.
+  - *The position message first (2026-12-28).* The two messages race, and the position can come ahead of its execution. The fill
+    was then held although the list had it, and counted twice for up to 15 s: a partly filled sell of all that was held read as
+    more than can be closed (and, for a call, as uncovered) in its Modify ticket. A change no waiting fill explains is now
+    remembered for `kEarlyPositionMs` = 250 ms, and a live execution of the same sign on the same position takes its quantity
+    off it before anything is held. Seen once on paper and reproduced over the fake TWS; the lag on a real IB connection isn't
+    measured, so the log says how many ms ahead the position came (also up to 3 s, when it is too long before to be used).
+    - The limit: a trade made outside the app can't be told from the app's own fill. One that comes up to 250 ms before a fill is
+      taken for it, and the list then says too much is held until the fill's own position message arrives. In a run of fills
+      each less than 250 ms after the last position message this repeats for each. In those moments a close larger than what is
+      free can pass the check. (Before this the same was so when the outside trade's message came after the fill.)
+    - A hold that ended at the 15 s cap still takes a late position message for `kLateHoldMs` = 60 s: it is that fill's, and
+      left over it would have been taken for the next one's. Not when a change like the fill's came more than 250 ms and up
+      to 3 s before it: that was probably its message, so nothing will take this hold off, and kept past the cap it would
+      take the next fills' messages and leave each of them held for 15 s.
+    - The change is counted from the last *position* message: `updatePortfolio` can show a new position first, and the position
+      message then looked like no change, which left its fill held for the full 15 s.
   - *A lookup pending when an instance is released.* `BrokerContractCache::resolve` hands the fetch a completion that holds a
     lifetime token weakly: after the cache is destroyed (an IB instance released while the event loop runs, with the failed
     lookups queued to the GUI thread) it does nothing, and the merged callers are never called.

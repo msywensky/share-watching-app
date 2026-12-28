@@ -42,12 +42,22 @@ public:
     static constexpr int kMaxPnlSingle = 50;
     static constexpr int kExecRecheckMs = 3000;
     static constexpr int kPublishMs = 100;
-    // IB reports an execution before the position it changes. A published PositionList is "as of" just before the
-    // oldest live execution whose position message (same account and contract) hasn't arrived yet, and as of its
-    // publish time when none is waiting: all on the local clock, never IB's execution clock. OrderService keeps a
-    // closing fill in its netting until a list as of a later time arrives. A fill whose position message never comes
-    // (it should always) stops being held after this long.
+    // IB usually reports an execution before the position it changes (the other way round: kEarlyPositionMs). A
+    // published PositionList is "as of" just before the oldest live execution whose position message (same account and
+    // contract) hasn't arrived yet, and as of its publish time when none is waiting: all on the local clock, never IB's
+    // execution clock. OrderService keeps a closing fill in its netting until a list as of a later time arrives. A fill
+    // whose position message never comes (it should always) stops dating the list after this long.
     static constexpr int kExecHoldCapMs = 15000;
+    // It still takes its position message off for this long: a late one is that fill's, not the next one's. Not so when a
+    // position change like the fill's came up to kExecRecheckMs before it (its message had probably passed): such a hold
+    // would never be taken off, and would take the next fills' messages instead.
+    static constexpr int kLateHoldMs = 60000;
+    // The two race, and the position can come first: a change no waiting fill explains is remembered this long, and a live
+    // execution that arrives meanwhile is already in the list, so it isn't held (held, it would count twice, and a close
+    // of what is left would look like more than is held). Short on purpose: the change may be an order's from outside the
+    // app, and taking it for this fill leaves the fill out of the list until its own position message. The log says how
+    // far ahead the position came, also when that was too long to be used.
+    static constexpr int kEarlyPositionMs = 250;
     static constexpr const char* kSummaryTags = "NetLiquidation,TotalCashValue,BuyingPower,MaintMarginReq";
 
     // Registers its handlers on `client`: construct it before client.start().
@@ -76,6 +86,14 @@ public:
     // a zone is TWS's local time, taken as this computer's.
     static Millis execution_time(const QString& s);
 
+    // Tests: other times than kEarlyPositionMs, kExecHoldCapMs and kLateHoldMs, so none waits 15 s or depends on a fast
+    // machine.
+    void set_fill_times(int early_position_ms, int exec_hold_cap_ms, int late_hold_ms = kLateHoldMs) {
+        early_position_ms_ = early_position_ms;
+        exec_hold_cap_ms_ = exec_hold_cap_ms;
+        late_hold_ms_ = late_hold_ms;
+    }
+
     // Tests and the status of the account requests.
     int execution_requests() const { return exec_requests_; }
     int pnl_single_subscriptions() const;
@@ -85,6 +103,7 @@ private:
     struct Entry {
         market::Position pos;
         qint64 con_id{0};
+        double reported{0};  // the quantity of the last position message: updatePortfolio can show a position before it
         int pnl_req{0};  // reqPnLSingle id; 0 = none (over the cap)
     };
     using Key = std::pair<QString, qint64>;  // account, contract id
@@ -133,8 +152,17 @@ private:
     struct HeldExec {
         Millis received{0};
         double qty{0};
+        bool passed{false};  // its position message probably came before it: not kept past the cap
     };
+    void drop_expired(std::deque<HeldExec>& q, Millis now) const;  // the holds that take no position message any more
+    // Takes up to `qty` (signed) off the entries of its sign, oldest first; returns what was taken.
+    static double take(std::deque<HeldExec>& q, double qty);
     std::map<Key, std::deque<HeldExec>> held_execs_;
+    // The other order: position changes (since positionEnd) that no held execution explained, per position, oldest first:
+    // when each arrived and the signed quantity not yet matched to an execution. Used for kEarlyPositionMs.
+    std::map<Key, std::deque<HeldExec>> early_changes_;
+    std::atomic<int> early_position_ms_{kEarlyPositionMs}, exec_hold_cap_ms_{kExecHoldCapMs},
+        late_hold_ms_{kLateHoldMs};
     void resync_positions();                      // TWS regained its link (1101/1102): the positions are asked for again
 };
 
