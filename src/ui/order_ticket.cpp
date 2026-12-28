@@ -152,14 +152,21 @@ void LadderSpinBox::set_ladder(const market::TickLadder& l) {
     lineEdit()->setModified(true);
 }
 
+double LadderSpinBox::shown_value() const {
+    QString text = lineEdit()->text();
+    int pos = 0;
+    return validate(text, pos) == QValidator::Acceptable ? valueFromText(text) : value();
+}
+
 void LadderSpinBox::stepBy(int steps) {
-    if (blank_at_minimum_ && value() <= minimum()) return;
+    const double from = shown_value();  // read first: what user_edited runs may rewrite the box
+    if (blank_at_minimum_ && from <= minimum()) return;
     Q_EMIT user_edited();
     if (ladder_.tiers.isEmpty()) {
         QDoubleSpinBox::stepBy(steps);
         return;
     }
-    const double next = ladder_.step(value(), steps);
+    const double next = ladder_.step(from, steps);
     if (std::isfinite(next) && next >= 0) setValue(next);
 }
 
@@ -198,9 +205,10 @@ int LadderSpinBox::width_for(const QString& text) const {
 }
 
 QAbstractSpinBox::StepEnabled LadderSpinBox::stepEnabled() const {
-    if (blank_at_minimum_ && value() <= minimum()) return StepNone;
+    const double from = shown_value();
+    if (blank_at_minimum_ && from <= minimum()) return StepNone;
     StepEnabled e = StepUpEnabled;
-    if (value() > minimum()) e |= StepDownEnabled;
+    if (from > minimum()) e |= StepDownEnabled;
     return e;
 }
 
@@ -728,7 +736,10 @@ OrderTicket::OrderTicket(AppContext& ctx, QWidget* parent)
         limit_by_hand();
         field_changed();
     });
-    connect(limit_, &LadderSpinBox::user_edited, this, [this] { limit_by_hand(); });
+    connect(limit_, &LadderSpinBox::user_edited, this, [this] {
+        update_enabled_arrows();  // a typed price can be stepped before it is taken
+        limit_by_hand();
+    });
     connect(stop_, &QDoubleSpinBox::valueChanged, this, [this] {
         update_enabled_arrows();
         if (loading_ || following_) return;
@@ -979,7 +990,16 @@ void OrderTicket::build_ui() {
     qty_->setDecimals(0);
     qty_->setRange(0, 1e7);
     qty_->setValue(1);
-    qty_->setKeyboardTracking(false);
+    // Taken as typed, like the prices below: a Modify ticket's action button is off until something changes, and a button
+    // that is off can't take the focus that would commit the text. An emptied box is 0, not the last digit it held.
+    qty_->setKeyboardTracking(true);
+    if (auto* edit = qty_->findChild<QLineEdit*>()) {
+        connect(edit, &QLineEdit::textEdited, this, [this, edit](const QString& t) {
+            if (!t.trimmed().isEmpty()) return;
+            qty_->setValue(0);
+            edit->selectAll();  // the next digit replaces the 0
+        });
+    }
     qty_->setButtonSymbols(QAbstractSpinBox::NoButtons);
     qty_->setFrame(false);
     qfl->addWidget(qty_, 1);
@@ -1008,6 +1028,8 @@ void OrderTicket::build_ui() {
     grid->addLayout(qcol, 2, 0, Qt::AlignTop);
 
     limit_ = new LadderSpinBox(this);
+    limit_->setKeyboardTracking(true);  // taken as typed, as the quantity is
+    limit_->set_blank_at_minimum(true);  // no price shows nothing, so an emptied box holds no price
     limit_->setButtonSymbols(QAbstractSpinBox::NoButtons);
     limit_->setFrame(false);
     bid_btn_ = new QPushButton("Bid", this);
@@ -1039,9 +1061,7 @@ void OrderTicket::build_ui() {
     stop_->setButtonSymbols(QAbstractSpinBox::NoButtons);
     stop_->setFrame(false);
     stop_->set_blank_at_minimum(true);  // the owner always chooses the trigger: no price is suggested
-    // Taken as typed: with an empty stop the action button is off, and a button that is off can't take the focus that would
-    // commit the text.
-    stop_->setKeyboardTracking(true);
+    stop_->setKeyboardTracking(true);  // taken as typed, as the quantity is
     stop_->setToolTip("The order waits at the broker until the market touches this price.");
     stl->addWidget(stop_, 1);
     stl->addLayout(arrows(stop_frame_, stop_up_, stop_down_));
@@ -1576,7 +1596,6 @@ void OrderTicket::show_type_fields() {
     limit_frame_->setEnabled(market::has_limit(t));
     // A stop-limit's limit belongs to its stop, not to the market now.
     for (auto* b : {bid_btn_, mid_btn_, ask_btn_}) b->setEnabled(t == OrderType::Limit);
-    limit_->set_blank_at_minimum(t == OrderType::StopLimit);  // no stop yet: no limit either, rather than 0.00
     const bool stop = market::has_stop(t);
     if (stop == !stop_frame_->isHidden()) return;
     // The window takes the field's height, and gives it back.
