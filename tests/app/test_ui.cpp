@@ -306,10 +306,16 @@ TEST_CASE("drawing settings: tabs with fields for style, levels and coordinates"
     QStringList titles;
     for (int i = 0; i < tabs->count(); ++i) titles << tabs->tabText(i);
     CHECK(titles == QStringList{"Style", "Levels", "Coordinates", "Visibility"});
-    // Every visible field sits inside a tab or the button row: nothing floats over the tabs.
     dlg.show();
+    // Enter is OK's, never Delete's.
+    auto* del = dlg.findChild<QPushButton*>("deleteDrawing");
+    REQUIRE(del);
+    CHECK_FALSE(del->isDefault());
+    CHECK_FALSE(del->autoDefault());
+    CHECK(dlg.findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->isDefault());
+    // Every visible field sits inside a tab or the button row: nothing floats over the tabs.
     for (auto* w : dlg.findChildren<QWidget*>(Qt::FindDirectChildrenOnly))
-        if (w->isVisible()) CHECK((qobject_cast<QTabWidget*>(w) || qobject_cast<QDialogButtonBox*>(w)));
+        if (w->isVisible()) CHECK((qobject_cast<QTabWidget*>(w) || qobject_cast<QDialogButtonBox*>(w) || w == del));
     // Levels: one spin box per level (7 by default); change one, remove one, add one.
     auto* levels_page = tabs->widget(1);
     auto spins = levels_page->findChildren<QDoubleSpinBox*>();
@@ -714,6 +720,40 @@ TEST_CASE("chart window: drawings belong to layers; setups are saved per symbol"
     CHECK(w.drawings()[0].layer == "drawings");
     w.undo();
     CHECK(w.drawings()[0].layer == support);
+
+    // Double-clicking a drawing opens its settings: Delete removes that drawing only, as one undo step; Cancel and OK keep it.
+    chart::Drawing other = d;
+    other.uid = "d2";
+    Q_EMIT w.view()->drawing_created(other);
+    REQUIRE(w.drawings().size() == 2);
+    auto edit = [&](const std::function<QPushButton*(ui::DrawingStyleDialog*)>& button) {
+        bool seen = false;
+        QTimer::singleShot(150, [&] {
+            auto* dlg = qobject_cast<ui::DrawingStyleDialog*>(QApplication::activeModalWidget());
+            CHECK(dlg);
+            if (!dlg) return;
+            seen = true;
+            auto* b = button(dlg);
+            CHECK(b);
+            b ? b->click() : dlg->reject();
+        });
+        Q_EMIT w.view()->drawing_edit_requested("d1");
+        CHECK(seen);
+    };
+    auto standard = [](QDialogButtonBox::StandardButton which) {
+        return [which](ui::DrawingStyleDialog* dlg) -> QPushButton* { return dlg->findChild<QDialogButtonBox*>()->button(which); };
+    };
+    edit(standard(QDialogButtonBox::Cancel));
+    CHECK(w.drawings().size() == 2);
+    edit(standard(QDialogButtonBox::Ok));
+    CHECK(w.drawings().size() == 2);
+    edit([](ui::DrawingStyleDialog* dlg) { return dlg->findChild<QPushButton*>("deleteDrawing"); });
+    REQUIRE(w.drawings().size() == 1);
+    CHECK(w.drawings()[0].uid == "d2");
+    w.undo();
+    REQUIRE(w.drawings().size() == 2);
+    CHECK(w.drawings()[0].uid == "d1");
+    w.delete_drawing("d2");
 
     // Save: the setup for AAA, drawings included.
     w.save_symbol_setup();

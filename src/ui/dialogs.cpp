@@ -1010,8 +1010,18 @@ DrawingStyleDialog::DrawingStyleDialog(const chart::Drawing& d, QWidget* parent)
     vis->addRow(locked_);
 
     v->addWidget(tabs);
+    // Delete sits at the far left, away from OK and Cancel (a button box would put it between them on Windows).
+    auto* buttons = new QHBoxLayout();
+    auto* del = new QPushButton("Delete", this);
+    del->setObjectName("deleteDrawing");
+    del->setToolTip("Delete this drawing (Undo brings it back)");
+    del->setAutoDefault(false);  // Enter is OK's, never Delete's
+    connect(del, &QPushButton::clicked, this, [this] { done(kDelete); });
     auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
-    v->addWidget(bb);
+    buttons->addWidget(del);
+    buttons->addStretch();
+    buttons->addWidget(bb);
+    v->addLayout(buttons);
     connect(bb, &QDialogButtonBox::accepted, this, &QDialog::accept);
     connect(bb, &QDialogButtonBox::rejected, this, &QDialog::reject);
     // Fields this tool does not use keep their values but are never shown (a field outside every

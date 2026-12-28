@@ -1781,7 +1781,9 @@ void ChartWindow::edit_drawing(const QString& uid) {
     for (const auto& d : view_->drawings())
         if (d.uid == uid) {
             DrawingStyleDialog dlg(d, this);
-            if (dlg.exec() != QDialog::Accepted) return;
+            const int result = dlg.exec();
+            if (result == DrawingStyleDialog::kDelete) delete_drawing(uid);
+            if (result != QDialog::Accepted) return;
             const auto nd = dlg.drawing();
             change([this, uid, nd] {
                 for (auto& x : view_->drawings())
