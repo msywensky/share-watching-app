@@ -90,6 +90,10 @@ protected:
     StepEnabled stepEnabled() const override;
 
 private:
+    // The price the box shows: text still being typed counts, though value() has it only once the box is left (keyboard
+    // tracking is off) and the arrow buttons beside the box take no focus. Steps start here, never from an older price.
+    double shown_value() const;
+
     market::TickLadder ladder_;
     bool blank_at_minimum_{false};
 };

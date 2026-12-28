@@ -2050,6 +2050,106 @@ TEST_CASE("a quantity being typed survives a broker's status publish, in a new a
     }
 }
 
+TEST_CASE("the arrows step from the price or quantity being typed, not from the one before it", "[trading][ui]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Buy, 4, 9.50);
+    u.submit(true);
+    REQUIRE(wait_for([&] { return u.only_order() && u.only_order()->state == market::OrderState::Working; }));
+    ui::TicketRequest r;
+    r.amend_ref = u.only_order()->order_ref;
+    u.ctx.open_ticket(r);
+    REQUIRE(u.ticket->amending());
+    spin(50);
+    auto* limit = u.ticket->limit_box();
+    auto* text = limit->findChild<QLineEdit*>();
+    const auto arrows = u.ticket->limit_field()->findChildren<QToolButton*>("arrow");
+    REQUIRE(arrows.size() == 2);
+    // The arrow buttons take no focus, so the typed text is still uncommitted when one is pressed.
+    type_into(limit, "9.40");
+    REQUIRE(text->text() == "9.40");
+    arrows[0]->click();
+    CHECK(limit->value() == Catch::Approx(9.41));
+    CHECK(text->text() == "9.41");
+    type_into(limit, "9.30");
+    arrows[1]->click();
+    CHECK(limit->value() == Catch::Approx(9.29));
+    CHECK(text->text() == "9.29");
+    // A step that lands on the value held before the typing still replaces the text.
+    type_into(limit, "9.30");
+    arrows[1]->click();
+    CHECK(limit->value() == Catch::Approx(9.29));
+    CHECK(text->text() == "9.29");
+    // The Up and Down keys do the same.
+    type_into(limit, "9.20");
+    QKeyEvent up(QEvent::KeyPress, Qt::Key_Up, Qt::NoModifier);
+    QApplication::sendEvent(limit, &up);
+    CHECK(limit->value() == Catch::Approx(9.21));
+    CHECK(u.ticket->draft().request.limit_price == Catch::Approx(9.21));  // what Modify would send
+    auto* q = u.ticket->quantity_box();
+    type_into(q, "250");
+    const auto q_arrows = q->parentWidget()->findChildren<QToolButton*>("arrow");
+    REQUIRE(q_arrows.size() == 2);
+    q_arrows[0]->click();
+    CHECK(q->value() == Catch::Approx(251));
+    // From an empty price (0) a typed one can be stepped down too.
+    u.open(ui::TicketRequest::Side::Buy, 1);
+    limit->setValue(0);
+    CHECK_FALSE(arrows[1]->isEnabled());
+    type_into(limit, "9.40");
+    CHECK(arrows[1]->isEnabled());
+    arrows[1]->click();
+    CHECK(limit->value() == Catch::Approx(9.39));
+}
+
+TEST_CASE("Modify turns on as a price or quantity is typed, and an emptied box holds nothing", "[trading][ui]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Buy, 4, 9.50);
+    u.submit(true);
+    REQUIRE(wait_for([&] { return u.only_order() && u.only_order()->state == market::OrderState::Working; }));
+    ui::TicketRequest r;
+    r.amend_ref = u.only_order()->order_ref;
+    auto backspace = [](QAbstractSpinBox* box, int n) {
+        box->setFocus();
+        box->findChild<QLineEdit*>()->end(false);
+        for (int i = 0; i < n; ++i) {
+            QKeyEvent press(QEvent::KeyPress, Qt::Key_Backspace, Qt::NoModifier);
+            QApplication::sendEvent(box, &press);
+        }
+    };
+    auto* limit = u.ticket->limit_box();
+    auto* qty = u.ticket->quantity_box();
+    u.ctx.open_ticket(r);
+    REQUIRE(u.ticket->amending());
+    spin(50);
+    REQUIRE_FALSE(u.ticket->submit_button()->isEnabled());
+    // Nothing but typing: a button that is off can't take the focus that would commit the text.
+    type_into(limit, "9.40");
+    CHECK(limit->findChild<QLineEdit*>()->text() == "9.40");
+    CHECK(u.ticket->draft().request.limit_price == Catch::Approx(9.40));
+    CHECK(u.ticket->submit_button()->isEnabled());
+    type_into(limit, "9.50");  // the order's own price again
+    CHECK_FALSE(u.ticket->submit_button()->isEnabled());
+    // Deleted key by key, the box doesn't keep the 9 that was left last.
+    backspace(limit, 4);
+    CHECK(limit->findChild<QLineEdit*>()->text().isEmpty());
+    CHECK(limit->value() == 0);
+    CHECK_FALSE(u.ticket->submit_button()->isEnabled());
+    CHECK_FALSE(u.ticket->limit_field()->findChildren<QToolButton*>("arrow")[0]->isEnabled());  // no step from nothing
+    type_into(limit, "9.50");
+    CHECK_FALSE(u.ticket->submit_button()->isEnabled());
+    type_into(qty, "3");
+    CHECK(u.ticket->submit_button()->isEnabled());
+    CHECK(u.ticket->draft().request.quantity == Catch::Approx(3));
+    backspace(qty, 1);
+    CHECK(qty->value() == 0);
+    CHECK_FALSE(u.ticket->submit_button()->isEnabled());
+    // The 0 left in the box is replaced by what is typed next.
+    QKeyEvent five(QEvent::KeyPress, Qt::Key_5, Qt::NoModifier, "5");
+    QApplication::sendEvent(qty, &five);
+    CHECK(qty->findChild<QLineEdit*>()->text() == "5");
+    CHECK(u.ticket->draft().request.quantity == Catch::Approx(5));
+}
+
 TEST_CASE("a Modify ticket keeps the order's own LIVE account while its broker is away and a paper broker is connected", "[trading][ui]") {
     TradeUi u;  // demo / DEMO001
     u.broker->set_paper_flag(market::PaperFlag::Live);
