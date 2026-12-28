@@ -920,7 +920,9 @@ test "a real paper TWS takes an option bracket whose exits wait for the underlyi
 - **The ticket.** The chart's bracket ticket has a Shares/Options toggle, and the menu has "Buy option bracket · call" and
   "Buy option bracket · put". Both are offered where the account's broker holds conditions (`conditional_exits`, IB
   only) and an option chain is there. The contract comes from the ticket's own `OptionChainService`: the first expiry
-  after today, and the strike nearest the underlying. In Options mode the side buttons read Call and Put: the call for
+  after today, and the strike nearest the underlying. (Since 2026-12-28 the strike box lists five strikes below the
+  underlying and five at or above it, following the price each second; the chosen strike stays listed and chosen wherever
+  the price goes. Without a price it lists every strike and chooses none.) In Options mode the side buttons read Call and Put: the call for
   a rise, the put for a fall, and either is bought. (Until 2026-12-21 they, and the put's menu item, said Buy and Sell,
   which the owner found read as selling the put.) The option is bought to open at a limit that starts at its mid, on its
   own tick ladder, or (since 2026-12-21) at the market: the entry's Limit/Market box. A market entry's box shows the ask,

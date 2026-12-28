@@ -73,7 +73,8 @@ written from IB's public protocol documentation; it contains no IB SDK code.
     draft's lines and the ticket over the chart move together. One confirmation sends the three orders; the exits
     are held until the entry fills, then work as one-cancels-other. Alpaca brackets take a market or limit entry.
   - **Option brackets on the chart** (IB): the bracket ticket's Shares/Options toggle buys a call or a put from the
-    chain (the first expiry after today, the strike nearest the price) at a limit or the market, with exits that wait for the underlying's
+    chain (the first expiry after today, the strike nearest the price; five strikes below the price and five at or above
+    it to pick from) at a limit or the market, with exits that wait for the underlying's
     price on the chart, held by IB. Each level shows the option's estimated ("≈") price and P&L.
   - **Orders on the chart**: the app's working orders and brackets are drawn as lines with a tag, a P&L and a ×
     to cancel; outside orders are dimmed. Drag a working line to modify it (after a prompt you can turn off in

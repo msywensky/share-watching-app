@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ui/chart_bracket.hpp"
 
+#include <QAbstractItemView>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDateTime>
@@ -462,6 +463,8 @@ void BracketTicket::build_ui() {
         b->setCheckable(true);
         b->setAutoExclusive(true);
         b->setFocusPolicy(Qt::NoFocus);
+        // The theme's highlight, not the buy or sell colours: this isn't a direction.
+        b->setStyleSheet("QPushButton:checked { background: palette(highlight); color: palette(highlighted-text); font-weight: bold; }");
         modes->addWidget(b);
     }
     shares_->setChecked(true);
@@ -515,6 +518,7 @@ void BracketTicket::build_ui() {
     expiry_->setObjectName("bracket_expiry");
     strike_ = new QComboBox(contract_row_);
     strike_->setObjectName("bracket_strike");
+    strike_->setMaxVisibleItems(2 * kStrikesEachSide + 1);  // all of them, and a chosen one outside the range
     right_ = new QLabel(contract_row_);
     right_->setObjectName("bracket_right");
     ch->addWidget(expiry_, 1);
@@ -875,7 +879,7 @@ void BracketTicket::set_option_mode(bool on) {
         place_option_exits();
         if (!chain_) {
             chain_ = std::make_unique<options::OptionChainService>(*ctx_.hub, *ctx_.master, *ctx_.calendar);
-            chain_->set_strike_count(0);  // every strike: the box lists them all
+            chain_->set_strike_count(0);  // every strike has its row: the box lists those around the underlying
             chain_->set_provider(ctx_.chain->provider());
             // The app's chain provider can change in Settings → Brokers, and the old one is then destroyed: this chain follows
             // at once (the app's chain says so before the old provider goes), so it never holds a provider that is gone.
@@ -1020,6 +1024,26 @@ void BracketTicket::load_expiries() {
     }
 }
 
+QVector<double> BracketTicket::listed_strikes() const {
+    const auto all = chain_->strikes();
+    const auto [first, last] = options::strikes_around(all, underlying_now(), kStrikesEachSide);
+    const double chosen = strike_->currentData().isValid() ? strike_->currentData().toDouble() : kNaN;
+    QVector<double> out;
+    for (int i = 0; i < all.size(); ++i)
+        if ((i >= first && i < last) || std::abs(all[i] - chosen) < 1e-9) out.push_back(all[i]);
+    return out;
+}
+
+void BracketTicket::follow_strikes() {
+    // Never under an open list: the row being clicked would move.
+    if (!chain_ || !plan_.option || sending() || strike_->view()->isVisible()) return;
+    const auto want = listed_strikes();
+    bool same = want.size() == strike_->count();
+    for (int i = 0; same && i < want.size(); ++i) same = std::abs(strike_->itemData(i).toDouble() - want[i]) < 1e-9;
+    const bool unchosen = strike_->currentIndex() < 0 && !want.isEmpty() && std::isfinite(underlying_now());
+    if (!same || unchosen) load_strikes();
+}
+
 void BracketTicket::load_strikes() {
     if (!chain_ || !plan_.option) return;
     if (sending()) {
@@ -1027,7 +1051,7 @@ void BracketTicket::load_strikes() {
         return;
     }
     const double keep = strike_->currentData().isValid() ? strike_->currentData().toDouble() : kNaN;
-    const auto strikes = chain_->strikes();
+    const auto strikes = listed_strikes();
     loading_ = true;
     strike_->clear();
     for (const double k : strikes) strike_->addItem(fmt::strike(k), k);
@@ -1036,7 +1060,7 @@ void BracketTicket::load_strikes() {
         for (int i = 0; i < strikes.size(); ++i)
             if (std::abs(strikes[i] - keep) < 1e-9) at = i;
     if (at < 0) at = options::nearest_strike(strikes, underlying_now());
-    if (at >= 0) strike_->setCurrentIndex(at);
+    strike_->setCurrentIndex(at);  // none without a price to choose by: the box would take the lowest
     loading_ = false;
     choose_contract();
 }
@@ -1166,6 +1190,7 @@ void BracketTicket::show_estimate_note(const OptionEstimateInputs& s) {
 }
 
 void BracketTicket::estimate_tick() {
+    follow_strikes();
     if (!plan_.option || !plan_.contract.valid() || sending()) return;
     const auto s = estimate_inputs();
     if (s.ok() != std::isfinite(iv_)) option_quote_moved();  // the quotes stopped being live, or are again
