@@ -206,10 +206,11 @@ private:
 
 // A drawing's settings in tabs, each with its own fields: Style (colour, width, line style, fill),
 // Text (Text tool), Levels (Fibonacci: one field per level), Coordinates (date/time and price of
-// each point) and Visibility (intervals, lock).
+// each point) and Visibility (intervals, lock). Its Delete button ends it with kDelete: the caller deletes the drawing.
 class DrawingStyleDialog : public QDialog {
     Q_OBJECT
 public:
+    static constexpr int kDelete = 2;  // exec()'s result, beside Rejected (0) and Accepted (1)
     DrawingStyleDialog(const chart::Drawing& d, QWidget* parent = nullptr);
     chart::Drawing drawing() const;
 
