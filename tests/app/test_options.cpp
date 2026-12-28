@@ -847,6 +847,71 @@ TEST_CASE("a chain docked below the charts stays below all of them through every
     CHECK(chain->dockAreaWidget() == mw.panel_docks()[0]->dockAreaWidget());
 }
 
+TEST_CASE("the side panels keep the sizes the owner gave them after a restart", "[ui][layout][integration]") {
+    MainUi u;
+    // As main.cpp starts: the workspace is restored before the event loop runs and before the window is shown.
+    auto start = [&](const QString& name) {
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        u.owner.reset();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        u.owner = std::make_unique<ui::MainWindow>(u.ctx);
+        u.owner->restore_workspace(name);
+        u.owner->show();
+        u.owner->resize(1600, 1000);
+        spin(80);
+        return u.owner.get();
+    };
+    // The column of side panels, and the splitter that holds it beside the charts.
+    auto column = [&] { return qobject_cast<QSplitter*>(u.owner->panel_docks()[0]->dockAreaWidget()->parentWidget()); };
+    auto beside_charts = [&] {
+        auto* chart = u.owner->chart_dock(u.owner->chart_windows()[0]);
+        for (QWidget* w = column()->parentWidget(); w; w = w->parentWidget())
+            if (auto* s = qobject_cast<QSplitter*>(w); s && s->orientation() == Qt::Horizontal && s->isAncestorOf(chart)) return s;
+        return static_cast<QSplitter*>(nullptr);
+    };
+    // Each part's share of its splitter, in percent.
+    auto shares = [](const QSplitter* s) {
+        QList<double> out;
+        double total = 0;
+        for (int v : s->sizes()) total += v;
+        for (int v : s->sizes()) out << 100.0 * v / total;
+        return out;
+    };
+    auto check_shares = [&](const QSplitter* s, const QList<double>& want) {
+        REQUIRE(s);
+        const QList<double> got = shares(s);
+        REQUIRE(got.size() == want.size());
+        for (int i = 0; i < got.size(); ++i) {
+            CAPTURE(i);
+            CHECK(std::abs(got[i] - want[i]) < 1.0);
+        }
+    };
+
+    // A new workspace: Watchlist, Portfolio and Trigger events at 3 : 4 : 1.
+    start("no-such-workspace");
+    REQUIRE(column());
+    REQUIRE(column()->orientation() == Qt::Vertical);
+    check_shares(column(), {37.5, 50.0, 12.5});
+
+    // The owner makes the Watchlist taller and the column wider, then closes the app.
+    column()->setSizes({580, 260, 140});
+    REQUIRE(beside_charts());
+    beside_charts()->setSizes({1000, 600});
+    spin(20);
+    const QList<double> heights = shares(column());
+    const QList<double> widths = shares(beside_charts());
+    REQUIRE(heights[0] > 50);
+    REQUIRE(widths[1] > 30);
+    u.owner->close();
+    for (int restart = 1; restart <= 2; ++restart) {
+        CAPTURE(restart);
+        start("__autosave__");
+        check_shares(column(), heights);
+        check_shares(beside_charts(), widths);
+        u.owner->close();
+    }
+}
+
 TEST_CASE("the chain reopens where Settings says and at a usable size, after a restart or closed while floating", "[options][ui][integration]") {
 #if defined(__linux__)
     // Tests run on Qt's offscreen platform, which has no native windows: destroying a MainWindow that still

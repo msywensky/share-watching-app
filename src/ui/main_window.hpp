@@ -17,6 +17,7 @@
 
 namespace ads {
 class CDockManager;
+class CDockSplitter;
 class CDockWidget;
 class CDockAreaWidget;
 }  // namespace ads
@@ -132,7 +133,10 @@ private:
     void remove_chart_window(ChartWindow* w);
     void link_symbol(ChartWindow* from, int group, const Instrument& in);
     // Docks the chain in its own area under the chart windows (not under the side-panel column).
-    void dock_chain_below_charts();
+    // The side-panel column beside the charts then gets `panel_share` of the width.
+    void dock_chain_below_charts(double panel_share = kSidePanelShare);
+    // The splitter that holds the side-panel column beside the charts, and the column's index in it (null: none).
+    std::pair<ads::CDockSplitter*, int> side_panel_place() const;
     // True when the docked chain is the bottom row under the chart windows (open or closed): the place
     // layout presets and a first chart window keep it in. A chain moved elsewhere by hand is left there.
     // Windows that share its place (chain companions, e.g. Orders beside it or tabbed with it) don't change that.
@@ -156,10 +160,12 @@ private:
     void put_chain_row(const ChainRow& r);  // puts them back around the chain, as they were
     // Docks the chain under every chart window again (as it was: open or closed), `height` px tall when > 0.
     // Its companions come along, in the same places beside it or as tabs.
-    void restack_chain(int height);
+    void restack_chain(int height, double panel_share = kSidePanelShare);
     void set_chain_height(int height);
     // A chain shown at a size nobody could use (saved closed at height 0, or a thin floating strip) gets a usable one.
     void ensure_chain_usable();
+    // After a workspace is restored: a docked chain goes below the charts, at a usable size.
+    void settle_restored_chain();
     void place_floating_chain();  // a usable floating size, centred on this window and kept on its screen
     bool holds_chart(QWidget* w) const;  // `w` is, or contains, a dock area with a chart window
     void chain_colour_chosen(int group);
@@ -205,6 +211,7 @@ private:
     hub::Subscription feed_sub_;
     QTimer save_timer_;
     bool restoring_{false};
+    bool default_heights_due_{false};  // the side panels' default heights are still to be set; a restored layout has its own
     int counter_{0};
     QString last_workspace_;
 };
