@@ -284,3 +284,97 @@ TEST_CASE("the demo broker's orders are the same after a restart (amend replaces
 TEST_CASE("IB orders are the same after a restart, over a scripted TWS", "[trading][conformance][ib][equivalence]") {
     run_ib(false, swa_test::restart_equivalence);
 }
+
+// Seen on IB paper (2026-12-28): 20 long calls, a sell of the 20 working and filling one at a time, and its Modify ticket
+// said the call was uncovered. The position message came ahead of the execution, so the fill was taken off twice.
+TEST_CASE("a partly filled close can still be modified whichever of IB's two messages for a fill comes first", "[trading][ib][amend][cover]") {
+    using swa::orders::Issue;
+    const bool position_first = GENERATE(true, false);
+    CAPTURE(position_first);
+    IbTarget ib;
+    ib.account->set_fill_times(5000, swa::ib::IbAccount::kExecHoldCapMs);  // not a race with this machine
+    swa::orders::OrderJournal journal(*ib.stores.user);
+    swa::orders::OrderService svc(ib.hub, journal, ib.stores.user.get());
+    svc.add_router(ib.router.get());
+    svc.set_account_enabled("ib", "DU0000001", true);
+    const auto until = [](const std::function<bool()>& ok, int ms = 4000) {
+        for (int waited = 0; waited < ms && !ok(); waited += 10) swa_test::spin(10);
+        return ok();
+    };
+    const QDate expiry(2027, 1, 15);
+    const QString code = market::symbology::occ_compact({"TESTA", expiry, 'C', 100.0});
+    const QByteArray local = market::symbology::occ_padded(*market::symbology::parse_occ(code)).toLatin1();
+    const QList<QByteArray> contract{"7001", "TESTA", "OPT", "20270115", "100", "C", "100", "SMART", "USD", local, "TESTA"};
+    const auto position = [&](double qty) {
+        ib.server.send_frame(QList<QByteArray>{"61", "3", "DU0000001"} + contract + QList<QByteArray>{QByteArray::number(qty), "250"});
+    };
+    int n = 0;
+    const auto execution = [&](int oid, const QByteArray& ref) {
+        ++n;
+        ib.server.send_frame(QList<QByteArray>{"11", "-1", num(oid)} + contract +
+                             QList<QByteArray>{"0000f" + num(n) + ".01.01", "20261209  10:15:00", "DU0000001", "CBOE", "SLD", "1", "2.4",
+                                               num(5551234 + oid), num(ib.client_id), "0", num(n), "2.4", ref, "", "", "", "1", ""});
+    };
+    REQUIRE(until([&] { return svc.paper_of("ib", "DU0000001") == market::PaperFlag::Paper; }));
+    position(20);
+    ib.server.send_frame({"62", "1"});
+    REQUIRE(until([&] { return svc.position("ib", "DU0000001", code) == 20.0; }));
+
+    swa::orders::Draft d;
+    d.kind = market::OrderOp::Place;
+    auto& r = d.request;
+    r.broker = "ib";
+    r.account = "DU0000001";
+    r.instrument.code = code;
+    r.instrument.id = 41;
+    r.instrument.kind = InstrumentKind::Option;
+    r.instrument.exchange = "USOPT";
+    r.instrument.expiry = expiry;
+    r.instrument.strike = 100;
+    r.instrument.right = QChar('C');
+    r.instrument.multiplier = 100;
+    r.instrument.option_root = "TESTA";
+    std::optional<market::BrokerContract> bc;
+    ib.router->resolve(r.instrument, [&](market::BrokerContract c) { bc = c; });
+    REQUIRE(until([&] { return bc.has_value(); }));
+    r.contract = *bc;
+    r.side = market::Side::Sell;
+    r.quantity = 20;
+    r.type = market::OrderType::Limit;
+    r.limit_price = 2.40;
+    const auto c = svc.confirm(d, {});
+    REQUIRE(c);
+    const auto sent = svc.submit(*c);
+    REQUIRE(sent.sent);
+    const QString ref = sent.order_ref;
+    REQUIRE(until([&] { return svc.order(ref) && svc.order(ref)->state == market::OrderState::Working; }));
+    const int oid = svc.order(ref)->broker_order_id.toInt();
+
+    const auto problems = [&](double qty) {
+        const auto draft = svc.amend_draft(ref, qty, 2.30);
+        REQUIRE(draft);
+        QStringList out;
+        for (const auto& i : svc.validate(*draft, {}))
+            if (i.code == "close.over" || i.code.startsWith("cover.")) out << i.code;
+        return out.join(",");
+    };
+    CHECK(problems(20).isEmpty());
+    for (int fill = 1; fill <= 2; ++fill) {
+        CAPTURE(fill);
+        if (position_first) {
+            position(20 - fill);
+            REQUIRE(until([&] { return svc.position("ib", "DU0000001", code) == 20.0 - fill; }));
+            execution(oid, ref.toLatin1());
+        } else {
+            execution(oid, ref.toLatin1());
+            REQUIRE(until([&] { return svc.order(ref)->filled() == fill; }));
+            CHECK(problems(20).isEmpty());  // the position still says one more: the fill is held back
+            position(20 - fill);
+        }
+        REQUIRE(until([&] { return svc.order(ref)->filled() == fill && svc.position("ib", "DU0000001", code) == 20.0 - fill; }));
+        swa_test::spin(3 * swa::ib::IbAccount::kPublishMs);
+        CHECK(problems(20).isEmpty());                    // the rest is all held
+        CHECK(problems(21).contains("close.over"));       // one more than held is still refused
+        CHECK(svc.available_to_close("ib", "DU0000001", code) == 0);  // a second sell has nothing to close
+    }
+}

@@ -703,6 +703,206 @@ TEST_CASE("another contract's position message does not release a fill", "[ib][a
     CHECK(rig.positions_time > 0);
 }
 
+TEST_CASE("a position message ahead of its execution: the fill isn't held a second time", "[ib][account][positions]") {
+    AccountRig rig;
+    rig.account->set_fill_times(5000, ib::IbAccount::kExecHoldCapMs);  // not a race with this machine
+    REQUIRE(wait_for([&] { return rig.positions_complete && !rig.executions.isEmpty(); }));
+    const auto received_of = [&](const QByteArray& id) -> Millis {
+        for (const auto& e : rig.executions)
+            if (e.exec_id == id) return e.received;
+        return 0;
+    };
+    const auto position_is = [&](double qty) {
+        rig.server.send_frame(position_frame("DU0000001", kStock, qty, 151));
+        REQUIRE(wait_for([&] { return rig.position("TESTA") && rig.position("TESTA")->qty == qty; }));
+    };
+    const auto fill = [&](const QByteArray& id, const QByteArray& side, double qty) {
+        rig.server.send_frame(exec_frame("-1", "DU0000001", kStock, id, side, qty, 152));
+        REQUIRE(wait_for([&] { return received_of(id) > 0; }));
+        return received_of(id);
+    };
+    // The list published after the wait: whether it is as of a time that includes the fill.
+    const auto includes = [&](Millis received) {
+        const int n = rig.positions_published;
+        rig.account->set_detail_account(rig.positions_published % 2 ? "DU0000001" : "DU0000002");
+        wait_for([&] { return rig.positions_published > n; }, 500);
+        swa_test::spin(2 * ib::IbAccount::kPublishMs);
+        return rig.positions_time >= received;
+    };
+    // TESTA is long 10.
+    SECTION("the list is as of now again without anything else making it publish") {
+        position_is(9);
+        const Millis r = fill("0030.01.01", "SLD", 1);
+        CHECK(wait_for([&] { return rig.positions_time >= r; }, 1000));
+    }
+    SECTION("one message for two fills covers both, and not a third") {
+        position_is(7);
+        fill("0031.01.01", "SLD", 1);
+        const Millis second = fill("0032.01.01", "SLD", 2);
+        CHECK(includes(second));
+        const Millis third = fill("0033.01.01", "SLD", 1);
+        CHECK_FALSE(includes(third));
+        position_is(6);
+        CHECK(includes(third));
+    }
+    SECTION("a larger fill than the change stays held for the rest") {
+        position_is(9);
+        const Millis r = fill("0034.01.01", "SLD", 4);
+        CHECK_FALSE(includes(r));
+        position_is(6);
+        CHECK(includes(r));
+    }
+    SECTION("a change the other way isn't the fill's") {
+        position_is(11);
+        CHECK_FALSE(includes(fill("0035.01.01", "SLD", 1)));
+    }
+    SECTION("a message that a fill already explained covers no later fill") {
+        fill("0036.01.01", "SLD", 1);
+        position_is(9);
+        CHECK_FALSE(includes(fill("0037.01.01", "SLD", 1)));
+    }
+    SECTION("another contract's change isn't the fill's") {
+        rig.server.send_frame(position_frame("DU0000001", kShortStock, -21, 30));
+        REQUIRE(wait_for([&] { return rig.position("TESTC") && rig.position("TESTC")->qty == -21; }));
+        CHECK_FALSE(includes(fill("0038.01.01", "SLD", 1)));
+    }
+    SECTION("an old change (an order from outside the app) isn't the fill's") {
+        rig.account->set_fill_times(ib::IbAccount::kEarlyPositionMs, ib::IbAccount::kExecHoldCapMs);
+        position_is(9);
+        swa_test::spin(ib::IbAccount::kEarlyPositionMs + 100);
+        CHECK_FALSE(includes(fill("0039.01.01", "SLD", 1)));
+    }
+    SECTION("an outside sale taken for the app's fill is put right by the fill's own position message") {
+        // The accepted limit (0009): between the two messages the list says 1 too many.
+        position_is(9);  // sold outside the app
+        const Millis r = fill("0041.01.01", "SLD", 1);
+        CHECK(includes(r));
+        CHECK(rig.position("TESTA")->qty == 9);
+        position_is(8);
+        CHECK(includes(r));
+    }
+    SECTION("the same contract in another account isn't the fill's") {
+        rig.server.send_frame(position_frame("DU0000002", kStock, -1, 151));
+        REQUIRE(wait_for([&] { return rig.positions.size() == 7; }));
+        CHECK_FALSE(includes(fill("0042.01.01", "SLD", 1)));
+    }
+    SECTION("buys that close a short count the same way") {
+        rig.server.send_frame(position_frame("DU0000001", kShortStock, -19, 30));
+        REQUIRE(wait_for([&] { return rig.position("TESTC") && rig.position("TESTC")->qty == -19; }));
+        rig.server.send_frame(exec_frame("-1", "DU0000001", kShortStock, "0043.01.01", "BOT", 1, 30));
+        REQUIRE(wait_for([&] { return received_of("0043.01.01") > 0; }));
+        CHECK(includes(received_of("0043.01.01")));
+    }
+    SECTION("a correction after its position message holds nothing") {
+        const Millis first = fill("0044.01.01", "SLD", 3);
+        position_is(7);
+        CHECK(includes(first));
+        position_is(8);  // IB takes one back, then says which execution it was
+        CHECK(includes(fill("0044.01.02", "SLD", 2)));
+    }
+    SECTION("a waiting buy doesn't keep a sell's position message from it") {
+        fill("0045.01.01", "BOT", 5);
+        const Millis sell = fill("0046.01.01", "SLD", 1);
+        position_is(9);                                        // the sell's
+        CHECK_FALSE(includes(sell));                           // the buy still waits
+        position_is(14);
+        CHECK(includes(sell));
+        CHECK_FALSE(includes(fill("0047.01.01", "SLD", 1)));  // and nothing was left over to take this one
+    }
+    SECTION("TWS regaining its link forgets the changes from before") {
+        position_is(9);
+        const int asked = rig.count("61");
+        rig.server.send_frame({"4", "2", num(-1), num(1102), "Connectivity between IB and TWS has been restored - data maintained.", ""});
+        REQUIRE(wait_for([&] { return rig.count("61") == asked + 1 && rig.positions_complete && rig.position("TESTA"); }));
+        swa_test::spin(2 * ib::IbAccount::kPublishMs);
+        REQUIRE(rig.positions_complete);
+        CHECK_FALSE(includes(fill("0048.01.01", "SLD", 1)));
+    }
+}
+
+TEST_CASE("a position message later than the cap is its own fill's, not the next one's", "[ib][account][positions]") {
+    AccountRig rig;
+    rig.account->set_fill_times(5000, 300);
+    REQUIRE(wait_for([&] { return rig.positions_complete && !rig.executions.isEmpty(); }));
+    const auto fill = [&](const QByteArray& id) -> Millis {
+        rig.server.send_frame(exec_frame("-1", "DU0000001", kStock, id, "SLD", 1, 152));
+        REQUIRE(wait_for([&] { return rig.executions.back().exec_id == id; }));
+        return rig.executions.back().received;
+    };
+    const Millis first = fill("0050.01.01");
+    swa_test::spin(350);
+    rig.account->set_detail_account("DU0000002");  // the list publishes again
+    REQUIRE(wait_for([&] { return rig.positions_time >= first; }));  // the cap: as of now, without its message
+    rig.account->set_fill_times(5000, ib::IbAccount::kExecHoldCapMs);
+    rig.server.send_frame(position_frame("DU0000001", kStock, 9, 151));
+    REQUIRE(wait_for([&] { return rig.position("TESTA") && rig.position("TESTA")->qty == 9; }));
+    const Millis second = fill("0051.01.01");
+    swa_test::spin(2 * ib::IbAccount::kPublishMs);
+    int n = rig.positions_published;
+    rig.account->set_detail_account("DU0000001");
+    REQUIRE(wait_for([&] { return rig.positions_published > n; }));
+    CHECK(rig.positions_time < second);  // held: its own message hasn't come
+    rig.server.send_frame(position_frame("DU0000001", kStock, 8, 151));
+    CHECK(wait_for([&] { return rig.positions_time >= second; }));
+}
+
+TEST_CASE("a hold nothing will take off any more doesn't take the next fill's position message", "[ib][account][positions]") {
+    AccountRig rig;
+    REQUIRE(wait_for([&] { return rig.positions_complete && !rig.executions.isEmpty(); }));
+    const auto fill = [&](const QByteArray& id) -> Millis {
+        rig.server.send_frame(exec_frame("-1", "DU0000001", kStock, id, "SLD", 1, 152));
+        REQUIRE(wait_for([&] { return rig.executions.back().exec_id == id; }));
+        return rig.executions.back().received;
+    };
+    const auto position_is = [&](double qty) {
+        rig.server.send_frame(position_frame("DU0000001", kStock, qty, 151));
+        REQUIRE(wait_for([&] { return rig.position("TESTA") && rig.position("TESTA")->qty == qty; }));
+    };
+    // In both the first hold is over by the second fill, and that one is let go well before its own time is up.
+    double now = 10;
+    SECTION("its position message came too long before it to be used") {
+        rig.account->set_fill_times(50, 1000);
+        position_is(now = 9);
+        swa_test::spin(150);
+    }
+    SECTION("it is older than the time a late message is waited for") {
+        rig.account->set_fill_times(50, ib::IbAccount::kExecHoldCapMs, 1000);
+    }
+    fill("0070.01.01");
+    swa_test::spin(1100);
+    const Millis second = fill("0071.01.01");
+    position_is(now - 1);
+    CHECK(wait_for([&] { return rig.positions_time >= second; }, 500));
+}
+
+TEST_CASE("a new position shown first by updatePortfolio still releases its fill", "[ib][account][positions]") {
+    const C fresh{120, "TESTD", "STK", "", 0, "", "", "TESTD", "NMS"};
+    AccountRig rig;
+    REQUIRE(wait_for([&] { return rig.positions_complete && !rig.executions.isEmpty(); }));
+    rig.server.send_frame(exec_frame("-1", "DU0000001", fresh, "0060.01.01", "BOT", 10, 20));
+    REQUIRE(wait_for([&] { return rig.executions.back().exec_id == "0060.01.01"; }));
+    const Millis received = rig.executions.back().received;
+    rig.server.send_frame(portfolio_frame("DU0000001", fresh, 10, 20, 200, 20, 0, 0));
+    REQUIRE(wait_for([&] { return rig.position("TESTD") && rig.position("TESTD")->qty == 10; }));
+    CHECK(rig.positions_time < received);
+    rig.server.send_frame(position_frame("DU0000001", fresh, 10, 20));
+    CHECK(wait_for([&] { return rig.positions_time >= received; }, 2000));
+}
+
+TEST_CASE("the first position list explains no fill", "[ib][account][positions]") {
+    AccountRig rig;
+    rig.account->set_fill_times(5000, ib::IbAccount::kExecHoldCapMs);
+    REQUIRE(wait_for([&] { return rig.positions_complete && !rig.executions.isEmpty(); }));
+    // TESTA's 10 came with the list itself, moments ago: a buy of 10 now is a new one, not yet in it.
+    rig.server.send_frame(exec_frame("-1", "DU0000001", kStock, "0040.01.01", "BOT", 10, 152));
+    const auto got = [&] { return rig.executions.back().exec_id == "0040.01.01"; };
+    REQUIRE(wait_for(got));
+    const int n = rig.positions_published;
+    rig.account->set_detail_account("DU0000002");
+    REQUIRE(wait_for([&] { return rig.positions_published > n; }));
+    CHECK(rig.positions_time < rig.executions.back().received);
+}
+
 TEST_CASE("TWS regaining its link (1101, 1102) asks for the positions again and the list is incomplete until positionEnd", "[ib][account][positions]") {
     AccountRig rig;
     REQUIRE(wait_for([&] { return rig.positions_complete; }));
