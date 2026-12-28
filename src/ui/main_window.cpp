@@ -34,6 +34,7 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <numeric>
 #include <utility>
 
 #include "base/base.hpp"
@@ -395,8 +396,11 @@ void MainWindow::dock_panels_default(const QVector<ads::CDockWidget*>& panels) {
         d->toggleView(true);
         if (d == live_dock_ && !triggers_dock_->isClosed()) triggers_dock_->setAsCurrentTab();
     }
-    // Default heights 3 : 4 : 1 (the trigger list is usually short).
+    // Default heights 3 : 4 : 1 (the trigger list is usually short), once the docks have their geometry. The
+    // constructor asks for them before a workspace is restored: a restored layout brings its own and cancels this.
+    default_heights_due_ = true;
     QTimer::singleShot(0, this, [this] {
+        if (!std::exchange(default_heights_due_, false)) return;
         auto* area = watchlist_dock_->dockAreaWidget();
         if (!area) return;
         QList<int> sizes = docks_->splitterSizes(area);
@@ -873,7 +877,7 @@ void MainWindow::ensure_chain_usable() {
     if (slot->height() < std::min(kChainDockedMin, total / 2)) set_chain_height(total * kChainDockedShare / 100);
 }
 
-void MainWindow::dock_chain_below_charts() {
+void MainWindow::dock_chain_below_charts(double panel_share) {
     // First at the bottom of the whole dock container; then, when the side-panel column sits beside
     // the charts, the chain's area moves into a vertical splitter with the chart windows, so it spans
     // the charts only. (The docking library restructures its splitters the same way when it docks.)
@@ -915,7 +919,7 @@ void MainWindow::dock_chain_below_charts() {
         column->show();
         const int height = std::max(200, column->height());
         column->setSizes({height * 62 / 100, height - height * 62 / 100});
-        QTimer::singleShot(0, this, [this] { size_side_panels(kSidePanelShare); });
+        QTimer::singleShot(0, this, [this, panel_share] { size_side_panels(panel_share); });
         return;
     }
 }
@@ -1017,11 +1021,11 @@ void MainWindow::put_chain_row(const ChainRow& r) {
         });
 }
 
-void MainWindow::restack_chain(int height) {
+void MainWindow::restack_chain(int height, double panel_share) {
     const bool open = !chain_dock_->isClosed();
     const ChainRow row = take_chain_row();
     docks_->removeDockWidget(chain_dock_);
-    dock_chain_below_charts();
+    dock_chain_below_charts(panel_share);
     chain_dock_->toggleView(open);
     put_chain_row(row);
     if (height > 0) QTimer::singleShot(0, this, [this, height] { set_chain_height(height); });
@@ -1127,11 +1131,10 @@ void MainWindow::apply_layout_preset(const QString& preset) {
     schedule_save();
 }
 
-void MainWindow::size_side_panels(double share) {
-    // The splitter that holds the panel column beside the charts: the nearest horizontal one above
-    // the watchlist's area that also holds a chart window.
+std::pair<ads::CDockSplitter*, int> MainWindow::side_panel_place() const {
+    // The nearest horizontal splitter above the watchlist's area that also holds a chart window.
     ads::CDockAreaWidget* area = watchlist_dock_ && !watchlist_dock_->isClosed() ? watchlist_dock_->dockAreaWidget() : nullptr;
-    if (!area) return;
+    if (!area) return {nullptr, -1};
     auto has_chart = [this](QWidget* w) {
         // Named: ranging over `findChildren() << x` would iterate a destroyed temporary.
         const auto areas = w->findChildren<ads::CDockAreaWidget*>() << qobject_cast<ads::CDockAreaWidget*>(w);
@@ -1148,23 +1151,28 @@ void MainWindow::size_side_panels(double share) {
         const int panel = s->indexOf(child);
         bool charts_beside = false;
         for (int i = 0; i < s->count(); ++i)
-            if (i != panel && s->widget(i)->isVisible() && has_chart(s->widget(i))) charts_beside = true;
-        if (panel < 0 || !charts_beside) continue;
-        QList<int> sizes = s->sizes();
-        int total = 0, others = 0;
-        for (int i = 0; i < sizes.size(); ++i) {
-            total += sizes[i];
-            if (i != panel) others += sizes[i];
-        }
-        if (total <= 0) return;
-        const int want = std::max(int(total * share), child->minimumSizeHint().width());
-        const int rest = total - want;
-        for (int i = 0; i < sizes.size(); ++i)
-            if (i != panel) sizes[i] = others > 0 ? int(qint64(sizes[i]) * rest / others) : rest / std::max(1, int(sizes.size()) - 1);
-        sizes[panel] = want;
-        s->setSizes(sizes);
-        return;
+            if (i != panel && !s->widget(i)->isHidden() && has_chart(s->widget(i))) charts_beside = true;
+        if (panel >= 0 && charts_beside) return {s, panel};
     }
+    return {nullptr, -1};
+}
+
+void MainWindow::size_side_panels(double share) {
+    const auto [s, panel] = side_panel_place();
+    if (!s || !s->isVisible()) return;
+    QList<int> sizes = s->sizes();
+    int total = 0, others = 0;
+    for (int i = 0; i < sizes.size(); ++i) {
+        total += sizes[i];
+        if (i != panel) others += sizes[i];
+    }
+    if (total <= 0) return;
+    const int want = std::max(qRound(total * share), s->widget(panel)->minimumSizeHint().width());
+    const int rest = total - want;
+    for (int i = 0; i < sizes.size(); ++i)
+        if (i != panel) sizes[i] = others > 0 ? int(qint64(sizes[i]) * rest / others) : rest / std::max(1, int(sizes.size()) - 1);
+    sizes[panel] = want;
+    s->setSizes(sizes);
 }
 
 void MainWindow::equalise_chart_splitters() {
@@ -1299,7 +1307,7 @@ void MainWindow::restore_workspace(const QString& name) {
     // register it again, closed and not yet placed.
     chain_placed_ = !ads_state.isEmpty() && ads_state.contains(chain_dock_->objectName().toLatin1());
     if (!ads_state.isEmpty() && !chain_placed_) docks_->removeDockWidget(chain_dock_);
-    if (!ads_state.isEmpty()) docks_->restoreState(ads_state);
+    if (!ads_state.isEmpty() && docks_->restoreState(ads_state)) default_heights_due_ = false;
     if (!floating_supported()) {  // a layout saved with floating windows, opened on native Wayland: dock them
         for (auto* f : docks_->floatingWidgets())
             for (auto* d : f->dockWidgets()) {
@@ -1316,16 +1324,6 @@ void MainWindow::restore_workspace(const QString& name) {
         docks_->addDockWidget(ads::BottomDockWidgetArea, chain_dock_);
         chain_dock_->toggleView(false);
     }
-    // A saved layout keeps where the docked chain was, and an earlier build could leave it under the side
-    // panels. Docked, it goes back below the charts (opening it does not move it again).
-    if (chain_placed_) {
-        auto* container = chain_dock_->dockContainer();
-        const bool floating = chain_dock_->isFloating() || (container && container->isFloating());
-        if (!floating && !chart_docks_.isEmpty() && !chain_below_charts()) {
-            auto* area = chain_dock_->dockAreaWidget();
-            restack_chain(!chain_dock_->isClosed() && area ? area->height() : 0);
-        }
-    }
     restoreGeometry(QByteArray::fromBase64(ws->value("geometry").toString().toLatin1()));
     if (!unplaced.isEmpty()) {
         dock_panels_default(unplaced);
@@ -1337,9 +1335,29 @@ void MainWindow::restore_workspace(const QString& name) {
     if (orders_) orders_->restore(ws->value("orders").toObject());
     chain_->restore(ws->value("chain").toObject());
     if (history_) history_->restore(ws->value("trade_history").toObject());
-    QTimer::singleShot(0, this, [this] { ensure_chain_usable(); });  // a chain restored open at an unusable size
+    // Once the docks have their geometry (before the window is first shown, every size reads 0).
+    QTimer::singleShot(0, this, &MainWindow::settle_restored_chain);
     if (auto* w = charts_.value(ws->value("active").toString())) active_ = w;
     restoring_ = false;
+}
+
+void MainWindow::settle_restored_chain() {
+    // A saved layout keeps where the docked chain was: never opened, it is under the side panels too, and an earlier
+    // build could leave it there. Docked, it goes back below the charts (opening it does not move it again).
+    auto* container = chain_dock_->dockContainer();
+    const bool floating = chain_dock_->isFloating() || (container && container->isFloating());
+    if (chain_placed_ && !floating && !chart_docks_.isEmpty() && !chain_below_charts()) {
+        // The side panels keep the width they were saved with.
+        double share = kSidePanelShare;
+        if (const auto [s, panel] = side_panel_place(); s) {
+            const QList<int> sizes = s->sizes();
+            const int total = std::accumulate(sizes.begin(), sizes.end(), 0);
+            if (total > 0 && sizes[panel] > 0) share = double(sizes[panel]) / total;
+        }
+        auto* area = chain_dock_->dockAreaWidget();
+        restack_chain(!chain_dock_->isClosed() && area ? area->height() : 0, share);
+    }
+    QTimer::singleShot(0, this, [this] { ensure_chain_usable(); });  // a chain restored open at an unusable size
 }
 
 void MainWindow::closeEvent(QCloseEvent* e) {
