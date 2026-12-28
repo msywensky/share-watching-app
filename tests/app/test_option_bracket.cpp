@@ -2,7 +2,8 @@
 // Option brackets on the chart, B10 (docs/bracket-orders-plan.md, decision 0018): the trigger grid, the "≈" option prices,
 // the order service's option-bracket rules (bought to open at a limit or at the market, exits that wait for the underlying,
 // live data from the broker that watches it), the demo broker's held conditions end to end, a moved level, the store-version guard, the
-// ticket's option mode, Settings → Trading's two fields and the working exits on the underlying's chart. Offscreen;
+// ticket's option mode, Settings → Trading's two fields and the working exits on the underlying's chart. Also the order
+// ticket's expiry and strike lists and the chart's "Buy SYMBOL call…" and "put…", over the same chain. Offscreen;
 // synthetic instruments, quotes and chains, and the demo broker with its test-only conditions switch.
 #include <catch_amalgamated.hpp>
 
@@ -39,6 +40,7 @@
 #include "ui/chart_window.hpp"
 #include "ui/chart_working.hpp"
 #include "ui/dialogs.hpp"
+#include "ui/option_picker.hpp"
 #include "ui/order_ticket.hpp"
 #include "ui/quick_trade.hpp"
 
@@ -1483,6 +1485,10 @@ QDate in_days(int n) { return QDate::currentDate().addDays(n); }
 struct UndChain final : market::IOptionChainProvider {
     QVector<double> ks{570, 575, 580, 585, 590};
     QString name{"fake"};  // the chain caches contracts by provider id: another provider, another id
+    QVector<QDate> days{in_days(30), in_days(58)};
+    bool hold{false};  // a slow answer: the contracts wait in `held`
+    bool fail{false};  // the contracts can't be had
+    std::function<void()> held;
     QString id() const override { return name; }
     QString feed() const override { return "test"; }
     void expiries(const Instrument&, quint64 gen, std::function<void(market::ChainSpec)> done) override {
@@ -1490,7 +1496,7 @@ struct UndChain final : market::IOptionChainProvider {
         s.provider = id();
         s.feed = feed();
         s.generation = gen;
-        s.expiries = {in_days(30), in_days(58)};
+        s.expiries = days;
         s.strikes = ks;
         s.roots = {{kUnd, 100, true}};
         done(s);
@@ -1499,6 +1505,11 @@ struct UndChain final : market::IOptionChainProvider {
                    std::function<void(market::ChainContracts)> done) override {
         market::ChainContracts r;
         r.generation = gen;
+        if (fail) {
+            r.error = market::FetchError::Disconnected;
+            done(r);
+            return;
+        }
         for (double k : ks)
             for (QChar right : {QChar('C'), QChar('P')}) {
                 market::ChainContract c;
@@ -1513,7 +1524,8 @@ struct UndChain final : market::IOptionChainProvider {
                 c.instrument.synthetic = true;
                 r.contracts.push_back(c);
             }
-        done(r);
+        if (hold) held = [done, r] { done(r); };
+        else done(r);
     }
 };
 
@@ -2097,8 +2109,13 @@ TEST_CASE("the ticket highlights the chosen one of Shares and Options", "[ui][br
     auto highlighted = [](QPushButton* b) {
         spin(20);
         const QImage img = b->grab().toImage();
-        const QColor at = img.pixelColor(img.width() / 10, img.height() / 2), want = b->palette().color(QPalette::Highlight);
-        return std::abs(at.red() - want.red()) < 8 && std::abs(at.green() - want.green()) < 8 && std::abs(at.blue() - want.blue()) < 8;
+        // A style may shade the colour (Fusion lightens it), so: nearer to the highlight than to a button's own.
+        const QColor at = img.pixelColor(img.width() / 10, img.height() / 2);
+        auto away = [&](QPalette::ColorRole role) {
+            const QColor c = b->palette().color(role);
+            return std::abs(at.red() - c.red()) + std::abs(at.green() - c.green()) + std::abs(at.blue() - c.blue());
+        };
+        return away(QPalette::Highlight) < away(QPalette::Button);
     };
     CHECK(highlighted(t->options_button()));
     CHECK_FALSE(highlighted(t->shares_button()));
@@ -2492,4 +2509,357 @@ TEST_CASE("the ticket grows with its texts and rows, and scrolls above its butto
     t->exit_type_box()->setCurrentIndex(t->exit_type_box()->findData(int(OrderType::Market)));
     CHECK(squeezed() == "");
     CHECK(t->height() < tall);
+}
+
+// ================================================================ the order ticket's expiry and strike lists
+TEST_CASE("the first strike past a price is never the price's own", "[options]") {
+    const QVector<double> ks{90, 95, 100, 105};
+    using swa::options::strike_beyond;
+    CHECK(strike_beyond(ks, 97, true) == 2);
+    CHECK(strike_beyond(ks, 97, false) == 1);
+    CHECK(strike_beyond(ks, 100, true) == 3);
+    CHECK(strike_beyond(ks, 100, false) == 1);
+    CHECK(strike_beyond(ks, 105, true) == -1);
+    CHECK(strike_beyond(ks, 90, false) == -1);
+    CHECK(strike_beyond(ks, kNaN, true) == -1);
+    CHECK(strike_beyond(ks, kNaN, false) == -1);
+    CHECK(strike_beyond({}, 100, true) == -1);
+}
+
+namespace {
+
+// The chart's menu and the order ticket it opens, over a chain of strikes 520 to 640 by 5.
+struct PickUi {
+    OptionUi c;
+    std::unique_ptr<ui::OrderTicket> t;
+    PickUi() {
+        c.fake->ks.clear();
+        for (double k = 520; k <= 640; k += 5) c.fake->ks.push_back(k);
+        t = std::make_unique<ui::OrderTicket>(c.ctx);
+        c.ctx.open_ticket = [this](const ui::TicketRequest& r) {
+            if (r.amend_ref.isEmpty()) t->open(r);
+            else t->open_amend(r.amend_ref);
+        };
+    }
+    void click(const QString& name) {
+        QMenu m;
+        c.w->fill_trade_menu(&m);
+        REQUIRE(action(m, name));
+        action(m, name)->trigger();
+    }
+    void buy(bool call) {
+        click(call ? "buy_call" : "buy_put");
+        REQUIRE(chosen());
+    }
+    bool chosen() {
+        return wait_until([&] { return t->instrument().valid() && t->contract_resolved(); }, 3000);
+    }
+    void open(const Instrument& in, ui::TicketRequest::Side side = ui::TicketRequest::Side::Buy) {
+        ui::TicketRequest r;
+        r.instrument = in;
+        r.side = side;
+        t->open(r);
+        REQUIRE(wait_until([&] { return t->contract_resolved(); }, 3000));
+    }
+    QVector<double> strikes() const {
+        QVector<double> out;
+        for (int i = 0; i < t->picker()->strike_box()->count(); ++i) out.push_back(t->picker()->strike_box()->itemData(i).toDouble());
+        return out;
+    }
+    double strike() const { return t->picker()->strike_box()->currentData().toDouble(); }
+    // As the owner picks a row: the list says it was activated.
+    void pick(QComboBox* box, const QVariant& v) {
+        const int i = box->findData(v);
+        REQUIRE(i >= 0);
+        box->setCurrentIndex(i);
+        Q_EMIT box->activated(i);
+    }
+    void moves_to(double last) {
+        c.o.und_last = last;
+        c.o.und_bid = last - 0.02;
+        c.o.und_ask = last + 0.02;
+    }
+    // The option's quotes are read as of now on the wall clock, which the ticket judges their age by.
+    void live_quotes() { c.o.opt_age = c.o.rig.clock - now_ms(); }
+};
+
+}  // namespace
+
+TEST_CASE("Buy call and Buy put on a chart open the order ticket on the nearest strike out of the money", "[ui][trading][option][picker]") {
+    PickUi p;
+    auto& t = *p.t;
+    SECTION("a call: the strike above the price") {
+        p.buy(true);
+        CHECK(t.instrument().right == QChar('C'));
+        CHECK(t.instrument().strike == Approx(585));  // TESTU is at 580.02
+        CHECK(t.instrument().underlying == p.c.o.und.id);
+        CHECK(t.side() == Side::Buy);
+        CHECK(t.quantity_box()->value() == Approx(1));
+        CHECK(t.quantity_box()->decimals() == 0);
+        CHECK(t.limit_box()->value() == Approx(10.00));  // the ask
+        CHECK(t.contract_label()->text() == t.instrument().display_name());
+        CHECK_FALSE(t.picker()->isHidden());
+        CHECK(p.strikes() == QVector<double>{560, 565, 570, 575, 580, 585, 590, 595, 600, 605});
+        CHECK(p.strike() == Approx(585));
+        // What would be sent is that option, in the chart's account.
+        CHECK(t.draft().request.instrument.id == t.instrument().id);
+        CHECK(t.draft().request.broker + "/" + t.draft().request.account == p.c.w->orders_account());
+        INFO(codes(t.issues()).toStdString());
+        CHECK(t.submit_button()->isEnabled());
+    }
+    SECTION("a put: the strike below the price") {
+        p.buy(false);
+        CHECK(t.instrument().right == QChar('P'));
+        CHECK(t.instrument().strike == Approx(580));
+        CHECK(t.side() == Side::Buy);
+    }
+    SECTION("a price on a strike: the next one, on either side") {
+        p.moves_to(580);
+        p.buy(true);
+        CHECK(t.instrument().strike == Approx(585));
+        p.buy(false);
+        CHECK(t.instrument().strike == Approx(575));
+    }
+    SECTION("an option expiring today isn't where it starts, and can be picked") {
+        const QDate today = p.c.chain.today();
+        p.c.fake->days = {today, today.addDays(2), today.addDays(9)};
+        p.buy(true);
+        CHECK(t.instrument().expiry == today.addDays(2));
+        CHECK(t.picker()->expiry_box()->count() == 3);
+        CHECK(t.picker()->expiry_box()->currentData().toDate() == today.addDays(2));
+        p.pick(t.picker()->expiry_box(), today);
+        REQUIRE(p.chosen());
+        CHECK(t.instrument().expiry == today);
+        CHECK(t.instrument().strike == Approx(585));
+    }
+    SECTION("the ticket is used again: a put after a call, then the stock's own") {
+        p.buy(true);
+        p.buy(false);
+        CHECK(t.instrument().right == QChar('P'));
+        p.open(p.c.o.und);
+        CHECK(t.instrument().id == p.c.o.und.id);
+        CHECK(t.picker()->isHidden());
+        CHECK_FALSE(t.picker()->on());
+    }
+}
+
+TEST_CASE("the ticket can't send anything until its option is chosen", "[ui][trading][option][picker]") {
+    PickUi p;
+    auto& t = *p.t;
+    auto nothing_to_send = [&] {
+        CHECK(t.picker()->choosing());
+        CHECK_FALSE(t.instrument().valid());
+        CHECK_FALSE(t.submit_button()->isEnabled());
+        CHECK_FALSE(t.preview_button()->isEnabled());
+        CHECK(has(t.issues(), "ticket.contract.choosing", Issue::Refusal));
+        CHECK(t.position_button()->text().isEmpty());
+        CHECK(t.ask_value()->text() == QString::fromUtf8("—"));
+    };
+    SECTION("while the strikes load") {
+        p.c.fake->hold = true;
+        p.click("buy_call");
+        spin(50);
+        nothing_to_send();
+        CHECK(t.contract_label()->text() == "TESTU call");
+        CHECK(t.status_text().contains("Loading"));
+        REQUIRE(p.c.fake->held);
+        p.c.fake->held();
+        REQUIRE(p.chosen());
+        CHECK(t.instrument().strike == Approx(585));
+        CHECK(t.submit_button()->isEnabled());
+    }
+    SECTION("while a new expiry's strikes load: not the old contract either") {
+        p.buy(true);
+        REQUIRE(t.submit_button()->isEnabled());
+        p.c.fake->hold = true;
+        p.pick(t.picker()->expiry_box(), in_days(58));
+        nothing_to_send();
+        spin(50);
+        nothing_to_send();
+        REQUIRE(p.c.fake->held);
+        p.c.fake->held();
+        REQUIRE(p.chosen());
+        CHECK(t.instrument().expiry == in_days(58));
+    }
+    SECTION("the strikes can't be had: it says so, and picking the expiry again asks again") {
+        p.c.fake->fail = true;
+        p.click("buy_call");
+        spin(100);
+        nothing_to_send();
+        CHECK(t.status_text() == market::fetch_error_text(market::FetchError::Disconnected));
+        p.c.fake->fail = false;
+        p.pick(t.picker()->expiry_box(), in_days(30));
+        REQUIRE(p.chosen());
+        CHECK(t.instrument().strike == Approx(585));
+    }
+    SECTION("without a price: every strike is listed, none is chosen, and one can be picked") {
+        p.c.o.have_und = false;
+        ui::TicketRequest r;
+        r.instrument = p.c.o.und;
+        r.pick = ui::TicketRequest::Pick::Call;
+        t.open(r);
+        REQUIRE(wait_until([&] { return p.strikes().size() == 25; }, 3000));
+        nothing_to_send();
+        CHECK(t.picker()->strike_box()->currentIndex() == -1);
+        CHECK(t.status_text().contains("price"));
+        SECTION("picked by hand") {
+            p.pick(t.picker()->strike_box(), 600.0);
+            REQUIRE(p.chosen());
+            CHECK(t.instrument().strike == Approx(600));
+        }
+        SECTION("or chosen once there is a price") {
+            p.c.o.have_und = true;
+            REQUIRE(p.chosen());
+            CHECK(t.instrument().strike == Approx(585));
+        }
+    }
+}
+
+TEST_CASE("another strike or expiry in the ticket is another order: its price starts again, its size stays", "[ui][trading][option][picker]") {
+    PickUi p;
+    auto& t = *p.t;
+    p.buy(true);
+    t.quantity_box()->setValue(3);
+    t.limit_box()->setValue(7.50);
+    const auto first = t.instrument().id;
+    SECTION("a strike") {
+        p.c.o.opt_ask = 6.00;
+        p.pick(t.picker()->strike_box(), 595.0);
+        REQUIRE(p.chosen());
+        CHECK(t.instrument().id != first);
+        CHECK(t.instrument().strike == Approx(595));
+        CHECK(t.quantity_box()->value() == Approx(3));
+        CHECK(t.limit_box()->value() == Approx(6.00));  // this contract's ask, not the 7.50 typed for the other
+        CHECK(t.draft().request.instrument.id == t.instrument().id);
+        CHECK(t.draft().request.contract.ref != QString());
+    }
+    SECTION("an expiry keeps the strike") {
+        p.pick(t.picker()->strike_box(), 595.0);
+        REQUIRE(p.chosen());
+        p.pick(t.picker()->expiry_box(), in_days(58));
+        REQUIRE(p.chosen());
+        CHECK(t.instrument().strike == Approx(595));
+        CHECK(t.instrument().expiry == in_days(58));
+        CHECK(t.quantity_box()->value() == Approx(3));
+    }
+    SECTION("the contract's first quote is an old one: the price waits for the next, then stays") {
+        p.c.o.opt_delayed = GENERATE(false, true);  // a delayed quote is never live, and settles it all the same
+        p.c.o.opt_age = p.c.o.rig.clock - now_ms() + 3'600'000;
+        p.c.o.opt_bid = 5.00;
+        p.c.o.opt_ask = 6.00;
+        p.pick(t.picker()->strike_box(), 595.0);
+        REQUIRE(p.chosen());
+        CHECK(t.limit_box()->value() == Approx(6.00));
+        p.c.o.opt_ask = 5.50;
+        p.live_quotes();
+        REQUIRE(wait_until([&] { return std::abs(t.limit_box()->value() - 5.50) < 1e-9; }, 3000));
+        p.c.o.opt_ask = 5.80;
+        p.live_quotes();
+        spin(1300);
+        CHECK(t.limit_box()->value() == Approx(5.50));
+    }
+    SECTION("a price typed for the new contract is never put back") {
+        p.pick(t.picker()->strike_box(), 595.0);
+        REQUIRE(p.chosen());
+        t.limit_box()->setValue(4.20);
+        spin(1300);
+        CHECK(t.limit_box()->value() == Approx(4.20));
+    }
+    SECTION("a stop is for one contract") {
+        t.type_box()->setCurrentIndex(t.type_box()->findData(int(OrderType::StopLimit)));
+        REQUIRE(t.type_box()->currentData().toInt() == int(OrderType::StopLimit));
+        t.stop_box()->setValue(11.00);
+        p.pick(t.picker()->strike_box(), 595.0);
+        REQUIRE(p.chosen());
+        CHECK(t.type_box()->currentData().toInt() == int(OrderType::StopLimit));
+        CHECK(t.stop_box()->value() == Approx(0));
+        CHECK(t.limit_box()->value() == Approx(0));
+    }
+    SECTION("the lists follow the price; the contract doesn't, and stays listed") {
+        p.moves_to(620);
+        CHECK(wait_until([&] { return p.strikes() == QVector<double>{585, 595, 600, 605, 610, 615, 620, 625, 630, 635, 640}; }, 3000));
+        CHECK(t.instrument().id == first);
+        CHECK(p.strike() == Approx(585));
+        CHECK(t.limit_box()->value() == Approx(7.50));
+    }
+}
+
+TEST_CASE("every new option order has the expiry and strike lists, and Modify has none", "[ui][trading][option][picker]") {
+    PickUi p;
+    auto& t = *p.t;
+    p.buy(true);
+    const Instrument call = t.instrument();
+    SECTION("opened on a contract: the lists show it and change nothing") {
+        p.buy(false);
+        p.open(call, ui::TicketRequest::Side::Sell);
+        CHECK(wait_until([&] { return p.strikes().size() == 10; }, 3000));
+        CHECK_FALSE(t.picker()->isHidden());
+        CHECK(t.instrument().id == call.id);
+        CHECK(p.strike() == Approx(585));
+        CHECK(t.side() == Side::Sell);
+        spin(1300);
+        CHECK(t.instrument().id == call.id);
+    }
+    SECTION("a contract the chain doesn't list stays alone and chosen") {
+        const Instrument odd = option_on(p.c.o.und, 'C', 700, in_days(12), 77);
+        p.open(odd);
+        spin(100);
+        CHECK(t.instrument().id == odd.id);
+        CHECK(p.strikes() == QVector<double>{700});
+        CHECK(t.picker()->expiry_box()->currentData().toDate() == in_days(12));
+        CHECK(t.picker()->expiry_box()->count() == 3);
+    }
+    SECTION("Modify: a working order's contract doesn't change") {
+        t.limit_box()->setValue(5.00);  // works, doesn't fill
+        t.on_confirm_dialog = [](ui::OrderConfirmDialog* d) { QTimer::singleShot(0, d, [d] { d->place_button()->click(); }); };
+        REQUIRE(t.submit_button()->isEnabled());
+        t.submit_button()->click();
+        INFO(t.status_text().toStdString());
+        REQUIRE_FALSE(t.last_order_ref().isEmpty());
+        const QString ref = t.last_order_ref();
+        CHECK(p.c.o.rig.svc->order(ref)->request.instrument.id == call.id);
+        REQUIRE(wait_until([&] { return p.c.o.rig.svc->order(ref)->working(); }, 3000));
+        t.open_amend(ref);
+        CHECK(t.amending());
+        CHECK(t.picker()->isHidden());
+        CHECK(t.instrument().id == call.id);
+        spin(1300);
+        CHECK(t.instrument().id == call.id);
+        CHECK(t.limit_box()->value() == Approx(5.00));
+    }
+    SECTION("closed: it holds no demand, and shown again it goes on") {
+        t.close();
+        CHECK(t.picker()->on());
+        t.show();
+        p.moves_to(620);
+        CHECK(wait_until([&] { return p.strikes().contains(640); }, 3000));
+    }
+}
+
+TEST_CASE("the chart offers Buy call and Buy put only for a stock with an option chain", "[ui][trading][option][picker]") {
+    PickUi p;
+    auto offered = [&] {
+        QMenu m;
+        p.c.w->fill_trade_menu(&m);
+        return action(m, "buy_call") && action(m, "buy_put");
+    };
+    QMenu m;
+    p.c.w->fill_trade_menu(&m);
+    REQUIRE(action(m, "buy_call"));
+    CHECK(action(m, "buy_call")->text() == QString::fromUtf8("Buy TESTU call…"));
+    CHECK(action(m, "buy_put")->text() == QString::fromUtf8("Buy TESTU put…"));
+    CHECK(offered());
+    p.c.chain.set_provider(nullptr);
+    CHECK_FALSE(offered());
+}
+
+TEST_CASE("the order ticket with its expiry and strike lists, as a picture", "[.screenshot][ui][trading][option][picker-shot]") {
+    // SWA_PICKER_SHOT=<png>
+    const QString path = qEnvironmentVariable("SWA_PICKER_SHOT");
+    if (path.isEmpty()) return;
+    PickUi p;
+    p.live_quotes();
+    p.buy(true);
+    spin(1200);
+    CHECK(p.t->grab().save(path));
 }

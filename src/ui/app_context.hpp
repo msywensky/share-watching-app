@@ -60,6 +60,10 @@ struct TicketRequest {
     double quantity{0};    // 0: the ticket's default (1)
     QString broker, account;  // an account to start in (a position's); empty: the first enabled one
     QString amend_ref;        // set: amend this working order instead (quantity and its type's prices only)
+    // Buy a call or a put on `instrument` (a stock): the ticket picks the contract, the first expiry after today and the
+    // nearest strike out of the money, and `price` is the stock's, for a stock with no quote yet.
+    enum class Pick { None, Call, Put };
+    Pick pick{Pick::None};
 };
 
 struct AppContext {

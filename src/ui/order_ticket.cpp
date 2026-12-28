@@ -35,6 +35,7 @@
 #include "store/setting_keys.hpp"
 #include "store/stores.hpp"
 #include "ui/chart_bracket.hpp"
+#include "ui/option_picker.hpp"
 #include "ui/ui_font.hpp"
 
 namespace swa::ui {
@@ -766,6 +767,8 @@ OrderTicket::OrderTicket(AppContext& ctx, QWidget* parent)
     connect(stop_down_, &QToolButton::clicked, this, [this] {
         if (stop_->can_step(-1)) stop_->stepBy(-1);
     });
+    connect(picker_, &OptionPicker::contract_changed, this, &OrderTicket::contract_picked);
+    connect(picker_, &OptionPicker::status_changed, this, [this] { update_status(); });
     connect(preview_btn_, &QPushButton::clicked, this, &OrderTicket::on_preview);
     connect(submit_, &QPushButton::clicked, this, &OrderTicket::on_submit);
     connect(status_, &QLabel::linkActivated, this, [this](const QString& page) {
@@ -809,6 +812,7 @@ OrderTicket::OrderTicket(AppContext& ctx, QWidget* parent)
         limit_->set_ladder(core_->contract()->ladder);
         stop_->set_ladder(core_->contract()->ladder);
         following_ = false;
+        fill_first_price();
         follow_price();  // the mid rounds to this ladder
         follow_stop();   // and the ticks past the stop are this ladder's
         revalidate();
@@ -816,12 +820,14 @@ OrderTicket::OrderTicket(AppContext& ctx, QWidget* parent)
     });
     connect(core_, &OrderFormCore::quote_changed, this, [this] {
         refresh_quote();
+        fill_first_price();
         follow_price();
         revalidate();
     });
     age_timer_.setInterval(1000);
     connect(&age_timer_, &QTimer::timeout, this, [this] {
         refresh_quote();
+        fill_first_price();
         follow_price();
         revalidate();  // quotes age; the confirmation-free checks follow
     });
@@ -886,6 +892,11 @@ void OrderTicket::build_ui() {
     right->addStretch(1);
     hl->addLayout(right, 0);
     root->addWidget(head);
+
+    // ---- the option's expiry and strike (a new option order)
+    picker_ = new OptionPicker(ctx_, this);
+    picker_->hide();
+    root->addWidget(picker_);
 
     // ---- quote card: BID | MID | ASK
     auto* qc = card();
@@ -1284,10 +1295,17 @@ void OrderTicket::set_side(Side s) { (s == Side::Sell ? sell_ : buy_)->setChecke
 
 void OrderTicket::open(const TicketRequest& r) {
     if (!svc_) return;
+    const bool pick = r.pick != TicketRequest::Pick::None;
+    if (pick && !OptionPicker::available(ctx_)) return;
     loading_ = true;
     target_ref_.clear();
     release_follow();
-    core_->set_instrument(r.instrument);
+    first_price_ = false;
+    picker_->stop();
+    // A contract still to be picked: no instrument, so nothing can be sent, least of all the stock's shares.
+    core_->release_quote();
+    core_->set_instrument(pick ? Instrument{} : r.instrument);
+    show_picker(pick || (in().is_option() && OptionPicker::available(ctx_)));
     acks_.clear();
     last_ref_.clear();
     clear_preview();
@@ -1313,7 +1331,7 @@ void OrderTicket::open(const TicketRequest& r) {
     stop_->set_ladder({});
     stop_->setValue(0);
     limit_->set_ladder({});
-    limit_->setValue(std::isfinite(r.price) && r.price > 0 ? r.price : 0);
+    limit_->setValue(!pick && std::isfinite(r.price) && r.price > 0 ? r.price : 0);
     submit_->setText(side() == Side::Sell ? "Sell…" : "Buy…");
     refresh_qty_buttons();
     loading_ = false;
@@ -1321,8 +1339,14 @@ void OrderTicket::open(const TicketRequest& r) {
     watch_quote();
     refresh_quote();
     refresh_position();
-    resolve_contract();
-    if (limit_->value() <= 0) set_price(side() == Side::Sell ? 0 : 2);
+    if (pick) {
+        picker_->choose(r.instrument, r.pick == TicketRequest::Pick::Call, r.price);  // may have its contract at once
+        if (picker_->choosing()) contract_picked();
+    } else {
+        if (!picker_->isHidden()) picker_->show_contract(in());
+        resolve_contract();
+        if (limit_->value() <= 0) set_price(side() == Side::Sell ? 0 : 2);
+    }
     // The notional row's texts before the first show: revalidate() runs only once the ticket is visible, and texts that
     // arrive after the window was sized widen it a moment after it opens (a jump of 15 px on Windows' fonts).
     refresh_notional();
@@ -1340,6 +1364,9 @@ void OrderTicket::open_amend(const QString& order_ref) {
     loading_ = true;
     target_ref_ = order_ref;
     release_follow();
+    first_price_ = false;
+    picker_->stop();
+    show_picker(false);  // a working order's contract doesn't change
     core_->set_instrument(o->request.instrument);
     acks_.clear();
     last_ref_.clear();
@@ -1442,14 +1469,86 @@ void OrderTicket::apply_capabilities() {
     if (caps.tifs.contains(market::Tif::Day)) tif_->addItem("DAY", int(market::Tif::Day));
     // setDecimals always re-sets the value, which throws away text being typed: only when it changes (a broker's status
     // republishes often, and a Modify ticket re-applies the capabilities on each).
-    const int qty_decimals = caps.fractional_shares && !in().is_option() ? 4 : 0;
+    const int qty_decimals = caps.fractional_shares && !in().is_option() && !picker_->choosing() ? 4 : 0;
     if (qty_->decimals() != qty_decimals) qty_->setDecimals(qty_decimals);
     preview_btn_->setVisible(caps.preview && target_ref_.isEmpty());
     loading_ = was;
     type_changed();  // the type chosen may not be one of this broker's
 }
 
-void OrderTicket::resolve_contract() { core_->resolve_contract(selected_broker()); }
+void OrderTicket::resolve_contract() {
+    if (picker_->choosing()) return;  // there is no contract to look up yet
+    core_->resolve_contract(selected_broker());
+}
+
+void OrderTicket::grow_with(const std::function<void()>& change) {
+    const int height_was = height(), hint_was = sizeHint().height();
+    change();
+    layout()->activate();
+    resize(width(), height_was + sizeHint().height() - hint_was);
+}
+
+void OrderTicket::show_picker(bool on) {
+    if (on == !picker_->isHidden()) return;
+    grow_with([&] { picker_->setVisible(on); });
+}
+
+void OrderTicket::contract_picked() {
+    if (!target_ref_.isEmpty()) return;
+    const bool was = loading_;
+    loading_ = true;
+    core_->release_quote();
+    core_->reset_contract();
+    core_->clear_contract_message();
+    core_->set_instrument(picker_->contract());
+    acks_.clear();  // acknowledgements were for the old contract
+    last_ref_.clear();
+    clear_preview();
+    transient_.clear();
+    transient_kind_ = Kind::None;
+    const QString name = picker_->choosing() ? picker_->title() : in().display_name();
+    contract_lbl_->setText(name);
+    contract_lbl_->setToolTip(name);
+    // Its prices were the old contract's. The side, the size, the type and a followed Bid, Mid or Ask stay.
+    limit_->set_ladder({});
+    limit_->setValue(0);
+    stop_->set_ladder({});
+    stop_->setValue(0);
+    own_limit_ = 0;
+    limit_follows_stop_ = limit_is_stops_;
+    first_price_ = true;
+    const auto kept = picker_->choosing() ? std::nullopt : core_->quote();
+    picked_quote_ = !kept ? 0 : side() == Side::Sell ? kept->bid_time : kept->ask_time;
+    apply_capabilities();
+    refresh_qty_buttons();
+    loading_ = was;
+    if (!picker_->choosing()) {
+        if (isVisible()) watch_quote();  // else once it is shown
+        resolve_contract();
+    }
+    refresh_quote();
+    refresh_position();
+    fill_first_price();
+    follow_price();
+    update_enabled_arrows();
+    refresh_notional();
+    revalidate();
+    update_status();  // also while hidden or loading: revalidate returns early then
+}
+
+void OrderTicket::fill_first_price() {
+    if (!first_price_ || loading_ || limit_is_stops_ || picker_->choosing()) return;
+    if (bid_btn_->isChecked() || mid_btn_->isChecked() || ask_btn_->isChecked()) return;  // follow_price sets it
+    const Follow which = side() == Side::Sell ? Follow::Bid : Follow::Ask;
+    following_ = true;
+    set_price(int(which));
+    following_ = false;
+    // An old quote, kept from an earlier look at the contract, is replaced by the first one to come; then the price stays.
+    const auto q = core_->quote();
+    if (!q || !(limit_->value() > 0)) return;
+    const bool came = (which == Follow::Bid ? q->bid_time : q->ask_time) > picked_quote_;
+    if (came || follow_problem(q, which, now_ms(), svc_->freshness_ms()).isEmpty()) first_price_ = false;
+}
 
 void OrderTicket::watch_quote() {
     core_->watch_quote();
@@ -1473,7 +1572,7 @@ void OrderTicket::showEvent(QShowEvent* e) {
 }
 
 void OrderTicket::refresh_quote() {
-    const auto q = svc_ ? svc_->quote(in()) : std::nullopt;
+    const auto q = svc_ && !picker_->choosing() ? svc_->quote(in()) : std::nullopt;
     if (!q) {
         quote_->setText("No quote yet");
         for (auto* l : {bid_val_, mid_val_, ask_val_, price_}) l->setText("—");
@@ -1511,7 +1610,7 @@ void OrderTicket::refresh_quote() {
 
 double OrderTicket::position_quantity() const {
     // Not in a Modify ticket: its quantity is the order's new total, not a quantity to close.
-    if (!svc_ || !have_account() || !target_ref_.isEmpty()) return 0;
+    if (!svc_ || !have_account() || !target_ref_.isEmpty() || picker_->choosing()) return 0;
     const auto pos = svc_->position(selected_broker(), selected_account(), in().code);
     if (!pos) return 0;
     // Rounded down to what the box takes: a fraction must never fill in more than is held.
@@ -1524,7 +1623,7 @@ void OrderTicket::refresh_position() {
     position_->setEnabled(fill > 0);
     position_->setCursor(fill > 0 ? Qt::PointingHandCursor : Qt::ArrowCursor);
     position_->setToolTip(fill > 0 ? "Set Quantity to " + fmt::quantity(fill, fmt::kShareDecimals) : QString());
-    if (!svc_ || !have_account()) {
+    if (!svc_ || !have_account() || picker_->choosing()) {
         position_->setText({});
         return;
     }
@@ -1561,7 +1660,7 @@ void OrderTicket::refresh_notional() {
 void OrderTicket::reload_settings() { refresh_qty_buttons(); }
 
 void OrderTicket::refresh_qty_buttons() {
-    const auto values = qty_buttons_for(ctx_, in().is_option());
+    const auto values = qty_buttons_for(ctx_, in().is_option() || picker_->choosing());
     for (int i = 0; i < qty_buttons_.size() && i < values.size(); ++i) qty_buttons_[i]->setText(QString::number(values[i]));
 }
 
@@ -1598,12 +1697,10 @@ void OrderTicket::show_type_fields() {
     for (auto* b : {bid_btn_, mid_btn_, ask_btn_}) b->setEnabled(t == OrderType::Limit);
     const bool stop = market::has_stop(t);
     if (stop == !stop_frame_->isHidden()) return;
-    // The window takes the field's height, and gives it back.
-    const int height_was = height(), hint_was = sizeHint().height();
-    stop_caption_->setVisible(stop);
-    stop_frame_->setVisible(stop);
-    layout()->activate();
-    resize(width(), height_was + sizeHint().height() - hint_was);
+    grow_with([&] {
+        stop_caption_->setVisible(stop);
+        stop_frame_->setVisible(stop);
+    });
 }
 
 void OrderTicket::type_changed() {
@@ -1654,6 +1751,7 @@ void OrderTicket::follow_order() {
 
 void OrderTicket::limit_by_hand() {
     limit_follows_stop_ = false;
+    if (!limit_is_stops_) first_price_ = false;
     if (!limit_is_stops_) release_follow();  // a limit order's Bid, Mid or Ask waits for its type to come back
 }
 
@@ -1741,6 +1839,8 @@ void OrderTicket::revalidate() {
                              "The account you had chosen is no longer available. Choose an account explicitly before sending; the "
                              "order was not moved to another account.",
                              {}, false});
+    } else if (picker_->choosing()) {
+        list.push_back(Issue{Issue::Refusal, "ticket.contract.choosing", "No option is chosen yet.", {}, false});
     } else {
         list = svc_->validate(draft(), acks_);
     }
@@ -1788,7 +1888,7 @@ void OrderTicket::revalidate() {
     }
     const bool can = !orders::blocks(issues_, acks_) && !account_lost_;
     submit_->setEnabled(can);
-    preview_btn_->setEnabled(!account_lost_);
+    preview_btn_->setEnabled(!account_lost_ && !picker_->choosing());
 
     // The tooltip says why Submit is off (refusals, warnings not yet acknowledged), or, when it is on, what to look at.
     QStringList lines;
@@ -1846,6 +1946,10 @@ void OrderTicket::update_status() {
         html = esc(transient_);
         kind = transient_kind_;
         status_plain_ = transient_;
+    } else if (picker_->choosing()) {
+        status_plain_ = picker_->status();
+        html = esc(status_plain_);
+        kind = picker_->waiting() ? Kind::Info : Kind::Warn;
     } else if (core_->finding()) {
         html = "Finding the contract at the broker…";
         kind = Kind::Info;
@@ -1917,7 +2021,7 @@ void OrderTicket::update_status() {
 }
 
 void OrderTicket::on_preview() {
-    if (!svc_ || account_lost_) return;
+    if (!svc_ || account_lost_ || picker_->choosing()) return;
     const auto d = draft();
     clear_preview();
     const quint64 seq = preview_seq_;
@@ -1948,7 +2052,7 @@ void OrderTicket::on_preview() {
 }
 
 void OrderTicket::on_submit() {
-    if (!svc_ || account_lost_) return;
+    if (!svc_ || account_lost_ || picker_->choosing()) return;
     const auto d = draft();
     core_->on_confirm_dialog = on_confirm_dialog;
     QPointer<OrderTicket> self(this);

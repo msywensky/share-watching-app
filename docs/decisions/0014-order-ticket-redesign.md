@@ -126,3 +126,19 @@ and options. Quick Trade's single orders stay Limit and Market. Orders stay Day 
 - **A Modify ticket follows its order.** A price or quantity changed elsewhere is taken into the ticket unless the owner
   has changed that field, so a later send can't undo it.
 - **When the account leaves the login** the type stays as chosen, so a stop never turns into a limit order meanwhile.
+
+## Amendment (2026-12-28): picking the option in the ticket
+
+Owner's request: buy calls and puts from the chart's menu, on the full ticket, with a list of the strikes around the price.
+
+- **The chart's menu** has "Buy SYMBOL call…" and "Buy SYMBOL put…" for a stock or an ETF with an option chain. The ticket
+  starts on Buy, in the account whose orders the chart shows, on the first expiry after today (as the bracket ticket does)
+  and the nearest strike out of the money: above the price for a call, below it for a put, never the price's own strike.
+- **Expiry and Strike lists** show on every new option order, wherever it was opened. Strike lists five below the stock's
+  price and five at or above it (as the bracket ticket does), and the chosen one. The lists follow the price; the contract
+  doesn't: only the owner's pick changes it. A new expiry keeps the strike, or takes the nearest listed. Modify has no lists.
+- **No contract, no order.** Until a contract is chosen (the chain is loading or failed, or there is no price to choose by)
+  the ticket has no instrument at all. It never holds the stock, or the last contract, meanwhile.
+- **Another contract is another order.** The limit, the stop, the acknowledgements and the preview are cleared; the side,
+  the quantity, the type and a followed Bid, Mid or Ask stay. The limit starts at the ask (a sell's at the bid). A quote kept
+  from an earlier look at the contract is replaced by the next to come, once, unless the owner set a price.
