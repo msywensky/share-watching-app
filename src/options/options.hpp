@@ -50,6 +50,9 @@ int nearest_strike(const QVector<double>& strikes, double price);
 // The visible window [first, last) of `count` strikes centred on index `centre` in a list of `n`,
 // shifted to stay inside the list at both ends. count <= 0 shows every strike.
 QPair<int, int> strike_window(int n, int centre, int count);
+// The window [first, last) of sorted `strikes` holding the `each_side` strikes below `price` and the `each_side` at or
+// above it (fewer where the list ends). Every strike without a price.
+QPair<int, int> strikes_around(const QVector<double>& strikes, double price, int each_side);
 
 // One strike's row: the call and put (either may be missing) and their latest values.
 struct ChainRow {

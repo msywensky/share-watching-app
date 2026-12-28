@@ -78,6 +78,14 @@ int nearest_strike(const QVector<double>& strikes, double price) {
     return best;
 }
 
+QPair<int, int> strikes_around(const QVector<double>& strikes, double price, int each_side) {
+    const int n = int(strikes.size());
+    if (!std::isfinite(price)) return {0, n};
+    // A strike the price sits on counts as at it, whatever the last bits say.
+    const int above = int(std::lower_bound(strikes.begin(), strikes.end(), price - 1e-9) - strikes.begin());
+    return {std::max(0, above - each_side), std::min(n, above + each_side)};
+}
+
 QPair<int, int> strike_window(int n, int centre, int count) {
     if (n <= 0) return {0, 0};
     if (count <= 0 || count >= n) return {0, n};

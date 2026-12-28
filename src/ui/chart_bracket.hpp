@@ -212,6 +212,7 @@ public:
     QPushButton* shares_button() const { return shares_; }
     QPushButton* options_button() const { return options_; }
     QComboBox* expiry_box() const { return expiry_; }
+    static constexpr int kStrikesEachSide = 5;  // owner request 2026-12-28
     QComboBox* strike_box() const { return strike_; }
     QComboBox* option_entry_type_box() const { return option_entry_type_; }
     QDoubleSpinBox* option_limit_box() const { return option_limit_; }
@@ -256,7 +257,11 @@ private:
     const market::TickLadder& option_ladder() const;
     double underlying_now() const;          // the stock's price the levels are judged against: the last, else the mid
     void load_expiries();                   // the chain's expiries into the box, the default chosen
-    void load_strikes();                    // the chain's strikes for the expiry, the nearest chosen
+    // The strikes the box lists: kStrikesEachSide below the underlying now and as many at or above it, and the chosen one
+    // wherever it is, so the contract never changes because the price moved.
+    QVector<double> listed_strikes() const;
+    void load_strikes();                    // the box's strikes for the expiry: the chosen one kept, else the nearest
+    void follow_strikes();                  // each second: the list again once the underlying has passed a strike
     void choose_contract();                 // the call or put at the chosen strike and expiry, for the plan's side
     OptionEstimateInputs estimate_inputs() const;  // the "≈" prices' inputs now, by the forms' rule: live quotes only (D2)
     void refresh_estimates();               // the "≈" prices, the exits' limits that follow them, the note

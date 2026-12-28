@@ -6,6 +6,7 @@
 // synthetic instruments, quotes and chains, and the demo broker with its test-only conditions switch.
 #include <catch_amalgamated.hpp>
 
+#include <QAbstractItemView>
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
@@ -2009,6 +2010,101 @@ TEST_CASE("the ticket's chain follows the app's when Settings changes its provid
     REQUIRE(wait_until([&] { return t->plan().contract.valid() && t->plan().contract.expiry == in_days(58); }, 3000));
     CHECK(t->plan().contract.strike == Approx(595));
     c.fake = std::move(next);
+}
+
+TEST_CASE("strikes around a price: so many below it, as many at or above it", "[options]") {
+    const QVector<double> ks{90, 95, 100, 105, 110, 115};
+    using R = QPair<int, int>;
+    CHECK(swa::options::strikes_around(ks, 101, 2) == R{1, 5});    // 95 100 | 105 110
+    CHECK(swa::options::strikes_around(ks, 105, 2) == R{1, 5});    // the price's own strike is at it, not below
+    CHECK(swa::options::strikes_around(ks, 105.01, 2) == R{2, 6});
+    CHECK(swa::options::strikes_around(ks, 91, 2) == R{0, 3});     // the list's ends: fewer, not more of the other side
+    CHECK(swa::options::strikes_around(ks, 200, 2) == R{4, 6});
+    CHECK(swa::options::strikes_around(ks, 1, 2) == R{0, 2});
+    CHECK(swa::options::strikes_around(ks, kNaN, 2) == R{0, 6});
+    CHECK(swa::options::strikes_around({}, 100, 2) == R{0, 0});
+}
+
+TEST_CASE("the ticket lists five strikes below the underlying and five at or above it", "[ui][bracket][option]") {
+    OptionUi c;
+    c.fake->ks.clear();
+    for (double k = 520; k <= 640; k += 5) c.fake->ks.push_back(k);
+    c.option_ticket();
+    auto* t = c.ticket();
+    auto listed = [&] {
+        QVector<double> out;
+        for (int i = 0; i < t->strike_box()->count(); ++i) out.push_back(t->strike_box()->itemData(i).toDouble());
+        return out;
+    };
+    // The underlying is at 580.02.
+    CHECK(listed() == QVector<double>{560, 565, 570, 575, 580, 585, 590, 595, 600, 605});
+    CHECK(t->strike_box()->currentData().toDouble() == Approx(580));
+    const auto id = t->plan().contract.id;
+    auto moves_to = [&](double last) {
+        c.o.und_last = last;
+        c.o.und_bid = last - 0.02;
+        c.o.und_ask = last + 0.02;
+    };
+    SECTION("the list follows the price; a strike the price is on is at it") {
+        moves_to(590);
+        CHECK(wait_until([&] { return listed() == QVector<double>{565, 570, 575, 580, 585, 590, 595, 600, 605, 610}; }, 3000));
+        CHECK(t->plan().contract.id == id);
+    }
+    SECTION("a chosen strike the price has left stays listed and chosen, until another is picked") {
+        moves_to(620);
+        CHECK(wait_until([&] { return listed() == QVector<double>{580, 595, 600, 605, 610, 615, 620, 625, 630, 635, 640}; }, 3000));
+        CHECK(t->strike_box()->currentData().toDouble() == Approx(580));
+        CHECK(t->plan().contract.id == id);
+        t->strike_box()->setCurrentIndex(t->strike_box()->findData(620.0));
+        CHECK(t->plan().contract.strike == Approx(620));
+        CHECK(wait_until([&] { return listed() == QVector<double>{595, 600, 605, 610, 615, 620, 625, 630, 635, 640}; }, 3000));
+    }
+    SECTION("the list doesn't change while it is open") {
+        t->strike_box()->showPopup();
+        REQUIRE(t->strike_box()->view()->isVisible());
+        moves_to(620);
+        spin(1300);
+        CHECK(listed().front() == Approx(560));
+        t->strike_box()->hidePopup();
+        CHECK(wait_until([&] { return listed().back() == 640; }, 3000));
+        CHECK(t->plan().contract.id == id);
+    }
+    SECTION("without a price every strike is listed and none chosen; the nearest is chosen once there is one") {
+        moves_to(kNaN);
+        t->chart_price = [] { return kNaN; };
+        auto next = std::make_unique<UndChain>();
+        next->ks = {595, 600, 605};
+        next->name = "fake2";
+        c.chain.set_provider(next.get());
+        c.fake.reset();
+        CHECK(wait_until([&] { return listed() == QVector<double>{595, 600, 605}; }, 3000));
+        CHECK(t->strike_box()->currentIndex() == -1);
+        CHECK_FALSE(t->plan().contract.valid());
+        CHECK_FALSE(t->review_button()->isEnabled());
+        moves_to(601);
+        CHECK(wait_until([&] { return t->plan().contract.valid(); }, 3000));
+        CHECK(t->plan().contract.strike == Approx(600));
+        c.fake = std::move(next);
+    }
+}
+
+TEST_CASE("the ticket highlights the chosen one of Shares and Options", "[ui][bracket][option]") {
+    OptionUi c;
+    c.w->show();
+    c.option_ticket();
+    auto* t = c.ticket();
+    // The button's fill, beside its text.
+    auto highlighted = [](QPushButton* b) {
+        spin(20);
+        const QImage img = b->grab().toImage();
+        const QColor at = img.pixelColor(img.width() / 10, img.height() / 2), want = b->palette().color(QPalette::Highlight);
+        return std::abs(at.red() - want.red()) < 8 && std::abs(at.green() - want.green()) < 8 && std::abs(at.blue() - want.blue()) < 8;
+    };
+    CHECK(highlighted(t->options_button()));
+    CHECK_FALSE(highlighted(t->shares_button()));
+    t->shares_button()->click();
+    CHECK(highlighted(t->shares_button()));
+    CHECK_FALSE(highlighted(t->options_button()));
 }
 
 TEST_CASE("the ticket's option entry can be Market: it pays ≈ the ask, and goes out as a market buy", "[ui][bracket][option]") {
