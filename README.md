@@ -45,7 +45,9 @@ written from IB's public protocol documentation; it contains no IB SDK code.
   - Turn it on per account in **Settings → Trading**. The page only appears when a broker that can trade
     is registered; every order still needs a confirmation.
   - Open the ticket from a chart's right-click menu (**Trade SYMBOL…**) or from the option chain's
-    (**Buy …** / **Sell …**). Ticket orders are single-leg, DAY only: limit, market, stop
+    (**Buy …** / **Sell …**). **Buy SYMBOL call…** and **Buy SYMBOL put…** on a chart open it on the first expiry after
+    today and the nearest strike above (call) or below (put) the price. A new option order has **Expiry** and **Strike**
+    lists: five strikes below the price and five at or above it. Ticket orders are single-leg, DAY only: limit, market, stop
     or stop-limit (its limit starts past its stop: Settings → Trading), with quantity buttons and
     Bid/Mid/Ask toggles the limit follows until you type a price. On IB the ticket previews the order (`whatIf`:
     commission, margin change and equity after the order) before it is confirmed. An option sale that could leave

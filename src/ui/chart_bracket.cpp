@@ -215,6 +215,18 @@ QDate default_bracket_expiry(const QVector<QDate>& expiries, const QDate& today)
     return later.isValid() ? later : first;
 }
 
+QString expiry_label(const QDate& expiry, const QDate& today) {
+    return QLocale::c().toString(expiry, "d MMM yy") + QString::fromUtf8(" · %1d").arg(today.daysTo(expiry));
+}
+
+double stock_price_now(const std::optional<market::MarketQuote>& q, double fallback) {
+    if (q) {
+        if (market::valid_price(q->last)) return q->last;
+        if (market::valid_price(q->bid) && market::valid_price(q->ask) && q->ask >= q->bid) return (q->bid + q->ask) / 2;
+    }
+    return fallback;
+}
+
 double stop_limit_price(Side exit_side, double stop, int ticks, const market::TickLadder& ladder) {
     if (!std::isfinite(stop)) return kNaN;
     const int n = exit_side == Side::Sell ? -ticks : ticks;
@@ -823,14 +835,9 @@ double BracketTicket::market_for(Side side) const {
 }
 
 double BracketTicket::underlying_now() const {
-    // The price the levels are drawn and judged against: the last trade, else the mid, else the chart's close.
     std::optional<market::MarketQuote> q = svc_ ? svc_->quote(in_) : std::nullopt;
     if (!q) q = core_->quote();
-    if (q) {
-        if (market::valid_price(q->last)) return q->last;
-        if (market::valid_price(q->bid) && market::valid_price(q->ask) && q->ask >= q->bid) return (q->bid + q->ask) / 2;
-    }
-    return chart_price ? chart_price() : kNaN;
+    return stock_price_now(q, chart_price ? chart_price() : kNaN);
 }
 
 bool BracketTicket::options_offered(QString* why) const { return option_brackets_offered(ctx_, broker_, in_, why); }
@@ -1004,9 +1011,7 @@ void BracketTicket::load_expiries() {
     const QDate chosen = chain_->expiry();
     loading_ = true;
     expiry_->clear();
-    // Short, to fit the ticket: "20 Jan 27 · 30d" (the chain window's label names the weekday too).
-    const QDate today = chain_->today();
-    for (const auto& e : list) expiry_->addItem(QLocale::c().toString(e, "d MMM yy") + QString::fromUtf8(" · %1d").arg(today.daysTo(e)), e);
+    for (const auto& e : list) expiry_->addItem(expiry_label(e, chain_->today()), e);
     loading_ = false;
     if (list.isEmpty()) {
         revalidate();

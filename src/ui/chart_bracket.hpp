@@ -122,6 +122,10 @@ struct BracketPlan {
 // The expiry an option bracket starts on: the first listed after `today` (a Day bracket on an option expiring today would
 // lose its exits at the close with the option itself); else the first listed; invalid when none.
 QDate default_bracket_expiry(const QVector<QDate>& expiries, const QDate& today);
+// An expiry in a ticket's list, short: "20 Jan 27 · 30d" (the chain window's label names the weekday too).
+QString expiry_label(const QDate& expiry, const QDate& today);
+// The stock's price that strikes and levels are judged against: the last trade, else the mid, else `fallback`.
+double stock_price_now(const std::optional<market::MarketQuote>& q, double fallback);
 
 // The target and stop at the ATR multiples from the entry level, on the right sides for the plan's side, and the
 // stop-limit's limit; no ATR: 1 % of the price stands in for it.

@@ -53,6 +53,9 @@ QPair<int, int> strike_window(int n, int centre, int count);
 // The window [first, last) of sorted `strikes` holding the `each_side` strikes below `price` and the `each_side` at or
 // above it (fewer where the list ends). Every strike without a price.
 QPair<int, int> strikes_around(const QVector<double>& strikes, double price, int each_side);
+// Index of the first of sorted `strikes` past `price`, never at it: the lowest above it, or the highest below it. -1 when
+// there is none, or without a price.
+int strike_beyond(const QVector<double>& strikes, double price, bool above);
 
 // One strike's row: the call and put (either may be missing) and their latest values.
 struct ChainRow {

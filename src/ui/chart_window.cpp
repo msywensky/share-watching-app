@@ -54,6 +54,7 @@
 #include "ui/chart_trades.hpp"
 #include "ui/dialogs.hpp"
 #include "ui/flow_layout.hpp"
+#include "ui/option_picker.hpp"
 #include "ui/order_ticket.hpp"
 
 namespace swa::ui {
@@ -1947,12 +1948,7 @@ void ChartWindow::context_menu(QPoint pos, const QString& what) {
     if (in_.valid()) m.addAction("Save setup for " + in_.symbol(), [this] { save_symbol_setup(); });
     fill_working_menu(&m, view_->order_at(view_->mapFromGlobal(pos)).order_ref);  // a bracket's line under the pointer (B7)
     if (bracket_allowed()) fill_bracket_menu(&m, view_->price_at(view_->mapFromGlobal(pos)));
-    if (in_.valid() && trading_available(ctx_))
-        m.addAction("Trade " + in_.symbol() + "…", [this] {
-            TicketRequest t;
-            t.instrument = in_;
-            ctx_.open_ticket(t);
-        });
+    fill_trade_menu(&m);
     m.addSeparator();
     m.addAction("Go to date… (Ctrl+G)", [this] {
         QDateTime dt = QDateTime::currentDateTime().addDays(-30);
@@ -2737,6 +2733,32 @@ bool ChartWindow::bracket_allowed(QString* why) const {
     const auto* r = ctx_.orders->router(broker);
     if (!r || !r->capabilities().brackets) return no("This broker doesn't take bracket orders here.");
     return true;
+}
+
+void ChartWindow::fill_trade_menu(QMenu* m) {
+    if (!in_.valid() || !trading_available(ctx_)) return;
+    m->addAction("Trade " + in_.symbol() + "…", [this] {
+        TicketRequest t;
+        t.instrument = in_;
+        ctx_.open_ticket(t);
+    });
+    if ((in_.kind != InstrumentKind::Stock && in_.kind != InstrumentKind::Etf) || !OptionPicker::available(ctx_)) return;
+    for (const auto pick : {TicketRequest::Pick::Call, TicketRequest::Pick::Put}) {
+        const bool call = pick == TicketRequest::Pick::Call;
+        auto* a = m->addAction(QString("Buy %1 %2…").arg(in_.symbol(), call ? "call" : "put"), [this, pick] {
+            TicketRequest t;
+            t.instrument = in_;
+            t.side = TicketRequest::Side::Buy;
+            t.pick = pick;
+            t.price = chart_close(real_bars(view_));
+            // The account whose orders this chart shows.
+            const QString key = orders_account();
+            t.broker = key.section('/', 0, 0);
+            t.account = key.section('/', 1);
+            ctx_.open_ticket(t);
+        });
+        a->setObjectName(call ? "buy_call" : "buy_put");
+    }
 }
 
 void ChartWindow::fill_bracket_menu(QMenu* m, std::optional<double> price) {

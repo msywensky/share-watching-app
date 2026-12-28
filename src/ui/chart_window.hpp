@@ -192,6 +192,8 @@ public:
     bool bracket_allowed(QString* why = nullptr) const;
     // The menu's bracket items for a price on the chart (none: only the at-market ones).
     void fill_bracket_menu(QMenu* m, std::optional<double> price);
+    // The order ticket's entries: Trade SYMBOL…, and Buy SYMBOL call… and put… where there is an option chain.
+    void fill_trade_menu(QMenu* m);
     // A new draft: at `price` (its type from where the market is), or at the market. Replaces a draft not being sent.
     void start_bracket(market::Side side, std::optional<double> price, std::optional<market::OrderType> type_shown = std::nullopt);
     // B10: a bracket draft in its option mode (a call for a buy, a put for a sell).

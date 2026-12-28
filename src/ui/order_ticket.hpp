@@ -17,6 +17,7 @@
 #include <QTimer>
 #include <QWidget>
 
+#include <functional>
 #include <optional>
 
 #include "history/history.hpp"
@@ -36,6 +37,8 @@ class QToolButton;
 class QVBoxLayout;
 
 namespace swa::ui {
+
+class OptionPicker;
 
 // Whether trading entry points are shown: an order service with at least one broker's router.
 bool trading_available(const AppContext& ctx);
@@ -231,6 +234,7 @@ public:
     QString status_text() const { return status_plain_; }  // what the status line says, without markup
     QLabel* preview_label() const { return preview_; }
     QLabel* contract_label() const { return contract_lbl_; }
+    OptionPicker* picker() const { return picker_; }
     const QVector<orders::Issue>& issues() const { return issues_; }
     QCheckBox* ack_box(const QString& code) const { return ack_boxes_.value(code); }
     orders::Draft draft() const;
@@ -257,6 +261,10 @@ private:
     void field_changed();  // a field the owner changed: clears what the last send said, then revalidates
     void clear_preview();  // the figures were for another draft
     void resolve_contract();
+    void show_picker(bool on);       // the expiry and strike lists: a new option order only
+    void contract_picked();          // another contract, or none yet: nothing of the old one's order is kept but its size
+    void fill_first_price();         // a picked contract's limit: the ask (a sell's bid), from its first quote now
+    void grow_with(const std::function<void()>& change);  // the window takes the height of rows shown, and gives it back
     void apply_capabilities();
     void watch_quote();
     void refresh_quote();
@@ -304,6 +312,8 @@ private:
     bool limit_is_stops_{false};
     double own_limit_{0};
     bool limit_follows_stop_{false};
+    bool first_price_{false};  // a picked contract's limit still waits for its first quote
+    Millis picked_quote_{0};   // that contract's quote time when it was picked: one kept from an earlier look, or 0
     // The working order's values the Modify ticket last saw: a box still at its value here was not changed by the owner.
     double seen_qty_{0}, seen_limit_{0}, seen_stop_{0};
     bool account_lost_{false};  // the chosen account left the list: nothing is chosen until the owner picks one
@@ -322,6 +332,7 @@ private:
     QColor border_;  // the window border: PAPER blue, LIVE red, neutral without an account
 
     QLabel* contract_lbl_{nullptr};
+    OptionPicker* picker_{nullptr};
     QLabel* badge_{nullptr};
     QLabel* quote_{nullptr};
     QLabel* price_{nullptr};

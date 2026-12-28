@@ -86,6 +86,16 @@ QPair<int, int> strikes_around(const QVector<double>& strikes, double price, int
     return {std::max(0, above - each_side), std::min(n, above + each_side)};
 }
 
+int strike_beyond(const QVector<double>& strikes, double price, bool above) {
+    if (!std::isfinite(price)) return -1;
+    // As in strikes_around: a strike the price sits on is at it, whatever the last bits say.
+    if (above) {
+        const auto it = std::upper_bound(strikes.begin(), strikes.end(), price + 1e-9);
+        return it == strikes.end() ? -1 : int(it - strikes.begin());
+    }
+    return int(std::lower_bound(strikes.begin(), strikes.end(), price - 1e-9) - strikes.begin()) - 1;
+}
+
 QPair<int, int> strike_window(int n, int centre, int count) {
     if (n <= 0) return {0, 0};
     if (count <= 0 || count >= n) return {0, n};
