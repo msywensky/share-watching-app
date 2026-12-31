@@ -1353,6 +1353,7 @@ namespace {
 // Daily bars as brokers give them: only those that start inside the range asked for. Each closes at 20.
 struct DailyHistory final : market::IHistoryProvider {
     QVector<Millis> days;  // the bars' times
+    std::atomic<bool> fail_next{false};
     std::mutex m;
     QVector<history::Range> asked;
     QString id() const override { return "test"; }
@@ -1365,6 +1366,10 @@ struct DailyHistory final : market::IHistoryProvider {
         {
             std::lock_guard l(m);
             asked.push_back({from, to});
+        }
+        if (fail_next.exchange(false)) {
+            r.error = market::FetchError::Disconnected;
+            return done(std::move(r));
         }
         for (const Millis t : days)
             if (t >= from && t < to) r.bars.push_back(bar(t, 10, 21, 9, 20, 1000, 86400000));
@@ -1423,11 +1428,21 @@ struct DailyRig : HistRig {
         return b ? b->c : kNaN;
     }
     bool loaded() { return hist->snapshot(key) && hist->snapshot(key)->pending.isEmpty(); }
+    bool revised = false;  // whether the last load said that bars already on show changed
     void load() {
         const int before = src.count();
+        int updates = 0;  // the store's bars, then the fetched ones: a second load has a snapshot from the start
+        revised = false;
+        QObject here;
+        QObject::connect(hist.get(), &history::HistoryService::series_updated, &here, [&](const SeriesKey& k, bool r) {
+            if (!(k == key)) return;
+            ++updates;
+            revised = revised || r;
+        });
         hist->open(key);
+        wait_for([&] { return updates > 0 && loaded(); });
         spin(100);
-        wait_for([&] { return loaded(); });
+        CHECK(updates > 0);
         CHECK(loaded());
         hist->close(key);
         spin(50);
@@ -1473,6 +1488,54 @@ TEST_CASE("a daily bar loaded during the session is asked for again once that ha
     }
 }
 
+TEST_CASE("a corrected last day is reported as revised on daily, weekly and monthly charts, so indicators follow", "[history][daily]") {
+    // The count of bars stays the same, and none older than the last one on show arrives.
+    const auto iv = GENERATE(Interval::D1, Interval::W1, Interval::MN1);
+    INFO(interval_name(iv).toStdString());
+    DailyRig rig(10);
+    rig.key.interval = iv;
+    rig.fetched(rig.now - 70 * DailyRig::kMinute);
+    // Nothing before the first bar: a weekly or monthly chart reaches further back than the bars here.
+    rig.s_market()->add_coverage(rig.hist->series_id(rig.in, SourceInterval::D1), rig.today - 20000 * DailyRig::kDay, rig.src.days.first(),
+                                 store::CoverageStatus::Empty);
+    rig.load();
+    REQUIRE(rig.requests == 1);
+    REQUIRE(rig.hist->snapshot(rig.key)->bars.last().c == 20);
+    CHECK(rig.revised);
+    // Asked for again and unchanged: nothing to calculate again.
+    rig.hist->open(rig.key);
+    spin(50);
+    bool again = false;
+    int updates = 0;
+    QObject here;
+    QObject::connect(rig.hist.get(), &history::HistoryService::series_updated, &here, [&](const SeriesKey&, bool r) {
+        ++updates;
+        again = again || r;
+    });
+    const int before = rig.src.count();
+    rig.hist->reconcile(rig.in.id, rig.now - 5 * DailyRig::kMinute, rig.now);
+    wait_for([&] { return rig.src.count() > before && updates >= 2; });
+    CHECK(rig.src.count() == before + 1);
+    CHECK(updates >= 2);
+    CHECK_FALSE(again);
+}
+
+TEST_CASE("a stream gap asks an open daily chart's day again from its bar on", "[history][daily]") {
+    DailyRig rig(-30);
+    rig.fetched(rig.now - 40 * DailyRig::kMinute);
+    rig.hist->open(rig.key);
+    wait_for([&] { return rig.loaded(); });
+    spin(100);
+    REQUIRE(rig.src.count() == 0);
+    REQUIRE(rig.close_of(rig.today) == 15);
+    rig.hist->reconcile(rig.in.id, rig.now - 5 * DailyRig::kMinute, rig.now);
+    wait_for([&] { return rig.close_of(rig.today) == 20; });
+    CHECK(rig.close_of(rig.today) == 20);
+    REQUIRE(rig.src.count() == 1);
+    std::lock_guard l(rig.src.m);
+    CHECK(rig.src.asked.last().from == rig.today);
+}
+
 TEST_CASE("part-day bars that an older version left behind are asked for again, once", "[history][daily]") {
     DailyRig rig(-120);
     const auto sid = rig.hist->series_id(rig.in, SourceInterval::D1);
@@ -1491,6 +1554,15 @@ TEST_CASE("part-day bars that an older version left behind are asked for again, 
         CHECK(rig.close_of(older) == 20);
         rig.load();
         CHECK(rig.requests == 0);
+    }
+    SECTION("the request fails: asked for again at the next opening") {
+        rig.src.fail_next = true;
+        rig.load();
+        CHECK(rig.requests == 1);
+        CHECK(rig.close_of(old) == 15);
+        rig.load();
+        CHECK(rig.requests == 1);
+        CHECK(rig.close_of(old) == 20);
     }
     SECTION("the provider doesn't: not asked at every opening") {
         rig.src.days.clear();

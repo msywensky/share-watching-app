@@ -1118,13 +1118,14 @@ void HistoryService::load(const SeriesKey& key) {
     auto last_error = std::make_shared<std::atomic<int>>(int(FetchError::None));
     auto unsaved = std::make_shared<std::atomic<bool>>(false);  // bars came, and the store couldn't take them
     const BarRec* initial_last = initial ? last_real(initial->bars) : nullptr;
-    const Millis shown_last = initial_last ? initial_last->t : 0;
+    const BarRec shown = initial_last ? *initial_last : BarRec{};  // a copy: the last bar on show before the fetch
+    const Millis shown_last = initial_last ? shown.t : 0;
+    auto revised = std::make_shared<std::atomic<bool>>(false);  // a segment brought bars older than that one
     const int priority = load_priority(key);  // a chart may have opened the series since the load started
     for (const auto& seg : segments) {
         provider_->fetch(in, src, seg.from, seg.to, priority,
-                         [this, key, in, src, sid, seg, pending, shown_last, fallback, any_bars, last_error, unsaved](market::FetchResult r) {
+                         [this, key, in, src, sid, seg, pending, shown, shown_last, revised, fallback, any_bars, last_error, unsaved](market::FetchResult r) {
             const Millis t_now = now_ms();
-            bool revised = false;
             const Millis end = std::min(seg.to, t_now);
             if (r.ok() || r.error == FetchError::NoData) {
                 if (!r.bars.isEmpty()) {
@@ -1136,7 +1137,7 @@ void HistoryService::load(const SeriesKey& key) {
                     qWarning().noquote() << "Chart" << in.symbol() << key.str() << "- the bars received could not be saved";
                 } else if (!r.bars.isEmpty()) {
                     any_bars->store(true);
-                    revised = shown_last > 0 && r.bars.front().t < shown_last;
+                    if (shown_last > 0 && r.bars.front().t < shown_last) revised->store(true);
                     const Millis final_end = std::min(end, t_now - kFinaliseMs);
                     if (final_end > seg.from) store_.add_coverage(sid, seg.from, final_end, store::CoverageStatus::Final);
                     if (end > std::max(seg.from, final_end))
@@ -1179,7 +1180,16 @@ void HistoryService::load(const SeriesKey& key) {
                     auto first = store_.first_bar(sid);
                     s->start_of_history = first && first->t > f + 7 * kDay;
                 }
-                publish_snapshot(key, snap, revised);
+                if (src == SourceInterval::D1 && shown_last > 0) {
+                    // The last day, week or month on show can change with no bar older than it and none added: the indicators
+                    // have calculated it from the old values.
+                    const auto it = std::lower_bound(snap->bars.cbegin(), snap->bars.cend(), shown_last,
+                                                     [](const BarRec& b, Millis t) { return b.t < t; });
+                    if (it != snap->bars.cend() && it->t == shown_last &&
+                        (it->o != shown.o || it->h != shown.h || it->l != shown.l || it->c != shown.c || it->v != shown.v))
+                        revised->store(true);
+                }
+                publish_snapshot(key, snap, revised->load());
                 if (src == SourceInterval::D1 && last_error->load() == int(FetchError::None) && !unsaved->load()) {
                     std::lock_guard lock(m_);
                     daily_repaired_.insert(sid);
