@@ -2,8 +2,12 @@
 // SWA tests: history service and store. Synthetic fixtures only (P21).
 #include "test_support.hpp"
 
+#include <algorithm>
 #include <functional>
 #include <utility>
+#include <vector>
+
+#include <QElapsedTimer>
 
 #include <sqlite3.h>
 
@@ -1189,6 +1193,131 @@ TEST_CASE("a chart reopened from the cache keeps every bar when the next bucket'
     CHECK(s->at(n - 2).t == bucket);  // the bucket before it is still there
     for (int i = 1; i < n; ++i) CHECK(s->at(i).t > s->at(i - 1).t);
     hist.close(key);
+}
+
+namespace {
+// A stock that trades all day, with stored daily and 1-minute bars, and final 1-minute coverage up to `covered`, and no provider.
+struct LiveCopyRig {
+    TempStores ts;
+    hub::DataHub hub;
+    market::MarketCalendar cal{*ts.market, SWA_TEST_TZDATA};
+    market::InstrumentMaster master{*ts.market};
+    Instrument in;
+    history::HistoryService hist{*ts.market, cal, master, hub};
+    Millis minute = QDateTime::currentMSecsSinceEpoch() / 60000 * 60000;  // the minute now
+    LiveCopyRig(Millis days, Millis last_bar_end, Millis covered) {
+        trade_all_day(cal);
+        market::ExchangeSessions s = cal.sessions("US");
+        s.hours_known = true;  // placeholders are made only within known trading hours
+        cal.override_sessions("US", s);
+        in.code = "COPY1";
+        in.id = master.ensure(in);
+        const auto sid = hist.series_id(in, SourceInterval::M1);
+        QVector<BarRec> bars;
+        for (Millis t = minute - days * 86400000; t < last_bar_end; t += 60000) bars << bar(t, 10, 11, 9, 10.5);
+        ts.market->write_bars(sid, bars);
+        ts.market->add_coverage(sid, minute - days * 86400000, covered, store::CoverageStatus::Final);
+        QVector<BarRec> daily;
+        for (Millis k = days; k > 0; --k)
+            daily << bar(cal.daily_bar_time("US", cal.trading_date("US", minute - k * 86400000)), 10, 11, 9, 10.5, 100, 86400000);
+        ts.market->write_bars(hist.series_id(in, SourceInterval::D1), daily);
+    }
+    void open(const SeriesKey& key) {
+        hist.open(key);
+        wait_for([&] { return hist.snapshot(key) && !hist.snapshot(key)->bars.isEmpty(); });
+        spin(100);
+    }
+    void trade(Millis t, double c) {
+        hub::LiveBar lb;
+        lb.instrument = in.id;
+        lb.bar = bar(t, c, c, c, c, 10);
+        lb.bar.status = kBarProvisional;
+        lb.from_trades = true;
+        hub.publish(hub::LiveBarTopic{in.id}, lb);
+    }
+};
+}  // namespace
+
+TEST_CASE("a live trade shares the series' history bars instead of copying them", "[history][live]") {
+    const int minute_of_day = QDateTime::currentDateTimeUtc().time().hour() * 60 + QDateTime::currentDateTimeUtc().time().minute();
+    if (minute_of_day < 5 || minute_of_day > 1430) SKIP("too close to the UTC day boundary");
+    const Millis now = QDateTime::currentMSecsSinceEpoch() / 60000 * 60000;
+    LiveCopyRig rig(3, now, now);
+    for (const Interval iv : {Interval::M1, Interval::M5, Interval::D1}) {
+        INFO(interval_name(iv).toStdString());
+        const SeriesKey key{rig.in.id, iv, SessionMode::Regular};
+        rig.open(key);
+        const auto loaded = rig.hist.snapshot(key);
+        REQUIRE(loaded);
+        REQUIRE_FALSE(loaded->bars.isEmpty());
+        auto before = loaded;
+        for (int i = 1; i <= 3; ++i) {
+            rig.trade(rig.minute + 60000, 20 + i);
+            spin(20);
+            const auto after = rig.hist.snapshot(key);
+            REQUIRE(after != before);  // a new snapshot with the trade in it
+            REQUIRE_FALSE(after->tail.isEmpty());
+            CHECK(after->tail.constLast().c == 20 + i);
+            CHECK(after->bars.constData() == loaded->bars.constData());  // over the same history, not a copy
+            before = after;
+        }
+        CHECK(loaded->tail.isEmpty());  // a snapshot handed out earlier never changes
+        rig.hist.close(key);
+    }
+}
+
+TEST_CASE("placeholders at the end of the history give way to the live bars that overtake them", "[history][live][gaps]") {
+    const int minute_of_day = QDateTime::currentDateTimeUtc().time().hour() * 60 + QDateTime::currentDateTimeUtc().time().minute();
+    if (minute_of_day < 70 || minute_of_day > 1430) SKIP("too close to the UTC day boundary");
+    const Millis now = QDateTime::currentMSecsSinceEpoch() / 60000 * 60000;
+    LiveCopyRig rig(1, now - 60 * 60000, now);  // the last hour is covered but has no bars
+    const SeriesKey key{rig.in.id, Interval::M1, SessionMode::Regular};
+    rig.open(key);
+    const auto loaded = rig.hist.snapshot(key);
+    REQUIRE(loaded);
+    REQUIRE(loaded->missing_slots > 30);
+    REQUIRE(is_placeholder(loaded->bars.constLast()));
+    const int missing = loaded->missing_slots, count = loaded->count();
+    const Millis t = now - 20 * 60000;
+    int overtaken = 0;
+    for (const auto& b : loaded->bars) overtaken += b.t >= t;
+    REQUIRE(overtaken > 0);
+    rig.trade(t, 20);
+    spin(20);
+    const auto s = rig.hist.snapshot(key);
+    CHECK(s->missing_slots == missing - overtaken);
+    CHECK(s->count() == count - overtaken + 1);
+    CHECK(s->at(s->count() - 1).t == t);
+    CHECK(s->at(s->count() - 1).c == 20);
+    CHECK(s->at(s->count() - 2).t == t - 60000);
+    CHECK(is_placeholder(s->at(s->count() - 2)));  // the ones before the live bar stay
+    // The snapshot handed out before is as it was.
+    CHECK(loaded->missing_slots == missing);
+    CHECK(loaded->count() == count);
+    rig.hist.close(key);
+}
+
+// Prints what one live trade costs on the GUI thread (docs: the history bars must not be copied). Not a pass/fail test.
+TEST_CASE("the cost of a live trade on charts with a long history", "[.bench][history]") {
+    const Millis now = QDateTime::currentMSecsSinceEpoch() / 60000 * 60000;
+    LiveCopyRig rig(30, now, now);
+    for (const Interval iv : {Interval::M1, Interval::M5}) {
+        const SeriesKey key{rig.in.id, iv, SessionMode::Regular};
+        rig.open(key);
+        std::vector<double> us;
+        for (int round = 0; round < 9; ++round) {
+            const int n = 1000;
+            QElapsedTimer clock;
+            clock.start();
+            for (int i = 0; i < n; ++i) rig.trade(rig.minute + 60000, 20 + i * 0.001);
+            QCoreApplication::processEvents();
+            us.push_back(double(clock.nsecsElapsed()) / 1000 / n);
+        }
+        std::sort(us.begin(), us.end());
+        WARN(interval_name(iv).toStdString() << " chart, " << rig.hist.snapshot(key)->bars.size() << " history bars: " << us[us.size() / 2]
+                                             << " us per live trade (median of " << us.size() << ")");
+        rig.hist.close(key);
+    }
 }
 
 TEST_CASE("the user db's v3 migration drops order_op.perm_id and keeps the journal's rows", "[store][journal]") {
