@@ -32,6 +32,7 @@ What the brokers document (checked 2026-12-16):
   2 × ATR. The multiples are in Settings → Trading.
 - **Dragging a working line.** A Settings → Trading switch, default: ask before sending the modify.
 - **Time in force.** Day for all three orders. GTC was offered and declined; the app warns before the close instead.
+  *[0024](0024-add-exits.md) (2026-12-29) plans adding exits to a position already held, so also the next day.*
 - **Stop leg.** Stop or stop-limit. No trailing stop.
 - **Entry.** Limit, stop or market.
 - **Live accounts.** The same gate as any order: trading on for the account and `live_signed_off=true`.
