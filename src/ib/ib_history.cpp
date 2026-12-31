@@ -487,7 +487,10 @@ void IbHistoryProvider::request_range(const FetchPtr& f, const ResolvedContract&
         done(r);
         return;
     }
-    const QString bars = bar_size(f->iv), dur = duration(from, end, f->iv), end_s = end_time(end);
+    // IB counts a duration in trading days back from the end, so "1 D" up to a morning may leave out the day before: a short
+    // range of daily bars asks for one day more. Bars before `from` are left out of the answer.
+    const Millis spare = f->iv == SourceInterval::D1 && end - from < 300LL * kDayMs ? kDayMs : 0;
+    const QString bars = bar_size(f->iv), dur = duration(from - spare, end, f->iv), end_s = end_time(end);
     const ibproto::Contract c = rc.contract;
     const QString key = QString("hist|%1|%2|%3|%4|TRADES").arg(c.con_id).arg(bars, end_s, dur);
     const QUrl url = transport_->prepare(

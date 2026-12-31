@@ -996,6 +996,12 @@ BarSeriesPtr HistoryService::build(const SeriesKey& key, Millis from, const Inst
     return s;
 }
 
+Millis HistoryService::daily_bar_start(const QString& exchange, Millis t) const {
+    const QDate date = cal_.trading_date(exchange, t);
+    const Millis bar = cal_.daily_bar_time(exchange, date);
+    return bar <= t ? bar : cal_.daily_bar_time(exchange, date.addDays(-1));
+}
+
 void HistoryService::load(const SeriesKey& key) {
     Millis from, rec_from = 0, rec_to = 0;
     {
@@ -1037,13 +1043,43 @@ void HistoryService::load(const SeriesKey& key) {
         missing = subtract({from, now}, covered);
         // Skip a tiny tail gap: re-opening is served from the store (design §20.3); the live feed
         // fills the newest minutes.
-        const qint64 min_tail = src == SourceInterval::D1 ? 6LL * 3600000 : 5LL * 60000;
+        const bool daily = src == SourceInterval::D1;
+        const qint64 min_tail = daily ? 6LL * 3600000 : 5LL * 60000;
+        const auto regular = daily ? cal_.calendar(in.exchange, SessionMode::Regular) : trading::time::SessionCalendar();
+        // A session that ended in the gap: its daily bar was last asked for before that, and may hold only a part of it.
+        auto session_ended = [&](const Range& r) {
+            auto inst = regular.instance_at(r.from);
+            if (!inst) inst = regular.next_start_at_or_after(r.from);
+            return inst && inst->end <= r.to;
+        };
         missing.erase(std::remove_if(missing.begin(), missing.end(),
-                                     [&](const Range& r) { return r.to >= now - 1000 && r.to - r.from < min_tail && r.from > from; }),
+                                     [&](const Range& r) {
+                                         return r.to >= now - 1000 && r.to - r.from < min_tail && r.from > from && !(daily && session_ended(r));
+                                     }),
                       missing.end());
+        if (daily) {
+            // Parts of a session kept as its daily bar by a build that never asked for them again: from the oldest on, in one request.
+            bool repaired;
+            {
+                std::lock_guard lock(m_);
+                repaired = daily_repaired_.contains(sid);
+            }
+            if (!repaired)
+                for (const auto& b : store_.read_bars(sid, from - kDay, now))
+                    if (is_provisional(b) && b.t_end <= now - kFinaliseMs) {
+                        missing.push_back({b.t, now});
+                        break;
+                    }
+            // Providers give the bars that start inside the range, and a daily bar starts at the open: a range that begins
+            // later in the day would leave out the very bar it is for.
+            for (auto& r : missing) r.from = daily_bar_start(in.exchange, r.from);
+        }
         // A reconciliation range is fetched again whatever its coverage says (even a short tail).
         if (rec_to > rec_from) {
-            missing.push_back({std::max(rec_from, from), std::min(rec_to, now)});
+            const Millis start = std::max(rec_from, from);
+            missing.push_back({daily ? daily_bar_start(in.exchange, start) : start, std::min(rec_to, now)});
+        }
+        if (missing.size() > 1) {
             std::sort(missing.begin(), missing.end(), [](const Range& a, const Range& b) { return a.from < b.from; });
             QVector<Range> merged;
             for (const auto& r : missing) {
@@ -1144,6 +1180,10 @@ void HistoryService::load(const SeriesKey& key) {
                     s->start_of_history = first && first->t > f + 7 * kDay;
                 }
                 publish_snapshot(key, snap, revised);
+                if (src == SourceInterval::D1 && last_error->load() == int(FetchError::None) && !unsaved->load()) {
+                    std::lock_guard lock(m_);
+                    daily_repaired_.insert(sid);
+                }
                 if (last_error->load() != int(FetchError::None)) fail(key, fetch_error_text(FetchError(last_error->load())));
                 else if (unsaved->load())
                     fail(key, tr("Prices were received but could not be saved, because another program is using the price cache. They "

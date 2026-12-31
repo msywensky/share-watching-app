@@ -350,6 +350,37 @@ TEST_CASE("charts opened together share one multi-symbol bars request", "[alpaca
     CHECK(got["SYNC"].error == market::FetchError::NoData);  // nothing traded: not an unknown symbol
 }
 
+TEST_CASE("Alpaca daily bars are asked for from midnight, where it stamps them", "[alpaca][history]") {
+    TempStores ts;
+    market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
+    auto t = std::make_unique<FakeHttp>();
+    auto shared = t->shared;
+    // As documented: only bars stamped at or after `start`, which is inclusive. Midnight in New York is 05:00 UTC in November.
+    shared->handler = [](const market::HttpRequest& r) {
+        const auto start = QDateTime::fromString(QUrlQuery(r.url).queryItemValue("start"), Qt::ISODate);
+        QStringList bars;
+        for (const char* day : {"2025-11-24", "2025-11-25"}) {
+            const QString at = QString("%1T05:00:00Z").arg(day);
+            if (QDateTime::fromString(at, Qt::ISODate) >= start) bars << QString(R"({"t":"%1","o":5,"h":6,"l":4,"c":5.5,"v":10})").arg(at);
+        }
+        return http(200, QString(R"({"bars":{"SYNA":[%1]},"next_page_token":null})").arg(bars.join(',')).toUtf8());
+    };
+    alpaca::AlpacaRest rest(alpaca_test_config(), std::move(t));
+    alpaca::AlpacaHistoryProvider hist(rest, cal);
+    auto days = [&](Millis from) {
+        std::optional<market::FetchResult> r;
+        hist.fetch(stock(0, "SYNA"), SourceInterval::D1, from, utc(2025, 11, 25, 22), market::Interactive, [&](market::FetchResult x) { r = x; });
+        wait_for([&] { return r.has_value(); });
+        REQUIRE(r);
+        QVector<Millis> out;
+        for (const auto& b : r->bars) out << b.t;
+        return out;
+    };
+    const Millis monday = cal.daily_bar_time("US", QDate(2025, 11, 24)), tuesday = cal.daily_bar_time("US", QDate(2025, 11, 25));
+    CHECK(days(monday) == QVector<Millis>{monday, tuesday});
+    CHECK(days(monday + 60000) == QVector<Millis>{tuesday});
+}
+
 TEST_CASE("a 403 marks the feed not entitled and later fetches fail without a request", "[alpaca][history][entitlement]") {
     TempStores ts;
     market::MarketCalendar cal(*ts.market, SWA_TEST_TZDATA);
