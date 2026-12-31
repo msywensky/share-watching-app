@@ -1348,8 +1348,10 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
         if (is_new) evs.push_back({trading::data::DataEventType::BarOpen, to_ntf(cur, false)});
         else if (idx == int(lbs.size()) - 1) evs.push_back({trading::data::DataEventType::BarUpdate, to_ntf(cur, false)});
         auto s = std::make_shared<BarSeries>(*e.snap);
-        // Placeholders the live feed has overtaken give way to the live bars.
-        while (!s->bars.isEmpty() && is_placeholder(s->bars.back()) && !lbs.isEmpty() && s->bars.back().t >= lbs.front().t) {
+        // Placeholders the live feed has overtaken give way to the live bars. Read with constLast(): `bars` is shared with
+        // the snapshot before it, and back() would copy the whole history on every trade.
+        while (!s->bars.isEmpty() && is_placeholder(s->bars.constLast()) && !lbs.isEmpty() &&
+               s->bars.constLast().t >= lbs.constFirst().t) {
             --s->missing_slots;
             s->bars.removeLast();
         }
