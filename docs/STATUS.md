@@ -109,7 +109,7 @@ checked against a live broker, unless the row says so.
 | Order ticket: option lists | Buy call and Buy put on the chart's menu; expiry and strike lists on new option orders (0014, 2026-12-28) | Built (`feat/chart-buy-options`) against the demo broker | — | Owner's paper check on IB: open a call and a put from a chart, change the strike and the expiry, and send one |
 | Add exits X0 | Decisions and documents: the plan, decision 0024, the mockup (`docs/mockups/add-exits.html`) | Accepted (owner, 2026-12-30): scope decided 2026-12-29; mockup approved with 0024's "The mockup's choices" | — | — |
 | Add exits X1 | Paper spikes: a pair with no parent on IB (stock, option, option with conditions); Alpaca `oco`; the next morning | Not started | — | Needs the owner's go-ahead: it places paper orders and sells one share short on Alpaca paper |
-| Add exits X2 | The pair in the order service and journal; `closes_only`; demo broker; conformance | Not started | — | Can start before X1. `user_version` 7, or 8 if AB3 merges first |
+| Add exits X2 | The pair in the order service and journal; `closes_only`; demo broker; conformance | Built (`feat/add-exits-x2`) against the demo broker; no UI, so nothing changes in the app yet (0024 "X2 as built"). Trading-safety review done, its fixes in | — | `user_version` is 7, so AB3 takes 8 |
 | Add exits X3 | IB: `dispatch_exits`, stock and option pairs | Not started | — | Waits on X1's IB answers |
 | Add exits X4 | Alpaca: stock pairs (`oco`) | Not started | — | Waits on X1's Alpaca answers |
 | Add exits X5 | The Add exits window, the Orders panel, Modify for an option-price stop | Not started | — | — |

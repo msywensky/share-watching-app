@@ -145,6 +145,13 @@ struct BrokerCapabilities {
     // Decision 0020: the ways this router holds an option bracket's exits. Empty: no option brackets. Underlying needs
     // conditional_exits too.
     QSet<OptionBracketMode> option_bracket_modes;
+    // Decision 0024: the router takes a take profit and a stop loss for a stock or ETF position already held, in one
+    // dispatch_exits, and cancels the one when the other fills. The same for a long option, in the ways named here (empty:
+    // none). Whether the option-price way is for paper accounts only is premium_option_brackets_paper_only, as for brackets.
+    bool exit_pairs{false};
+    QSet<OptionBracketMode> option_exit_modes;
+    // How far a pair's stop must be from its take profit and from the market, in price (Alpaca's OCO rule); 0: no such rule.
+    double min_oco_stop_distance{0};
     // The broker takes an open-or-close intent with each option order (Alpaca's position_intent). The order service then
     // never guesses one: an option order is refused while the positions aren't loaded, or are older than a fill on that
     // contract (Alpaca plan, decision 7).
@@ -302,6 +309,15 @@ struct OrderRequest {
     // by the confirmation's hash and journaled, so a restart and an amend know the bracket's kind without guessing it from
     // the triggers.
     ExitBasis exit_basis{ExitBasis::Own};
+    // Decision 0024: a take profit or a stop loss for a position already held, one of a pair with no entry. On both orders of
+    // the pair, or neither: a bracket whose entry is missing doesn't have it, so it is never taken for a pair. Bound by the
+    // confirmation's hash and journaled.
+    bool exits_only{false};
+    // Decision 0024: one exit alone, for a position already held. The order is refused unless it closes that position and
+    // fits in what is free to close, at the confirmation, at submit and at every later change (close.only), so it can never
+    // open one; a limit the market has already reached is refused (that is a close now); and an option's may wait for its
+    // underlying's price. Bound by the hash and journaled. The app's own rule: a router needs nothing from it.
+    bool closes_only{false};
 };
 
 // What is wrong with three requests as one bracket's entry, take profit and stop loss, or "" (decision 0020, "Allowed
@@ -309,6 +325,12 @@ struct OrderRequest {
 // for an option); no trigger on the entry; the exits on the other side; and the exits' types and triggers the basis calls
 // for. An option bracket buys to open at a limit or at the market. The contract, quantity and ids are the router's checks.
 QString bracket_shape_problem(const OrderRequest& entry, const OrderRequest& take_profit, const OrderRequest& stop_loss);
+
+// What is wrong with two requests as the exits of a position already held, or "" (decision 0024): both marked exits_only, with
+// no parent; their roles; one contract, side and basis; and the types and triggers the basis calls for, as a bracket's exits
+// have them. An option's exits sell it. `as_placed`: their quantities are equal too. Not asked of a pair that is working,
+// because a broker may lower one order's quantity as the other fills.
+QString exits_shape_problem(const OrderRequest& take_profit, const OrderRequest& stop_loss, bool as_placed = true);
 
 struct OrderPreview {
     bool ok{false};
@@ -476,6 +498,18 @@ public:
         const DispatchResult no{false, {}, QStringLiteral("This broker doesn't take bracket orders here.")};
         done({no, no, no});
     }
+    // Decision 0024: a take profit and a stop loss for a position already held, linked so that one filled cancels the other
+    // (and one partly filled leaves no more than the rest to the other). Refused unless exits_shape_problem finds nothing and
+    // op_problem passes both; then neither is written. **The take profit is never sent when the stop loss isn't**: the
+    // router writes the stop loss first, or both in one message. The other way round can happen (the connection drops after
+    // the stop): the stop then works alone, and only the take profit is refused. `done` is called once, with the results in
+    // the order take profit, stop loss. Default (a router without exit_pairs and option_exit_modes): both refused.
+    virtual void dispatch_exits(const OrderOp& take_profit, const OrderOp& stop_loss,
+                                std::function<void(QVector<DispatchResult>)> done) {
+        (void)take_profit, (void)stop_loss;
+        const DispatchResult no{false, {}, QStringLiteral("This broker doesn't take a linked take profit and stop loss here.")};
+        done({no, no});
+    }
     // Open orders, completed orders (where supported) and executions, published on the topics; then `done`.
     virtual void reconcile(std::function<void(ReconcileResult)> done) = 0;
     // The app's orders that OrderService holds as not ended on this broker (working, pending, or Unknown and unresolved;
@@ -490,6 +524,9 @@ public:
         QString broker_order_id;
         BracketRole bracket_role{BracketRole::None};
         QString parent_ref;  // an exit's entry: the router names the bracket's legs by it after a restart
+        // Decision 0024: one of a pair with no entry (parent_ref is empty). Its stop loss is named by the take profit's ref.
+        bool exits_only{false};
+        QString take_profit_ref;
     };
     virtual void watch_orders(const QVector<WatchedOrder>& orders) { (void)orders; }
 };

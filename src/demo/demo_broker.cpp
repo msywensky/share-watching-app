@@ -73,6 +73,11 @@ market::BrokerCapabilities DemoBroker::capabilities() const {
     c.conditional_exits = opts_.conditional_exits;  // tests only (B10)
     if (opts_.conditional_exits) c.option_bracket_modes.insert(market::OptionBracketMode::Underlying);
     if (opts_.premium_option_brackets) c.option_bracket_modes.insert(market::OptionBracketMode::Premium);
+    c.exit_pairs = opts_.exit_pairs;  // 0024: the same ways for a position already held
+    if (opts_.exit_pairs) c.option_exit_modes = c.option_bracket_modes;
+    c.min_oco_stop_distance = opts_.min_oco_stop_distance;
+    c.option_one_side = opts_.option_one_side;
+    c.premium_option_brackets_paper_only = opts_.premium_paper_only;
     return c;
 }
 
@@ -286,6 +291,8 @@ void DemoBroker::tick() {
         if (o.state == OrderState::Working || o.state == OrderState::PartiallyFilled) ids.push_back(id);
     for (const auto& id : ids) {
         auto& o = orders_[id];
+        // The other exit of its group may have filled earlier in this round, and ended this one.
+        if (!(o.state == OrderState::Working || o.state == OrderState::PartiallyFilled)) continue;
         const auto q = quote(o.request.instrument);
         if (!q) continue;
         const auto [bid, ask] = *q;
@@ -351,32 +358,82 @@ DemoBroker::Order DemoBroker::place_order(const market::OrderOp& op) {
 
 void DemoBroker::dispatch_bracket(const market::OrderOp& entry, const market::OrderOp& take_profit, const market::OrderOp& stop_loss,
                                   std::function<void(QVector<market::DispatchResult>)> done) {
-    QVector<market::OrderOp> ops{entry, take_profit, stop_loss};
-    auto all = [](const QString& why) {
-        const market::DispatchResult no{false, {}, why};
-        return QVector<market::DispatchResult>{no, no, no};
-    };
-    if (faults_.refuse_dispatch) {
-        done(all("refused by the demo broker (test)"));
-        return;
-    }
+    const QVector<market::OrderOp> ops{entry, take_profit, stop_loss};
+    group_dispatch(ops, [this, ops, done] { dispatch_bracket_now(ops, done); }, done);
+}
+
+void DemoBroker::dispatch_exits(const market::OrderOp& take_profit, const market::OrderOp& stop_loss,
+                                std::function<void(QVector<market::DispatchResult>)> done) {
+    const QVector<market::OrderOp> ops{take_profit, stop_loss};
+    group_dispatch(ops, [this, ops, done] { dispatch_exits_now(ops, done); }, done);
+}
+
+namespace {
+QVector<market::DispatchResult> none_sent(qsizetype n, const QString& why) {
+    return QVector<market::DispatchResult>(n, market::DispatchResult{false, {}, why});
+}
+}  // namespace
+
+void DemoBroker::group_dispatch(const QVector<market::OrderOp>& ops, std::function<void()> now,
+                                const std::function<void(QVector<market::DispatchResult>)>& done) {
+    if (faults_.refuse_dispatch) return done(none_sent(ops.size(), "refused by the demo broker (test)"));
     if (faults_.hold_dispatch) return;
-    if (faults_.delay_dispatch_ms > 0) {
-        QTimer::singleShot(faults_.delay_dispatch_ms, this, [this, ops, done] { dispatch_bracket_now(ops, done); });
-        return;
+    if (faults_.delay_dispatch_ms > 0) QTimer::singleShot(faults_.delay_dispatch_ms, this, std::move(now));
+    else now();
+}
+
+QString DemoBroker::group_problem(const QVector<market::OrderOp>& ops) const {
+    // All of a group or none: the first order that can't be written refuses them all, with its reason.
+    for (const auto& op : ops)
+        if (const QString why = market::op_problem(op, generation_, {}, now_ms(), op.deadline,
+                                                   QObject::tr("The order waited too long and was not sent."), opts_.conditional_exits);
+            !why.isEmpty())
+            return why;
+    return {};
+}
+
+void DemoBroker::dispatch_exits_now(QVector<market::OrderOp> ops, std::function<void(QVector<market::DispatchResult>)> done) {
+    if (!running_) return done(none_sent(2, "not connected"));
+    QString shape = market::exits_shape_problem(ops[0].request, ops[1].request);
+    if (shape.isEmpty() && ops[0].request.bracket_id.isEmpty()) shape = QStringLiteral("nothing links the two");
+    if (shape.isEmpty()) {
+        const auto caps = capabilities();
+        const auto basis = ops[0].request.exit_basis;
+        const bool held = !ops[0].request.instrument.is_option() ? caps.exit_pairs
+                          : basis == market::ExitBasis::Underlying ? caps.option_exit_modes.contains(market::OptionBracketMode::Underlying)
+                                                                   : caps.option_exit_modes.contains(market::OptionBracketMode::Premium);
+        if (!held) shape = QStringLiteral("the demo broker doesn't hold this kind of exits");
     }
-    dispatch_bracket_now(ops, done);
+    if (!shape.isEmpty()) return done(none_sent(2, "not exits the demo broker takes: " + shape));
+    if (const QString why = group_problem(ops); !why.isEmpty()) return done(none_sent(2, why));
+    if (faults_.bracket_refuse_leg == 2) return done(none_sent(2, "refused by the demo broker (test)"));  // no stop, so no target
+    // The stop loss first, so that whatever happens between the two leaves the stop.
+    QVector<market::DispatchResult> rs(2);
+    QStringList ids;
+    for (const int k : {1, 0}) {
+        ++dispatched_;
+        if (faults_.bracket_refuse_leg == 1 && k == 0) {
+            --dispatched_;
+            rs[k] = {false, {}, "refused by the demo broker (test)"};
+            continue;
+        }
+        const Order x = place_order(ops[k]);
+        orders_[x.id].oca = ops[k].request.bracket_id;
+        if (faults_.reject_exit == k + 1) orders_[x.id].state = OrderState::Rejected;
+        rs[k] = {true, x.id, {}};
+        ids << x.id;
+    }
+    if (faults_.bracket_short_results) rs.resize(1);
+    done(rs);
+    if (!faults_.drop_acks)
+        later([this, ids] {
+            for (const auto& id : ids)
+                if (auto it = orders_.find(id); it != orders_.end()) publish_order(it->second);
+        });
 }
 
 void DemoBroker::dispatch_bracket_now(QVector<market::OrderOp> ops, std::function<void(QVector<market::DispatchResult>)> done) {
-    auto all = [](const QString& why) {
-        const market::DispatchResult no{false, {}, why};
-        return QVector<market::DispatchResult>{no, no, no};
-    };
-    if (!running_) {
-        done(all("not connected"));
-        return;
-    }
+    if (!running_) return done(none_sent(3, "not connected"));
     // Decision 0020: only the shapes the app places, and an option's exits only in a mode this broker offers.
     QString shape = market::bracket_shape_problem(ops[0].request, ops[1].request, ops[2].request);
     if (shape.isEmpty() && ops[0].request.instrument.is_option()) {
@@ -386,18 +443,8 @@ void DemoBroker::dispatch_bracket_now(QVector<market::OrderOp> ops, std::functio
             (basis == market::ExitBasis::Premium && !modes.contains(market::OptionBracketMode::Premium)))
             shape = QStringLiteral("the demo broker doesn't hold this kind of option exit");
     }
-    if (!shape.isEmpty()) {
-        done(all("not a bracket the demo broker takes: " + shape));
-        return;
-    }
-    // All three or none: the first leg that can't be written refuses the three, with its reason.
-    for (const auto& op : ops)
-        if (const QString why = market::op_problem(op, generation_, {}, now_ms(), op.deadline,
-                                                   QObject::tr("The order waited too long and was not sent."), opts_.conditional_exits);
-            !why.isEmpty()) {
-            done(all(why));
-            return;
-        }
+    if (!shape.isEmpty()) return done(none_sent(3, "not a bracket the demo broker takes: " + shape));
+    if (const QString why = group_problem(ops); !why.isEmpty()) return done(none_sent(3, why));
     dispatched_ += 3;
     Order e = place_order(ops[0]);
     QVector<market::DispatchResult> rs{{true, e.id, {}}};
@@ -440,6 +487,12 @@ bool DemoBroker::held(const Order& o) const {
 }
 
 double DemoBroker::exit_capacity(const Order& o) const {
+    if (o.request.exits_only) {
+        // The exits of a position held (0024) sell or buy back what is held, and no more: they never open the other side.
+        const auto h = holdings_.find(o.request.instrument.code);
+        const double held = h == holdings_.end() ? 0 : o.request.side == Side::Sell ? h->second.qty : -h->second.qty;
+        return std::clamp(held, 0.0, std::max(0.0, o.request.quantity - o.filled));
+    }
     if (o.parent_id.isEmpty()) return o.request.quantity - o.filled;
     const auto p = orders_.find(o.parent_id);
     if (p == orders_.end()) return 0;
@@ -529,6 +582,14 @@ void DemoBroker::execute(Order& o, double qty, double price) {
         publish_order(snapshot);
         publish_positions();
     });
+    // Exits with no entry (0024): what one fills in part comes off the other, as IB's OCA type 2 does.
+    if (o.request.exits_only && o.state == OrderState::PartiallyFilled)
+        for (auto& [id, x] : orders_)
+            if (x.id != o.id && x.oca == o.oca && (x.state == OrderState::Working || x.state == OrderState::PartiallyFilled)) {
+                x.request.quantity = std::max(x.filled, x.request.quantity - qty);
+                const Order snapshot = x;
+                later([this, snapshot] { publish_order(snapshot); });
+            }
     // One exit filled cancels the other (OCO), reported after the fill.
     if (o.state == OrderState::Filled && !o.oca.isEmpty())
         for (auto& [id, x] : orders_)

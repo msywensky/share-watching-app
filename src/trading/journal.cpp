@@ -132,6 +132,9 @@ QJsonObject request_to_json(const market::OrderRequest& r) {
     // Decision 0020: an option bracket's legs say what their exits' prices are in. Written only there, so a stock's
     // payload, and its hash, is as before.
     if (r.exit_basis != market::ExitBasis::Own) o["exit_basis"] = market::exit_basis_key(r.exit_basis);
+    // Decision 0024: one of a pair of exits without an entry. Written only there, so every other payload is as before.
+    if (r.exits_only) o["exits_only"] = true;
+    if (r.closes_only) o["closes_only"] = true;
     return o;
 }
 
@@ -176,6 +179,8 @@ market::OrderRequest request_from_json(const QJsonObject& o) {
     r.bracket_role = market::bracket_role_from_key(o["bracket_role"].toString());
     r.bracket_id = o["bracket_id"].toString();
     r.parent_ref = o["parent_ref"].toString();
+    r.exits_only = o["exits_only"].toBool();
+    r.closes_only = o["closes_only"].toBool();
     if (o.contains("trigger")) r.trigger = trigger_from_json(o["trigger"].toObject());
     // Decision 0020. An option bracket's leg without the key was written before premium exits existed, when only B10 could
     // write one: its exits waited for the underlying. Whether its group really has that shape is checked where it is used
@@ -351,6 +356,7 @@ QVector<JournalOrder> replay(store::Db& db, store::Stmt ops, const QString& whic
                              const std::function<void(store::Stmt&, const QVector<QString>&)>& bind_events, bool* failed) {
     bool broke_off = false;
     std::map<QString, JournalOrder> orders;
+    std::map<QString, QString> cancels;  // per order: the op id of its last cancel
     QVector<QString> order;  // first-seen order
     {
         auto& s = ops;
@@ -377,6 +383,7 @@ QVector<JournalOrder> replay(store::Db& db, store::Stmt ops, const QString& whic
             }
             if (o.client_id.isEmpty() && !s.is_null(11)) o.client_id = s.text(11);
             o.last_op_kind = kind;
+            if (kind == "cancel") cancels[ref] = s.text(10);
             o.last_op_dispatched = !s.is_null(9);
             o.last_op_id = s.text(10);
             o.updated_at = std::max(o.updated_at, s.i64(8));
@@ -390,7 +397,7 @@ QVector<JournalOrder> replay(store::Db& db, store::Stmt ops, const QString& whic
     {
         auto s = db.prepare(
             "SELECT order_ref, source, state, broker_status, exec_id, qty, price, commission, at, raw_json, broker_order_id, "
-            "perm_ref, corrects, account, filled FROM order_event WHERE " + which_events + " ORDER BY id");
+            "perm_ref, corrects, account, filled, op_id FROM order_event WHERE " + which_events + " ORDER BY id");
         bind_events(s, order);
         std::map<QString, std::map<QString, market::Execution>> execs;
         std::map<QString, std::map<QString, double>> commissions;
@@ -429,6 +436,10 @@ QVector<JournalOrder> replay(store::Db& db, store::Stmt ops, const QString& whic
                 bool worked = false;  // a report of an order still working
                 if (!s.is_null(2))
                     if (auto st = market::order_state_from_key(s.text(2))) {
+                        // The app's own word that the order is live after its last cancel (OrderService::set_state, on_update).
+                        if (source == "local" && *st != OrderState::PendingCancel && *st != OrderState::Unknown &&
+                            !market::order_state_terminal(*st))
+                            if (const auto c = cancels.find(ref); c != cancels.end() && s.text(15) == c->second) o.cancel_undone = true;
                         const auto was = o.state;
                         const bool final_word = was == OrderState::Rejected && !o.state_from_error;
                         apply(o, *st, source);

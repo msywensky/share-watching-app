@@ -137,6 +137,12 @@ DROP VIEW IF EXISTS order_current;
 DROP TABLE IF EXISTS order_preview;
 ALTER TABLE watch_item DROP COLUMN instrument_id;
 CREATE INDEX order_event_state ON order_event(order_ref, id) WHERE state IS NOT NULL;
+)SQL",
+    // v7 (decision 0024, X2): no schema change. order_op.payload_json may now hold the two exits of a position already held,
+    // a bracket with no entry (`exits_only`). A build from before reads one as a bracket that lost its entry, and doesn't
+    // warn that cancelling it leaves the position with no exit; it refuses trading on a file newer than it knows.
+    R"SQL(
+SELECT 1;
 )SQL"};
 
 

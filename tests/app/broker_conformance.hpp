@@ -156,6 +156,32 @@ inline QVector<swa::market::DispatchResult> dispatch_bracket(BrokerTarget& t, co
     return *r;
 }
 
+// Exits for a position already held (0024), one share: a sell limit take profit at `target`, a sell stop at `stop`.
+inline std::array<swa::market::OrderOp, 2> exits_ops(BrokerTarget& t, const swa::market::BrokerContract& bc, double target, double stop) {
+    const auto b = bracket_ops(t, bc, target, target, stop);
+    std::array<swa::market::OrderOp, 2> ops{b[1], b[2]};
+    for (auto& op : ops) {
+        op.request.parent_ref.clear();
+        op.request.exits_only = true;
+    }
+    return ops;
+}
+
+inline QVector<swa::market::DispatchResult> dispatch_exits(BrokerTarget& t, const std::array<swa::market::OrderOp, 2>& ops) {
+    std::optional<QVector<swa::market::DispatchResult>> r;
+    int calls = 0;
+    t.router->dispatch_exits(ops[0], ops[1], [&](QVector<swa::market::DispatchResult> d) {
+        r = d;
+        ++calls;
+    });
+    REQUIRE(wait([&] { return r.has_value(); }));
+    spin(20);
+    CHECK(calls == 1);  // `done` runs once, with both results
+    REQUIRE(r->size() == 2);
+    CHECK_FALSE(((*r)[0].sent && !(*r)[1].sent));  // the take profit is never sent when the stop loss isn't
+    return *r;
+}
+
 inline bool exec_for_ref(const Recorder& rec, const QString& ref) {
     for (const auto& x : rec.execs)
         if (x.order_ref == ref) return true;
@@ -476,6 +502,93 @@ inline void broker_conformance(BrokerTarget& t) {
                 REQUIRE(cf::wait([&] { return rec.state(refs[1]) == OrderState::Cancelled; }));
                 CHECK_FALSE(cf::exec_for_ref(rec, refs[1]));
             }
+        }
+    }
+
+    // Exits for a position already held (0024).
+    if (!caps.exit_pairs) {
+        SECTION("a pair of exits is refused whole where the router doesn't link them") {
+            const auto xbc = cf::resolve(t);
+            const auto ops = cf::exits_ops(t, xbc, xbc.ladder.step(t.working_price, 20), xbc.ladder.step(t.working_price, -5));
+            for (const auto& r : cf::dispatch_exits(t, ops)) CHECK_FALSE(r.sent);
+            spin(100);
+            for (const auto& op : ops) CHECK_FALSE(rec.state(op.request.order_ref).has_value());
+        }
+    } else {
+        SECTION("exits for a position held: sent as a pair, one's fill ends the other, never the target without the stop") {
+            REQUIRE(t.stop_working_price > t.working_price);
+            REQUIRE(t.fill);
+            const auto xbc = cf::resolve(t);
+            const double target = t.stop_working_price, stop = xbc.ladder.step(t.working_price, -5);
+            auto ops = cf::exits_ops(t, xbc, target, stop);
+            const std::array<QString, 2> refs{ops[0].request.order_ref, ops[1].request.order_ref};
+            auto nothing_written = [&] {
+                for (const auto& r : cf::dispatch_exits(t, ops)) CHECK_FALSE(r.sent);
+                spin(100);
+                for (const auto& ref : refs) CHECK_FALSE(rec.state(ref).has_value());
+            };
+            // Both working, with the broker's ids.
+            auto working = [&] {
+                const auto rs = cf::dispatch_exits(t, ops);
+                std::array<QString, 2> ids;
+                for (int k = 0; k < 2; ++k) {
+                    REQUIRE(rs[k].sent);
+                    REQUIRE(cf::wait([&] { return rec.state(refs[k]) == OrderState::Working; }));
+                    ids[k] = rs[k].broker_order_id.isEmpty() ? rec.broker_id_of(refs[k]) : rs[k].broker_order_id;
+                }
+                return ids;
+            };
+            SECTION("either one that can't be written refuses both") {
+                const int k = GENERATE(0, 1);
+                ops[k].still_valid = [] { return QString("changed while it waited (test)"); };
+                nothing_written();
+            }
+            SECTION("two that aren't a pair are refused") {
+                const int how = GENERATE(0, 1, 2, 3);
+                if (how == 0) ops[0].request.exits_only = false;
+                if (how == 1) ops[0].request.quantity = 2;
+                if (how == 2) ops[1].request.bracket_id = "another";
+                if (how == 3) ops[0].request.bracket_id = ops[1].request.bracket_id = QString();
+                nothing_written();
+            }
+            SECTION("the target's fill cancels the stop") {
+                const auto ids = working();
+                t.fill(ids[0], refs[0], 1, target);
+                REQUIRE(cf::wait([&] { return rec.state(refs[0]) == OrderState::Filled; }));
+                REQUIRE(cf::wait([&] { return rec.state(refs[1]) == OrderState::Cancelled; }));
+                CHECK_FALSE(cf::exec_for_ref(rec, refs[1]));
+            }
+            SECTION("the stop's fill cancels the target") {
+                const auto ids = working();
+                t.fill(ids[1], refs[1], 1, stop);
+                REQUIRE(cf::wait([&] { return rec.state(refs[1]) == OrderState::Filled; }));
+                REQUIRE(cf::wait([&] { return rec.state(refs[0]) == OrderState::Cancelled; }));
+                CHECK_FALSE(cf::exec_for_ref(rec, refs[0]));
+            }
+            SECTION("a cancel of one ends it, and the other as the router says") {
+                const auto ids = working();
+                OrderOp cancel = ops[0];
+                cancel.op_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                cancel.kind = OrderOp::Cancel;
+                cancel.broker_order_id = ids[0];
+                REQUIRE(cf::dispatch(t, cancel).sent);
+                REQUIRE(cf::wait([&] { return rec.state(refs[0]) == OrderState::Cancelled; }));
+                if (caps.exit_cancel_cancels_other) REQUIRE(cf::wait([&] { return rec.state(refs[1]) == OrderState::Cancelled; }));
+                CHECK(rec.execs.empty());
+            }
+        }
+    }
+    if (caps.options && !caps.option_exit_modes.contains(OptionBracketMode::Premium)) {
+        SECTION("a pair on an option's own price is refused whole where the router doesn't offer it") {
+            const auto obc = cf::resolve(t, t.option);
+            auto ops = cf::exits_ops(t, obc, obc.ladder.step(t.option_working_price, 20), obc.ladder.step(t.option_working_price, -5));
+            for (auto& op : ops) {
+                op.request.instrument = t.option;
+                op.request.exit_basis = ExitBasis::Premium;
+            }
+            for (const auto& r : cf::dispatch_exits(t, ops)) CHECK_FALSE(r.sent);
+            spin(100);
+            for (const auto& op : ops) CHECK_FALSE(rec.state(op.request.order_ref).has_value());
         }
     }
 

@@ -1,7 +1,7 @@
 # 0024: Add exits to a position already held
 
 Status: **accepted (owner, 2026-12-30).** The owner decided the scope on 2026-12-29 and approved the mockup with its choices on
-2026-12-30. Nothing is built. The plan and its phases X0 to X7 and X9 are in [`docs/add-exits-plan.md`](../add-exits-plan.md). The mockup is
+2026-12-30. X2 is built. The plan and its phases X0 to X7 and X9 are in [`docs/add-exits-plan.md`](../add-exits-plan.md). The mockup is
 [`docs/mockups/add-exits.html`](../mockups/add-exits.html). It adds what [0018](0018-bracket-orders.md),
 [0019](0019-alpaca-option-brackets.md) and [0020](0020-quick-trade-tp-sl.md) left for later: exits on a position that wasn't
 opened through a bracket, or whose exits have ended.
@@ -32,7 +32,7 @@ What the brokers document (checked 2026-12-29):
 - **A pair is a bracket without an entry, and says so.** Both orders carry `exits_only`, bound by the confirmation's hash and
   kept in the journal. A bracket that lost its entry is never taken for a pair.
 - **It can only close.** The quantity is never more than the position less what other closing orders hold, checked at the
-  confirmation, at submit and at the write. A single exit gets the same guarantee through `Draft::closes_only`.
+  confirmation, at submit and at the write. A single exit gets the same guarantee through `OrderRequest::closes_only`.
 - **The target is never sent when the stop isn't.** IB gets the stop first, and Alpaca gets both in one request.
 - **The broker holds the exits.** The app never re-sends, resizes or cancels one on its own.
 - **The same path as any order:** one confirmation that expires after 30 s, the journal before the dispatch, the one apply
@@ -57,6 +57,35 @@ Chosen in the mockup and accepted with it:
   Whichever of X2 and AB3 merges second takes 8.
 - An option-price stop can't be changed anywhere in the app today, a Quick Trade bracket's included. X5 lets the order ticket
   change it.
+
+## X2 as built
+
+The order path and the demo broker; nothing in the app offers it yet.
+- **A pair is found by its marks.** Both orders carry `exits_only`, share a `bracket_id`, and have no `parent_ref`. A group
+  with no entry where either mark is missing is a bracket that lost an order: it can be cancelled but not changed.
+- **The stop loss is sent first,** and the take profit never goes without it. If the broker takes only the stop, it stays
+  working and the app says so. Nothing is cancelled for the owner.
+- **The position is checked three times:** when the owner confirms, when it is sent, and when the router writes it.
+- **On a live account the quote is checked again at the write,** for both orders of a new pair and for a stop whose price
+  changes, a stop-limit's too. For stock-price exits that is the underlying's quote.
+- **A change needs both orders confirmed by the broker.** If one was refused or never confirmed, the other can only be
+  cancelled. After a partial fill the prices can still move; the quantity never can. A change sends the quantity again, so
+  it is refused (`close.over`) when what the order has left is more than is held and free: the other exit has just filled in
+  part and the app hasn't heard yet that the broker lowered this one, or the position was reduced elsewhere.
+- **Cancelling asks the same question on every broker that ends both,** whether by a linked group or by its order class. The
+  flag stays quiet about an exit the app was asked to cancel, after a restart too, but only if that cancel ended it: one that
+  was refused or came to nothing no longer counts. An exit the owner marks resolved is flagged as gone.
+- **An order the broker gave no answer for is never reported as not sent.** It is Unknown, and the owner is told to check.
+- **One exit alone** is an ordinary order with `closes_only` on its request, saved with it, so a later change is held to the
+  same rule, after a restart too. It is refused once the position is gone, turned round or
+  smaller. A take profit the market has already reached is refused on the estimated price; with no quote on paper it isn't.
+- **A stop loss the broker names only by its take profit** is matched to the pair (`match_exit`), ready for Alpaca in X4.
+- **Covered calls:** a bracket's or a pair's two exits now count once against the shares short calls need. They counted twice
+  before, for brackets as well, so a covered call could be warned about without cause.
+- **Reviewed for trading safety** (2026-12-30): five findings, all fixed above. Two of them have an older counterpart, which X2
+  leaves as it is: a filled bracket's exit can be sent again at its full size in the same short window after a partial fill,
+  and an ordinary closing stock order can be changed into an opening one after its position has gone.
+- `user_version` is 7. `position_info` is left for X5, where the window needs it.
 
 ## Still to be answered
 

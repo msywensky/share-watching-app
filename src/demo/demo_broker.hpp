@@ -46,6 +46,12 @@ public:
         // Tests: cancelling one exit cancels the other, the entry staying, as IB does with its OCA group
         // (BrokerCapabilities::exit_cancel_cancels_other).
         bool exit_cancel_cancels_other{false};
+        // Decision 0024: a linked take profit and stop loss for a position already held (dispatch_exits). A test turns it off
+        // to show the refusal. min_oco_stop_distance is the rule it reports (tests: as Alpaca's).
+        bool exit_pairs{true};
+        double min_oco_stop_distance{0};
+        bool option_one_side{false};             // tests: as IB, which refuses orders on both sides of one option
+        bool premium_paper_only{false};          // tests: option-price exits on paper accounts only, as IB says for now
     };
     struct Faults {
         bool drop_acks{false};       // no status after a place, amend or cancel (the order stays unacknowledged)
@@ -57,6 +63,8 @@ public:
         bool status_separate{false}; // trading gated by the router's own checks, not its status (as Alpaca's router is)
         bool keep_orphan_exits{false};  // a bracket entry that ends unfilled leaves its exits working (the app must cancel them)
         int bracket_refuse_leg{-1};     // a broker breaking all-or-none: this leg (0 entry, 1 target, 2 stop) refused, the others written
+                                        // (a pair with no entry: 1 leaves the stop alone; 2 refuses both, by dispatch_exits' contract)
+        int reject_exit{-1};            // a pair: both written, then the broker rejects this one (1 target, 2 stop) and keeps the other
         bool bracket_short_results{false};  // dispatch_bracket answers for the first two legs only (the third was written)
         int bracket_lose_leg{-1};           // this leg answered sent, with an id, but the broker never got it (a socket that lost it)
         bool reconcile_incomplete{false};   // a reconcile reports what it has but says it didn't finish (TWS timing out)
@@ -88,6 +96,8 @@ public:
     void dispatch(const market::OrderOp& op, std::function<void(market::DispatchResult)> done) override;
     void dispatch_bracket(const market::OrderOp& entry, const market::OrderOp& take_profit, const market::OrderOp& stop_loss,
                           std::function<void(QVector<market::DispatchResult>)> done) override;
+    void dispatch_exits(const market::OrderOp& take_profit, const market::OrderOp& stop_loss,
+                        std::function<void(QVector<market::DispatchResult>)> done) override;
     void reconcile(std::function<void(market::ReconcileResult)> done) override;
     void watch_orders(const QVector<WatchedOrder>& orders) override { watched_ = orders; ++watch_calls_; }
     const QVector<WatchedOrder>& watched() const { return watched_; }  // tests: the last list the order service gave
@@ -137,7 +147,10 @@ private:
     void execute(Order& o, double qty, double price);
     void dispatch_bracket_now(QVector<market::OrderOp> ops, std::function<void(QVector<market::DispatchResult>)> done);
     bool held(const Order& o) const;
-    double exit_capacity(const Order& o) const;  // what a bracket exit may still fill
+    double exit_capacity(const Order& o) const;  // what a bracket exit, or a held position's (0024), may still fill
+    void dispatch_exits_now(QVector<market::OrderOp> ops, std::function<void(QVector<market::DispatchResult>)> done);
+    void group_dispatch(const QVector<market::OrderOp>& ops, std::function<void()> now, const std::function<void(QVector<market::DispatchResult>)>& done);
+    QString group_problem(const QVector<market::OrderOp>& ops) const;  // why none of a group can be written now
     void parent_ended(const Order& parent);      // a bracket entry ended: cancel or shrink its exits
     Order place_order(const market::OrderOp& op);
     std::optional<std::pair<double, double>> quote(const Instrument& in) const;
