@@ -566,24 +566,29 @@ TEST_CASE("a scheduler destroyed with a reply on its way never sees it", "[sched
     // As a real transport's replies go with its network manager. FakeHttp's used to be held by the application: one
     // still on its way when a test ended reached the destroyed scheduler in a later test (RequestScheduler::finish).
     int answered = 0;
-    std::shared_ptr<FakeHttp::Shared> shared;
-    {
-        auto http = std::make_unique<FakeHttp>();
-        shared = http->shared;
-        shared->handler = [](const market::HttpRequest&) {
-            market::HttpResponse r;
-            r.status = 200;
-            return r;
-        };
-        shared->delay = [](const market::HttpRequest& r) { return r.url.path() == "/late" ? 40 : 0; };
-        qint64 clock = 1'000'000;
-        market::RequestScheduler s(std::move(http), market::SchedulerRules{}, [&clock] { return clock; });
-        s.submit(sched_req("soon"), [&](const market::HttpResponse& r) { answered += r.status == 200; });
-        REQUIRE(wait_until([&] { return answered == 1; }, 1000));  // a live transport answers
-        s.submit(sched_req("late"), [&](const market::HttpResponse&) { ++answered; });
-        REQUIRE(wait_until([&] { return shared->count() == 2; }, 1000));  // sent; its answer held for 40 ms
-    }  // the scheduler and its transport go, the answer still on its way
-    spin(100);
+    auto http = std::make_unique<FakeHttp>();
+    const auto shared = http->shared;
+    qint64 clock = 1'000'000;
+    std::unique_ptr<market::RequestScheduler> s;
+    shared->handler = [](const market::HttpRequest&) {
+        market::HttpResponse r;
+        r.status = 200;
+        return r;
+    };
+    shared->delay = [&s](const market::HttpRequest& r) {
+        if (r.url.path() != "/late") return 0;
+        // Sent, and its answer held for 40 ms: the scheduler and its transport go on the next turn of the event loop,
+        // before that answer however slow the machine is.
+        QTimer::singleShot(0, qApp, [&s] { s.reset(); });
+        return 40;
+    };
+    s = std::make_unique<market::RequestScheduler>(std::move(http), market::SchedulerRules{}, [&clock] { return clock; });
+    s->submit(sched_req("soon"), [&](const market::HttpResponse& r) { answered += r.status == 200; });
+    REQUIRE(wait_until([&] { return answered == 1; }, 1000));  // a live transport answers
+    s->submit(sched_req("late"), [&](const market::HttpResponse&) { ++answered; });
+    REQUIRE(wait_until([&] { return !s; }));
+    CHECK(shared->count() == 2);
+    spin(100);  // past the time of its answer
     CHECK(answered == 1);
 }
 

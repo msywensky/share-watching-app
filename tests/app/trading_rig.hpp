@@ -153,7 +153,9 @@ struct TradeRig {
         return d;
     }
     QVector<Issue> issues(const swa::orders::Draft& d) { return svc->validate(d); }
-    swa::orders::SubmitResult send(const swa::orders::Draft& d, const QSet<QString>& acks = {}) {
+    // Confirmed and handed to the router, with no turn of the event loop: a router that waits before it writes hasn't
+    // written yet when this returns, however slow the machine is.
+    swa::orders::SubmitResult submit(const swa::orders::Draft& d, const QSet<QString>& acks = {}) {
         QVector<Issue> list;
         auto c = svc->confirm(d, acks, &list);
         if (!c) {
@@ -162,7 +164,11 @@ struct TradeRig {
             r.message = "not confirmed: " + codes(list);
             return r;
         }
-        auto r = svc->submit(*c);
+        return svc->submit(*c);
+    }
+    // submit(), and time for the answer.
+    swa::orders::SubmitResult send(const swa::orders::Draft& d, const QSet<QString>& acks = {}) {
+        auto r = submit(d, acks);
         spin(30);
         return r;
     }
