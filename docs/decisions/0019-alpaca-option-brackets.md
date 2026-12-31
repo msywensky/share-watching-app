@@ -40,7 +40,7 @@ What Alpaca documents (checked 2026-12-21; the Create Order reference is dated 2
   The choice is bound into each bracket at confirmation.
 - **Day for every order.** At the close the stop expires and the app stops watching the target. The next session the
   app offers Send exits again, which opens a new confirmation. It never re-sends on its own.
-- **No OCO "Add exits"** for held stock in this plan.
+- **No OCO "Add exits"** for held stock in this plan. *It has its own since 2026-12-29: [0024](0024-add-exits.md).*
 - **Unchanged from 0018:**
   - the chart is the only entry point (for option brackets, [0020](0020-quick-trade-tp-sl.md) adds Quick Trade, with no
     chart open: the confirmation, the Orders dock and Send exits again must work without one);

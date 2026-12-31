@@ -988,6 +988,7 @@ ETF brackets. The hidden `[.screenshot]` "an option bracket draft on the underly
 ## Later (not in this plan)
 
 - GTC exits; trailing stops; brackets from the order ticket or Quick Trade; single orders from the chart menu (D7).
+- Exits on a position already held: planned in [`add-exits-plan.md`](add-exits-plan.md) (decision 0024). GTC was declined again there.
 - Option brackets on Alpaca (they would need exits held by the app; ruled out). Reopened by the owner on 2026-12-21:
   [`alpaca-bracket-orders-plan.md`](alpaca-bracket-orders-plan.md) (decision 0019).
 - Brackets on more than one entry, scaling out (two targets).

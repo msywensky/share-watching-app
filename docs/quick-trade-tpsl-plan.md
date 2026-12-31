@@ -583,7 +583,8 @@ Folded into AB7's session where it can be. From Quick Trade, with no chart of th
 
 ## Not in this plan
 
-- TP / SL on a sell or a short option; TP / SL added to a position already held (OCO "Add exits").
+- TP / SL on a sell or a short option; TP / SL added to a position already held (OCO "Add exits"):
+  the second is planned in [`add-exits-plan.md`](add-exits-plan.md) (decision 0024), with no link in Quick Trade.
 - Stock price on Alpaca (an app-watched underlying level: AB's "Later").
 - Trailing stops, GTC exits, one-click sending.
 - Modifying or cancelling working exits from the panel.

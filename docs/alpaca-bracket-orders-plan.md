@@ -378,7 +378,8 @@ Shared with B10: if B10 lands first, this shrinks to Alpaca's variations.
 
 ## Later (not in this plan)
 
-- OCO "Add exits" for held stock.
+- OCO "Add exits" for held stock: now planned in [`add-exits-plan.md`](add-exits-plan.md) (decision 0024). Its X9 uses this
+  plan's app-watched target (AB3, AB4) for pairs on Alpaca options.
 - GTC exits.
 - An app-held stop on the underlying's price.
 - Trailing stops.

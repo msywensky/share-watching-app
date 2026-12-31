@@ -19,6 +19,7 @@ Where each phase of the IB and Alpaca rebuild stands, what is still open, and wh
   0021, accepted 2026-12-23; it amends 0009).
 - **A chart in the watchlist**, phases W0 to W3: [`watchlist-chart-plan.md`](watchlist-chart-plan.md) (decisions in
   0022, accepted 2026-12-23).
+- **Add exits** to a held position, phases X0 to X7 and X9: [`add-exits-plan.md`](add-exits-plan.md) (decisions in 0024).
 - **Decisions** and deviations: [`decisions/`](decisions/) (0009 records the phase outcomes "as built").
 - **State** of each phase: this file. Update the row in the same change that changes the state.
 
@@ -105,7 +106,16 @@ checked against a live broker, unless the row says so.
 | Watchlist chart W2 | The chart in the watchlist: splitter, Chart button, follows the selected row, the default setup's indicators (read-only, no triggers); never trades or brackets | Built on main at 10665f8 (W1 and DE1 to DE6 merged), then merged with main at e50332a (DE7); suite green; code review done, its findings fixed | #116, 2026-12-23 | The owner's look at the `--demo --watchlist-chart --screenshot` pictures (dark and light, a default setup with two indicators) |
 | Watchlist chart W3 | Hardening, documents and the owner's check on IB and Alpaca | Built on `feat/watchlist-chart-w3`, from `main` at `cfc0f3c` (the plan's W3 checked against it and amended, 2026-12-24), then merged with `main` at `067f997` (DE9): a 200-row arrow-through and the layout presets in the default run; a hidden `[perf]` case with five indicators under the load (60 s: a key 1.0 ms at the 95th percentile; a row change to the indicators drawn: median 268 ms with the 250 ms row delay; the GUI thread's longest stall 65 ms); code review done, its findings fixed; Journey 10 and the glossary entry. A known limit recorded (0022, "As built in W3"): a short window or a floating watchlist can cut the chart's bottom off | — | The owner's check on IB and Alpaca (the plan's W3 list) and sign-off |
 | Order ticket: stops | Stop and Stop limit placed and modified from the order ticket, stocks and options; not Quick Trade (0014, 2026-12-24) | Built (`feat/ticket-stop-orders`) against the demo broker | — | Owner's paper check on IB and on Alpaca, before live use: place, modify and cancel a stop and a stop-limit, on one stock and one option, and let one of each trigger. An option stop on Alpaca has never been sent to the real service (AB1) |
-| Order ticket: option lists | Buy call and Buy put on the chart's menu; expiry, call/put and strike lists on new option orders (0014, 2026-12-28 and 2026-12-30) | Built (`feat/chart-buy-options`) against the demo broker | — | Owner's paper check on IB: open a call and a put from a chart, change the strike, the expiry and call to put, and send one |
+| Order ticket: option lists | Buy call and Buy put on the chart's menu; expiry and strike lists on new option orders (0014, 2026-12-28) | Built (`feat/chart-buy-options`) against the demo broker | — | Owner's paper check on IB: open a call and a put from a chart, change the strike and the expiry, and send one |
+| Add exits X0 | Decisions and documents: the plan, decision 0024, the mockup (`docs/mockups/add-exits.html`) | Accepted (owner, 2026-12-30): scope decided 2026-12-29; mockup approved with 0024's "The mockup's choices" | — | — |
+| Add exits X1 | Paper spikes: a pair with no parent on IB (stock, option, option with conditions); Alpaca `oco`; the next morning | Not started | — | Needs the owner's go-ahead: it places paper orders and sells one share short on Alpaca paper |
+| Add exits X2 | The pair in the order service and journal; `closes_only`; demo broker; conformance | Not started | — | Can start before X1. `user_version` 7, or 8 if AB3 merges first |
+| Add exits X3 | IB: `dispatch_exits`, stock and option pairs | Not started | — | Waits on X1's IB answers |
+| Add exits X4 | Alpaca: stock pairs (`oco`) | Not started | — | Waits on X1's Alpaca answers |
+| Add exits X5 | The Add exits window, the Orders panel, Modify for an option-price stop | Not started | — | — |
+| Add exits X6 | The chart: menu item, lines, card, Flatten | Not started | — | — |
+| Add exits X7 | Hardening and the owner's paper session | Not started | — | — |
+| Add exits X9 | Pairs on Alpaca options (X8, GTC, was dropped) | Not started | — | Waits on AB3 and AB4 |
 
 PR numbers are for `msywensky/share-watching-app`. Dates are the merge dates on `main`.
 

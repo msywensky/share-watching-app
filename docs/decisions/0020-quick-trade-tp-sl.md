@@ -66,6 +66,8 @@ What exists:
   Option price is offered only under AB's own enablement gate.
 - **Quick Trade is a second way into an option bracket.** 0018 and 0019 made the chart the only one; for option
   brackets that no longer holds.
+- **TP / SL on a position already held** is [0024](0024-add-exits.md) (2026-12-29). It reuses this record's bases and its
+  paper-only switch, and Quick Trade gets no link to it.
 
 ## Changed after review (2026-12-21)
 
