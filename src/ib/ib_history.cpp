@@ -317,6 +317,22 @@ void IbHistoryProvider::fetch(const Instrument& in, SourceInterval iv, Millis fr
     }, Qt::QueuedConnection);
 }
 
+void IbHistoryProvider::raise_priority(const Instrument& in, int priority) {
+    // Queued, as fetch is: fetches made before this call have started by then.
+    QPointer<IbHistoryProvider> self(this);
+    QMetaObject::invokeMethod(this, [self, id = in.id, priority] {
+        if (!self) return;
+        QSet<QString> groups;
+        for (const auto& w : std::as_const(self->started_)) {
+            const auto f = w.lock();
+            if (!f || f->finished || f->in.id != id || f->priority <= priority) continue;
+            f->priority = priority;  // for the requests it still has to make
+            if (!f->group.isEmpty()) groups.insert(f->group);
+        }
+        for (const auto& g : std::as_const(groups)) self->scheduler_->raise(g, priority);
+    }, Qt::QueuedConnection);
+}
+
 void IbHistoryProvider::finish(const FetchPtr& f, FetchResult r) {
     if (f->finished.exchange(true)) return;
     f->done(std::move(r));
@@ -336,6 +352,11 @@ void IbHistoryProvider::start(const FetchPtr& f) {
         finish(f, r);
         return;
     }
+    started_.removeIf([&](const std::weak_ptr<Fetch>& w) {
+        const auto x = w.lock();
+        return !x || x->finished || x == f;
+    });
+    started_.push_back(f);
     if (!client_.connected()) {
         waiting_.push_back(f);
         QPointer<IbHistoryProvider> self(this);
@@ -396,6 +417,7 @@ void IbHistoryProvider::store_earliest(InstrumentId id, Millis t) {
 }
 
 void IbHistoryProvider::resolved(const FetchPtr& f, const ResolvedContract& rc) {
+    f->group = QString::number(rc.contract.con_id);
     if (const auto e = known_earliest(f->in.id)) {
         with_earliest(f, rc, *e > 0 ? std::optional<Millis>(*e) : std::nullopt);
         return;
@@ -411,7 +433,7 @@ void IbHistoryProvider::resolved(const FetchPtr& f, const ResolvedContract& rc) 
     rq.dedupe = key;
     rq.priority = f->priority;
     rq.label = "head timestamp " + f->in.symbol();
-    rq.group = QString::number(c.con_id);
+    rq.group = f->group;
     rq.kind = kPacedHistorical;
     rq.build = [url](const market::RequestScheduler::Request&) {
         market::HttpRequest h;
@@ -478,7 +500,7 @@ void IbHistoryProvider::request_range(const FetchPtr& f, const ResolvedContract&
     rq.dedupe = key;
     rq.priority = f->priority;
     rq.label = QString("bars %1 %2 %3 to %4").arg(f->in.symbol(), source_name(f->iv), dur, end_s);
-    rq.group = QString::number(c.con_id);
+    rq.group = f->group;
     rq.kind = kPacedHistorical;
     rq.build = [url](const market::RequestScheduler::Request&) {
         market::HttpRequest h;

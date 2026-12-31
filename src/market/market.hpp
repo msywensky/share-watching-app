@@ -53,6 +53,12 @@ public:
     // Fetches split-adjusted bars in [from, to). The callback may run on any thread.
     virtual void fetch(const Instrument& in, SourceInterval iv, Millis from, Millis to, int priority,
                        std::function<void(FetchResult)> done) = 0;
+    // The fetches of this instrument that are still waiting get at least this priority (a chart opened a series that was
+    // loading in the background). Nothing by default: for a provider whose queue is short. Any thread.
+    virtual void raise_priority(const Instrument& in, int priority) {
+        Q_UNUSED(in);
+        Q_UNUSED(priority);
+    }
     // Corporate-action evidence for the split check (HistoryService): the combined price factor of
     // the splits with an ex-date in [from, to] (a 4-for-1 split gives 4, a 1-for-50 reverse split
     // 0.02), 1 when there were none, or nullopt when the provider has no such data. Any thread.

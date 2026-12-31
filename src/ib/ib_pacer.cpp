@@ -63,8 +63,8 @@ int IbPacer::admission(const market::RequestScheduler::Request& r) {
         if (it != per_contract_.constEnd() && int(it->size()) >= limits_.contract_max)
             wait = std::max(wait, (*it)[it->size() - limits_.contract_max] + limits_.contract_window_ms - t);
     }
-    if (int(rolling_.size()) >= limits_.rolling_max)
-        wait = std::max(wait, rolling_[rolling_.size() - limits_.rolling_max] + limits_.rolling_ms - t);
+    const int most = r.priority >= market::PanelRefresh ? std::clamp(limits_.background_max, 1, limits_.rolling_max) : limits_.rolling_max;
+    if (int(rolling_.size()) >= most) wait = std::max(wait, rolling_[rolling_.size() - most] + limits_.rolling_ms - t);
     return wait > 0 ? int(std::min<qint64>(wait, 24 * 3600 * 1000)) : 0;
 }
 

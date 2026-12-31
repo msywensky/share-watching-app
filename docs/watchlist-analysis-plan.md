@@ -1,9 +1,8 @@
 # Plan: Chart and Analysis tabs in the watchlist
 
-Status: **proposed; the owner is reviewing it. Of its phases only WP1 is built** (#137). The owner answered E1
-to E6 on 2026-12-31. Checked against
-`main` at `7986efc`. Phases are **WP1 and WP2** (existing code made ready), **WA0 to WA5** for the first version and **WA6 to
-WA8** for later. Updated on 2026-12-31 from [another model's review](watchlist-analysis-plan-review.md) and from
+Status: **approved with its mockup (owner, 2026-12-31).** WP1 is merged (#137) and WP2 is built. The owner answered E1 to E6 on
+2026-12-31. Checked against `main` at `7986efc`. Phases are **WP1 and WP2** (existing code made ready), **WA0 to WA5** for the
+first version and **WA6 to WA8** for later. Updated on 2026-12-31 from [another model's review](watchlist-analysis-plan-review.md) and from
 [a performance and DRY review](watchlist-analysis-perf-dry-review.md), which has the measurements. Decisions go in
 [`decisions/0025-watchlist-analysis-tab.md`](decisions/0025-watchlist-analysis-tab.md). The mockup is
 [`mockups/new-ui.html`](mockups/new-ui.html), "Watchlist Analysis tab". It builds on
@@ -236,7 +235,8 @@ What it means here: with the tab open, an order, a cancel, a fill, a quote or a 
   again on every trade, for a bar the tab doesn't use. Today's part comes from the 5m bars. It is opened again on a new day.
 - So a new symbol costs what the default 5-minute watchlist chart costs, plus daily bars: on IB two requests for 1-minute bars
   and one for daily ones. A symbol seen before costs only its missing days.
-- **Its requests wait behind the charts'** (E13, WP2). On IB about 13 new symbols in 10 minutes use up the tab's share, and
+- On IB a symbol's very first load also asks for the date its history starts, once ever.
+- **Its requests wait behind the charts'** (E13, WP2). On IB about 10 new symbols in 10 minutes use up the tab's share, and
   later ones show "·" until there is room.
 - **The live minutes wait 5 seconds.** On IB, starting a symbol's stream of finished minute bars counts toward the same 60
   requests, for a symbol seen before too. The tab asks for it once its row has been shown for 5 seconds, so arrowing past costs
@@ -289,7 +289,7 @@ One PR each. Each leaves `main` working and passes `ctest -LE perf`. `code-revie
 |---|---|---|
 | WA0 | This plan, 0025, the mockup | documents |
 | WP1 | A live trade no longer copies a chart's whole history (**merged, #137**) | `swa_history` |
-| WP2 | Closed series are let go; charts' requests go first | `swa_history`, `swa_market`, `swa_ib` |
+| WP2 | Closed series are let go; charts' requests go first (**built**) | `swa_history`, `swa_market`, `swa_ib` |
 | WA1 | The calculations | `swa_analysis`, tests |
 | WA2 | The two tabs, with an empty Analysis page | `swa_ui` |
 | WA3 | Trend, Today and Key levels | `swa_ui` |
@@ -319,10 +319,16 @@ first, on its own.
 
 ### WP2. Closed series and request order
 
+**Built on 2026-12-31.**
+
 - **Let go of closed series.** `HistoryService` keeps the 24 closed most recently and drops the older ones. Their bars stay in
-  the store. Today it keeps every series opened since the app started.
+  the store. Before, it kept every series opened since the app started. A chart that had scrolled back past its first range
+  starts from that range again when its series was dropped.
 - **A priority for a load.** `HistoryService::open` takes one; charts keep today's (`Interactive`), and the tab uses
-  `PanelRefresh`. When a chart opens a series the tab is already loading, the queued requests for that symbol move up.
+  `PanelRefresh`. When a chart opens a series the tab is already loading, the waiting requests for that symbol move up
+  (`IHistoryProvider::raise_priority`). Only IB does this: Alpaca's queue empties within seconds. A request the chart shares
+  with the tab, such as the date a symbol's history starts, moves up too. Later loads of a series that only the tab has open
+  keep the tab's priority.
 - **A share of IB's allowance for charts.** `IbPacer` sends requests of `PanelRefresh` priority and lower only while fewer
   than 40 of the 60 in 10 minutes are used. Of today's requests that holds back only the daily split check. Alpaca's queue
   already keeps a fifth of its burst for charts.
@@ -330,6 +336,8 @@ first, on its own.
   with no request; with the tab's share used up, a chart's request still goes at once; a queued request moves up when a chart
   needs it; a chart's own requests are sent as before.
 - **Exit:** suite green. `RUNTIME_MODEL.md` updated.
+- **Found in review, and fixed:** a held background request could set the queue's timer for up to 10 minutes. The rest of a
+  chart's requests, waiting only for IB's 2-second limit per symbol, could then wait that long too.
 
 ### WA1. The calculations
 

@@ -321,6 +321,104 @@ TEST_CASE("no more than sixty historical requests in ten minutes", "[ib]") {
     CHECK(pacer.admission(next) == 0);
 }
 
+TEST_CASE("background requests use at most 40 of the 60, and a chart's still go", "[ib]") {
+    qint64 clock = 1'000'000;
+    ib::IbPacer pacer({}, [&clock] { return clock; });
+    auto request = [](int i, int priority) {
+        auto r = paced(QString("S%1|x").arg(i), QString("S%1").arg(i));
+        r.priority = priority;
+        return r;
+    };
+    for (int i = 0; i < 40; ++i) {
+        const auto r = request(i, market::PanelRefresh);
+        REQUIRE(pacer.admission(r) == 0);
+        pacer.on_sent(r);
+        clock += 1000;
+    }
+    CHECK(pacer.admission(request(40, market::PanelRefresh)) == 600000 - 40000);  // until the first is ten minutes old
+    CHECK(pacer.admission(request(40, market::Background)) == 600000 - 40000);
+    for (const int p : {int(market::Interactive), int(market::VisibleBackfill), int(market::Conversion)})
+        CHECK(pacer.admission(request(40, p)) == 0);
+    for (int i = 40; i < 60; ++i) {  // the charts' share
+        const auto r = request(i, market::Interactive);
+        REQUIRE(pacer.admission(r) == 0);
+        pacer.on_sent(r);
+        clock += 1000;
+    }
+    CHECK(pacer.admission(request(60, market::Interactive)) == 600000 - 60000);  // the whole limit holds for charts too
+    CHECK(pacer.admission(request(60, market::PanelRefresh)) == 600000 - 40000);  // twenty more have to expire
+    clock += 600000 - 40000;
+    CHECK(pacer.admission(request(60, market::PanelRefresh)) == 0);
+}
+
+namespace {
+// IB's scheduler and pacer over a fake transport, with the background share down to one request.
+struct PacedQueue {
+    std::shared_ptr<swa_test::FakeHttp::Shared> http;
+    ib::IbPacer pacer;
+    std::unique_ptr<market::RequestScheduler> queue;
+    int done = 0;
+    PacedQueue() {
+        ib::IbPacer::Limits l;
+        l.background_max = 1;
+        l.contract_window_ms = 300;
+        l.identical_ms = 20;
+        pacer.set_limits(l);
+        auto t = std::make_unique<swa_test::FakeHttp>();
+        http = t->shared;
+        http->handler = [](const market::HttpRequest&) { return swa_test::http(200, "{}"); };
+        auto rules = ib::IbPacer::scheduler_rules();
+        rules.default_pause_s = 0;
+        queue = std::make_unique<market::RequestScheduler>(std::move(t), rules);
+        pacer.attach(*queue);
+    }
+    void submit(const QString& key, const QString& contract, int priority) {
+        auto r = paced(key, contract);
+        r.priority = priority;
+        r.build = [key](const market::RequestScheduler::Request&) { return market::HttpRequest{QUrl("https://ib.test/" + key)}; };
+        queue->submit(std::move(r), [this](const market::HttpResponse&) { ++done; });
+    }
+    int sent(const QString& key) { return http->count_path("/" + key); }
+    // Uses up the background share, and leaves one background request waiting for the rolling ten minutes.
+    void hold_one_background() {
+        submit("bg0", "B0", market::PanelRefresh);
+        submit("bg1", "B1", market::PanelRefresh);
+        REQUIRE(swa_test::wait_until([&] { return done == 1; }));
+        swa_test::spin(50);
+        REQUIRE(queue->queued() == 1);
+    }
+};
+}  // namespace
+
+TEST_CASE("a held background request doesn't delay the rest of a chart's requests", "[ib][scheduler]") {
+    PacedQueue q;
+    q.hold_one_background();
+    // More than five for one contract: the others wait for the contract's own short window, not for the background one's.
+    for (int i = 0; i < 8; ++i) q.submit(QString("chart%1").arg(i), "C", market::Interactive);
+    CHECK(swa_test::wait_until([&] { return q.done == 9; }, 4000));
+    CHECK(q.sent("bg1") == 0);
+}
+
+TEST_CASE("a chart that asks for what a background request already waits for takes it along", "[ib][scheduler]") {
+    PacedQueue q;
+    q.hold_one_background();
+    q.submit("bg1", "B1", market::Interactive);  // the same request, e.g. the symbol's head timestamp
+    CHECK(swa_test::wait_until([&] { return q.done == 3; }, 4000));  // one answer for both
+    CHECK(q.sent("bg1") == 1);
+}
+
+TEST_CASE("a request raised while it was under way keeps its new priority when it has to be sent again", "[ib][scheduler]") {
+    PacedQueue q;
+    int refused = 0;
+    q.http->delay = [](const market::HttpRequest&) { return 100; };
+    q.http->handler = [&](const market::HttpRequest&) { return swa_test::http(refused++ == 0 ? 429 : 200, "{}"); };
+    q.submit("bars", "C", market::PanelRefresh);
+    REQUIRE(swa_test::wait_until([&] { return q.sent("bars") == 1; }));
+    SECTION("by its contract") { q.queue->raise("C", market::Interactive); }
+    SECTION("by a chart asking for the same") { q.submit("bars", "C", market::Interactive); }
+    CHECK(swa_test::wait_until([&] { return q.sent("bars") == 2 && q.done >= 1; }, 4000));
+}
+
 TEST_CASE("requests that are not paced historical requests are never held", "[ib]") {
     ib::IbPacer pacer;
     market::RequestScheduler::Request r;

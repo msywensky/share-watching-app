@@ -27,6 +27,7 @@
 #include "base/types.hpp"
 #include "hub/hub.hpp"
 #include "market/market.hpp"
+#include "market/net.hpp"
 
 namespace swa::store {
 class MarketStore;
@@ -90,10 +91,15 @@ public:
     void reconcile(InstrumentId id, Millis from, Millis to);
 
     // Opens (or keeps open) a series: returns the current snapshot (possibly empty) and loads
-    // the default lookback in the background. Thread-safe.
-    BarSeriesPtr open(const SeriesKey& key);
+    // the default lookback in the background. Thread-safe. `priority` (market::RequestPriority) is for what has to be
+    // requested: Interactive for a chart. A series still loading at a worse one is raised to it.
+    BarSeriesPtr open(const SeriesKey& key, int priority = market::Interactive);
     BarSeriesPtr snapshot(const SeriesKey& key) const;
+    // The last close keeps the snapshot for a quick reopen, for the kClosedKept series closed most recently. The bars of an
+    // older one stay in the store, and opening it reads them again.
     void close(const SeriesKey& key);
+    static constexpr int kClosedKept = 24;
+    int cached_series() const;  // open and closed ones held in memory (tests)
     void extend_back(const SeriesKey& key);
     void reload(const SeriesKey& key);
     // Rebuilds every open series (the trading calendar changed).
@@ -143,9 +149,11 @@ private:
         BarSeriesPtr snap;
         bool loading{false};
         bool reload_pending{false};
+        int load_priority{market::Interactive};  // of the load running, or the last one
+        int open_priority{market::Interactive};  // the best it was opened with since nobody had it open: no load is better
+        quint64 closed_seq{0};                    // when it was last closed: the lowest is dropped first
         Millis last_refresh{0};
         Millis reconcile_from{0}, reconcile_to{0};  // a range to fetch again regardless of coverage
-        QDate reconciled_day;                       // session-end reconciliation done for this trading day
         bool waiting_for_provider{false};           // the last load failed because the provider was not connected
         // Live merging state.
         Millis history_cutoff{0};
@@ -164,7 +172,13 @@ private:
         }
     };
     void schedule_load(const SeriesKey& key, int priority);
-    void load(const SeriesKey& key, int priority);
+    void load(const SeriesKey& key);
+    // The load is over: loads again when asked meanwhile (or `again`), else lets go of what is closed and old.
+    void finish_load(const SeriesKey& key, Millis at, bool again);
+    void drop_closed();  // with m_ held
+    QHash<QString, QDate> reconciled_day_;  // by series: session-end reconciliation done for this day (kept when a series is dropped)
+    int load_priority(const SeriesKey& key) const;
+    void raise_load(InstrumentId id, int priority);
     // Background loads and rebuilds still running: the destructor waits for them (they use `this`).
     std::atomic<int> active_{0};
     template <class F>
@@ -187,6 +201,7 @@ private:
     QHash<QString, Entry> entries_;  // by key.str()
     std::map<int, std::pair<SeriesKey, LiveSink>> live_sinks_;
     int next_sink_{1};
+    quint64 close_seq_{0};
     struct LiveSubs {
         hub::Subscription bars, session, feed;
     };

@@ -170,6 +170,39 @@ TEST_CASE("assets and splits parse", "[alpaca][parse]") {
 }
 
 // ================================================================ scheduler and pager
+TEST_CASE("raising a group moves its queued requests behind those already waiting at that priority", "[scheduler]") {
+    auto t = std::make_unique<FakeHttp>();
+    auto shared = t->shared;
+    shared->handler = [](const market::HttpRequest&) { return http(200, "{}"); };
+    market::RequestScheduler sched(std::move(t), market::SchedulerRules{});
+    sched.hold(true);
+    int done = 0;
+    auto submit = [&](const QString& key, const QString& group, int priority) {
+        market::RequestScheduler::Request r;
+        r.dedupe = key;
+        r.group = group;
+        r.priority = priority;
+        r.build = [key](const market::RequestScheduler::Request&) { return market::HttpRequest{QUrl("https://data.test/" + key)}; };
+        sched.submit(std::move(r), [&](const market::HttpResponse&) { ++done; });
+    };
+    submit("a1", "a", market::PanelRefresh);
+    submit("b1", "b", market::PanelRefresh);
+    submit("a2", "a", market::Background);
+    submit("c1", "c", market::Interactive);
+    submit("", "", market::Background);
+    sched.raise("a", market::Interactive);
+    sched.raise("c", market::Background);  // never lowers one
+    sched.raise("", market::Interactive);  // requests without a group belong to none
+    spin(50);
+    CHECK(sched.queued() == 5);
+    CHECK(shared->count() == 0);
+    sched.hold(false);
+    wait_until([&] { return done == 5; }, 3000);
+    QStringList order;
+    for (const auto& r : shared->all()) order << r.url.path().mid(1);
+    CHECK(order == QStringList{"c1", "a1", "a2", "b1", ""});
+}
+
 TEST_CASE("background requests leave the interactive reserve; a 429 pauses until the reset time", "[alpaca][scheduler]") {
     FakeHttp* fake = nullptr;
     auto t = std::make_unique<FakeHttp>();

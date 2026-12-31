@@ -101,6 +101,7 @@ public:
     QString feed(const Instrument&) const override { return kId; }
     void fetch(const Instrument& in, SourceInterval iv, Millis from, Millis to, int priority,
                std::function<void(market::FetchResult)> done) override;
+    void raise_priority(const Instrument& in, int priority) override;
 
     market::RequestScheduler& scheduler() { return *scheduler_; }
     IbTransport& transport() { return *transport_; }
@@ -123,7 +124,8 @@ private:
         Instrument in;
         SourceInterval iv{SourceInterval::D1};
         Millis from{0}, to{0};
-        int priority{market::Interactive};
+        int priority{market::Interactive};  // GUI thread once started (raise_priority changes it)
+        QString group;                      // its requests' group (the contract), once resolved
         std::function<void(market::FetchResult)> done;
         std::atomic<bool> finished{false};
     };
@@ -149,6 +151,7 @@ private:
     std::unique_ptr<market::RequestScheduler> scheduler_;
     int wait_ms_{kWaitForConnectionMs};
     QVector<FetchPtr> waiting_;  // GUI thread: fetches made before the connection was ready
+    QVector<std::weak_ptr<Fetch>> started_;  // GUI thread: the fetches not finished yet, for raise_priority
 
     mutable std::mutex m_;
     QHash<InstrumentId, Millis> earliest_;   // head timestamps known this session (0 = IB has none)

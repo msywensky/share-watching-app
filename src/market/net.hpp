@@ -114,8 +114,12 @@ public:
                      std::function<qint64()> clock = nullptr, QObject* parent = nullptr);
     ~RequestScheduler() override;
 
-    // Thread-safe: the request is queued on the scheduler's thread. `done` runs on that thread.
+    // Thread-safe: the request is queued on the scheduler's thread. `done` runs on that thread. One that shares the
+    // answer of a request still queued at a worse priority moves it up to its own.
     void submit(Request r, Done done);
+    // Thread-safe: the queued requests of `group` with a worse priority move behind those already waiting at `priority`,
+    // in their order. One already sent has the new priority if it must be sent again.
+    void raise(const QString& group, int priority);
     // A provider's extra pacing rule: 0 to send the request now, otherwise the milliseconds to wait before it is
     // asked again. A request that must wait is skipped, so one paced request does not hold up the others.
     // Called on the scheduler's thread with its lock held: it must not call back into the scheduler.
@@ -148,6 +152,7 @@ private:
     void dispatch(Request r);
     void finish(const QString& key, const HttpResponse& resp);
     void requeue_front(Request r);
+    void move_raised();  // queued requests whose key has a better priority by now go to the end of that queue
     qint64 now() const;
 
     std::unique_ptr<HttpTransport> transport_;
@@ -158,7 +163,13 @@ private:
     std::function<Outcome(Request&, const HttpResponse&)> hook_;
     mutable std::mutex m_;
     std::map<int, std::deque<Request>> queue_;
-    QHash<QString, std::vector<Done>> waiting_;
+    // By de-duplication key, from submit to the answer: who waits, and the best priority asked for.
+    struct Waiting {
+        std::vector<Done> done;
+        QString group;
+        int priority{Interactive};
+    };
+    QHash<QString, Waiting> waiting_;
     QTimer timer_;
     double tokens_{0};
     qint64 last_refill_{0};
