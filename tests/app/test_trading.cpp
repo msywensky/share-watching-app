@@ -473,7 +473,7 @@ TEST_CASE("changing a trading limit refuses an op confirmed under the old limits
     demo::DemoBroker::Faults slow;
     slow.delay_dispatch_ms = 300;  // the router waits before it writes (a contract lookup)
     rig.broker->set_faults(slow);
-    const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
+    const auto r = rig.submit(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
     REQUIRE(r.sent);
     REQUIRE(rig.order(r.order_ref).state == OrderState::Submitting);
     auto l = rig.svc->limits();
@@ -1302,7 +1302,7 @@ TEST_CASE("an unchanged report doesn't refuse an op waiting at the router; a cha
     demo::DemoBroker::Faults slow;
     slow.delay_dispatch_ms = 300;  // the next op waits at the router (a contract lookup)
     rig.broker->set_faults(slow);
-    const auto b = rig.send(rig.place(TradeRig::stock(), Side::Buy, 5, 8.00));
+    const auto b = rig.submit(rig.place(TradeRig::stock(), Side::Buy, 5, 8.00));
     REQUIRE(b.sent);
     REQUIRE(rig.order(b.order_ref).state == OrderState::Submitting);
     SECTION("a reconcile republishes the working order unchanged: the op is written") {

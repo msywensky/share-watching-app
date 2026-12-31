@@ -263,12 +263,16 @@ struct LiveRig {
 
 TEST_CASE("demand changes within 150 ms reach the provider as one diff of what changed", "[live][coordinator]") {
     LiveRig rig(2);
+    QElapsedTimer since;
+    since.start();
     auto a = rig.want(0, hub::WatchlistDemand);
     auto b = rig.want(1, hub::WatchlistDemand);
     auto c = rig.want(2, hub::ChartDemand);
-    spin(50);
-    CHECK(rig.live.diffs.isEmpty());  // still batching
-    spin(250);
+    REQUIRE(wait_until([&] { return !rig.live.diffs.isEmpty(); }));
+    // Not before the 150 ms are over (a QTimer may be 5% early). By the time it came, not by looking at a set moment, which a
+    // slow machine can miss.
+    CHECK(since.elapsed() >= 140);
+    spin(100);
     REQUIRE(rig.live.diffs.size() == 1);
     const auto& d = rig.live.diffs[0];
     CHECK(d.added.size() == 2);  // two lines: the chart and the first watchlist row
@@ -282,7 +286,8 @@ TEST_CASE("demand changes within 150 ms reach the provider as one diff of what c
     CHECK(rig.live.snaps[1].batch.size() == 1);
     // Releasing one demand frees a line: one diff removes it and adds the overflow symbol.
     c.reset();
-    spin(300);
+    REQUIRE(wait_until([&] { return rig.live.diffs.size() >= 2; }));
+    spin(100);
     REQUIRE(rig.live.diffs.size() == 2);
     CHECK(rig.live.diffs[1].removed == QVector<InstrumentId>{rig.ids[2]});
     CHECK(rig.live.diffs[1].added.size() == 1);

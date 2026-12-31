@@ -594,8 +594,8 @@ TEST_CASE("live exits need a fresh quote at the check and still at the write", "
         x.rig.broker->set_faults(slow);
         const auto a = x.rig.svc->amend_draft(r.order_refs[kSl], 100, limit ? 9.50 : kNaN, 9.70);
         REQUIRE(a);
-        REQUIRE(x.rig.send(*a).sent);
-        x.rig.clock += 60000;
+        REQUIRE(x.rig.submit(*a).sent);
+        x.rig.clock += 60000;  // before the event loop runs, so before the router writes
         REQUIRE(x.rig.spin_until([&] { return x.state(r, kSl) == OrderState::Working; }));
         CHECK(x.rig.broker->dispatched() == before);
         CHECK(x.leg(r, kSl).request.stop_price == Approx(9.60));
@@ -1167,9 +1167,9 @@ TEST_CASE("one option exit may wait for the underlying, but only as a close", "[
         CAPTURE(amend);
         const auto next = amend ? *x.rig.svc->amend_draft(placed.order_ref, 2, kNaN, kNaN, 575) : x.watching().single(BracketRole::TakeProfit);
         INFO(codes(x.rig.issues(next)).toStdString());
-        const auto r = x.rig.send(next, warnings(x.rig.issues(next)));
+        const auto r = x.rig.submit(next, warnings(x.rig.issues(next)));
         REQUIRE(r.sent);
-        x.rig.clock += 60000;
+        x.rig.clock += 60000;  // before the event loop runs, so before the router writes
         spin(300);
         CHECK(x.rig.broker->dispatched() == before);
         CHECK(x.rig.order(placed.order_ref).request.trigger->price == Approx(570));
