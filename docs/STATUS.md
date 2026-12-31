@@ -123,6 +123,7 @@ checked against a live broker, unless the row says so.
 | Watchlist Analysis WA0 | Decisions and documents: the plan, decision 0025, the mockup (`docs/mockups/new-ui.html`, "Watchlist Analysis tab") | Accepted (owner, 2026-12-31) | #138 | — |
 | Watchlist Analysis WP1 | A live trade no longer copies a chart's whole history on the GUI thread (`HistoryService::on_live_bar`) | Built | #137 | A check on a busy symbol against a live feed |
 | Watchlist Analysis WP2 | `HistoryService` keeps the 24 series closed last, not all of them; a load has a priority, and on IB background requests use at most 40 of the 60 in 10 minutes | Built | — | Review, and a check on IB with WA5's |
+| Watchlist Analysis WA2 | The two tabs below the watchlist, and the Chart button renamed Details. The Analysis page has only its heading, and the app shows neither it nor the tab bar until WA3 (`--watchlist-analysis` does) | Built | — | Review |
 
 PR numbers are for `msywensky/share-watching-app`. Dates are the merge dates on `main`.
 
