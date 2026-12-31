@@ -85,6 +85,9 @@ set by a decision, the decision is named. The data model and runtime terms are d
 - **Held exits.** A bracket's exits wait at the broker until the entry fills; then they work as one-cancels-other.
   While the entry may still fill, the exits count once against what can be sold (`OrderService::bracket_exit_hold`,
   `available_without_exits`).
+- **Exit pair.** A take profit and a stop loss placed for a position already held, with no entry (decision 0024). Both are
+  marked `OrderRequest::exits_only`; one filled cancels the other. It can only close (`OrderService::validate_exits`). A
+  single exit gets the same guarantee from `OrderRequest::closes_only`.
 - **OCA group.** IB's one-cancels-all group: a bracket's exits are in one, so a fill of one cancels the other.
 - **Orphan exit.** An exit whose entry ended unfilled, or whose leg the broker no longer reports. The order service
   cancels it with an ordinary cancel (`OrderService::cancel_orphans`).

@@ -50,6 +50,7 @@ struct JournalOrder {
     QString broker_order_id, perm_ref;
     QString client_id;                     // the API client its first op recorded (IB's client id); empty where none
     QString last_op_kind;
+    bool cancel_undone{false};             // a cancel is the last op, and the app saw the order live again after it (0024)
     // The op its events are written under from now on: its own last op, or a later replace of it (recorded under the
     // replacement's ref).
     QString last_op_id;

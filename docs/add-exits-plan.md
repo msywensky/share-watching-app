@@ -84,7 +84,7 @@ the pair carries an explicit marker, as 0020 did for the exit basis:
 to the tick check on stocks under $1. Whether option-price exits are paper-only is the existing
 `premium_option_brackets_paper_only`, so one switch opens both.
 
-**One exit alone** is an ordinary `confirm` / `submit` of a closing order, but the window sets `Draft::closes_only`. With it
+**One exit alone** is an ordinary `confirm` / `submit` of a closing order, but the window sets `OrderRequest::closes_only`. With it
 the order service:
 - refuses the order unless it is still a close that fits, at the confirmation and at submit (`close.only`). Without it, a
   **stock** order whose position went away after the confirmation counts as opening one and is sent. (An option's is

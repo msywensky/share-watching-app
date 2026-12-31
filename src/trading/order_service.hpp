@@ -133,6 +133,49 @@ struct BracketSubmitResult {
     QVector<Issue> issues;
 };
 
+// Exits for a position already held (decision 0024): a take profit and a stop loss with no entry, linked at the broker so
+// that one filled cancels the other. Prices as in a BracketDraft: a stock's own, an option's own (exit_basis Premium), or
+// the underlying's (`option`, Underlying).
+struct ExitsDraft {
+    QString broker, account;
+    Instrument instrument;
+    market::BrokerContract contract;
+    market::Side side{market::Side::Sell};  // what the exits do: Sell for a position held long, Buy for a stock held short
+    double quantity{0};
+    double target_price{kNaN};
+    market::OrderType stop_type{market::OrderType::Stop};  // Stop or StopLimit
+    double stop_price{kNaN};
+    double stop_limit_price{kNaN};  // StopLimit only
+    std::optional<OptionExits> option;
+    market::ExitBasis exit_basis{market::ExitBasis::Own};  // said by the caller, never inferred (as BracketDraft's)
+    // The two requests (take profit, stop loss) with their roles, marked exits_only; no ids, refs or effects yet.
+    std::array<market::OrderRequest, 2> legs() const;
+    // One of the two alone: an ordinary closing order, to be confirmed and submitted as one (OrderRequest::closes_only).
+    Draft single(market::BracketRole role) const;
+};
+
+// One confirmation for the two, bound as a bracket's is. Both orders' effect is pinned Close.
+struct ExitsConfirmation {
+    ExitsDraft draft;
+    std::array<market::OrderRequest, 2> legs;
+    QByteArray hash;
+    quint64 generation{0};
+    QString account;
+    market::PaperFlag paper{market::PaperFlag::Unknown};
+    QSet<QString> acks;
+    Millis expires_at{0};
+};
+
+struct ExitsSubmitResult {
+    bool sent{false};  // both handed to the router after one journal commit, none refused while handed over
+    // The stop loss went out and the take profit didn't: the position is protected, with no target. `message` says so.
+    bool stop_alone{false};
+    QString bracket_id;                 // the pair's group: empty when nothing was recorded
+    std::array<QString, 2> order_refs;  // take profit, stop loss
+    QString message;
+    QVector<Issue> issues;
+};
+
 struct SubmitResult {
     // Handed to the router after the journal commit, and not refused while it was handed over. The transmit itself is
     // reported later; a refusal that comes later is dispatch_failed. A refusal the router gives at once leaves this false,
@@ -158,6 +201,9 @@ struct TrackedOrder {
     // The last op the app recorded for it (a place, amend or cancel; for an order being replaced, the replace): every event
     // written for it carries it (order_event.op_id), until the next. Empty for an order from outside the app.
     QString last_op;
+    // That op was a cancel, and the order hasn't been seen working since: the app asked for the end of it, so a flag doesn't
+    // report it (0024). A cancel that was refused, or that came to nothing, stops counting.
+    bool last_op_cancel{false};
     bool app_owned{true};
     bool final_from_error{false};  // state is a Rejected that only an error report (or a lookup that found nothing) said; the broker's evidence overrides it
     double status_filled{0};  // what the broker's status says (counts only while no execution has arrived)
@@ -296,6 +342,18 @@ public:
     // Re-checks everything, records the three ops in one journal transaction (none sent if it fails), then hands them to
     // the router in one dispatch_bracket.
     BracketSubmitResult submit_bracket(const BracketConfirmation& c);
+    // ---- exits for a position already held (decision 0024)
+    // The pair closes a position and can never open one: it needs this connection's positions, the position on the side it
+    // closes, and a quantity that is free (net of every other closing order). The stop loss and the take profit must each be
+    // on its own side of the market now, on a live account by a strict, fresh quote. An exit's own refusals carry its role in
+    // their code, as a bracket's do.
+    QVector<Issue> validate_exits(const ExitsDraft& d, const QSet<QString>& acks = {}) const;
+    std::optional<ExitsConfirmation> confirm_exits(const ExitsDraft& d, const QSet<QString>& acks, QVector<Issue>* issues = nullptr);
+    // As submit_bracket: everything checked again, both ops in one journal transaction, one dispatch_exits.
+    ExitsSubmitResult submit_exits(const ExitsConfirmation& c);
+    // Whether a bracket id names such a pair: no entry, and both orders marked exits_only. A bracket that lost its entry isn't
+    // one.
+    bool is_exit_pair(const QString& bracket_id) const;
     // The refs of a bracket's legs, as the orders hold them (derived: rebuilt from the orders at load, never stored).
     QStringList bracket_orders(const QString& bracket_id) const;
     // An exit waiting for its entry: the entry isn't final and hasn't filled anything. A label, not a state (the order is
@@ -305,7 +363,8 @@ public:
     // than the position plus what its working entry may still add; before it, "Stop loss cancelled: the entry would fill
     // with no stop" (or the shares held, or both exits) when an exit ended unfilled (cancelled outside the app, or refused)
     // while the entry may still fill, an Unknown entry included (B8); empty otherwise. The app never resizes or cancels
-    // anything for a flag.
+    // anything for a flag. For exits with no entry (0024): "Stop loss refused: 100 have no stop" while the other exit is open
+    // ("cancelled" only when the app didn't ask for it), and the size flag.
     QString bracket_flag(const QString& bracket_id) const;
     // What available_to_close would be for the bracket's symbol once this bracket's own exits ended: every other closing
     // order (another bracket's exits, a working sale) still netted. Flatten checks it before it cancels anything (B8).
@@ -449,8 +508,8 @@ private:
     // The account-level checks every order action shares (a cancel skips the trading switch and the live sign-off).
     std::optional<Issue> account_refusal(const QString& broker_id, const QString& account, bool for_cancel) const;
     void remember_account(const QString& broker, const QString& account);
-    // `as_leg`: a leg checked by validate_bracket. A Place carrying bracket fields is refused otherwise: only
-    // submit_bracket places a bracket's legs (B2).
+    // `as_leg`: a leg checked by validate_bracket or validate_exits. A Place carrying bracket fields is refused otherwise:
+    // only submit_bracket and submit_exits place such orders (B2, 0024).
     QVector<Issue> validate_order(const Draft& d, const QSet<QString>& acks, bool as_leg = false) const;
     // The covered-close rule's inputs for an order: whether it is against a complete position on the other side, how much
     // is held and still free to close, and how much the order would close (an amend: its new total less what has filled).
@@ -465,13 +524,31 @@ private:
     // short calls and puts held and the working orders that use it.
     void cover_issues(QVector<Issue>& out, const QString& broker_id, const QString& account, const market::OrderRequest& r,
                       const TrackedOrder* target) const;
+    // Checks that hold for a single order and for a pair of exits alike (0024), each with its own codes: more than is free to
+    // close (close.over), an Unknown order on the same side (unknown.duplicate), the option's other side (option.one_side).
+    Issue close_over_issue(const QString& broker_id, const QString& account, const market::OrderRequest& r, const CloseCheck& cc) const;
+    void unknown_duplicate_issues(QVector<Issue>& out, const QString& account, const market::OrderRequest& r, const QString& except_ref) const;
+    void one_side_issues(QVector<Issue>& out, const QString& broker_id, const QString& account, const market::OrderRequest& r) const;
+    void duplicate_issues(QVector<Issue>& out, const QString& key) const;
+    void remember_sent(const QString& key);
     // Gives the router the app's orders not ended on it (IOrderRouter::watch_orders): when it is added, and before each
     // reconcile the service asks for.
     void watch_open_orders(Broker& b) const;
     SubmitResult send(const Draft& d, const QJsonObject& acks, const QByteArray& hash, quint64 generation,
                       market::PaperFlag paper);
-    BracketSubmitResult send_bracket(std::array<market::OrderRequest, 3> legs, const QJsonObject& acks, const QByteArray& hash,
+    BracketSubmitResult send_bracket(const std::array<market::OrderRequest, 3>& legs, const QJsonObject& acks, const QByteArray& hash,
                                      quint64 generation, market::PaperFlag paper);
+    // Orders sent as one group: a bracket's three, or the two exits of a position held (0024). One id, one journal
+    // transaction, one dispatch.
+    struct GroupResult {
+        QString id;            // empty: nothing was recorded, nothing sent
+        QStringList refs;      // in the order given
+        QVector<bool> taken;   // which the router took while it was handed them (false: refused, or not answered yet)
+        QString refused;       // why, when one was refused or left unanswered while handed over
+        QString message;       // why nothing was handed over
+    };
+    GroupResult send_group(QVector<market::OrderRequest> legs, const QJsonObject& acks, const QByteArray& hash, quint64 generation,
+                           market::PaperFlag paper);
 
     hub::DataHub& hub_;
     OrderJournal& journal_;
@@ -546,8 +623,23 @@ private:
                             const QString& name) const;
     // An amend that moves a trigger's level (a dragged exit line): on the grid, and on its side of the underlying now.
     void trigger_move_issues(QVector<Issue>& out, const market::OrderRequest& r, const QString& broker_id) const;
-    // bracket_flag's "Position 40, exits for 100" part.
-    QString bracket_size_flag(const QString& bracket_id, const TrackedOrder& entry, const std::function<bool(const TrackedOrder&)>& live) const;
+    // bracket_flag's "Position 40, exits for 100" part. `any`: an order of the bracket, for its account and symbol.
+    QString bracket_size_flag(const QString& bracket_id, const TrackedOrder& any, market::Side exit_side) const;
+    QString exit_pair_flag(const QString& bracket_id) const;
+    // 0024. Whether the position two exits (or one) close is there now: complete positions, and a position on the side they
+    // close. Refuses with close.only.
+    bool held_position_issues(QVector<Issue>& out, const QString& broker_id, const QString& account, const market::OrderRequest& r) const;
+    // An amend of one exit of a pair: both confirmed by the broker, the pair still one the app places, the position still
+    // there, the prices in order and the changed one on its side of the market. Never its quantity.
+    void exit_pair_amend_issues(QVector<Issue>& out, const market::OrderRequest& r, const TrackedOrder& target) const;
+    // A take profit the market has already reached (exits.target.side): a close now, not an exit.
+    void target_reached_issues(QVector<Issue>& out, const market::OrderRequest& r, const std::optional<double>& market) const;
+    // The levels and prices of an option's exits that wait for its underlying: its own underlying, on the grid, in order.
+    // True when the levels can be compared with the market.
+    bool option_level_issues(QVector<Issue>& out, const OptionExits& o, const Instrument& option, bool up) const;
+    void option_exit_notes(QVector<Issue>& out, const OptionExits& o) const;
+    // What cancelling one exit of a pair leaves (bracket.exit_alone), or nothing.
+    QString exit_pair_cancel_text(const TrackedOrder& target) const;
     // How much a symbol's working bracket exits hold back, counted once per bracket at the larger remaining of its exits.
     // `exclude_ref`: an order left out (an amend's own); `exclude_bracket`: a bracket whose exits are left out (Flatten's check).
     double bracket_exit_hold(const QString& broker_id, const QString& account, const QString& symbol, market::Side side,
