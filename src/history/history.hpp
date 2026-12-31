@@ -14,6 +14,7 @@
 #include <QTimer>
 
 #include <atomic>
+#include <cmath>
 #include <functional>
 #include <map>
 #include <memory>
@@ -51,6 +52,21 @@ QVector<BarRec> aggregate_intraday(const QVector<BarRec>& src, int minutes, cons
                                    bool clock_aligned, const trading::time::TimeZone* zone,
                                    const trading::time::SessionCalendar* regular = nullptr);
 double typical_price(const BarRec& b);  // HLC3
+// The volume-weighted mean and variance of the prices of some bars (each counts with its own, or as its HLC3).
+struct PriceMoments {
+    double v{0}, mean{0}, m2{0};
+    void add(double volume, double price, double variance) {
+        if (!std::isfinite(volume) || !(volume > 0) || !std::isfinite(price)) return;
+        const double total = v + volume, d = price - mean;
+        m2 += volume * variance + d * d * v * volume / total;
+        mean += d * volume / total;
+        v = total;
+    }
+    void add(const BarRec& b) {
+        if (std::isfinite(b.vw)) add(b.v, b.vw, b.vvar);
+        else add(b.v, typical_price(b), 0);
+    }
+};
 // ISO-week (Mon–Sun) or calendar-month aggregation of daily bars in exchange time.
 QVector<BarRec> aggregate_calendar(const QVector<BarRec>& daily, bool weekly, const trading::time::TimeZone* zone);
 QVector<BarRec> filter_session(const QVector<BarRec>& src, const trading::time::SessionCalendar& cal);

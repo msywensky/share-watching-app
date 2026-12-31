@@ -99,6 +99,8 @@ endforeach()
 swa_module(swa_history SOURCES history/history.cpp history/transforms.cpp history/history.hpp history/transforms.hpp
   DEPS swa_market Qt6::Concurrent)
 swa_module(swa_options SOURCES options/options.cpp options/options.hpp DEPS swa_market)
+# L5: the readings of the Analysis tab, pure functions (decision 0025). It uses the bar helpers of swa_history only.
+swa_module(swa_analysis SOURCES analysis/analysis.cpp analysis/analysis.hpp DEPS swa_history)
 # L5
 swa_module(swa_indicators SOURCES indicators/indicators.cpp indicators/indicators.hpp DEPS swa_history)
 # L6
