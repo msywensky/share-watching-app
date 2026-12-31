@@ -340,6 +340,27 @@ TEST_CASE("a pacing refusal pauses the IB scheduler and the request is sent agai
     CHECK(rig.sent("20")[0].mid(2) == rig.sent("20")[1].mid(2));  // the same request again
 }
 
+TEST_CASE("a short range of daily bars is asked for with a day to spare", "[ib][history]") {
+    // IB counts a duration back from its end in trading days: "1 D" up to a morning could leave out the day before.
+    IbRig rig;
+    const QDate day(2026, 12, 9);
+    const Millis from = rig.cal.daily_bar_time("US", day), to = from + 23 * kHour;
+    QByteArray asked;
+    rig.script = [&](const QList<QByteArray>& f) {
+        if (f.value(0) == "87") rig.server.send_frame({"88", f.value(1), num((from - 100 * kDay) / 1000)});
+        if (f.value(0) != "20") return;
+        for (const auto& x : f)
+            if (x.endsWith(" D")) asked = x;
+        QList<QByteArray> r{"17", f.value(1), "start", "end", "2"};
+        for (const QByteArray d : {"20261208", "20261209"}) r << d << "1" << "2" << "0.5" << "1.5" << "100" << "1.5" << "10";
+        rig.server.send_frame(r);
+    };
+    const auto r = rig.fetch(rig.stock("DAYS"), SourceInterval::D1, from, to);
+    CHECK(asked == "2 D");
+    REQUIRE(r.bars.size() == 1);  // the spare day isn't passed on
+    CHECK(r.bars[0].t == from);
+}
+
 TEST_CASE("a chart's fetch goes at once while background fetches wait, and raising one lets it go", "[ib][history]") {
     IbRig rig;
     auto limits = rig.history->pacer().limits();

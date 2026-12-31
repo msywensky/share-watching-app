@@ -243,7 +243,13 @@ void AlpacaHistoryProvider::send(Batch b) {
     QUrlQuery q;
     q.addQueryItem("symbols", symbols.join(','));
     q.addQueryItem("timeframe", timeframe(b.iv));
-    q.addQueryItem("start", QDateTime::fromMSecsSinceEpoch(b.from, QTimeZone::UTC).toString(Qt::ISODate));
+    // Alpaca stamps a daily bar at midnight in New York, the app at the open: ask from midnight for a range that starts at one.
+    Millis start = b.from;
+    if (b.iv == SourceInterval::D1) {
+        const QDate date = cal_.trading_date("US", b.from);
+        if (b.from <= cal_.daily_bar_time("US", date)) start = date.startOfDay(QTimeZone("America/New_York")).toMSecsSinceEpoch();
+    }
+    q.addQueryItem("start", QDateTime::fromMSecsSinceEpoch(start, QTimeZone::UTC).toString(Qt::ISODate));
     q.addQueryItem("end", QDateTime::fromMSecsSinceEpoch(b.to, QTimeZone::UTC).toString(Qt::ISODate));
     q.addQueryItem("adjustment", "split");
     q.addQueryItem("feed", rest_.config().effective_feed());

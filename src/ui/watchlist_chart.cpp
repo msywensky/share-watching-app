@@ -3,9 +3,6 @@
 
 #include <QComboBox>
 #include <QDateTime>
-#include <QEvent>
-#include <QHBoxLayout>
-#include <QLabel>
 #include <QMenu>
 #include <QVBoxLayout>
 
@@ -17,6 +14,7 @@
 #include "ui/chart_feed.hpp"
 #include "ui/chart_prefs.hpp"
 #include "ui/chart_studies.hpp"
+#include "ui/symbol_header.hpp"
 
 namespace swa::ui {
 
@@ -55,24 +53,11 @@ WatchlistChart::WatchlistChart(AppContext& ctx, QWidget* parent) : QWidget(paren
     v->setContentsMargins(0, 0, 0, 0);
     v->setSpacing(0);
     // A slim header: the symbol, the company name (dropped first when narrow) and the interval (D4).
-    head_ = new QWidget(this);
-    auto* h = new QHBoxLayout(head_);
-    h->setContentsMargins(6, 1, 4, 1);
-    h->setSpacing(6);
-    symbol_ = new QLabel(head_);
-    QFont bold = symbol_->font();
-    bold.setBold(true);
-    symbol_->setFont(bold);
-    name_ = new QLabel(head_);
-    name_->setForegroundRole(QPalette::PlaceholderText);
-    name_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);  // takes what is left, and is elided to it
-    name_->installEventFilter(this);
+    head_ = new SymbolHeader(this);
     interval_ = new QComboBox(head_);
     interval_->setToolTip("Interval");
     for (auto iv : all_intervals()) interval_->addItem(interval_name(iv), int(iv));
-    h->addWidget(symbol_);
-    h->addWidget(name_, 1);
-    h->addWidget(interval_);
+    head_->add(interval_);
     v->addWidget(head_);
     view_ = new chart::ChartView(this);
     view_->set_legend_read_only(true);  // D5b
@@ -129,7 +114,7 @@ WatchlistChart::WatchlistChart(AppContext& ctx, QWidget* parent) : QWidget(paren
     market_clock_.start();
     apply_layers();
     update_header();
-    view_->set_empty_hint("Select a symbol in the watchlist");
+    view_->set_empty_hint(SymbolHeader::empty_reason({}, "chart"));
 }
 
 WatchlistChart::~WatchlistChart() {
@@ -146,7 +131,9 @@ QString WatchlistChart::study_uid(const QString& item_id) const { return studies
 
 bool WatchlistChart::holds_demand() const { return feed_->holds_demand(); }
 
-QString WatchlistChart::header_symbol() const { return symbol_->text(); }
+QString WatchlistChart::header_symbol() const { return head_->symbol(); }
+
+QString WatchlistChart::header_name() const { return head_->name(); }
 
 void WatchlistChart::set_on(bool on) {
     if (on == on_) return;
@@ -298,7 +285,7 @@ void WatchlistChart::reopen() {
         feed_->close();
         view_->set_series(nullptr, false);
         view_->set_badges({});
-        view_->set_empty_hint(empty_reason());
+        view_->set_empty_hint(SymbolHeader::empty_reason(row_, "chart"));
         return;
     }
     feed_->open(in_, iv_, SessionMode::Regular);  // closes the last symbol's series first
@@ -315,30 +302,7 @@ void WatchlistChart::attach_studies() {
     view_->invalidate();
 }
 
-QString WatchlistChart::empty_reason() const {
-    if (row_.valid() && row_.is_option()) return "No chart for " + row_.display_name() + ": its underlying stock isn't known";
-    return "Select a symbol in the watchlist";
-}
-
-void WatchlistChart::update_header() {
-    if (!in_.valid()) {
-        symbol_->setText(row_.valid() ? row_.display_name() : QString("No symbol"));
-        symbol_->setForegroundRole(row_.valid() ? QPalette::WindowText : QPalette::PlaceholderText);
-        full_name_.clear();
-    } else {
-        symbol_->setText(in_.display_name());
-        symbol_->setForegroundRole(QPalette::WindowText);
-        // An option row shows its underlying, and says so (D3).
-        full_name_ = row_.valid() && row_.is_option() ? "underlying of " + row_.display_name() : in_.name;
-    }
-    update_name_text();
-}
-
-void WatchlistChart::update_name_text() {
-    const QString shown = name_->fontMetrics().elidedText(full_name_, Qt::ElideRight, name_->width());
-    name_->setText(shown == QStringLiteral("…") ? QString() : shown);
-    name_->setToolTip(full_name_);
-}
+void WatchlistChart::update_header() { head_->show_row(row_, in_); }
 
 void WatchlistChart::update_badges() {
     if (!on_ || !in_.valid()) {
@@ -384,18 +348,14 @@ std::unique_ptr<QMenu> WatchlistChart::make_menu(QWidget* parent) {
 
 void WatchlistChart::showEvent(QShowEvent* e) {
     QWidget::showEvent(e);
-    update_demand();  // the bars missed while hidden come from the stream's gap fetch (the series stayed open)
-    update_name_text();
+    // The series stayed open. If the symbol's stream stopped meanwhile, the bars missed come from its gap fetch; behind the
+    // Analysis tab nothing is missed, as that tab asks for the same channels (WatchlistDetails::load).
+    update_demand();
 }
 
 void WatchlistChart::hideEvent(QHideEvent* e) {
     QWidget::hideEvent(e);
     update_demand();  // hidden: no demand at once
-}
-
-bool WatchlistChart::eventFilter(QObject* o, QEvent* e) {
-    if (o == name_ && e->type() == QEvent::Resize) update_name_text();
-    return QWidget::eventFilter(o, e);
 }
 
 }  // namespace swa::ui

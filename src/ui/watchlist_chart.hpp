@@ -22,7 +22,6 @@
 #include "chart/chart_view.hpp"
 
 class QComboBox;
-class QLabel;
 class QMenu;
 
 namespace swa::ui {
@@ -30,6 +29,7 @@ namespace swa::ui {
 struct AppContext;
 class ChartFeed;
 class ChartStudies;
+class SymbolHeader;
 
 class WatchlistChart : public QWidget {
     Q_OBJECT
@@ -63,6 +63,8 @@ public:
     // Chart priority (D6) while on screen, on, Live on and the symbol not switched off in Live symbols (D7).
     void update_demand();
     bool holds_demand() const;
+    // Whether its open series is built from minute bars (intraday), which its demand then asks for.
+    bool wants_finished_minutes() const { return on_ && in_.valid() && interval_intraday(iv_); }
     void set_theme(const chart::Theme& t);
     void set_show_outside_hours(bool on);
     // A new default setup was saved (D5b): read it again and re-attach, at once.
@@ -80,7 +82,7 @@ public:
     int study_attaches() const { return study_attaches_; }
     QComboBox* interval_box() const { return interval_; }
     QString header_symbol() const;
-    QString header_name() const { return full_name_; }
+    QString header_name() const;
     // The right-click menu (D9), as the view's right-click opens it; the caller owns it.
     std::unique_ptr<QMenu> make_menu(QWidget* parent = nullptr);
 
@@ -93,7 +95,6 @@ Q_SIGNALS:
 protected:
     void showEvent(QShowEvent* e) override;
     void hideEvent(QHideEvent* e) override;
-    bool eventFilter(QObject* o, QEvent* e) override;
 
 private:
     void read_default_setup();
@@ -104,14 +105,10 @@ private:
     void take_chart_type(chart::ChartType t);  // the value and the view's config, nothing re-attached
     void attach_studies();
     void update_header();
-    void update_name_text();
     void update_badges();
-    QString empty_reason() const;
 
     AppContext& ctx_;
-    QWidget* head_;
-    QLabel* symbol_;
-    QLabel* name_;
+    SymbolHeader* head_;
     QComboBox* interval_;
     chart::ChartView* view_;
     ChartFeed* feed_{nullptr};
@@ -129,7 +126,6 @@ private:
     int setup_reads_{0};
     int study_attaches_{0};
     QVector<chart::LayerState> layers_;
-    QString full_name_;  // the header's name before eliding
     QTimer market_clock_;
 };
 

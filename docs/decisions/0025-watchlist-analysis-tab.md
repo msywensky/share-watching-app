@@ -56,7 +56,7 @@ All six follow the recommendation. The plan's decisions table has the options no
   1-minute bars. The 1m series opens after the 5m one, so the same days aren't requested twice. The 1D series is closed
   again once loaded, so it costs nothing on a live trade.
 - **Only the tab on screen loads a new row or asks for live data.** This narrows 0022's D7.
-- **The Chart tab is `WatchlistChart`** with one new method, which closes its series and keeps its setup. It still has no link to
+- **The Chart tab is `WatchlistChart`,** unchanged: showing no row closes its series and keeps its setup. It still has no link to
   orders, the portfolio or the trade history.
 - **Code both tabs or both charts need is moved, not copied:** `SymbolFeed` out of `ChartFeed`, the heading out of
   `WatchlistChart`, the account rule out of `ChartWindow`.

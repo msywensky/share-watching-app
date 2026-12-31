@@ -1349,6 +1349,231 @@ struct HeldHistory final : market::IHistoryProvider {
 };
 }  // namespace
 
+namespace {
+// Daily bars as brokers give them: only those that start inside the range asked for. Each closes at 20.
+struct DailyHistory final : market::IHistoryProvider {
+    QVector<Millis> days;  // the bars' times
+    std::atomic<bool> fail_next{false};
+    std::mutex m;
+    QVector<history::Range> asked;
+    QString id() const override { return "test"; }
+    bool available() const override { return true; }
+    bool supports(SourceInterval) const override { return true; }
+    int max_range_days(SourceInterval) const override { return 100000; }
+    QString feed(const Instrument&) const override { return "test"; }
+    void fetch(const Instrument&, SourceInterval, Millis from, Millis to, int, std::function<void(market::FetchResult)> done) override {
+        market::FetchResult r;
+        {
+            std::lock_guard l(m);
+            asked.push_back({from, to});
+        }
+        if (fail_next.exchange(false)) {
+            r.error = market::FetchError::Disconnected;
+            return done(std::move(r));
+        }
+        for (const Millis t : days)
+            if (t >= from && t < to) r.bars.push_back(bar(t, 10, 21, 9, 20, 1000, 86400000));
+        if (r.bars.isEmpty()) r.error = market::FetchError::NoData;
+        done(std::move(r));
+    }
+    int count() {
+        std::lock_guard l(m);
+        return int(asked.size());
+    }
+};
+
+// A stock whose time zone makes it noon now, with a session every day from 08:00 to `close`: today's bar can be a part of its
+// session whatever the hour the test runs at.
+struct DailyRig : HistRig {
+    static constexpr Millis kDay = 86400000, kMinute = 60000;
+    DailyHistory src;
+    std::unique_ptr<history::HistoryService> hist;
+    SeriesKey key{in.id, Interval::D1, SessionMode::Regular};
+    Millis now = QDateTime::currentMSecsSinceEpoch();
+    Millis today;  // today's bar
+    explicit DailyRig(int closed_minutes_ago) {
+        in.synthetic = true;  // no split check, which would ask the provider too
+        in.id = master.ensure(in);
+        const int offset = 12 - int(now / 3600000 % 24);
+        market::ExchangeSessions s = market::builtin_sessions("TEST");
+        s.timezone = QString("Etc/GMT%1%2").arg(offset >= 0 ? "-" : "+").arg(std::abs(offset));
+        const int minute = 12 * 60 + int(now / kMinute % 60);
+        s.regular.zone = s.timezone.toStdString();
+        s.regular.segments = {{480, minute - closed_minutes_ago}};
+        s.regular.day_mask = 0x7F;
+        s.extended = s.regular;
+        s.hours_known = true;
+        cal.override_sessions("US", s);
+        today = cal.daily_bar_time("US", cal.trading_date("US", now));
+        for (int i = 4000; i >= 0; --i) src.days << today - i * kDay;
+        hist = std::make_unique<history::HistoryService>(*s_market(), cal, master, hub);
+        hist->set_provider(&src);
+    }
+    store::MarketStore* s_market() { return s.market.get(); }
+    // What a fetch at `at` left: every bar up to then, the last one partial (closing at 15), and its coverage.
+    void fetched(Millis at) {
+        const auto sid = hist->series_id(in, SourceInterval::D1);
+        QVector<BarRec> bars;
+        for (const Millis t : src.days)
+            if (t < at) bars.push_back(bar(t, 10, 21, 9, 20, 1000, kDay));
+        bars.back().c = 15;
+        for (auto& b : bars) b.status = b.t_end > at - 30 * kMinute ? kBarProvisional : 0;
+        REQUIRE(s_market()->write_bars(sid, bars));
+        s_market()->add_coverage(sid, src.days.first(), at - 30 * kMinute, store::CoverageStatus::Final);
+        s_market()->add_coverage(sid, at - 30 * kMinute, at, store::CoverageStatus::Provisional);
+    }
+    double close_of(Millis t) {
+        const auto snap = hist->snapshot(key);
+        const auto* b = snap ? bar_at(snap, t) : nullptr;
+        return b ? b->c : kNaN;
+    }
+    bool loaded() { return hist->snapshot(key) && hist->snapshot(key)->pending.isEmpty(); }
+    bool revised = false;  // whether the last load said that bars already on show changed
+    void load() {
+        const int before = src.count();
+        int updates = 0;  // the store's bars, then the fetched ones: a second load has a snapshot from the start
+        revised = false;
+        QObject here;
+        QObject::connect(hist.get(), &history::HistoryService::series_updated, &here, [&](const SeriesKey& k, bool r) {
+            if (!(k == key)) return;
+            ++updates;
+            revised = revised || r;
+        });
+        hist->open(key);
+        wait_for([&] { return updates > 0 && loaded(); });
+        spin(100);
+        CHECK(updates > 0);
+        CHECK(loaded());
+        hist->close(key);
+        spin(50);
+        requests = src.count() - before;
+    }
+    int requests = 0;
+};
+}  // namespace
+
+TEST_CASE("a daily bar first loaded while its session was open is asked for again the next day", "[history][daily]") {
+    DailyRig rig(-120);  // today's session is open
+    rig.fetched(rig.today - DailyRig::kDay + 90 * DailyRig::kMinute);
+    rig.load();
+    CHECK(rig.requests == 1);
+    CHECK(rig.close_of(rig.today - DailyRig::kDay) == 20);
+    CHECK(rig.close_of(rig.today) == 20);
+    // Nothing more to ask: today's bar is as new as a chart needs while the session is open.
+    rig.load();
+    CHECK(rig.requests == 0);
+}
+
+TEST_CASE("a daily bar loaded during the session is asked for again once that has closed", "[history][daily]") {
+    SECTION("closed ten minutes ago, last asked for an hour before that") {
+        DailyRig rig(10);
+        rig.fetched(rig.now - 70 * DailyRig::kMinute);
+        rig.load();
+        CHECK(rig.requests == 1);
+        CHECK(rig.close_of(rig.today) == 20);
+        rig.load();
+        CHECK(rig.requests == 0);
+    }
+    SECTION("still open: the stream keeps it current, and no request is made") {
+        DailyRig rig(-30);
+        rig.fetched(rig.now - 70 * DailyRig::kMinute);
+        rig.load();
+        CHECK(rig.requests == 0);
+    }
+    SECTION("asked for after the close already") {
+        DailyRig rig(100);
+        rig.fetched(rig.now - 60 * DailyRig::kMinute);
+        rig.load();
+        CHECK(rig.requests == 0);
+    }
+}
+
+TEST_CASE("a corrected last day is reported as revised on daily, weekly and monthly charts, so indicators follow", "[history][daily]") {
+    // The count of bars stays the same, and none older than the last one on show arrives.
+    const auto iv = GENERATE(Interval::D1, Interval::W1, Interval::MN1);
+    INFO(interval_name(iv).toStdString());
+    DailyRig rig(10);
+    rig.key.interval = iv;
+    rig.fetched(rig.now - 70 * DailyRig::kMinute);
+    // Nothing before the first bar: a weekly or monthly chart reaches further back than the bars here.
+    rig.s_market()->add_coverage(rig.hist->series_id(rig.in, SourceInterval::D1), rig.today - 20000 * DailyRig::kDay, rig.src.days.first(),
+                                 store::CoverageStatus::Empty);
+    rig.load();
+    REQUIRE(rig.requests == 1);
+    REQUIRE(rig.hist->snapshot(rig.key)->bars.last().c == 20);
+    CHECK(rig.revised);
+    // Asked for again and unchanged: nothing to calculate again.
+    rig.hist->open(rig.key);
+    spin(50);
+    bool again = false;
+    int updates = 0;
+    QObject here;
+    QObject::connect(rig.hist.get(), &history::HistoryService::series_updated, &here, [&](const SeriesKey&, bool r) {
+        ++updates;
+        again = again || r;
+    });
+    const int before = rig.src.count();
+    rig.hist->reconcile(rig.in.id, rig.now - 5 * DailyRig::kMinute, rig.now);
+    wait_for([&] { return rig.src.count() > before && updates >= 2; });
+    CHECK(rig.src.count() == before + 1);
+    CHECK(updates >= 2);
+    CHECK_FALSE(again);
+}
+
+TEST_CASE("a stream gap asks an open daily chart's day again from its bar on", "[history][daily]") {
+    DailyRig rig(-30);
+    rig.fetched(rig.now - 40 * DailyRig::kMinute);
+    rig.hist->open(rig.key);
+    wait_for([&] { return rig.loaded(); });
+    spin(100);
+    REQUIRE(rig.src.count() == 0);
+    REQUIRE(rig.close_of(rig.today) == 15);
+    rig.hist->reconcile(rig.in.id, rig.now - 5 * DailyRig::kMinute, rig.now);
+    wait_for([&] { return rig.close_of(rig.today) == 20; });
+    CHECK(rig.close_of(rig.today) == 20);
+    REQUIRE(rig.src.count() == 1);
+    std::lock_guard l(rig.src.m);
+    CHECK(rig.src.asked.last().from == rig.today);
+}
+
+TEST_CASE("part-day bars that an older version left behind are asked for again, once", "[history][daily]") {
+    DailyRig rig(-120);
+    const auto sid = rig.hist->series_id(rig.in, SourceInterval::D1);
+    const Millis old = rig.today - 9 * DailyRig::kDay, older = rig.today - 40 * DailyRig::kDay;
+    QVector<BarRec> bars;
+    for (const Millis t : rig.src.days) {
+        bars.push_back(bar(t, 10, 21, 9, t == old || t == older ? 15 : 20, 1000, DailyRig::kDay));
+        if (t == old || t == older || t >= rig.today) bars.back().status = kBarProvisional;
+    }
+    REQUIRE(rig.s_market()->write_bars(sid, bars));
+    rig.s_market()->add_coverage(sid, rig.src.days.first(), rig.now, store::CoverageStatus::Final);
+    SECTION("the provider has them") {
+        rig.load();
+        CHECK(rig.requests == 1);  // one request for both
+        CHECK(rig.close_of(old) == 20);
+        CHECK(rig.close_of(older) == 20);
+        rig.load();
+        CHECK(rig.requests == 0);
+    }
+    SECTION("the request fails: asked for again at the next opening") {
+        rig.src.fail_next = true;
+        rig.load();
+        CHECK(rig.requests == 1);
+        CHECK(rig.close_of(old) == 15);
+        rig.load();
+        CHECK(rig.requests == 1);
+        CHECK(rig.close_of(old) == 20);
+    }
+    SECTION("the provider doesn't: not asked at every opening") {
+        rig.src.days.clear();
+        rig.load();
+        CHECK(rig.requests == 1);
+        CHECK(rig.close_of(old) == 15);
+        rig.load();
+        CHECK(rig.requests == 0);
+    }
+}
+
 TEST_CASE("only the series closed most recently stay in memory, and an older one opens again from the store", "[history][cache]") {
     HistRig rig;
     ScriptedHistory src;

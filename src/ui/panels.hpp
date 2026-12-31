@@ -35,6 +35,7 @@ namespace swa::ui {
 class ColumnChooser;
 class LinkButton;
 class WatchlistChart;
+class WatchlistDetails;
 
 // Keeps a table's row height in step with its font (Settings -> Display).
 void follow_font_row_height(QTableView* t);
@@ -126,20 +127,21 @@ public:
     void update_demand();
     // The header menu's "Fit columns to contents": forgets the widths the user set.
     void fit_columns_to_contents();
-    // The chart below the table (watchlist chart plan W2, decision 0022): the Chart button (D9), off until switched on. It
-    // shows the current row, 250 ms after it stops changing (D2); switched on with no row selected, the saved symbol's
+    // The area below the table: the Details button (0022 D9, renamed by 0025 E1), off until switched on. It holds the chart
+    // (watchlist chart plan W2, decision 0022) and the Analysis tab (decision 0025). The tab on screen shows the current row, 250 ms after it stops changing (D2); switched on with no row selected, the saved symbol's
     // row is selected, else the first.
     WatchlistChart* chart() const { return chart_; }
+    WatchlistDetails* details() const { return details_; }
     QToolButton* chart_button() const { return chart_btn_; }
     QSplitter* splitter() const { return split_; }
     void set_chart_on(bool on);
     bool chart_on() const;
-    int chart_height() const { return chart_height_; }  // the height the chart keeps (D8); 0 until first switched on
+    int chart_height() const { return chart_height_; }  // the height the page keeps (D8), without the tab bar; 0 until first switched on
     static constexpr int kChartRowDelayMs = 250;
 
 Q_SIGNALS:
     void open_symbol(swa::Instrument in, bool new_window);
-    // Something saved with the workspace changed (the chart's button, height, interval, type, Volume or symbol).
+    // Something saved with the workspace changed (the area's button, tab, height or symbol, the chart's interval, type or Volume).
     void state_changed();
 
 protected:
@@ -165,7 +167,7 @@ private:
     // saved symbol's, else the first.
     void select_row_for_chart(bool prefer_saved);
     // The chart keeps its height (D8): the table takes a resize; neither side collapses (the table keeps its header and
-    // two rows, the chart 120 px). The first time it is switched on it takes 40%.
+    // two rows, the chart 120 px). The first time it is switched on it takes 40%. The tab bar is added to it (0025 E15).
     void apply_chart_height();
     int table_min_height() const;
     AppContext& ctx_;
@@ -182,7 +184,8 @@ private:
     bool fit_full_{false};
     QTimer fit_timer_;
     QSplitter* split_{nullptr};
-    WatchlistChart* chart_{nullptr};
+    WatchlistDetails* details_{nullptr};
+    WatchlistChart* chart_{nullptr};  // details_'s
     QToolButton* chart_btn_{nullptr};
     QTimer row_timer_;      // D2: the chart follows the current row once it stops changing
     int chart_height_{0};

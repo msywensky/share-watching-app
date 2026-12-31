@@ -189,6 +189,7 @@ private:
     };
     void schedule_load(const SeriesKey& key, int priority);
     void load(const SeriesKey& key);
+    Millis daily_bar_start(const QString& exchange, Millis t) const;  // of the daily bar whose 24 hours hold t
     // The load is over: loads again when asked meanwhile (or `again`), else lets go of what is closed and old.
     void finish_load(const SeriesKey& key, Millis at, bool again);
     void drop_closed();  // with m_ held
@@ -218,6 +219,7 @@ private:
     std::map<int, std::pair<SeriesKey, LiveSink>> live_sinks_;
     int next_sink_{1};
     quint64 close_seq_{0};
+    QSet<qint64> daily_repaired_;  // stored daily series whose part-day bars were asked for again (m_): once per run
     struct LiveSubs {
         hub::Subscription bars, session, feed;
     };

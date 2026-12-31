@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // swa_ui: what feeds a chart's view with its symbol's data (watchlist chart plan W1, decision 0022 D1). The series from
 // HistoryService (opened, live bars, revised data, fetch errors), the quote's previous close and Pre/Post price tag, the
-// feed status and the market-state badges, the empty chart's hint, and the live demand while the chart is on screen. Each
-// ChartWindow owns one, and so does the watchlist's chart (W2). The owner keeps what is its own: setups, layers, studies,
+// feed status and the market-state badges, the empty chart's hint, and the live demand while the chart is on screen. What
+// doesn't need a view is its SymbolFeed's (decision 0025, WA2). Each ChartWindow owns one, and so does the watchlist's chart (W2). The owner keeps what is its own: setups, layers, studies,
 // trades, orders, its toolbar and the badges only it shows.
 #pragma once
 
@@ -15,6 +15,7 @@
 #include "base/types.hpp"
 #include "history/history.hpp"
 #include "hub/hub.hpp"
+#include "ui/symbol_feed.hpp"
 
 namespace swa::chart {
 class ChartView;
@@ -67,17 +68,16 @@ public:
     // Live on, the symbol not switched off in Live symbols, and the chart on screen) and `in` is valid. An unchanged demand
     // keeps its subscription, so showing and hiding a view doesn't drop and re-add it.
     void update_demand(const Instrument& in, Interval iv, bool wanted, int extra_channels = 0);
-    bool holds_demand() const { return demand_.active(); }
+    bool holds_demand() const { return symbol_->holds_demand(); }
     // How the Live symbols panel names this chart's demand.
-    void set_live_user(const QString& name);
+    void set_live_user(const QString& name) { symbol_->set_live_user(name); }
 
     // Switched off in the Live symbols panel (the latest LiveMutedTopic list). The owner keeps the answer for its own
     // symbol and acts when muted_changed() changes it (ChartWindow: its demand and badges).
-    bool muted(const Instrument& in) const { return in.valid() && muted_names_.contains(in.symbol()); }
-    // The badges the feed knows about, for `in` and `session` (the owner's; the open series' whenever one is open):
-    // "DEMO DATA (synthetic)", then the market state first ("Market closed"), else "Live off" when not `live`, else
-    // "Live off (Live symbols)" when `muted`, else the feed state ("Live", "Snapshots", "Demo feed", ...).
-    QStringList badges(const Instrument& in, SessionMode session, bool live, bool muted) const;
+    bool muted(const Instrument& in) const { return symbol_->muted(in); }
+    // The badges the feed knows about (SymbolFeed::badges), for `in` and `session` (the owner's; the open series' whenever
+    // one is open).
+    QStringList badges(const Instrument& in, SessionMode session, bool live, bool muted) const { return symbol_->badges(in, session, live, muted); }
     const QString& fetch_error() const { return error_; }
 
 Q_SIGNALS:
@@ -97,20 +97,13 @@ private:
 
     AppContext& ctx_;
     chart::ChartView* view_;
+    SymbolFeed* symbol_;  // the quote, the feed status, "muted", the badges and the demand
     Instrument in_;
     Interval iv_{Interval::D1};
     SessionMode session_{SessionMode::Regular};
     bool open_{false};
     SeriesKey key_;
     QString error_;  // the last fetch error of the open series
-    history::QuoteWatch quote_hold_;
-    hub::Subscription quote_sub_;
-    hub::Subscription feed_sub_;
-    QString feed_state_;
-    hub::Subscription muted_sub_;
-    QStringList muted_names_;
-    hub::Subscription demand_;
-    QPair<InstrumentId, int> demand_key_{0, 0};  // what demand_ asks for: kept while unchanged
     QTimer repaint_;
 };
 

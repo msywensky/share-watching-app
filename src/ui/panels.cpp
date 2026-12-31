@@ -6,6 +6,7 @@
 #include "ui/column_chooser.hpp"
 #include "ui/link_button.hpp"
 #include "ui/watchlist_chart.hpp"
+#include "ui/watchlist_details.hpp"
 
 #include <QCheckBox>
 #include <QIcon>
@@ -433,7 +434,7 @@ WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
     live_ = tool("Live", "Live Update: on = stream where a line is free, else snapshots; off = no live updates", this, true);
     live_->setChecked(store::get_setting(*ctx_.user, store::keys::watchlist_live));
     display_ = tool("Hide", "Display/Hide the watchlist", this, true);
-    chart_btn_ = tool("Chart", "Show a chart of the selected symbol below the watchlist", this, true);
+    chart_btn_ = tool("Details", "Show a chart of the selected symbol below the watchlist", this, true);
     auto* add = tool("+ Add", "Add a symbol to the watchlist", this);
     auto* settings = tool("⚙", "Watchlist settings", this);
     link_btn_ = new LinkButton(this);
@@ -476,21 +477,22 @@ WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
         for (auto& r : model_->rows()) r->demand.reset();  // the channels may have changed (Bid/Ask)
         update_demand();
     });
-    // The table over the chart (D8): the chart keeps its height and the table takes a resize; neither collapses.
+    // The table over the chart or the Analysis tab (D8): that keeps its height and the table takes a resize; neither collapses.
     split_ = new QSplitter(Qt::Vertical, this);
     split_->setChildrenCollapsible(false);
     split_->addWidget(table_);
-    chart_ = new WatchlistChart(ctx_, split_);
-    split_->addWidget(chart_);
+    details_ = new WatchlistDetails(ctx_, split_);
+    chart_ = details_->chart();
+    split_->addWidget(details_);
     split_->setStretchFactor(0, 1);
     split_->setStretchFactor(1, 0);
-    chart_->hide();  // off until switched on (D9)
+    details_->hide();  // off until switched on (D9)
     table_->setMinimumHeight(table_min_height());
     split_->installEventFilter(this);  // a resize gives the chart its kept height back (D8)
     v->addWidget(split_, 1);
     connect(split_, &QSplitter::splitterMoved, this, [this] {
-        if (!chart_->isVisible()) return;
-        chart_height_ = chart_->height();
+        if (!details_->isVisible()) return;
+        chart_height_ = details_->height() - details_->bar_height();
         Q_EMIT state_changed();
     });
     connect(chart_btn_, &QToolButton::toggled, this, [this](bool on) {
@@ -499,6 +501,12 @@ WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
     });
     connect(chart_, &WatchlistChart::open_symbol, this, &WatchlistPanel::open_symbol);
     connect(chart_, &WatchlistChart::state_changed, this, &WatchlistPanel::state_changed);
+    connect(details_, &WatchlistDetails::tab_changed, this, &WatchlistPanel::state_changed);
+    connect(details_, &WatchlistDetails::row_needed, this, [this] {
+        if (!row_timer_.isActive()) return;
+        row_timer_.stop();
+        show_current_row();
+    });
     // D2: the current row (a click or the arrow keys) reaches the chart once it stops changing.
     row_timer_.setSingleShot(true);
     row_timer_.setInterval(kChartRowDelayMs);
@@ -533,9 +541,9 @@ WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
         live_on_ = on;
         store::set_setting(*ctx_.user, store::keys::watchlist_live, on);
         update_demand();
-        chart_->set_live(on);  // D7: no live data for the chart either
+        details_->set_live(on);  // D7: no live data below the table either
     });
-    chart_->set_live(live_on_);
+    details_->set_live(live_on_);
     setProperty("swaLiveUser", "Watchlist");  // named in the Live symbols panel
     if (ctx_.hub)
         muted_sub_ = ctx_.hub->subscribe(hub::LiveMutedTopic{}, this, [this](const QStringList& names) {
@@ -543,7 +551,7 @@ WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
             model_->refresh_all();
         });
     connect(display_, &QToolButton::toggled, this, [this](bool hidden) {
-        split_->setVisible(!hidden);  // the table and the chart together
+        split_->setVisible(!hidden);  // the table and what is below it together
         display_->setText(hidden ? "Show" : "Hide");
         update_demand();
     });
@@ -821,7 +829,8 @@ QJsonObject WatchlistPanel::state() const {
                             {"interval", interval_name(chart_->interval())},
                             {"type", chart::chart_type_key(chart_->chart_type())},
                             {"volume", chart_->volume()},
-                            {"symbol", chart_symbol_}};
+                            {"symbol", chart_symbol_},
+                            {"tab", details_->tab() == WatchlistDetails::Tab::Analysis ? "analysis" : "chart"}};
     return QJsonObject{{"live", live_on_}, {"hidden", display_->isChecked()}, {"link", link_btn_->group()}, {"chart", chart}};
 }
 
@@ -835,6 +844,7 @@ void WatchlistPanel::restore(const QJsonObject& o) {
     // Together, and before the row: a chart already on opens one series, the restored symbol's at the restored interval.
     chart_->restore(interval_from(c["interval"].toString()).value_or(chart_->interval()),
                     chart::chart_type_from(c["type"].toString()).value_or(chart_->chart_type()), c["volume"].toBool(true));
+    details_->restore_tab(c["tab"].toString() == "analysis" ? WatchlistDetails::Tab::Analysis : WatchlistDetails::Tab::Chart);
     chart_height_ = std::max(0, c["height"].toInt(0));  // clamped to the panel when shown
     chart_symbol_ = c["symbol"].toString();
     const bool on = c["on"].toBool(false);
@@ -860,13 +870,13 @@ void WatchlistPanel::apply_chart_on(bool on, bool restoring) {
     row_timer_.stop();
     if (on) {
         select_row_for_chart(restoring);
-        chart_->show();
-        show_current_row();    // the row first: switching on then opens one series, for it
-        chart_->set_on(true);
+        details_->show();
+        show_current_row();  // the row first: switching on then loads one symbol
+        details_->set_on(true);
         apply_chart_height();
     } else {
-        chart_->set_on(false);
-        chart_->hide();  // the table takes the space back
+        details_->set_on(false);
+        details_->hide();  // the table takes the space back
     }
 }
 
@@ -898,14 +908,14 @@ void WatchlistPanel::show_current_row() {
     if (!cur.isValid() || cur.row() >= int(rows.size())) {
         const bool changed = !chart_symbol_.isEmpty();
         chart_symbol_.clear();
-        chart_->show_row({}, {});
+        details_->show_row({}, {});
         if (changed) Q_EMIT state_changed();
         return;
     }
     const auto& row = *rows[cur.row()];
     const bool changed = row.item.symbol != chart_symbol_;
     chart_symbol_ = row.item.symbol;
-    chart_->show_row(row.in, chart_target(row.in));  // an option row: its underlying (D3)
+    details_->show_row(row.in, chart_target(row.in));  // an option row: its underlying (D3)
     if (changed) Q_EMIT state_changed();
 }
 
@@ -923,12 +933,13 @@ void WatchlistPanel::apply_chart_height() {
     const int total = split_->height() - split_->handleWidth();
     if (total <= 0) return;
     const int table_min = table_min_height();
+    const int bar = details_->bar_height();
     const int chart_min = chart_->minimumHeight();
     int h = chart_height_ > 0 ? chart_height_ : int(total * 0.4);  // the first time: 40% (D8)
-    h = std::max(chart_min, std::min(h, total - table_min));
+    h = std::max(chart_min, std::min(h, total - table_min - bar));
     if (chart_height_ <= 0) chart_height_ = h;
-    if (split_->sizes().value(1) == h) return;
-    split_->setSizes({std::max(table_min, total - h), h});
+    if (split_->sizes().value(1) == h + bar) return;
+    split_->setSizes({std::max(table_min, total - h - bar), h + bar});
 }
 
 int WatchlistPanel::link_group() const { return link_btn_->group(); }

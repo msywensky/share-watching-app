@@ -248,9 +248,9 @@ What it means here: with the tab open, an order, a cancel, a fill, a quote or a 
 
 - `ui::WatchlistDetails` holds a tab bar and the two pages. It takes `WatchlistChart`'s place in the splitter.
   `WatchlistPanel::chart()` still answers with the chart.
-- `ui::WatchlistChart` gets one new method, which closes its series and studies and keeps its setup. `set_on(false)` and
-  `set_on(true)` won't do for a row change behind the other tab: switching on reads the default setup from the database, which
-  0022 rules out on a row change. Nothing else in it changes.
+- `ui::WatchlistChart` gets no new method. `show_row({}, {})` already closes its series and studies and keeps its setup.
+  `set_on(false)` and `set_on(true)` won't do for a row change behind the other tab: switching on reads the default setup from
+  the database, which 0022 rules out on a row change.
 - `ui::WatchlistAnalysis` is the new page: the four sections and its series.
 - **The trade history lease** is taken to read the record and given back: when the tab is shown, when the row or account
   changes, and 2 s after the last fill (E14). Held all the time, it would rebuild the history with every fill.
@@ -290,8 +290,8 @@ One PR each. Each leaves `main` working and passes `ctest -LE perf`. `code-revie
 | WA0 | This plan, 0025, the mockup | documents |
 | WP1 | A live trade no longer copies a chart's whole history (**merged, #137**) | `swa_history` |
 | WP2 | Closed series are let go; charts' requests go first (**merged, #139**) | `swa_history`, `swa_market`, `swa_ib` |
-| WA1 | The calculations (**built**) | `swa_analysis`, tests |
-| WA2 | The two tabs, with an empty Analysis page | `swa_ui` |
+| WA1 | The calculations (**merged, #140**) | `swa_analysis`, tests |
+| WA2 | The two tabs, with an empty Analysis page (**built**) | `swa_ui` |
 | WA3 | Trend, Today and Key levels | `swa_ui` |
 | WA4 | You | `swa_ui` |
 | WA5 | Hardening, documents, the owner's check | tests, documents |
@@ -380,9 +380,9 @@ rules above left open:
 
 - **Fixed here:** quiet nights no longer make the whip zone incomplete, and a part of yesterday's daily bar is no longer taken
   for the whole day.
-- **An older fault, not fixed here:** a daily bar first fetched while its session is open isn't fetched again on IB or in demo,
-  so ordinary 1D charts keep the part-day bar. `HistoryService` marks the time up to 30 minutes before the fetch as final, and
-  the next request then starts after the bar's own time. It needs its own change. Alpaca is probably affected too (not checked).
+- **An older fault, fixed on its own (#141):** a daily bar first fetched while its session was open wasn't fetched again, so
+  ordinary 1D charts kept the part-day bar. `HistoryService` marks the time up to 30 minutes before the fetch as final, and the
+  next request then started after the bar's own time. Alpaca was affected too. Still to check against IB and Alpaca.
 - **For WA3:** a closed series that is opened again first answers with its old snapshot, which has nothing pending although a
   load has just been scheduled. "Loaded" must wait for that load.
 
@@ -400,6 +400,21 @@ rules above left open:
   small window too. An old workspace opens as before. Hide, a closed dock and the Trade history view release the demand from
   either tab.
 - **Exit:** suite green; the default demo picture differs from `main`'s only by the button's name.
+
+**As built (2026-12-31):**
+
+- **The Analysis tab can hold a symbol before the chart is ever used.** Opened on that tab, the chart reads no setup and opens
+  no series until its own tab is shown.
+- **The heading** also has the latest price and the feed's state ("Live", "Market closed", "Live off"), as in the mockup. The
+  company name is dropped first when narrow, then the state is shortened.
+- **Leaving the Analysis tab empties it,** so the hidden page holds no quote or live demand and runs no timer.
+- **A workspace saved on the Analysis tab** opens on the chart while the app doesn't show the tab (until WA3).
+- **The Analysis tab's demand** has the chart's channels while the chart keeps an intraday series of the same symbol, finished
+  minute bars included. Found by the code review: without them each change of tab restarted IB's minute stream, one of the 60
+  paced requests, and the chart missed the finished bars in between. For any other symbol they come with the series and their
+  5-second wait (WA3), which must keep this rule.
+- **Changing tab right after choosing a row** loads that row at once, not the one before it first.
+- `ElidedLabel` moved out of the order ticket, unchanged, for the state's text.
 
 ### WA3. Trend, Today and Key levels
 

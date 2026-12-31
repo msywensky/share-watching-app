@@ -35,6 +35,7 @@
 #include "store/setting_keys.hpp"
 #include "store/stores.hpp"
 #include "ui/chart_bracket.hpp"
+#include "ui/elided_label.hpp"
 #include "ui/option_picker.hpp"
 #include "ui/ui_font.hpp"
 
@@ -63,22 +64,6 @@ QColor mix(const QColor& a, const QColor& b, qreal t) { return mix_colour(a, b, 
 // The semantic colours, chosen per theme. Everything else in the ticket comes from palette roles.
 using Tones = OrderTones;
 Tones tones_for(const QPalette& p) { return order_tones(p); }
-
-// A label that elides its text with "…" instead of widening the window (option names, the preview line).
-class ElidedLabel : public QLabel {
-public:
-    using QLabel::QLabel;
-    QSize minimumSizeHint() const override { return {0, QLabel::minimumSizeHint().height()}; }
-
-protected:
-    void paintEvent(QPaintEvent*) override {
-        QPainter p(this);
-        p.setPen(palette().color(foregroundRole()));
-        p.setFont(font());
-        const QRect r = contentsRect();
-        p.drawText(r, int(alignment()), fontMetrics().elidedText(text(), Qt::ElideRight, r.width()));
-    }
-};
 
 QFont with_tabular_figures(QFont f) {
     f.setFeature("tnum", 1);

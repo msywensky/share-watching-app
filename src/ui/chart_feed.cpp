@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ui/chart_feed.hpp"
 
-#include <QDateTime>
-
 #include <cmath>
 
 #include "chart/chart_view.hpp"
@@ -11,12 +9,10 @@
 
 namespace swa::ui {
 
-ChartFeed::ChartFeed(AppContext& ctx, chart::ChartView* view, QObject* parent) : QObject(parent), ctx_(ctx), view_(view) {
-    if (ctx_.hub)
-        muted_sub_ = ctx_.hub->subscribe(hub::LiveMutedTopic{}, this, [this](const QStringList& names) {
-            muted_names_ = names;
-            Q_EMIT muted_changed();
-        });
+ChartFeed::ChartFeed(AppContext& ctx, chart::ChartView* view, QObject* parent) : QObject(parent), ctx_(ctx), view_(view), symbol_(new SymbolFeed(ctx, this)) {
+    connect(symbol_, &SymbolFeed::quote_changed, this, &ChartFeed::apply_quote);
+    connect(symbol_, &SymbolFeed::feed_state_changed, this, &ChartFeed::feed_state_changed);
+    connect(symbol_, &SymbolFeed::muted_changed, this, &ChartFeed::muted_changed);
     repaint_.setSingleShot(true);
     repaint_.setInterval(33);  // charts repaint at most ~30 Hz (design §4.4)
     connect(&repaint_, &QTimer::timeout, this, [this] {
@@ -44,8 +40,6 @@ BarSeriesPtr ChartFeed::snapshot() const { return open_ ? ctx_.history->snapshot
 
 void ChartFeed::open(const Instrument& in, Interval iv, SessionMode session) {
     if (open_) close(in.id == in_.id);  // one series at a time: the history's reference to the last one is released
-    // Another symbol starts without the last one's feed state ("Live", "Snapshots"), until its own status arrives.
-    if (in.id != in_.id) feed_state_.clear();
     in_ = in;
     iv_ = iv;
     session_ = session;
@@ -65,26 +59,13 @@ void ChartFeed::open(const Instrument& in, Interval iv, SessionMode session) {
         view_->set_trading_date(nullptr);
     view_->set_previous_close({}, kNaN);
     view_->set_extended_price({});
-    if (ctx_.hub && ctx_.quotes) {
-        quote_hold_ = ctx_.quotes->hold(in_);
-        quote_sub_ = ctx_.hub->subscribe(hub::SnapshotTopic{in_.id}, this, [this](const hub::QuoteSnapshot& q) { apply_quote(q); },
-                                         hub::Throttle::latest(250));
-        // A quote already held (another window's, or this one's before RTH/ETH or the interval changed) shows at once.
-        if (const auto q = ctx_.quotes->snapshot(in_.id)) apply_quote(*q);
-    }
-    if (ctx_.hub)
-        feed_sub_ = ctx_.hub->subscribe(hub::FeedStatusTopic{in_.id}, this, [this](const hub::FeedStatus& f) {
-            feed_state_ = f.state == "live" ? QString("Live") : f.state == "snapshot" ? QString("Snapshots")
-                          : f.state == "demo" ? QString("Demo feed") : f.state == "off" ? QString() : f.state;
-            Q_EMIT feed_state_changed();
-        });
+    symbol_->open(in_);  // a quote already held shows at once
 }
 
 void ChartFeed::close(bool keep_quote) {
     if (open_) ctx_.history->close(key_);
     open_ = false;
-    quote_sub_.reset();
-    if (!keep_quote) quote_hold_.release();  // else open() takes a new hold before this one goes
+    symbol_->close(keep_quote);
     view_->set_previous_close({}, kNaN);
     view_->set_extended_price({});
 }
@@ -157,33 +138,9 @@ void ChartFeed::on_series(const SeriesKey& k, bool revised) {
 }
 
 void ChartFeed::update_demand(const Instrument& in, Interval iv, bool wanted, int extra_channels) {
-    if (!ctx_.hub || !in.valid() || !wanted) {
-        demand_.reset();  // off, switched off in Live symbols, or hidden: no demand
-        demand_key_ = {0, 0};
-        return;
-    }
     // Chart windows have priority Chart (design §5.3); intraday charts also want finished minute bars.
     const int channels = hub::TradesChannel | hub::SessionBarChannel | (interval_intraday(iv) ? hub::FinalBarsChannel : 0) | extra_channels;
-    // An unchanged demand keeps its subscription, so showing and hiding the Trade history view doesn't drop and re-add it.
-    if (demand_.active() && demand_key_ == qMakePair(in.id, channels)) return;
-    demand_ = ctx_.hub->subscribe(hub::TradeTopic{in.id}, this, [](const hub::TradeEvent&) {}, hub::Throttle::latest(1000),
-                                  hub::ChartDemand, channels);
-    demand_key_ = qMakePair(in.id, channels);
-}
-
-void ChartFeed::set_live_user(const QString& name) { setProperty("swaLiveUser", name); }
-
-QStringList ChartFeed::badges(const Instrument& in, SessionMode session, bool live, bool muted) const {
-    QStringList b;
-    if (in.synthetic) b << "DEMO DATA (synthetic)";
-    // The market state comes first: a live stream slot says nothing about whether anything trades.
-    const bool closed = in.valid() && !in.synthetic && ctx_.calendar &&
-                        !ctx_.calendar->is_open(in.exchange, QDateTime::currentMSecsSinceEpoch(), session).value_or(true);
-    if (closed) b << "Market closed";
-    else if (!live) b << "Live off";
-    else if (muted) b << "Live off (Live symbols)";
-    else if (!feed_state_.isEmpty()) b << feed_state_;
-    return b;
+    symbol_->update_demand(in, wanted, channels);
 }
 
 }  // namespace swa::ui
