@@ -69,6 +69,8 @@ set by a decision, the decision is named. The data model and runtime terms are d
 - **Position effect.** Whether an order opens or closes a position (`market::PositionEffect`), decided by the order
   service at the confirmation (`OrderService::position_effect`) and bound by its hash. A sale that could leave the
   account short is an open, and an option one shows the uncovered-short warning (Alpaca A4, decision 0013).
+- **Short stock (`short.stock`).** The refusal of a stock sale that would open or add to a short position, unless "Allow
+  short stock orders" is on in Settings → Trading (`trading_allow_short_stock`, off by default; decision 0013, 9).
 - **Store too new (`store.newer`).** The refusal of placing and changing orders when `user2.db` has a newer
   `user_version` than the build knows (`UserStore::newer_than_build`), so an older build never re-sends an order whose
   payload it can't read. Cancelling still works (decision 0018, B10).

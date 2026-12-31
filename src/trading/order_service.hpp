@@ -262,6 +262,9 @@ public:
         // How old the quote a LIVE market order is priced from may be (seconds, 1-15): its own limit, apart from the
         // display freshness (set_freshness_ms) that paper estimates and notices use.
         int market_quote_max_age_s{store::keys::trading_market_quote_max_age_s.def};
+        // Off: a stock sale that would open a short position, or that the app can't tell from one, is refused (short.stock).
+        // Options have their own cover warnings.
+        bool allow_short_stock{store::keys::trading_allow_short_stock.def};
     };
     // Inputs from outside the order path; tests replace them.
     struct Env {

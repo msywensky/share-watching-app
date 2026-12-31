@@ -129,6 +129,13 @@ struct HoldPreviewRouter final : market::IOrderRouter {
     void reconcile(std::function<void(market::ReconcileResult)> done) override { inner.reconcile(std::move(done)); }
 };
 
+// Stock sales that open a short position are refused by default (0013): for a test that sells what isn't held.
+void allow_short_stock(orders::OrderService& svc) {
+    auto l = svc.limits();
+    l.allow_short_stock = true;
+    svc.set_limits(l);
+}
+
 struct TradeUi {
     TempStores s;
     hub::DataHub hub;
@@ -603,6 +610,7 @@ TEST_CASE("capabilities drive the ticket: a replacing broker has no preview", "[
 
 TEST_CASE("an account that leaves the login clears the ticket's account instead of moving to another", "[trading][ui]") {
     TradeUi u;
+    allow_short_stock(*u.svc);
     // A second, LIVE, enabled account at another broker: the one a silent fallback would pick.
     demo::DemoBroker::Options lo;
     lo.id = "demolive";
@@ -869,6 +877,7 @@ TEST_CASE("a followed Bid waits while the type is Stop limit and goes on when it
 
 TEST_CASE("a stop-limit's limit follows its stop and side until it is changed by hand", "[trading][ui][stop]") {
     TradeUi u;
+    allow_short_stock(*u.svc);
     u.s.user->set_setting("bracket_stop_limit_ticks", 5);
     u.open(ui::TicketRequest::Side::Buy, 1, 10.00);
     choose_type(u, market::OrderType::StopLimit);
@@ -891,6 +900,7 @@ TEST_CASE("a stop-limit's limit follows its stop and side until it is changed by
 
 TEST_CASE("a stop is taken as it is typed, so the action button is on for the click", "[trading][ui][stop]") {
     TradeUi u;
+    allow_short_stock(*u.svc);
     u.open(ui::TicketRequest::Side::Sell, 1, 10.00);
     choose_type(u, market::OrderType::StopLimit);
     CHECK_FALSE(u.ticket->submit_button()->isEnabled());
@@ -927,6 +937,7 @@ TEST_CASE("the ticket refuses a stop on the wrong side of the market and a limit
 
 TEST_CASE("the confirmation values a stop at its stop and says what a stop can do", "[trading][ui][stop]") {
     TradeUi u;
+    allow_short_stock(*u.svc);
     u.open(ui::TicketRequest::Side::Sell, 10, 10.00);
     choose_type(u, market::OrderType::Stop);
     u.ticket->stop_box()->setValue(8.00);
@@ -966,6 +977,7 @@ TEST_CASE("stop orders go from the ticket to the broker, for a stock and an opti
     const bool buy = side == ui::TicketRequest::Side::Buy;
     CAPTURE(option, buy, int(type));
     TradeUi u;
+    allow_short_stock(*u.svc);
     if (option) {
         // 0.50 on a contract of 100: inside the default value limit.
         u.bid = 0.50;
@@ -1000,6 +1012,7 @@ TEST_CASE("stop orders go from the ticket to the broker, for a stock and an opti
 
 TEST_CASE("modifying a stop-limit changes one price and leaves the other", "[trading][ui][stop]") {
     TradeUi u;
+    allow_short_stock(*u.svc);
     u.open(ui::TicketRequest::Side::Sell, 3, 10.00);
     choose_type(u, market::OrderType::StopLimit);
     u.ticket->stop_box()->setValue(9.00);
@@ -1028,6 +1041,7 @@ TEST_CASE("modifying a stop-limit changes one price and leaves the other", "[tra
 
 TEST_CASE("the stop of a stop-limit the market has reached can't be changed, its limit can", "[trading][ui][stop]") {
     TradeUi u;
+    allow_short_stock(*u.svc);
     u.open(ui::TicketRequest::Side::Sell, 1, 10.00);
     choose_type(u, market::OrderType::StopLimit);
     u.ticket->stop_box()->setValue(9.00);
@@ -1054,6 +1068,7 @@ TEST_CASE("the stop of a stop-limit the market has reached can't be changed, its
 
 TEST_CASE("an emptied stop box holds no price", "[trading][ui][stop]") {
     TradeUi u;
+    allow_short_stock(*u.svc);
     u.open(ui::TicketRequest::Side::Sell, 1, 10.00);
     choose_type(u, market::OrderType::StopLimit);
     auto* edit = u.ticket->stop_box()->findChild<QLineEdit*>();
@@ -1099,6 +1114,7 @@ TEST_CASE("a finer tick rule that arrives while a price is typed keeps the text"
 
 TEST_CASE("an open Modify ticket takes a price changed elsewhere, and keeps the owner's own", "[trading][ui][stop]") {
     TradeUi u;
+    allow_short_stock(*u.svc);
     u.open(ui::TicketRequest::Side::Sell, 2, 10.00);
     choose_type(u, market::OrderType::StopLimit);
     u.ticket->stop_box()->setValue(9.00);
@@ -1122,6 +1138,7 @@ TEST_CASE("an open Modify ticket takes a price changed elsewhere, and keeps the 
 
 TEST_CASE("a new ticket after a Modify of a stop-limit starts as a limit order", "[trading][ui][stop]") {
     TradeUi u;
+    allow_short_stock(*u.svc);
     u.open(ui::TicketRequest::Side::Sell, 1, 10.00);
     choose_type(u, market::OrderType::StopLimit);
     u.ticket->stop_box()->setValue(9.00);
@@ -1150,6 +1167,7 @@ TEST_CASE("a new ticket after a Modify of a stop-limit starts as a limit order",
 
 TEST_CASE("a live stop from the ticket needs a fresh quote", "[trading][ui][stop]") {
     TradeUi u;
+    allow_short_stock(*u.svc);
     u.broker->set_paper_flag(market::PaperFlag::Live);
     u.svc->set_live_signed_off(true);
     REQUIRE(wait_for([&] { return u.svc->paper_of("demo", "DEMO001") == market::PaperFlag::Live; }));
@@ -1632,6 +1650,32 @@ TEST_CASE("the quantity buttons come from Settings, one set for shares and one f
     u.s.user->set_setting("trading_qty_buttons_options", "nonsense");  // an invalid stored value falls back to the defaults
     u.ctx.open_ticket(r);
     CHECK(texts() == "1,2,5,10");
+}
+
+TEST_CASE("the ticket refuses a short stock sale until the setting allows it", "[trading][ui][short]") {
+    TradeUi u;
+    u.open(ui::TicketRequest::Side::Sell, 1, 11.00);
+    CHECK_FALSE(u.ticket->submit_button()->isEnabled());
+    allow_short_stock(*u.svc);
+    u.ticket->limit_box()->setValue(11.01);  // checked again, as a new quote or any change does
+    CHECK(u.ticket->submit_button()->isEnabled());
+    u.submit(true);
+    REQUIRE(wait_for([&] { return u.only_order() && u.only_order()->state == market::OrderState::Working; }));
+}
+
+TEST_CASE("Settings → Trading shows and saves whether short stock orders are allowed", "[trading][ui][short]") {
+    TradeUi u;
+    for (const bool on : {true, false}) {
+        ui::TradingPage page(u.ctx);
+        page.allow_short_stock()->setChecked(on);
+        page.save();
+        CHECK(u.svc->limits().allow_short_stock == on);
+        CHECK(store::get_setting(*u.ctx.user, store::keys::trading_allow_short_stock) == on);
+        ui::TradingPage again(u.ctx);
+        CHECK(again.allow_short_stock()->isChecked() == on);
+        again.save();  // saved with nothing changed: kept
+        CHECK(u.svc->limits().allow_short_stock == on);
+    }
 }
 
 TEST_CASE("Settings → Trading stores the quantity buttons and keeps the old values when the input is invalid", "[trading][ui]") {

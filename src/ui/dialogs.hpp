@@ -277,6 +277,7 @@ public:
     QSpinBox* max_shares() const { return max_shares_; }
     QDoubleSpinBox* max_notional() const { return max_notional_; }
     QSpinBox* market_quote_age() const { return market_quote_age_; }
+    QCheckBox* allow_short_stock() const { return allow_short_stock_; }
     QLineEdit* qty_buttons_shares() const { return qty_shares_; }
     QLineEdit* qty_buttons_options() const { return qty_options_; }
     // Brackets on the chart (B6): the starting stop and target in ATR multiples, and a stop-limit's limit in ticks.
@@ -305,6 +306,7 @@ private:
     QSpinBox* max_shares_{nullptr};
     QDoubleSpinBox* max_notional_{nullptr};
     QSpinBox* market_quote_age_{nullptr};
+    QCheckBox* allow_short_stock_{nullptr};
     QLineEdit* qty_shares_{nullptr};   // the ticket's quantity buttons (four whole numbers each)
     QLineEdit* qty_options_{nullptr};
     QDoubleSpinBox* bracket_stop_atr_{nullptr};

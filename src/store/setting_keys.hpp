@@ -109,6 +109,8 @@ inline const SettingKey<int> trading_max_shares{"trading_max_shares", 500, nullp
 inline const SettingKey<double> trading_max_notional{"trading_max_notional", 10000, nullptr, kWaits};
 inline const SettingKey<int> trading_market_quote_max_age_s{"trading_market_quote_max_age_s", 5, [](int v) { return std::clamp(v, 1, 15); },
                                                               kWaits};
+// Whether a stock sale may open a short position (0013, 2026-12-31). Off: a sale only closes shares held.
+inline const SettingKey<bool> trading_allow_short_stock{"trading_allow_short_stock", false, nullptr, kWaits};
 
 // ---------------------------------------------------------------- trading: where a form starts
 // Four positive whole numbers.
@@ -140,7 +142,7 @@ void for_each(F&& f) {
     f(orders_positions_layout), f(portfolio_transactions_layout), f(portfolio_mark_freshness_s);
     f(watchlist_layout), f(chain_layout), f(live_symbols_layout), f(trigger_events_layout);
     f(trading_enabled), f(trading_accounts_seen), f(trading_max_contracts), f(trading_max_shares), f(trading_max_notional);
-    f(trading_market_quote_max_age_s), f(trading_qty_buttons_shares), f(trading_qty_buttons_options);
+    f(trading_market_quote_max_age_s), f(trading_allow_short_stock), f(trading_qty_buttons_shares), f(trading_qty_buttons_options);
     f(bracket_stop_atr), f(bracket_target_atr), f(bracket_stop_limit_ticks), f(bracket_trigger_method), f(bracket_trigger_rth);
     f(chart_order_drag_confirm), f(quick_trade_tp_pct), f(quick_trade_sl_pct), f(quick_trade_stop_type);
 }

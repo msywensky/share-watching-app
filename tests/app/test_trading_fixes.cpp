@@ -373,8 +373,139 @@ TEST_CASE("a closing order is never changed into one that opens a position", "[t
     }
 }
 
+namespace {
+void hold_stock(TradeRig& rig, double qty) {
+    rig.broker->set_position("DEMO1", qty, 9.00);
+    rig.wait_position("DEMO1", qty);
+}
+}  // namespace
+
+TEST_CASE("a stock sale that would open a short position is refused unless short stock orders are allowed", "[trading][short][validate]") {
+    TradeRig rig;
+    allow_short_stock(*rig.svc, false);
+    const auto sell = [&](double q) { return rig.place(TradeRig::stock(), Side::Sell, q, 11.00); };
+    const auto refused = [&](const swa::orders::Draft& d) { return has(rig.issues(d), "short.stock", Issue::Refusal); };
+    SECTION("nothing held, or short already") {
+        const double held = GENERATE(0.0, -50.0);
+        hold_stock(rig, held);
+        CHECK(refused(sell(10)));
+        CHECK_FALSE(rig.send(sell(10)).sent);
+        CHECK(rig.broker->dispatched() == 0);
+        for (const auto& i : rig.issues(sell(10)))
+            if (i.code == "short.stock") CHECK(i.setting == "trading");
+        allow_short_stock(*rig.svc, true);
+        CHECK_FALSE(refused(sell(10)));
+        CHECK(rig.send(sell(10)).sent);
+    }
+    SECTION("shares held can be sold, never more") {
+        hold_stock(rig, 100);
+        CHECK_FALSE(refused(sell(100)));
+        CHECK(has(rig.issues(sell(101)), "close.over", Issue::Refusal));
+        CHECK(rig.send(sell(100)).sent);
+    }
+    SECTION("the positions aren't loaded: it can't be told from a short sale") {
+        hold_stock(rig, 100);
+        rig.broker->publish_positions_incomplete();
+        rig.wait_positions_incomplete();
+        CHECK(refused(sell(10)));
+        allow_short_stock(*rig.svc, true);
+        CHECK_FALSE(refused(sell(10)));
+    }
+    SECTION("buying, buying back a short, and options are not affected") {
+        CHECK_FALSE(refused(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00)));
+        CHECK_FALSE(refused(rig.place(TradeRig::option(), Side::Sell, 1, 11.00)));
+        hold_stock(rig, -100);
+        CHECK(rig.send(rig.place(TradeRig::stock(), Side::Buy, 100, 9.00)).sent);
+    }
+    SECTION("a bracket that sells to open") {
+        swa::orders::BracketDraft d;
+        d.entry = rig.request(TradeRig::stock(), Side::Sell, 10, 10.20);
+        d.target_price = 9.80;
+        d.stop_price = 10.50;
+        CHECK(has(rig.svc->validate_bracket(d), "short.stock", Issue::Refusal));
+        CHECK_FALSE(rig.svc->confirm_bracket(d, {}));
+        allow_short_stock(*rig.svc, true);
+        REQUIRE(rig.svc->confirm_bracket(d, {}));
+        const auto r = rig.svc->submit_bracket(*rig.svc->confirm_bracket(d, {}));
+        REQUIRE(r.sent);
+        REQUIRE(rig.spin_until([&] {
+            return rig.order(r.order_refs[0]).state == OrderState::Working && rig.order(r.order_refs[1]).state == OrderState::Working &&
+                   rig.order(r.order_refs[2]).state == OrderState::Working;
+        }));
+        // Switched off again: the entry can't be changed any more, its exits can, and everything can be cancelled.
+        allow_short_stock(*rig.svc, false);
+        CHECK(refused(*rig.svc->amend_draft(r.order_refs[0], 10, 10.25)));
+        CHECK_FALSE(refused(*rig.svc->amend_draft(r.order_refs[2], 10, kNaN, 10.60)));
+        CHECK(rig.svc->cancel(r.order_refs[0]).sent);
+    }
+    SECTION("switched off after the confirmation") {
+        allow_short_stock(*rig.svc, true);
+        const auto c = rig.svc->confirm(sell(10), {});
+        REQUIRE(c);
+        allow_short_stock(*rig.svc, false);
+        CHECK_FALSE(rig.svc->submit(*c).sent);
+        CHECK(rig.broker->dispatched() == 0);
+    }
+    SECTION("a working short sale can be cancelled, not changed, once it is off") {
+        allow_short_stock(*rig.svc, true);
+        const auto r = rig.send(sell(10));
+        REQUIRE(r.sent);
+        allow_short_stock(*rig.svc, false);
+        CHECK(refused(*rig.svc->amend_draft(r.order_ref, 10, 11.10)));
+        CHECK(rig.svc->cancel(r.order_ref).sent);
+    }
+}
+
+TEST_CASE("whether short stock orders are allowed is off by default and kept across a restart", "[trading][short][settings]") {
+    CHECK_FALSE(swa::orders::OrderService::Limits{}.allow_short_stock);
+    CHECK_FALSE(store::keys::trading_allow_short_stock.def);
+    TradeRig rig;
+    const bool on = GENERATE(true, false);
+    allow_short_stock(*rig.svc, !on);
+    allow_short_stock(*rig.svc, on);
+    rig.svc.reset();
+    rig.journal.reset();
+    swa::orders::OrderJournal journal(*rig.user);
+    swa::orders::OrderService again(rig.hub, journal, rig.user.get());
+    CHECK(again.limits().allow_short_stock == on);
+}
+
+TEST_CASE("a stock order confirmed to close isn't sent as one that opens", "[trading][short][validate]") {
+    const bool sell = GENERATE(true, false), shorts = GENERATE(true, false);
+    TradeRig rig;
+    allow_short_stock(*rig.svc, shorts);
+    const double held = sell ? 100 : -100;
+    hold_stock(rig, held);
+    const auto c = rig.svc->confirm(rig.place(TradeRig::stock(), sell ? Side::Sell : Side::Buy, 100, sell ? 11.00 : 9.00), {});
+    REQUIRE(c);
+    REQUIRE(c->draft.request.effect == market::PositionEffect::Close);
+    SECTION("its position is there") { CHECK(rig.svc->submit(*c).sent); }
+    SECTION("its position went, or turned round") {
+        hold_stock(rig, GENERATE(true, false) ? 0 : -held);
+        CHECK_FALSE(rig.svc->submit(*c).sent);
+        CHECK(rig.broker->dispatched() == 0);
+    }
+    SECTION("the positions aren't loaded: sent, unless it could be a short sale the owner doesn't allow") {
+        rig.broker->publish_positions_incomplete();
+        rig.wait_positions_incomplete();
+        CHECK(rig.svc->submit(*c).sent == (shorts || !sell));
+    }
+}
+
+TEST_CASE("a stock order confirmed as opening is still sent when a position it would close appears", "[trading][short][validate]") {
+    TradeRig rig;
+    allow_short_stock(*rig.svc, true);
+    const bool sell = GENERATE(true, false);
+    const auto c = rig.svc->confirm(rig.place(TradeRig::stock(), sell ? Side::Sell : Side::Buy, 10, sell ? 11.00 : 9.00), {});
+    REQUIRE(c);
+    REQUIRE(c->draft.request.effect == market::PositionEffect::Open);
+    hold_stock(rig, sell ? 50 : -50);
+    CHECK(rig.svc->submit(*c).sent);
+}
+
 TEST_CASE("an order that opens a position, or came from outside the app, can still be changed with nothing held", "[trading][amend][validate]") {
     TradeRig rig;
+    allow_short_stock(*rig.svc);
     SECTION("one placed to open") {
         const auto r = rig.send(rig.place(TradeRig::stock(), Side::Sell, 100, 11.00));
         REQUIRE(r.sent);

@@ -117,6 +117,7 @@ TEST_CASE("a demo stop works until the market touches it, then fills; a stop-lim
 
 TEST_CASE("a stop's price is amended and survives a restart", "[trading][stop][amend]") {
     TradeRig rig;
+    allow_short_stock(*rig.svc);
     const auto s = rig.send(stop_draft(rig, Side::Sell, 10, 9.80, 9.75));
     REQUIRE(s.sent);
     REQUIRE(rig.spin_until([&] { return rig.order(s.order_ref).state == OrderState::Working; }));
@@ -188,6 +189,7 @@ TEST_CASE("a live stop is checked against a fresh real-time quote, as a live mar
 
 TEST_CASE("a live stop is not sent when its quote went stale between the submit and the write", "[trading][stop][gate]") {
     TradeRig rig;
+    allow_short_stock(*rig.svc);
     rig.go_live();
     demo::DemoBroker::Faults f;
     f.delay_dispatch_ms = 60;  // the router waits before it writes
@@ -206,6 +208,7 @@ TEST_CASE("a live stop is not sent when its quote went stale between the submit 
 
 TEST_CASE("an app order whose type is changed outside the app shows the broker's order and can only be cancelled", "[trading][stop][outside]") {
     TradeRig rig;  // bid 10.00, ask 10.05
+    allow_short_stock(*rig.svc);
     const auto s = rig.send(rig.place(TradeRig::stock(), Side::Sell, 10, 10.40));
     REQUIRE(s.sent);
     REQUIRE(rig.spin_until([&] { return rig.order(s.order_ref).state == OrderState::Working; }));
@@ -257,6 +260,7 @@ TEST_CASE("an app order whose type is changed outside the app shows the broker's
 
 TEST_CASE("an order the broker reports with its own type again is not marked changed", "[trading][stop][outside]") {
     TradeRig rig;
+    allow_short_stock(*rig.svc);
     const auto s = rig.send(stop_draft(rig, Side::Sell, 10, 9.80));
     REQUIRE(s.sent);
     REQUIRE(rig.spin_until([&] { return rig.order(s.order_ref).state == OrderState::Working; }));
