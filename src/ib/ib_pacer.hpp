@@ -4,7 +4,8 @@
 // The scheduler's token bucket and in-flight limit cover the message rate (45 a second; IB's limit is 50) and
 // the number of open requests (40). IbPacer adds the historical-data rules through the scheduler's admission
 // hook: no identical request within 15 s, no more than 5 per contract in 2 s, no more than 60 in any rolling
-// 10 minutes. A request the rules hold back waits in the queue while others go ahead.
+// 10 minutes. A request the rules hold back waits in the queue while others go ahead. Background requests (PanelRefresh
+// and lower) may only use 40 of those 60, so a chart opened after them finds room (decision 0025, E13).
 //
 // Error 162 with a pacing message: the IB transport answers the request with status 429, and the scheduler's
 // own rule then pauses for 60 s and re-queues it (SchedulerRules::default_pause_s).
@@ -34,6 +35,7 @@ public:
         int contract_max{5};
         int rolling_ms{600000};
         int rolling_max{60};
+        int background_max{40};  // of rolling_max, for requests of PanelRefresh priority and lower
     };
 
     IbPacer();  // the default Limits (GCC rejects `Limits limits = {}` as a default argument of a nested type)

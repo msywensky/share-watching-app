@@ -340,6 +340,42 @@ TEST_CASE("a pacing refusal pauses the IB scheduler and the request is sent agai
     CHECK(rig.sent("20")[0].mid(2) == rig.sent("20")[1].mid(2));  // the same request again
 }
 
+TEST_CASE("a chart's fetch goes at once while background fetches wait, and raising one lets it go", "[ib][history]") {
+    IbRig rig;
+    auto limits = rig.history->pacer().limits();
+    limits.background_max = 1;
+    rig.history->pacer().set_limits(limits);
+    const Millis t0 = minute_floor(QDateTime::currentMSecsSinceEpoch() - 2 * kDay);
+    rig.script = [&](const QList<QByteArray>& f) {
+        if (f.value(0) == "87") rig.server.send_frame({"88", f.value(1), num((t0 - 100 * kDay) / 1000)});
+        if (f.value(0) == "20") rig.server.send_frame(bars_frame(f.value(1), {{t0 / 1000, 1, 1, 1, 1, 1}}));
+    };
+    REQUIRE(rig.fetch(rig.stock("FIRST"), SourceInterval::M1, t0, t0 + kHour).ok());  // the background share is used up
+    const Instrument slow = rig.stock("SLOW"), other = rig.stock("OTHER");
+    std::optional<market::FetchResult> a, b;
+    rig.history->fetch(slow, SourceInterval::M1, t0, t0 + kHour, market::PanelRefresh, [&](auto x) { a = x; });
+    rig.history->fetch(other, SourceInterval::M1, t0, t0 + kHour, market::PanelRefresh, [&](auto x) { b = x; });
+    REQUIRE(wait_for([&] { return rig.history->scheduler().queued() == 2; }));
+    swa_test::spin(200);
+    CHECK(rig.history->scheduler().queued() == 2);
+    CHECK_FALSE(a);
+    CHECK(rig.fetch(rig.stock("CHART"), SourceInterval::M1, t0, t0 + kHour).ok());
+    CHECK_FALSE(a);
+    // Both of its requests go: the head timestamp that was waiting, and the bars asked for after it.
+    rig.history->raise_priority(slow, market::Interactive);
+    REQUIRE(wait_for([&] { return a.has_value(); }));
+    CHECK(a->ok());
+    CHECK_FALSE(b);  // another symbol's stays where it was
+    CHECK(rig.history->scheduler().queued() == 1);
+    // Raised right after it was asked for, before anything is queued: the same.
+    const Instrument quick = rig.stock("QUICK");
+    std::optional<market::FetchResult> c;
+    rig.history->fetch(quick, SourceInterval::M1, t0, t0 + kHour, market::PanelRefresh, [&](auto x) { c = x; });
+    rig.history->raise_priority(quick, market::Interactive);
+    REQUIRE(wait_for([&] { return c.has_value(); }));
+    CHECK(c->ok());
+}
+
 TEST_CASE("a history fetch waits for the connection, and fails clearly without one", "[ib][history]") {
     SECTION("the connection comes") {
         IbRig rig({}, false);

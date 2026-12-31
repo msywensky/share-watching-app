@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -1206,10 +1207,7 @@ struct LiveCopyRig {
     history::HistoryService hist{*ts.market, cal, master, hub};
     Millis minute = QDateTime::currentMSecsSinceEpoch() / 60000 * 60000;  // the minute now
     LiveCopyRig(Millis days, Millis last_bar_end, Millis covered) {
-        trade_all_day(cal);
-        market::ExchangeSessions s = cal.sessions("US");
-        s.hours_known = true;  // placeholders are made only within known trading hours
-        cal.override_sessions("US", s);
+        known_hours_all_day(cal);
         in.code = "COPY1";
         in.id = master.ensure(in);
         const auto sid = hist.series_id(in, SourceInterval::M1);
@@ -1295,6 +1293,217 @@ TEST_CASE("placeholders at the end of the history give way to the live bars that
     CHECK(loaded->missing_slots == missing);
     CHECK(loaded->count() == count);
     rig.hist.close(key);
+}
+
+namespace {
+// Answers when told to, and records what it was asked with.
+struct HeldHistory final : market::IHistoryProvider {
+    struct Ask {
+        InstrumentId id;
+        int priority;
+        Millis from, to;
+        std::function<void(market::FetchResult)> done;
+    };
+    std::mutex m;
+    std::vector<Ask> asks;
+    QVector<QPair<InstrumentId, int>> raised;
+    QString id() const override { return "test"; }
+    bool available() const override { return true; }
+    bool supports(SourceInterval) const override { return true; }
+    int max_range_days(SourceInterval) const override { return 100000; }
+    QString feed(const Instrument&) const override { return "test"; }
+    void fetch(const Instrument& in, SourceInterval, Millis from, Millis to, int priority, std::function<void(market::FetchResult)> done) override {
+        std::lock_guard l(m);
+        asks.push_back({in.id, priority, from, to, std::move(done)});
+    }
+    void raise_priority(const Instrument& in, int priority) override {
+        std::lock_guard l(m);
+        raised.push_back({in.id, priority});
+    }
+    int count() {
+        std::lock_guard l(m);
+        return int(asks.size());
+    }
+    int asked_priority(int i) {
+        std::lock_guard l(m);
+        return asks[size_t(i)].priority;
+    }
+    // The priorities raised to, each once: a load that was about to ask may repeat a chart's raise.
+    QSet<int> raised_to() {
+        std::lock_guard l(m);
+        QSet<int> out;
+        for (const auto& r : raised) out.insert(r.second);
+        return out;
+    }
+    void answer(int i) {
+        Ask a;
+        {
+            std::lock_guard l(m);
+            a = asks[size_t(i)];
+        }
+        market::FetchResult r;
+        r.error = market::FetchError::None;
+        for (Millis t = a.to - 5 * 86400000LL; t < a.to; t += 86400000LL) r.bars.push_back(bar(t, 1, 2, 0.5, 1.5));
+        a.done(std::move(r));
+    }
+};
+}  // namespace
+
+TEST_CASE("only the series closed most recently stay in memory, and an older one opens again from the store", "[history][cache]") {
+    HistRig rig;
+    ScriptedHistory src;
+    src.error = market::FetchError::None;
+    history::HistoryService hist(*rig.s.market, rig.cal, rig.master, rig.hub);
+    hist.set_provider(&src);
+    constexpr int kept = history::HistoryService::kClosedKept;
+    const SeriesKey stays{rig.in.id, Interval::D1, SessionMode::Regular};
+    auto loaded = [&](const SeriesKey& k) { return hist.snapshot(k) && !hist.snapshot(k)->bars.isEmpty() && hist.snapshot(k)->pending.isEmpty(); };
+    hist.open(stays);  // open all along: never dropped, however old
+    wait_for([&] { return loaded(stays); });
+    QVector<SeriesKey> keys;
+    QVector<BarRec> first_bars;
+    for (int i = 0; i < kept + 6; ++i) {
+        Instrument in;
+        in.code = QString("EVICT%1").arg(i);
+        in.synthetic = true;  // no split check, which would ask the provider two seconds on
+        in.id = rig.master.ensure(in);
+        keys << SeriesKey{in.id, Interval::D1, SessionMode::Regular};
+        hist.open(keys.back());
+        wait_for([&] { return loaded(keys.back()); });
+        REQUIRE(loaded(keys.back()));
+        if (i == 0) first_bars = hist.snapshot(keys[0])->bars;
+        hist.close(keys.back());
+    }
+    wait_for([&] { return hist.cached_series() == kept + 1; });
+    CHECK(hist.cached_series() == kept + 1);
+    CHECK(loaded(stays));
+    for (int i = 0; i < 6; ++i) CHECK_FALSE(hist.snapshot(keys[i]));       // the oldest are gone
+    for (int i = 6; i < keys.size(); ++i) CHECK(hist.snapshot(keys[i]));   // the newest are kept
+    const int asked = src.calls;
+    hist.open(keys[0]);
+    wait_for([&] { return loaded(keys[0]); });
+    REQUIRE(loaded(keys[0]));
+    const auto again = hist.snapshot(keys[0])->bars;
+    REQUIRE(again.size() == first_bars.size());
+    for (int i = 0; i < again.size(); ++i) CHECK((again[i].t == first_bars[i].t && again[i].c == first_bars[i].c));
+    CHECK(src.calls == asked);  // from the store
+    hist.close(keys[0]);
+    wait_for([&] { return hist.cached_series() == kept + 1; });  // a load is over a moment after its bars are shown
+    CHECK(hist.cached_series() == kept + 1);
+}
+
+TEST_CASE("a series closed while it loads stays until the load ends, and its bars are stored", "[history][cache]") {
+    HistRig rig;
+    HeldHistory src;
+    history::HistoryService hist(*rig.s.market, rig.cal, rig.master, rig.hub);
+    hist.set_provider(&src);
+    constexpr int kept = history::HistoryService::kClosedKept;
+    QVector<SeriesKey> keys;
+    for (int i = 0; i < kept + 4; ++i) {
+        Instrument in;
+        in.code = QString("LATE%1").arg(i);
+        in.synthetic = true;  // no split check, which would ask the provider two seconds on
+        in.id = rig.master.ensure(in);
+        keys << SeriesKey{in.id, Interval::D1, SessionMode::Regular};
+        hist.open(keys.back());
+        hist.close(keys.back());
+    }
+    wait_for([&] { return src.count() == keys.size(); });
+    REQUIRE(src.count() == keys.size());
+    CHECK(hist.cached_series() == keys.size());  // all still loading
+    for (int i = 0; i < keys.size(); ++i) src.answer(i);
+    wait_for([&] { return hist.cached_series() == kept; });
+    CHECK(hist.cached_series() == kept);
+    CHECK(src.count() == keys.size());  // nothing closed is asked for again
+    for (const auto& k : keys) {
+        const auto in = rig.master.by_id(k.instrument);
+        CHECK(rig.s.market->bar_count(hist.series_id(*in, SourceInterval::D1, false)) == 5);
+    }
+    hist.reload(keys[0]);  // dropped: a late reload doesn't bring it back
+    spin(50);
+    CHECK(hist.cached_series() == kept);
+}
+
+TEST_CASE("a load keeps the priority it was opened with, and a chart raises one still running", "[history][priority]") {
+    HistRig rig;
+    HeldHistory src;
+    history::HistoryService hist(*rig.s.market, rig.cal, rig.master, rig.hub);
+    hist.set_provider(&src);
+    const SeriesKey key{rig.in.id, Interval::D1, SessionMode::Regular};
+    SECTION("a chart's is Interactive, and a second one raises nothing") {
+        hist.open(key);
+        wait_for([&] { return src.count() == 1; });
+        REQUIRE(src.count() == 1);
+        CHECK(src.asked_priority(0) == market::Interactive);
+        hist.open(key);
+        hist.open(key, market::PanelRefresh);
+        CHECK(src.raised_to().isEmpty());
+        src.answer(0);
+    }
+    SECTION("a background load is raised by a chart that opens it") {
+        hist.open(key, market::PanelRefresh);
+        wait_for([&] { return src.count() == 1; });
+        REQUIRE(src.count() == 1);
+        CHECK(src.asked_priority(0) == market::PanelRefresh);
+        hist.open(key, market::PanelRefresh);
+        CHECK(src.raised_to().isEmpty());
+        hist.open(key);
+        hist.open(key);
+        CHECK(src.raised_to() == QSet<int>{int(market::Interactive)});
+        src.answer(0);
+        spin(100);
+        CHECK(src.count() == 1);  // the same request: not asked for twice
+    }
+    SECTION("closed and opened again by a chart before the answer") {
+        hist.open(key, market::PanelRefresh);
+        wait_for([&] { return src.count() == 1; });
+        REQUIRE(src.count() == 1);
+        hist.close(key);
+        hist.open(key);
+        CHECK(src.raised_to() == QSet<int>{int(market::Interactive)});
+        src.answer(0);
+        wait_for([&] { return hist.snapshot(key) && !hist.snapshot(key)->bars.isEmpty(); });
+        CHECK_FALSE(hist.snapshot(key)->bars.isEmpty());
+    }
+    SECTION("opened by a chart at once, before the load has asked") {
+        hist.open(key, market::PanelRefresh);
+        hist.open(key);
+        wait_for([&] { return src.count() == 1; });
+        REQUIRE(src.count() == 1);
+        spin(50);
+        // Either the request itself went out as Interactive, or it was raised after.
+        CHECK((src.asked_priority(0) == market::Interactive || !src.raised_to().isEmpty()));
+        src.answer(0);
+    }
+    SECTION("later loads of a series only the background has open stay in the background") {
+        const Millis to = QDateTime::currentMSecsSinceEpoch() - 86400000, from = to - 86400000;
+        auto idle = [&] { return hist.snapshot(key) && hist.snapshot(key)->pending.isEmpty(); };
+        // Fetches a past day again, as after a gap in the stream, and answers it.
+        auto again = [&](int nth) {
+            spin(50);
+            hist.reconcile(rig.in.id, from, to);
+            wait_for([&] { return src.count() == nth + 1; });
+            REQUIRE(src.count() == nth + 1);
+            const int p = src.asked_priority(nth);
+            src.answer(nth);
+            wait_for(idle);
+            return p;
+        };
+        hist.open(key, market::PanelRefresh);
+        wait_for([&] { return src.count() == 1; });
+        REQUIRE(src.count() == 1);
+        src.answer(0);
+        wait_for(idle);
+        CHECK(again(1) == market::PanelRefresh);
+        hist.open(key);  // a chart has it open too: as for any chart
+        CHECK(again(2) == market::Conversion);
+        hist.close(key);
+        hist.close(key);
+        spin(50);
+        hist.open(key, market::PanelRefresh);  // the background alone again
+        CHECK(again(3) == market::PanelRefresh);
+    }
+    spin(100);
 }
 
 // Prints what one live trade costs on the GUI thread (docs: the history bars must not be copied). Not a pass/fail test.

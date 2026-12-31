@@ -1,8 +1,8 @@
 # 0025: Chart and Analysis tabs in the watchlist
 
-Status: **proposed; E1 to E6 answered (owner, 2026-12-31), the plan and mockup under the owner's review.** Only WP1 is
-built (#137). The plan and its phases WP1, WP2 and WA0 to WA8 are in [`docs/watchlist-analysis-plan.md`](../watchlist-analysis-plan.md). The mockup
-is [`docs/mockups/new-ui.html`](../mockups/new-ui.html), "Watchlist Analysis tab". It amends [0022](0022-watchlist-chart.md).
+Status: **accepted; E1 to E6 answered, and the plan and mockup approved (owner, 2026-12-31).** WP1 is merged (#137) and WP2 is
+built. The plan and its phases WP1, WP2 and WA0 to WA8 are in
+[`docs/watchlist-analysis-plan.md`](../watchlist-analysis-plan.md). The mockup is [`docs/mockups/new-ui.html`](../mockups/new-ui.html), "Watchlist Analysis tab". It amends [0022](0022-watchlist-chart.md).
 Reviewed twice on 2026-12-31: [by another model](../watchlist-analysis-plan-review.md), and
 [for performance and repeated code](../watchlist-analysis-perf-dry-review.md).
 
@@ -64,7 +64,7 @@ All six follow the recommendation. The plan's decisions table has the options no
 ## Consequences
 
 - **Two changes to existing code come first.** WP1 (merged, #137): `HistoryService` copied a chart's whole history on the GUI
-  thread with every live trade, which slowed every chart. WP2: closed series are let go, and charts' requests go first.
+  thread with every live trade, which slowed every chart. WP2 (built): closed series are let go, and charts' requests go first.
 - The Analysis tab takes a trade history lease for a moment to read the record, which 0022 ruled out for the chart. The two are
   separate widgets.
 - Gamma levels wait for a data check: IB's data lines can't cover a whole chain, and Alpaca's free plan hasn't been tried for it.

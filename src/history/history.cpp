@@ -469,8 +469,8 @@ QSet<InstrumentId> HistoryService::open_instruments() const {
     return s;
 }
 
-BarSeriesPtr HistoryService::open(const SeriesKey& key) {
-    bool start = false, refresh = false;
+BarSeriesPtr HistoryService::open(const SeriesKey& key, int priority) {
+    bool start = false, refresh = false, raise = false;
     BarSeriesPtr snap;
     {
         std::lock_guard lock(m_);
@@ -484,15 +484,21 @@ BarSeriesPtr HistoryService::open(const SeriesKey& key) {
             // in the store. It is shown at once and rebuilt (from the store, plus the usual top-up).
             refresh = true;
         }
+        e.open_priority = e.refs == 0 ? priority : std::min(e.open_priority, priority);
         ++e.refs;
         snap = e.snap;
+        if (!start && !refresh && e.loading && priority < e.load_priority) {
+            e.load_priority = priority;
+            raise = true;
+        }
     }
     if (auto in = master_.by_id(key.instrument)) {
         std::lock_guard lock(m_);
         instruments_[key.instrument] = *in;
     }
     ensure_live_sub(key.instrument);
-    if (start || refresh) schedule_load(key, 1);
+    if (start || refresh) schedule_load(key, priority);
+    if (raise) raise_load(key.instrument, priority);
     if (start) {
         QPointer<HistoryService> self(this);
         const InstrumentId id = key.instrument;
@@ -589,7 +595,34 @@ void HistoryService::close(const SeriesKey& key) {
             s->replace_last = false;
             it->snap = s;
         }
+        it->closed_seq = ++close_seq_;
+        drop_closed();
     }
+}
+
+void HistoryService::drop_closed() {
+    QVector<QPair<quint64, QString>> closed;
+    for (auto it = entries_.cbegin(); it != entries_.cend(); ++it)
+        if (it->refs <= 0 && !it->loading) closed.push_back({it->closed_seq, it.key()});  // a load still writes to its entry
+    if (closed.size() <= kClosedKept) return;
+    std::sort(closed.begin(), closed.end());
+    for (qsizetype i = 0; i < closed.size() - kClosedKept; ++i) entries_.remove(closed[i].second);
+}
+
+int HistoryService::cached_series() const {
+    std::lock_guard lock(m_);
+    return int(entries_.size());
+}
+
+int HistoryService::load_priority(const SeriesKey& key) const {
+    std::lock_guard lock(m_);
+    const auto it = entries_.constFind(key.str());
+    return it == entries_.cend() ? int(market::Interactive) : it->load_priority;
+}
+
+void HistoryService::raise_load(InstrumentId id, int priority) {
+    if (!provider_) return;
+    if (const auto in = master_.by_id(id)) provider_->raise_priority(*in, priority);
 }
 
 void HistoryService::extend_back(const SeriesKey& key) {
@@ -664,17 +697,36 @@ void HistoryService::reconcile(InstrumentId id, Millis from, Millis to) {
 }
 
 void HistoryService::schedule_load(const SeriesKey& key, int priority) {
+    bool raise = false;
     {
         std::lock_guard lock(m_);
-        auto& e = entries_[key.str()];
-        e.key = key;
-        if (e.loading) {
-            e.reload_pending = true;
-            return;
+        const auto it = entries_.find(key.str());
+        if (it == entries_.end()) return;  // closed and let go meanwhile
+        priority = std::max(priority, it->open_priority);  // a reload of a background series stays in the background
+        if (it->loading) {
+            it->reload_pending = true;
+            raise = priority < it->load_priority;
+            if (!raise) return;
         }
-        e.loading = true;
+        it->load_priority = priority;
+        it->loading = true;
     }
-    run_async([this, key, priority] { load(key, priority); });
+    if (raise) raise_load(key.instrument, priority);
+    else run_async([this, key] { load(key); });
+}
+
+void HistoryService::finish_load(const SeriesKey& key, Millis at, bool again) {
+    {
+        std::lock_guard lock(m_);
+        const auto it = entries_.find(key.str());
+        if (it == entries_.end()) return;
+        it->last_refresh = at;
+        again = again || it->reload_pending;
+        it->reload_pending = false;
+        it->loading = again;  // still loading when it goes on, so a chart that opens it now raises the next load
+        if (!again) drop_closed();
+    }
+    if (again) run_async([this, key] { load(key); });
 }
 
 void HistoryService::ensure_live_sub(InstrumentId id) {
@@ -944,7 +996,7 @@ BarSeriesPtr HistoryService::build(const SeriesKey& key, Millis from, const Inst
     return s;
 }
 
-void HistoryService::load(const SeriesKey& key, int priority) {
+void HistoryService::load(const SeriesKey& key) {
     Millis from, rec_from = 0, rec_to = 0;
     {
         std::lock_guard lock(m_);
@@ -958,6 +1010,7 @@ void HistoryService::load(const SeriesKey& key, int priority) {
     if (!inopt) {
         std::lock_guard lock(m_);
         entries_[key.str()].loading = false;
+        drop_closed();
         return;
     }
     const Instrument in = *inopt;
@@ -1020,16 +1073,7 @@ void HistoryService::load(const SeriesKey& key, int priority) {
                               << "range(s) to fetch";
     }
     if (segments.isEmpty()) {
-        bool again = false;
-        {
-            std::lock_guard lock(m_);
-            auto& e = entries_[key.str()];
-            e.loading = false;
-            e.last_refresh = now;
-            again = e.reload_pending;
-            e.reload_pending = false;
-        }
-        if (again) schedule_load(key, priority);
+        finish_load(key, now, false);
         return;
     }
     auto pending = std::make_shared<std::atomic<int>>(int(segments.size()));
@@ -1039,9 +1083,10 @@ void HistoryService::load(const SeriesKey& key, int priority) {
     auto unsaved = std::make_shared<std::atomic<bool>>(false);  // bars came, and the store couldn't take them
     const BarRec* initial_last = initial ? last_real(initial->bars) : nullptr;
     const Millis shown_last = initial_last ? initial_last->t : 0;
+    const int priority = load_priority(key);  // a chart may have opened the series since the load started
     for (const auto& seg : segments) {
         provider_->fetch(in, src, seg.from, seg.to, priority,
-                         [this, key, in, src, sid, seg, pending, shown_last, priority, fallback, any_bars, last_error, unsaved](market::FetchResult r) {
+                         [this, key, in, src, sid, seg, pending, shown_last, fallback, any_bars, last_error, unsaved](market::FetchResult r) {
             const Millis t_now = now_ms();
             bool revised = false;
             const Millis end = std::min(seg.to, t_now);
@@ -1103,20 +1148,16 @@ void HistoryService::load(const SeriesKey& key, int priority) {
                 else if (unsaved->load())
                     fail(key, tr("Prices were received but could not be saved, because another program is using the price cache. They "
                                  "are asked for again when the chart is loaded again."));
-                bool again = fallback->load();  // load again from the next coarser resolution
                 {
                     std::lock_guard lock(m_);
-                    auto& e = entries_[key.str()];
-                    e.waiting_for_provider = last_error->load() == int(FetchError::Disconnected);
-                    e.loading = false;
-                    e.last_refresh = t_now;
-                    again = again || e.reload_pending;
-                    e.reload_pending = false;
+                    entries_[key.str()].waiting_for_provider = last_error->load() == int(FetchError::Disconnected);
                 }
-                if (again) schedule_load(key, priority);
+                finish_load(key, t_now, fallback->load());  // unavailable: again, from the next coarser resolution
             }
         });
     }
+    // Raised between reading the priority and the last fetch above: those fetches missed it.
+    if (const int raised = load_priority(key); raised < priority) provider_->raise_priority(in, raised);
 }
 
 void HistoryService::refresh_tick() {
@@ -1133,7 +1174,8 @@ void HistoryService::refresh_tick() {
             const auto cal = cal_.open_calendar(it->exchange, SessionMode::Regular);
             if (!cal.valid()) continue;
             const QDate today = cal_.trading_date(it->exchange, now);
-            if (e.reconciled_day == today) continue;
+            QDate& reconciled = reconciled_day_[e.key.str()];
+            if (reconciled == today) continue;
             // The last regular session that has ended, if it ended today.
             auto inst = cal.instance_at(now - 1);
             if (inst) continue;  // still open
@@ -1141,7 +1183,7 @@ void HistoryService::refresh_tick() {
             if (!last || last->start > now || last->end > now) continue;
             if (cal_.trading_date(it->exchange, last->start) != today) continue;
             if (now - last->end < 15 * 60000) continue;  // give the provider time to finalise
-            e.reconciled_day = today;
+            reconciled = today;
             todo.push_back({e.key.instrument, {last->start, last->end}});
         }
     }

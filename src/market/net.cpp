@@ -126,10 +126,17 @@ void RequestScheduler::enqueue(Request r, Done done) {
     if (r.dedupe.isEmpty()) r.dedupe = QStringLiteral("#anon-%1").arg(++seq_);  // never shared
     auto it = waiting_.find(r.dedupe);
     if (it != waiting_.end()) {
-        it->push_back(std::move(done));
+        it->done.push_back(std::move(done));
+        if (r.priority >= it->priority) return;
+        it->priority = r.priority;
+        move_raised();
+        process();
         return;
     }
-    waiting_[r.dedupe].push_back(std::move(done));
+    Waiting& w = waiting_[r.dedupe];
+    w.done.push_back(std::move(done));
+    w.group = r.group;
+    w.priority = r.priority;
     {
         std::lock_guard lock(m_);
         queue_[r.priority].push_back(std::move(r));
@@ -137,7 +144,40 @@ void RequestScheduler::enqueue(Request r, Done done) {
     process();
 }
 
+void RequestScheduler::raise(const QString& group, int priority) {
+    if (group.isEmpty()) return;
+    // Queued, as submit is: requests submitted before this call are in the queue by then.
+    QMetaObject::invokeMethod(this, [this, group, priority] {
+        bool any = false;
+        for (auto& w : waiting_) {
+            if (w.group != group || w.priority <= priority) continue;
+            w.priority = priority;
+            any = true;
+        }
+        if (!any) return;
+        move_raised();
+        process();
+    }, Qt::QueuedConnection);
+}
+
+void RequestScheduler::move_raised() {
+    std::lock_guard lock(m_);
+    std::deque<Request> moved;
+    for (auto& [priority, q] : queue_) {
+        std::deque<Request> kept;
+        for (auto& r : q) {
+            const auto w = waiting_.constFind(r.dedupe);
+            const bool raised = w != waiting_.constEnd() && w->priority < r.priority;
+            if (raised) r.priority = w->priority;
+            (raised ? moved : kept).push_back(std::move(r));
+        }
+        q.swap(kept);
+    }
+    for (auto& r : moved) queue_[r.priority].push_back(std::move(r));
+}
+
 void RequestScheduler::requeue_front(Request r) {
+    if (const auto w = waiting_.constFind(r.dedupe); w != waiting_.constEnd()) r.priority = std::min(r.priority, w->priority);
     std::lock_guard lock(m_);
     queue_[r.priority].push_front(std::move(r));
 }
@@ -185,11 +225,13 @@ void RequestScheduler::process() {
         tokens_ -= 1.0;
         dispatch(std::move(r));
     }
-    if (queued() > 0 && !timer_.isActive() && active_ < rules_.max_in_flight) {
+    if (queued() > 0 && active_ < rules_.max_in_flight) {
         const double need = reserved_wait ? 1.0 + reserve : 1.0;
         int wait = tokens_ >= need || per_ms <= 0 ? 50 : static_cast<int>((need - tokens_) / per_ms) + 1;
         if (tokens_ >= need && admit_wait > 0) wait = admit_wait;
-        timer_.start(std::max(10, wait));
+        wait = std::max(10, wait);
+        // A timer already set may be for a request held much longer (minutes, for a background one).
+        if (!timer_.isActive() || timer_.remainingTime() > wait) timer_.start(wait);
     }
     Q_EMIT queue_changed();
 }
@@ -234,7 +276,7 @@ void RequestScheduler::dispatch(Request r) {
 }
 
 void RequestScheduler::finish(const QString& key, const HttpResponse& resp) {
-    auto cbs = waiting_.take(key);
+    auto cbs = waiting_.take(key).done;
     for (auto& cb : cbs)
         if (cb) cb(resp);
 }

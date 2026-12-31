@@ -223,7 +223,7 @@ table.grid tr.sel td { background:var(--sel) !important; }
 .wc-head { display:flex; align-items:center; gap:6px; height:24px; padding:0 6px; border-bottom:1px solid var(--line); background:var(--panel); white-space:nowrap; overflow:hidden; }
 .wc-head .combo { min-height:18px; padding:0 5px; gap:10px; }
 .wc-head .nm { overflow:hidden; text-overflow:ellipsis; }
-/* Watchlist Analysis tab (decision 0025, proposed) */
+/* Watchlist Analysis tab (decision 0025) */
 .wa-tabs { flex:none; display:flex; align-items:stretch; height:24px; background:var(--hdr); border-bottom:1px solid var(--line); }
 .wa-tabs span { padding:3px 12px 0; color:var(--dim); border-bottom:2px solid transparent; cursor:default; }
 .wa-tabs span.on { color:var(--text); font-weight:600; background:var(--panel); border-bottom-color:var(--accent); }
@@ -648,7 +648,7 @@ table.wa-lv { width:100%; border-collapse:collapse; } .wa-lv td { padding:2px 0 
 </section>
 
 <!-- ================================================================= WATCHLIST ANALYSIS -->
-<section class="screen" id="s-watch-analysis" data-title="Watchlist Analysis tab" data-phase="WA0, decision 0025 (proposed)" data-grp="Docks">
+<section class="screen" id="s-watch-analysis" data-title="Watchlist Analysis tab" data-phase="WA0, decision 0025" data-grp="Docks">
   <h2>Chart and Analysis tabs in the watchlist</h2>
   <div class="sub">The area below the tickers gets two tabs. <b>Chart</b> is today's watchlist chart, unchanged. <b>Analysis</b> is new: readings for the selected row's symbol. It only reads; nothing can be traded from it.</div>
   <div class="states">
@@ -1182,7 +1182,7 @@ function buildChain(st){
   document.getElementById('chainTbl').innerHTML = h;
 }
 
-// ---------- watchlist Analysis tab (decision 0025, proposed; every number is made up) ----------
+// ---------- watchlist Analysis tab (decision 0025; every number is made up) ----------
 function buildWatchAnalysis(st){
   const el = id => document.getElementById(id), sec = el('s-watch-analysis'); sec.dataset.st = st;
   const narrow = st === 'narrow', W = narrow ? 260 : 380, bodyH = st === 'first' ? 520 : st === 'all' ? 860 : 700;
