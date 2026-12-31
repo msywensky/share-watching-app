@@ -893,7 +893,7 @@ void OrderTicket::build_ui() {
     hl->addLayout(right, 0);
     root->addWidget(head);
 
-    // ---- the option's expiry and strike (a new option order)
+    // ---- the option's expiry, call or put, and strike (a new option order)
     picker_ = new OptionPicker(ctx_, this);
     picker_->hide();
     root->addWidget(picker_);

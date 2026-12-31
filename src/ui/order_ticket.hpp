@@ -261,7 +261,7 @@ private:
     void field_changed();  // a field the owner changed: clears what the last send said, then revalidates
     void clear_preview();  // the figures were for another draft
     void resolve_contract();
-    void show_picker(bool on);       // the expiry and strike lists: a new option order only
+    void show_picker(bool on);       // the expiry, call/put and strike lists: a new option order only
     void contract_picked();          // another contract, or none yet: nothing of the old one's order is kept but its size
     void fill_first_price();         // a picked contract's limit: the ask (a sell's bid), from its first quote now
     void grow_with(const std::function<void()>& change);  // the window takes the height of rows shown, and gives it back
