@@ -315,6 +315,7 @@ OrderService::OrderService(hub::DataHub& hub, OrderJournal& journal, store::User
         limits_.max_shares = limit(store::keys::trading_max_shares);
         limits_.max_notional = limit(store::keys::trading_max_notional);
         limits_.market_quote_max_age_s = store::get_setting(*user_, store::keys::trading_market_quote_max_age_s);
+        limits_.allow_short_stock = store::get_setting(*user_, store::keys::trading_allow_short_stock);  // unreadable: off
         if (user_->newer_than_build())
             qWarning().noquote() << "Orders: the data folder's store is version" << user_->opened_version() << "and this build knows"
                                  << store::UserStore::known_version() << "- placing and changing orders is off (cancels still work)";
@@ -342,7 +343,8 @@ void OrderService::set_limits(const Limits& in) {
     const Limits was = limits_;
     const bool contracts = l.max_contracts != was.max_contracts, shares = l.max_shares != was.max_shares;
     const bool notional = l.max_notional != was.max_notional, quote_age = l.market_quote_max_age_s != was.market_quote_max_age_s;
-    if (contracts || shares || notional || quote_age) {  // else Settings was saved with nothing changed: nothing to redo
+    const bool shorts = l.allow_short_stock != was.allow_short_stock;
+    if (contracts || shares || notional || quote_age || shorts) {  // else Settings was saved with nothing changed: nothing to redo
         limits_ = l;
         // Every check reads the limits: an op confirmed under the old ones is refused at the router's last look.
         bump_epoch();
@@ -357,6 +359,7 @@ void OrderService::set_limits(const Limits& in) {
     save(shares, store::keys::trading_max_shares, l.max_shares);
     save(notional, store::keys::trading_max_notional, l.max_notional);
     save(quote_age, store::keys::trading_market_quote_max_age_s, l.market_quote_max_age_s);
+    save(shorts, store::keys::trading_allow_short_stock, l.allow_short_stock);
 }
 
 namespace {
@@ -1245,6 +1248,18 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
     } else if (!positions_complete(broker_id)) {
         add(Issue::Notice, "positions.loading", tr("The broker's positions aren't loaded for this connection: the order counts as opening."));
     }
+    // A stock sale that closes nothing opens a short position, or adds to one: only when the owner allows it (0013). A sale of
+    // more than is held is refused above, whatever the setting. A bracket's sell entry is checked here too; its exits aren't.
+    if (!option && r.side == Side::Sell && !closing && !exit && !must_close && !limits_.allow_short_stock) {
+        if (!positions_complete(broker_id))
+            add(Issue::Refusal, "short.stock",
+                tr("The broker's positions aren't loaded, so the app can't tell whether this sale would open a short position, and "
+                   "short stock orders are off. Wait for the positions, then try again."), "trading");
+        else if (const auto pos = position(broker_id, account, r.instrument.code); !pos || *pos < kEps)
+            add(Issue::Refusal, "short.stock",
+                tr("This would sell %1 short: the account holds none to sell, and short stock orders are off. If you just bought it, "
+                   "try again in a moment.").arg(r.instrument.code), "trading");
+    }
     if (!closing && !exit && !must_close) {
         const int max_qty = option ? limits_.max_contracts : limits_.max_shares;
         if (r.quantity > max_qty + kEps)
@@ -1425,7 +1440,12 @@ SubmitResult OrderService::submit(const Confirmation& c) {
         res.message = tr("The order changed since you confirmed.") + " " + nothing;
         return res;
     }
-    if ((c.draft.request.instrument.is_option() || c.draft.request.closes_only) && position_effect(c.draft) != c.draft.request.effect) {
+    // An option, or an order that may only close: any change refuses it. A stock order: only one confirmed to close whose
+    // position the loaded list no longer has, so that it would open one. Its positions not loaded, or an order confirmed as
+    // opening that would now close, don't stop it (0013).
+    const bool lost_position = c.draft.request.effect == market::PositionEffect::Close && positions_complete(broker_id);
+    if ((c.draft.request.instrument.is_option() || c.draft.request.closes_only || lost_position) &&
+        position_effect(c.draft) != c.draft.request.effect) {
         res.message = tr("Whether the order opens or closes a position changed since you confirmed (a position or an order "
                          "changed).") + " " + nothing;
         return res;

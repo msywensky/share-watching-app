@@ -51,7 +51,8 @@ written from IB's public protocol documentation; it contains no IB SDK code.
     DAY only: limit, market, stop or stop-limit (its limit starts past its stop: Settings → Trading), with quantity buttons and
     Bid/Mid/Ask toggles the limit follows until you type a price. On IB the ticket previews the order (`whatIf`:
     commission, margin change and equity after the order) before it is confirmed. An option sale that could leave
-    the account short asks for an acknowledgement first.
+    the account short asks for an acknowledgement first. A stock sale that would open a short position is refused
+    unless "Allow short stock orders" is on in Settings → Trading (off by default).
   - **Quick Trade** is a compact order form beside the option chain (its **Trade** button shows or hides it).
     Click a call or a put to load it: a click on Bid follows the bid, on Ask the ask, and on any other cell of that
     side the mid. Strike loads nothing. The price drop-down switches between Ask, Mid and Bid (↑ marks the one being

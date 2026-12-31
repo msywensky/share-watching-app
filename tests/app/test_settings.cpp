@@ -62,7 +62,7 @@ TEST_CASE("every settings key keeps its type, and reads as its default when it i
     keys::for_each(check);
     check(keys::chart_button("live"));
     check(keys::indicator_defaults("swa.ma"));
-    CHECK(names.size() == 55);
+    CHECK(names.size() == 56);
 }
 
 TEST_CASE("a settings value outside its key's range is clamped or the default, as the key says", "[settings][store]") {
@@ -141,7 +141,7 @@ TEST_CASE("only the settings that gate trading or choose a broker wait for the d
         if (k.waits) waiting.insert(k.name);
     });
     CHECK(waiting == QSet<QString>{"trading_enabled", "trading_accounts_seen", "trading_max_contracts", "trading_max_shares",
-                                   "trading_max_notional", "trading_market_quote_max_age_s", "chart_order_drag_confirm",
+                                   "trading_max_notional", "trading_market_quote_max_age_s", "trading_allow_short_stock", "chart_order_drag_confirm",
                                    "portfolio_mark_freshness_s"});
     CHECK(keys::waits(market::BrokerRegistry::setting_name("ib", "port")));
     CHECK(keys::waits(market::BrokerRegistry::use_for_name(market::Orders)));

@@ -1561,6 +1561,12 @@ TradingPage::TradingPage(AppContext& ctx, QWidget* parent) : QWidget(parent), ct
     market_quote_age_->setToolTip("A live market order is priced only from a real-time quote no older than this. Separate from "
                                   "the portfolio's \"Live marks no older than\".");
     lf->addRow("Live market order: quote no older than", market_quote_age_);
+    allow_short_stock_ = new QCheckBox("Allow short stock orders (selling shares you don't hold)", lim);
+    allow_short_stock_->setObjectName(store::keys::trading_allow_short_stock.name);
+    allow_short_stock_->setChecked(l.allow_short_stock);
+    allow_short_stock_->setToolTip("Off: a stock sale can only close shares you hold. An order that would open or add to a short position "
+                                   "is refused. Buying back a short, and options, are not affected.");
+    lf->addRow(allow_short_stock_);
     // The order ticket's quantity buttons: four positive whole numbers each; anything else is refused on save.
     auto make_qty = [&](bool option) {
         auto* e = new QLineEdit(lim);
@@ -1731,6 +1737,7 @@ void TradingPage::save() {
     l.max_shares = max_shares_->value();
     l.max_notional = max_notional_->value();
     l.market_quote_max_age_s = market_quote_age_->value();
+    l.allow_short_stock = allow_short_stock_->isChecked();
     svc->set_limits(l);
     // The quantity buttons: a value that isn't four positive whole numbers is refused and the field goes back to what is stored.
     auto* u = ctx_.user;

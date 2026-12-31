@@ -55,6 +55,12 @@ needs them.
    and the demo too). All other approval, funding and
    expiry checks are Alpaca's. *(A4)*
 
+   **Short stock is a setting** (owner, 2026-12-31): Settings → Trading, "Allow short stock orders"
+   (`trading_allow_short_stock`), for every broker, off until the owner switches it on. While it is off, a stock sale that
+   closes nothing is refused (`short.stock`): with nothing held, with a short already held, or while the positions aren't
+   loaded, when it can't be told from a short sale. That includes a bracket's sell entry and a change to a working short
+   sale, which can still be cancelled. Buying back a short, a held short's exits, and options aren't affected.
+
 10. **Broker-originated orders show as outside orders.** An order with `origin: broker` (expiry, margin call) is shown as
     outside the app, with its `broker_reason`. *(A3)*
 
@@ -309,7 +315,9 @@ Alpaca account. The plan's A4 section was brought up to date first (2026-12-14),
     changed while its position is gone, turned round or not loaded. A stock's was counted as opening and sent. An outside
     order has no recorded intent and is still decided afresh.
   - **The open-or-close check at the send** applies to option orders only; it refused IB and demo stock orders for no
-    reason.
+    reason. Since 2026-12-31 one stock case is refused too: an order confirmed to close whose position has gone or turned
+    round by the time it is sent, which would open one. It needs the loaded positions to show that. With them not loaded,
+    or for an order confirmed as opening that would now close, the order is still sent.
   - **Lookups:** the order service gives the router its open orders when the router is added, so the router's own first
     reconcile after a restart covers the journal's orders. Orders still being sent are left out, and a "not found" is
     dropped for an order published since the pass began (it could mark a just-sent order Unknown). An order already

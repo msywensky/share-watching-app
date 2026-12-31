@@ -29,6 +29,13 @@ inline QString codes(const QVector<Issue>& list) {
     return out.join(", ");
 }
 
+// Stock sales that open a short position are refused by default (0013): for a test that sells what isn't held.
+inline void allow_short_stock(swa::orders::OrderService& svc, bool on = true) {
+    auto l = svc.limits();
+    l.allow_short_stock = on;
+    svc.set_limits(l);
+}
+
 struct TradeRig {
     QTemporaryDir dir;
     std::unique_ptr<store::UserStore> user = store::UserStore::open(dir.path() + "/user2.db");
