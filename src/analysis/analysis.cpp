@@ -189,7 +189,7 @@ struct Calculation {
             return false;
         }
         r.session = sessions.constLast();
-        session_to = std::clamp(now, shown().start, shown().end);
+        session_to = std::clamp<Millis>(now, shown().start, shown().end);
         closed_to = shown().start + (session_to - shown().start) / kBar5 * kBar5;
         if (in.m1) {
             one_why = in.m1->source == "1m" ? Why::None : Why::Unavailable;
@@ -403,7 +403,7 @@ struct Calculation {
     void move() {
         Why why = closed_why();
         const Bars bars = why == Why::None ? between(five_regular, shown().start, closed_to) : Bars{};
-        if (why == Why::None && five.hole(std::max(shown().start, closed_to - kMoveSpan), closed_to)) why = Why::Incomplete;
+        if (why == Why::None && five.hole(std::max<Millis>(shown().start, closed_to - kMoveSpan), closed_to)) why = Why::Incomplete;
         if (why != Why::None) {
             r.move = Reading<Move>::no(why);
             return;
@@ -480,7 +480,7 @@ struct Calculation {
         // placeholders don't count against it.
         const auto early = in.extended.valid() ? in.extended.instance_at(shown().start) : std::nullopt;
         const Millis pre = early ? early->start : shown().start;
-        const Millis pre_to = std::min(now, shown().start);
+        const Millis pre_to = std::min<Millis>(now, shown().start);
         both(LevelKind::PreMarketHigh, LevelKind::PreMarketLow, between(five.bars, pre, pre_to),
              five_why);
 
