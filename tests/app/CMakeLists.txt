@@ -7,7 +7,7 @@ add_executable(swa_tests
   test_settings.cpp
   test_columns.cpp
   test_market.cpp
-  test_history.cpp test_vwap.cpp
+  test_history.cpp test_vwap.cpp test_analysis.cpp
   test_live.cpp
   test_portfolio.cpp
   test_scripting.cpp
@@ -27,7 +27,7 @@ add_executable(swa_tests
   test_trades.cpp test_trades_engine.cpp test_trades_service.cpp test_trades_rebuild.cpp test_trades_ui.cpp test_chart_trades.cpp test_chart_orders.cpp test_chart_bracket.cpp test_chart_working.cpp test_chart_feed.cpp test_watchlist_chart.cpp test_option_bracket.cpp test_quick_trade_tpsl.cpp test_add_exits.cpp trades_rig.hpp
   test_perf.cpp)
 target_compile_definitions(swa_tests PRIVATE QT_NO_KEYWORDS SWA_TEST_MODULE_SUFFIX="${CMAKE_SHARED_MODULE_SUFFIX}")
-target_link_libraries(swa_tests PRIVATE swa_app_lib swa_ib swa_ibproto swa_trades swa_catch2_nomain)
+target_link_libraries(swa_tests PRIVATE swa_app_lib swa_ib swa_ibproto swa_trades swa_analysis swa_catch2_nomain)
 target_compile_definitions(swa_tests PRIVATE SWA_TEST_TZDATA="${PROJECT_SOURCE_DIR}/resources/tzdata")
 add_test(NAME swa_tests COMMAND swa_tests)
 set_tests_properties(swa_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

@@ -1,7 +1,7 @@
 # Plan: Chart and Analysis tabs in the watchlist
 
-Status: **approved with its mockup (owner, 2026-12-31).** WP1 is merged (#137) and WP2 is built. The owner answered E1 to E6 on
-2026-12-31. Checked against `main` at `7986efc`. Phases are **WP1 and WP2** (existing code made ready), **WA0 to WA5** for the
+Status: **approved with its mockup (owner, 2026-12-31).** WP1 (#137) and WP2 (#139) are merged, and WA1 is built. The owner
+answered E1 to E6 on 2026-12-31. Checked against `main` at `7986efc`. Phases are **WP1 and WP2** (existing code made ready), **WA0 to WA5** for the
 first version and **WA6 to WA8** for later. Updated on 2026-12-31 from [another model's review](watchlist-analysis-plan-review.md) and from
 [a performance and DRY review](watchlist-analysis-perf-dry-review.md), which has the measurements. Decisions go in
 [`decisions/0025-watchlist-analysis-tab.md`](decisions/0025-watchlist-analysis-tab.md). The mockup is
@@ -173,7 +173,7 @@ is 0. Levels that show as the same price share a row.
 | No volume (an index) | "No volume for this symbol" |
 | A failed request | The chart's own message for it, and the readings that the bars already stored allow |
 | Live off, or switched off in Live symbols | The readings, with "Live off" and the time of the last price |
-| Missing bars in the session: a `kBarMissing` placeholder, which `HistoryService` writes for 15 minutes or more. A shorter gap is a quiet market. | VWAP, volume and the session's levels say "Incomplete data" |
+| Missing bars in the session: `kBarMissing` placeholders for 15 minutes or more in a row. A shorter gap is a quiet market. | VWAP, volume and the session's levels say "Incomplete data" |
 | An option whose underlying isn't known | The chart's hint for the same case |
 
 **A number is never shown as current when it isn't.** The Today heading always has the time of the last calculation or the
@@ -267,8 +267,8 @@ What it means here: with the tab open, an order, a cancel, a fill, a quote or a 
 | Which account | `ChartWindow::trades_account()` | One function for the account list and the default, used by both (WA4) |
 | Which options belong to a stock | `WatchlistPanel::chart_target`, `InstrumentMaster::underlying_of_root` | Called, not written again |
 | Bars: cut to a session, aggregate, trading time between | `history::filter_session`, `aggregate_intraday`, `trading_time_between` | Called |
-| VWAP and its deviation | The VWAP script, over `BarRec::vw` and `vvar` | A short sum in `swa_analysis` (a script can't be linked), held to the script by a test |
-| EMA, SMA, true range | `trading::ta`, which needs a study's runtime | The same: short functions, held to the built-in indicators by tests |
+| VWAP and its deviation | The VWAP script, over `BarRec::vw` and `vvar` | `history::PriceMoments`, the sum `HistoryService` already used for its bars, now shared; held to the script (which can't be linked) by a test |
+| EMA, SMA, ATR | `trading::ta`, which needs a study's runtime; ATR also in `history::atr_of` | Short EMA and SMA functions; `history::atr_of` is called. A test holds the EMA and the ATR to the built-in indicators |
 | Statistics, P&L, badges, numbers | `trades::select` and `summarise`, `PositionRow::unrealised()`, `ui::paper_badge`, `swa::fmt` | Called |
 
 ### What is saved
@@ -289,8 +289,8 @@ One PR each. Each leaves `main` working and passes `ctest -LE perf`. `code-revie
 |---|---|---|
 | WA0 | This plan, 0025, the mockup | documents |
 | WP1 | A live trade no longer copies a chart's whole history (**merged, #137**) | `swa_history` |
-| WP2 | Closed series are let go; charts' requests go first (**built**) | `swa_history`, `swa_market`, `swa_ib` |
-| WA1 | The calculations | `swa_analysis`, tests |
+| WP2 | Closed series are let go; charts' requests go first (**merged, #139**) | `swa_history`, `swa_market`, `swa_ib` |
+| WA1 | The calculations (**built**) | `swa_analysis`, tests |
 | WA2 | The two tabs, with an empty Analysis page | `swa_ui` |
 | WA3 | Trend, Today and Key levels | `swa_ui` |
 | WA4 | You | `swa_ui` |
@@ -319,7 +319,7 @@ first, on its own.
 
 ### WP2. Closed series and request order
 
-**Built on 2026-12-31.**
+**Merged on 2026-12-31 (#139).**
 
 - **Let go of closed series.** `HistoryService` keeps the 24 closed most recently and drops the older ones. Their bars stay in
   the store. Before, it kept every series opened since the app started. A chart that had scrolled back past its first range
@@ -357,6 +357,34 @@ first, on its own.
   - a flat price (deviation 0) and a price that crosses VWAP;
   - the calculation leaves the input bars' memory shared (no copy).
 - **Exit:** suite green. The time for one symbol's full calculation is measured and written here.
+
+**Built on 2026-12-31.** One symbol's calculation takes about 3.5 ms (4.5 ms at the 95th percentile): 60 days of 5-minute bars,
+30 days of 1-minute bars, extended hours, and ten years of daily ones (Release, MSVC, one thread, `[analysis][.bench]`). What the
+rules above left open:
+
+- **"10 minutes ago"** is taken from the 1-minute bars. Until those are there, it is the last 5-minute bar closed by then.
+- **A daily bar that isn't final yet is made from the regular 5-minute bars instead,** and so is a day the daily series doesn't
+  have yet. The series may have been loaded while that session was open and hold only part of it, and a chart that keeps it open
+  adds the after-hours trades. When the 5-minute bars can't give one of the last two sessions, the readings that need it say
+  "Incomplete data".
+- **The day before must be that very day,** never an older one under the same name.
+- **"Before the open" starts with the pre-market.** At night the last session is still the one shown.
+- **52-week levels** need a year of daily bars. A newer listing says so.
+- **Missing bars after the first 15 minutes** leave the opening range as it is: its own bars are all there. The pre-market high
+  and low never say "Incomplete data": quiet stretches are usual there.
+- **The 15 minutes hold for 5-minute sources too.** `HistoryService` marks a single quiet 5-minute slot there, which is ignored.
+- **A session without a trade yet** says "No trades" in every Today row, Pace and Volume included.
+- The labels, the "of 6 up" text and the reasons' wording come with WA3. The module gives values and reasons only.
+
+**Found in review:**
+
+- **Fixed here:** quiet nights no longer make the whip zone incomplete, and a part of yesterday's daily bar is no longer taken
+  for the whole day.
+- **An older fault, not fixed here:** a daily bar first fetched while its session is open isn't fetched again on IB or in demo,
+  so ordinary 1D charts keep the part-day bar. `HistoryService` marks the time up to 30 minutes before the fetch as final, and
+  the next request then starts after the bar's own time. It needs its own change. Alpaca is probably affected too (not checked).
+- **For WA3:** a closed series that is opened again first answers with its old snapshot, which has nothing pending although a
+  load has just been scheduled. "Loaded" must wait for that load.
 
 ### WA2. The two tabs
 

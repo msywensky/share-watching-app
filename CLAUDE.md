@@ -81,7 +81,7 @@ build\bin\swa_tests.exe --list-tests
   `portfolio`, `scripting`, `ui`, `alpaca`, `alpaca_trading`, `options`, `ibproto`, `ib`, `ib_data`, `ib_options`, `ib_account`,
   `ib_orders`, `ib_measure`, `trading`, `trading_fixes`, `stop_orders`, `brackets`, `trading_ui`, `trading_bench`,
   `broker_conformance`, `order_state`, `trades`, `trades_engine`, `trades_service`, `trades_rebuild`, `trades_ui`, `chart_trades`,
-  `chart_orders`, `chart_bracket`, `chart_working`, `chart_feed`, `watchlist_chart`, `option_bracket`, `quick_trade_tpsl`, `add_exits`, `perf`), with `test_main.cpp` (entry point,
+  `chart_orders`, `chart_bracket`, `chart_working`, `chart_feed`, `watchlist_chart`, `option_bracket`, `quick_trade_tpsl`, `analysis`, `add_exits`, `perf`), with `test_main.cpp` (entry point,
   offscreen `QApplication`; it pins the locale to US English, and `SWA_TEST_LOCALE=de_DE` runs the suite in another: only
   comparisons with US number text may then fail). The broker
   conformance suite is `tests/app/broker_conformance.hpp`: a new order router passes it over its own fake,
@@ -135,7 +135,7 @@ Two halves:
    | L2 | `swa_store` (SQLite: market cache db and user db, `PRAGMA user_version` migrations) |
    | L3 / L3.5 | `swa_market` (provider and broker interfaces and order types in `broker.hpp`, US calendars, instrument master, symbology, `RequestScheduler`, `ReconnectPolicy`, `ResourceAllocator`, `SnapshotRotator`, `FeedThread`, `MessageBucket`, `BrokerRegistry` and `BrokerContractCache`, Black-Scholes (`market::bs`), SIP trade rules, `msgpack`, Nasdaq symbol files), `swa_demo` (synthetic provider, load generator, `DemoBroker`), `swa_alpaca` (REST + MessagePack stream; trading: order lane, trade-updates stream, account, router); `swa_ibproto` (IB wire protocol, Qt only) and `swa_ib` (IB adapters: client, pacer, contracts, history, live, options, account, order router), decision 0010 |
    | L4 | `swa_history` (`HistoryService`, `LiveBarBuilder`, `QuoteService`, transforms), `swa_options` (`OptionChainService`) |
-   | L5–L6 | `swa_indicators`, `swa_scripting`, `swa_portfolio`, `swa_trading` (`OrderJournal`, `OrderService`, brackets; namespace `swa::orders`), `swa_trades` (the trade history: round trips and statistics over the journal's fills, `TradeHistoryService`, and `trades::for_underlying` for the charts' Trades layer, read-only; above `swa_trading`, which never links it; decisions 0015, 0016), `swa_chart` (`ChartView`, chart types, the trade and order overlays) |
+   | L5–L6 | `swa_analysis` (the Analysis tab's readings: pure functions over bars, decision 0025), `swa_indicators`, `swa_scripting`, `swa_portfolio`, `swa_trading` (`OrderJournal`, `OrderService`, brackets; namespace `swa::orders`), `swa_trades` (the trade history: round trips and statistics over the journal's fills, `TradeHistoryService`, and `trades::for_underlying` for the charts' Trades layer, read-only; above `swa_trading`, which never links it; decisions 0015, 0016), `swa_chart` (`ChartView`, chart types, the trade and order overlays) |
    | L7 | `swa_ui` (main window, ADS docks, panels, dialogs, chart windows, script editor; the order ticket and `OrderFormCore`, Quick Trade, the Orders window, the chart's bracket ticket and working orders, the trade history page) |
    | L8 | `swa_app_lib` (`app/live.*`) + `app/main.cpp`: the composition root |
 

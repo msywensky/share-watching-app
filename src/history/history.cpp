@@ -36,22 +36,6 @@ BarRec merge(BarRec a, const BarRec& b) {
     return a;
 }
 
-// The volume-weighted mean and variance of the prices of some bars (each counts with its own, or as its HLC3).
-struct PriceMoments {
-    double v{0}, mean{0}, m2{0};
-    void add(double volume, double price, double variance) {
-        if (!std::isfinite(volume) || !(volume > 0) || !std::isfinite(price)) return;
-        const double total = v + volume, d = price - mean;
-        m2 += volume * variance + d * d * v * volume / total;
-        mean += d * volume / total;
-        v = total;
-    }
-    void add(const BarRec& b) {
-        if (std::isfinite(b.vw)) add(b.v, b.vw, b.vvar);
-        else add(b.v, typical_price(b), 0);
-    }
-};
-
 // What an intraday bar carries for VWAP (BarRec::vw, reg_v, ...), collected from its source bars.
 struct BucketPrices {
     PriceMoments all, reg;
