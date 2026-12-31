@@ -629,6 +629,10 @@ private:
     // 0024. Whether the position two exits (or one) close is there now: complete positions, and a position on the side they
     // close. Refuses with close.only.
     bool held_position_issues(QVector<Issue>& out, const QString& broker_id, const QString& account, const market::OrderRequest& r) const;
+    // An amend of a bracket's exit once the other exit has filled: what it has left fits in what the bracket bought (or its
+    // entry may still buy) less what both exits sold. The broker's report that it lowered this one may still be on its way,
+    // and a change sends the quantity again. Refuses with close.over.
+    void bracket_exit_left_issues(QVector<Issue>& out, const market::OrderRequest& r, const TrackedOrder& target) const;
     // An amend of one exit of a pair: both confirmed by the broker, the pair still one the app places, the position still
     // there, the prices in order and the changed one on its side of the market. Never its quantity.
     void exit_pair_amend_issues(QVector<Issue>& out, const market::OrderRequest& r, const TrackedOrder& target) const;

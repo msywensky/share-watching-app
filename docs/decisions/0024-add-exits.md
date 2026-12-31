@@ -82,9 +82,10 @@ The order path and the demo broker; nothing in the app offers it yet.
 - **A stop loss the broker names only by its take profit** is matched to the pair (`match_exit`), ready for Alpaca in X4.
 - **Covered calls:** a bracket's or a pair's two exits now count once against the shares short calls need. They counted twice
   before, for brackets as well, so a covered call could be warned about without cause.
-- **Reviewed for trading safety** (2026-12-30): five findings, all fixed above. Two of them have an older counterpart, which X2
-  leaves as it is: a filled bracket's exit can be sent again at its full size in the same short window after a partial fill,
-  and an ordinary closing stock order can be changed into an opening one after its position has gone.
+- **Reviewed for trading safety** (2026-12-30): five findings, all fixed above. Two of them had an older counterpart outside
+  add exits, fixed on 2026-12-31: a bracket's exit sent again at its full size after the other partly fills (0018, "As
+  built, B2 to B8"), and an ordinary closing order changed into an opening one after its position has gone (0013, "Review
+  fixes").
 - `user_version` is 7. `position_info` is left for X5, where the window needs it.
 
 ## Still to be answered

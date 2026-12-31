@@ -304,7 +304,10 @@ Alpaca account. The plan's A4 section was brought up to date first (2026-12-14),
     the position list (`intent.fill`). The first build guessed an open there, so selling calls just bought, before the
     positions reloaded, could have gone as `sell_to_open`. The plan's "positions not complete" rule is changed back.
   - **Outside option orders** now count in the cover sums (above); they were left out because their kind stays Stock.
-  - **An amended close** whose position has gone is checked for cover (it skipped the check on its pinned intent).
+  - **An amended close** whose position has gone is checked for cover (it skipped the check on its pinned intent). Since
+    2026-12-31 it is refused instead (`close.only`), stock or option, on every broker: an order placed to close can't be
+    changed while its position is gone, turned round or not loaded. A stock's was counted as opening and sent. An outside
+    order has no recorded intent and is still decided afresh.
   - **The open-or-close check at the send** applies to option orders only; it refused IB and demo stock orders for no
     reason.
   - **Lookups:** the order service gives the router its open orders when the router is added, so the router's own first

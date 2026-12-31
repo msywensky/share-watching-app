@@ -321,6 +321,76 @@ TEST_CASE("amending a partly filled closing order compares what is left with wha
     CHECK(has(rig.issues(*rig.svc->amend_draft(ref, 101, 31.00)), "close.over", Issue::Refusal));
 }
 
+TEST_CASE("a closing order is never changed into one that opens a position", "[trading][amend][validate]") {
+    using market::PositionEffect;
+    const bool sell = GENERATE(true, false), option = GENERATE(false, true);
+    TradeRig rig;
+    const Instrument in = option ? TradeRig::option() : TradeRig::stock();
+    const Side side = sell ? Side::Sell : Side::Buy;
+    const double qty = option ? 2 : 100, held = sell ? qty : -qty;
+    const auto hold = [&](double q) {
+        rig.broker->set_position(in.code, q, 9.00, option ? 100 : 1, option);
+        rig.wait_position(in.code, q);
+    };
+    hold(held);
+    const auto c = rig.svc->confirm(rig.place(in, side, qty, sell ? 11.00 : 9.00), {});
+    REQUIRE(c);
+    REQUIRE(c->draft.request.effect == PositionEffect::Close);
+    REQUIRE_FALSE(c->draft.request.closes_only);
+    const auto spoil = [&](int how) {
+        if (how == 0) hold(0);
+        if (how == 1) hold(-held);
+        if (how == 2) {
+            rig.broker->publish_positions_incomplete();
+            rig.wait_positions_incomplete();
+        }
+    };
+    SECTION("changed after its position went, turned round, or can't be read") {
+        const auto r = rig.svc->submit(*c);
+        REQUIRE(r.sent);
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Working; }));
+        const auto move = [&] { return *rig.svc->amend_draft(r.order_ref, qty, sell ? 11.10 : 8.90); };
+        CHECK(has(rig.issues(move()), "close.covered", Issue::Pass));
+        const auto confirmed = rig.svc->confirm(move(), {});
+        REQUIRE(confirmed);
+        const int before = rig.broker->dispatched();
+        spoil(GENERATE(0, 1, 2));
+        CHECK(has(rig.issues(move()), "close.only", Issue::Refusal));
+        CHECK_FALSE(rig.send(move(), {"cover.call", "cover.unknown", "cover.stock"}).sent);
+        CHECK_FALSE(rig.svc->submit(*confirmed).sent);
+        CHECK(rig.broker->dispatched() == before);
+        CHECK(rig.svc->cancel(r.order_ref).sent);  // it can always be cancelled
+    }
+    SECTION("and after a restart") {
+        const auto r = rig.svc->submit(*c);
+        REQUIRE(r.sent);
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Working; }));
+        rig.restart();
+        REQUIRE(rig.spin_until([&] { return rig.order(r.order_ref).state == OrderState::Working && rig.svc->positions_complete("demo"); }));
+        CHECK_FALSE(has(rig.issues(*rig.svc->amend_draft(r.order_ref, qty, sell ? 11.10 : 8.90)), "close.only", Issue::Refusal));
+        hold(0);
+        CHECK(has(rig.issues(*rig.svc->amend_draft(r.order_ref, qty, sell ? 11.10 : 8.90)), "close.only", Issue::Refusal));
+    }
+}
+
+TEST_CASE("an order that opens a position, or came from outside the app, can still be changed with nothing held", "[trading][amend][validate]") {
+    TradeRig rig;
+    SECTION("one placed to open") {
+        const auto r = rig.send(rig.place(TradeRig::stock(), Side::Sell, 100, 11.00));
+        REQUIRE(r.sent);
+        REQUIRE(rig.order(r.order_ref).request.effect == market::PositionEffect::Open);
+        const auto d = *rig.svc->amend_draft(r.order_ref, 100, 11.10);
+        CHECK_FALSE(has(rig.issues(d), "close.only", Issue::Refusal));
+        CHECK(rig.send(d).sent);
+    }
+    SECTION("an order with no recorded intent") {
+        const auto r = rig.send(rig.place(TradeRig::stock(), Side::Sell, 100, 11.00));
+        REQUIRE(r.sent);
+        const_cast<swa::orders::TrackedOrder&>(rig.order(r.order_ref)).request.effect = market::PositionEffect::Unset;
+        CHECK_FALSE(has(rig.issues(*rig.svc->amend_draft(r.order_ref, 100, 11.10)), "close.only", Issue::Refusal));
+    }
+}
+
 TEST_CASE("a cancel is refused while the account's paper or live flag is Unknown, as the plan says", "[trading][cancel][validate]") {
     TradeRig rig;
     const auto r = rig.send(rig.place(TradeRig::stock(), Side::Buy, 10, 9.00));
