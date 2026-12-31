@@ -44,20 +44,32 @@ OptionPicker::OptionPicker(AppContext& ctx, QWidget* parent) : QWidget(parent), 
     grid->setVerticalSpacing(4);
     expiry_ = new QComboBox(this);
     expiry_->setObjectName("ticket_expiry");
+    right_ = new QComboBox(this);
+    right_->setObjectName("ticket_right");
+    right_->addItem("Call", true);
+    right_->addItem("Put", false);
     strike_ = new QComboBox(this);
     strike_->setObjectName("ticket_strike");
     strike_->setMaxVisibleItems(2 * BracketTicket::kStrikesEachSide + 1);
-    int col = 0;
-    for (const auto& [text, box] : {std::pair{"Expiry", expiry_}, std::pair{"Strike", strike_}}) {
+    auto* half = new QGridLayout();  // the second column's two lists
+    half->setHorizontalSpacing(8);
+    half->setVerticalSpacing(4);
+    auto add = [this](QGridLayout* to, int col, const char* text, QComboBox* box) {
         auto* cap = new QLabel(text, this);
         cap->setObjectName("cap");
-        grid->addWidget(cap, 0, col);
-        grid->addWidget(box, 1, col);
-        grid->setColumnStretch(col++, 1);
+        to->addWidget(cap, 0, col);
+        to->addWidget(box, 1, col);
+        to->setColumnStretch(col, 1);
         wheel_only_with_focus(box);  // a scroll over the ticket never changes what it would buy
-    }
+    };
+    add(grid, 0, "Expiry", expiry_);
+    add(half, 0, "Call / Put", right_);
+    add(half, 1, "Strike", strike_);
+    grid->addLayout(half, 0, 1, 2, 1);
+    grid->setColumnStretch(1, 1);
     // `activated` is the owner's pick alone: filling a list never changes the contract.
     connect(expiry_, &QComboBox::activated, this, &OptionPicker::pick_expiry);
+    connect(right_, &QComboBox::activated, this, &OptionPicker::pick_right);
     connect(strike_, &QComboBox::activated, this, &OptionPicker::pick_strike);
     connect(stock_, &OrderFormCore::quote_changed, this, &OptionPicker::follow);
     timer_.setInterval(1000);
@@ -104,6 +116,7 @@ void OptionPicker::start(const Instrument& in) {
 void OptionPicker::show_contract(const Instrument& option) {
     contract_ = option;
     call_ = option.right != QChar('P');
+    show_right();
     root_ = option.option_root;
     want_expiry_ = {};
     want_strike_ = fallback_ = kNaN;
@@ -115,6 +128,7 @@ void OptionPicker::show_contract(const Instrument& option) {
 void OptionPicker::choose(const Instrument& stock, bool call, double price) {
     contract_ = {};
     call_ = call;
+    show_right();
     root_.clear();
     want_expiry_ = {};
     want_strike_ = kNaN;
@@ -249,14 +263,25 @@ void OptionPicker::fill_strikes() {
     refill(strike_, items, chosen);
 }
 
+void OptionPicker::show_right() { right_->setCurrentIndex(right_->findData(call_)); }
+
 void OptionPicker::pick_expiry(int row) {
-    const QDate e = expiry_->itemData(row).toDate();
-    if (!on_ || !chain_ || !e.isValid()) return;
+    if (const QDate e = expiry_->itemData(row).toDate(); e.isValid()) choose_again(e, call_);
+}
+
+void OptionPicker::pick_right(int row) {
+    if (row >= 0) choose_again(expiry(), right_->itemData(row).toBool());  // no expiry yet: the chain is still to come
+}
+
+void OptionPicker::choose_again(const QDate& e, bool call) {
+    if (!on_ || !chain_) return;
     const bool failed = chain_->rows().isEmpty() && !chain_->loading();
-    if (e == expiry() && (contract_.valid() || !failed)) return;
-    // No contract until the new expiry's strikes are there: nothing can be sent for the old one meanwhile.
+    if (e == expiry() && call == call_ && (contract_.valid() || !failed)) return;
+    // No contract until the new one's strikes are there: nothing can be sent for the old one meanwhile.
     if (contract_.valid()) want_strike_ = contract_.strike;
     want_expiry_ = e;
+    call_ = call;
+    show_right();
     contract_ = {};
     Q_EMIT contract_changed();
     if (failed) {  // asked again from the start

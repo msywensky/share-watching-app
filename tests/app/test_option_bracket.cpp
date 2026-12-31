@@ -2612,6 +2612,7 @@ TEST_CASE("Buy call and Buy put on a chart open the order ticket on the nearest 
         CHECK(t.instrument().right == QChar('P'));
         CHECK(t.instrument().strike == Approx(580));
         CHECK(t.side() == Side::Buy);
+        CHECK(t.picker()->right_box()->currentText() == "Put");
     }
     SECTION("a price on a strike: the next one, on either side") {
         p.moves_to(580);
@@ -2681,6 +2682,30 @@ TEST_CASE("the ticket can't send anything until its option is chosen", "[ui][tra
         REQUIRE(p.chosen());
         CHECK(t.instrument().expiry == in_days(58));
     }
+    SECTION("a put picked while the strikes load: the strike below the price") {
+        p.c.fake->hold = true;
+        p.click("buy_call");
+        spin(50);
+        p.pick(t.picker()->right_box(), false);
+        nothing_to_send();
+        CHECK(t.contract_label()->text() == "TESTU put");
+        REQUIRE(p.c.fake->held);
+        p.c.fake->held();
+        REQUIRE(p.chosen());
+        CHECK(t.instrument().right == QChar('P'));
+        CHECK(t.instrument().strike == Approx(580));
+    }
+    SECTION("the strikes can't be had, and a put is picked: it asks again, for the put") {
+        p.c.fake->fail = true;
+        p.click("buy_call");
+        spin(100);
+        nothing_to_send();
+        p.c.fake->fail = false;
+        p.pick(t.picker()->right_box(), false);
+        REQUIRE(p.chosen());
+        CHECK(t.instrument().right == QChar('P'));
+        CHECK(t.instrument().strike == Approx(580));
+    }
     SECTION("the strikes can't be had: it says so, and picking the expiry again asks again") {
         p.c.fake->fail = true;
         p.click("buy_call");
@@ -2742,6 +2767,31 @@ TEST_CASE("another strike or expiry in the ticket is another order: its price st
         CHECK(t.instrument().expiry == in_days(58));
         CHECK(t.quantity_box()->value() == Approx(3));
     }
+    SECTION("a put instead of the call keeps the expiry and the strike") {
+        p.pick(t.picker()->expiry_box(), in_days(58));
+        REQUIRE(p.chosen());
+        p.pick(t.picker()->strike_box(), 595.0);
+        REQUIRE(p.chosen());
+        t.limit_box()->setValue(7.50);
+        p.c.o.opt_ask = 6.00;
+        p.pick(t.picker()->right_box(), false);
+        REQUIRE(p.chosen());
+        CHECK(t.instrument().right == QChar('P'));
+        CHECK(t.instrument().strike == Approx(595));
+        CHECK(t.instrument().expiry == in_days(58));
+        CHECK(p.strike() == Approx(595));
+        CHECK(t.contract_label()->text() == t.instrument().display_name());
+        CHECK(t.quantity_box()->value() == Approx(3));
+        CHECK(t.limit_box()->value() == Approx(6.00));  // the put's ask, not the 7.50 typed for the call
+        CHECK(t.draft().request.instrument.id == t.instrument().id);
+        const auto put = t.instrument().id;
+        p.pick(t.picker()->right_box(), false);  // the same again changes nothing
+        CHECK(t.instrument().id == put);
+        p.pick(t.picker()->right_box(), true);
+        REQUIRE(p.chosen());
+        CHECK(t.instrument().right == QChar('C'));
+        CHECK(t.instrument().strike == Approx(595));
+    }
     SECTION("the contract's first quote is an old one: the price waits for the next, then stays") {
         p.c.o.opt_delayed = GENERATE(false, true);  // a delayed quote is never live, and settles it all the same
         p.c.o.opt_age = p.c.o.rig.clock - now_ms() + 3'600'000;
@@ -2796,6 +2846,7 @@ TEST_CASE("every new option order has the expiry and strike lists, and Modify ha
         CHECK_FALSE(t.picker()->isHidden());
         CHECK(t.instrument().id == call.id);
         CHECK(p.strike() == Approx(585));
+        CHECK(t.picker()->right_box()->currentText() == "Call");  // it was a put's ticket before
         CHECK(t.side() == Side::Sell);
         spin(1300);
         CHECK(t.instrument().id == call.id);

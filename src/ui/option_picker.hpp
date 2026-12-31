@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// swa_ui: the order ticket's expiry and strike lists (decision 0014, amendment 2026-12-28). They name the option a new
-// order is for: the contract the ticket was opened on, or, from a chart's "Buy SYMBOL call…" and "put…", the nearest
-// strike out of the money once the chain and the stock's price are there. A chosen contract changes only when the owner
-// picks another; the lists follow the price around it.
+// swa_ui: the order ticket's expiry, call/put and strike lists (decision 0014, amendments 2026-12-28 and 2026-12-30).
+// They name the option a new order is for: the contract the ticket was opened on, or, from a chart's "Buy SYMBOL call…"
+// and "put…", the nearest strike out of the money once the chain and the stock's price are there. A chosen contract
+// changes only when the owner picks another; the lists follow the price around it.
 #pragma once
 
 #include <QDate>
@@ -46,10 +46,11 @@ public:
     QString status() const;    // what it waits for, while choosing
     QString title() const;     // "AAPL call", while choosing
     QComboBox* expiry_box() const { return expiry_; }
+    QComboBox* right_box() const { return right_; }  // its data: true for a call
     QComboBox* strike_box() const { return strike_; }
 
 Q_SIGNALS:
-    void contract_changed();  // contract() is another one, or none until the new expiry's strikes are there
+    void contract_changed();  // contract() is another one, or none until the strikes it is picked from are there
     void status_changed();
 
 protected:
@@ -69,8 +70,11 @@ private:
     void try_choose();
     void fill_expiries();
     void fill_strikes();
+    void show_right();
     void pick_expiry(int row);
+    void pick_right(int row);
     void pick_strike(int row);
+    void choose_again(const QDate& expiry, bool call);
     void watch_stock();
     double stock_price() const;
     QDate expiry() const { return contract_.valid() ? contract_.expiry : want_expiry_; }
@@ -84,10 +88,11 @@ private:
     Instrument contract_;
     QString root_;               // the contract's option class; empty: the chain's default
     QDate want_expiry_;          // the expiry to choose from while there is no contract
-    double want_strike_{kNaN};   // after another expiry was picked: the strike to stay nearest to
+    double want_strike_{kNaN};   // after another expiry or right was picked: the strike to stay nearest to
     double fallback_{kNaN};
     QTimer timer_;
     QComboBox* expiry_;
+    QComboBox* right_;
     QComboBox* strike_;
 };
 

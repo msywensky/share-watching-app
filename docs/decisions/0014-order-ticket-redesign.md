@@ -142,3 +142,12 @@ Owner's request: buy calls and puts from the chart's menu, on the full ticket, w
 - **Another contract is another order.** The limit, the stop, the acknowledgements and the preview are cleared; the side,
   the quantity, the type and a followed Bid, Mid or Ask stay. The limit starts at the ask (a sell's at the bid). A quote kept
   from an earlier look at the contract is replaced by the next to come, once, unless the owner set a price.
+
+## Amendment (2026-12-30): call or put in the ticket
+
+Owner's request: a **Call / Put** list between Expiry and Strike, wherever those show.
+
+- Picking the other one keeps the expiry and the strike, or takes the nearest strike listed. While no contract was chosen yet,
+  it takes the nearest strike out of the money, as the chart's menu does.
+- It is another contract, so the rules above hold: the prices, the acknowledgements and the preview start again, the side, the
+  quantity and the type stay, and nothing can be sent until the new contract is there.
