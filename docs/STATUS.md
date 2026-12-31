@@ -20,6 +20,8 @@ Where each phase of the IB and Alpaca rebuild stands, what is still open, and wh
 - **A chart in the watchlist**, phases W0 to W3: [`watchlist-chart-plan.md`](watchlist-chart-plan.md) (decisions in
   0022, accepted 2026-12-23).
 - **Add exits** to a held position, phases X0 to X7 and X9: [`add-exits-plan.md`](add-exits-plan.md) (decisions in 0024).
+- **Chart and Analysis tabs** in the watchlist, phases WP1, WP2 and WA0 to WA8:
+  [`watchlist-analysis-plan.md`](watchlist-analysis-plan.md) (0025, proposed).
 - **Decisions** and deviations: [`decisions/`](decisions/) (0009 records the phase outcomes "as built").
 - **State** of each phase: this file. Update the row in the same change that changes the state.
 
@@ -117,6 +119,8 @@ checked against a live broker, unless the row says so.
 | Add exits X6 | The chart: menu item, lines, card, Flatten | Not started | — | — |
 | Add exits X7 | Hardening and the owner's paper session | Not started | — | — |
 | Add exits X9 | Pairs on Alpaca options (X8, GTC, was dropped) | Not started | — | Waits on AB3 and AB4 |
+| Watchlist Analysis WA0 | Decisions and documents: the plan, decision 0025, the mockup (`docs/mockups/new-ui.html`, "Watchlist Analysis tab") | Proposed; E1 to E6 answered (owner, 2026-12-31); updated from two reviews the same day | — | The owner's approval of the plan and the mockup |
+| Watchlist Analysis WP1 | A live trade no longer copies a chart's whole history on the GUI thread (`HistoryService::on_live_bar`) | Built | #137 | A check on a busy symbol against a live feed |
 
 PR numbers are for `msywensky/share-watching-app`. Dates are the merge dates on `main`.
 

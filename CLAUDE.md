@@ -21,6 +21,7 @@ Share Watching App (SWA) is a Qt 6 / C++20 desktop charting app being rebuilt ar
   DRY and efficiency fixes have DE0 to DE9: `docs/dry-efficiency-plan.md` (decisions in `docs/decisions/0021-…`).
   A chart in the watchlist has W0 to W3: `docs/watchlist-chart-plan.md` (decisions in `docs/decisions/0022-…`).
   Add exits to a held position has X0 to X7 and X9: `docs/add-exits-plan.md` (decisions in `docs/decisions/0024-…`).
+  Chart and Analysis tabs in the watchlist have WP1, WP2 and WA0 to WA8: `docs/watchlist-analysis-plan.md` (proposed; `docs/decisions/0025-…`).
   Recorded decisions: `docs/decisions/0009-…`.
 
 EODHD, the gap filler and FX are gone. Alpaca provides stock history, live streams, symbols (with the Nasdaq Trader
