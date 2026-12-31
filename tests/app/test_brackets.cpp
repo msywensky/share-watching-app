@@ -626,6 +626,87 @@ TEST_CASE("a leg amend waits for a sibling's unconfirmed amend; a partly filled 
     }
 }
 
+TEST_CASE("a filled bracket's exit isn't sent again at its full size when the other has just filled in part", "[trading][bracket][amend]") {
+    const int filled_exit = GENERATE(1, 2), other_exit = 3 - filled_exit;
+    TradeRig rig;
+    const auto r = send_bracket(rig, bracket(rig, Side::Buy, 10, 9.90, 10.40, 9.60));
+    REQUIRE(r.sent);
+    REQUIRE(rig.spin_until([&] { return all_working(rig, r); }));
+    const auto move = [&](int k, double qty) { return *rig.svc->amend_draft(r.order_refs[k], qty, k == 1 ? 10.50 : kNaN, k == 2 ? 9.70 : kNaN); };
+    // The fill of an exit, and not the broker's report that it lowered the other one.
+    const auto fill_exit = [&](const QString& id, double qty, double total) {
+        auto x = exec_for(id, leg(rig, r, filled_exit).broker_order_id, {}, qty);
+        x.side = Side::Sell;
+        x.order_ref = r.order_refs[filled_exit];
+        rig.hub.publish(market::ExecutionsTopic{"demo"}, x);
+        REQUIRE(rig.spin_until([&] { return leg(rig, r, filled_exit).filled() == Catch::Approx(total); }));
+    };
+    const auto lower = [&](double qty) {
+        auto u = update_for(rig, r.order_refs[other_exit], OrderState::Working, "open_order");
+        market::OrderDetails d = details_of(qty, other_exit == 1 ? 10.40 : kNaN);
+        d.side = Side::Sell;
+        d.type = other_exit == 1 ? OrderType::Limit : OrderType::Stop;
+        if (other_exit == 2) d.stop_price = 9.60;
+        u.details = d;
+        publish(rig, u);
+        REQUIRE(leg(rig, r, other_exit).request.quantity == Catch::Approx(qty));
+    };
+
+    SECTION("the entry filled") {
+        rig.broker->fill(leg(rig, r, 0).broker_order_id, 10, 9.90);
+        REQUIRE(rig.spin_until([&] { return leg(rig, r, 0).state == OrderState::Filled; }));
+        CHECK_FALSE(has(rig.issues(move(other_exit, 10)), "close.over", Issue::Refusal));
+        const auto confirmed = rig.svc->confirm(move(other_exit, 10), {});
+        REQUIRE(confirmed);
+        fill_exit("part-1", 4, 4);
+        REQUIRE(leg(rig, r, other_exit).request.quantity == Catch::Approx(10));
+        const int before = rig.broker->dispatched();
+        CHECK(has(rig.issues(move(other_exit, 10)), "close.over", Issue::Refusal));
+        CHECK_FALSE(rig.send(move(other_exit, 10)).sent);
+        CHECK_FALSE(rig.svc->submit(*confirmed).sent);  // filled between the confirmation and the send
+        CHECK(rig.broker->dispatched() == before);
+        // The one that filled has 6 of its own 10 left, which is what is left to close. Either can be cancelled.
+        CHECK_FALSE(has(rig.issues(move(filled_exit, 10)), "close.over", Issue::Refusal));
+        CHECK(rig.svc->cancel(r.order_refs[other_exit]).sent);
+    }
+    SECTION("the broker's lower size makes it changeable again") {
+        rig.broker->fill(leg(rig, r, 0).broker_order_id, 10, 9.90);
+        REQUIRE(rig.spin_until([&] { return leg(rig, r, 0).state == OrderState::Filled; }));
+        fill_exit("part-1", 4, 4);
+        lower(6);
+        CHECK_FALSE(has(rig.issues(move(other_exit, 6)), "close.over", Issue::Refusal));
+        CHECK(rig.send(move(other_exit, 6)).sent);
+    }
+    SECTION("a second fill counts too") {
+        rig.broker->fill(leg(rig, r, 0).broker_order_id, 10, 9.90);
+        REQUIRE(rig.spin_until([&] { return leg(rig, r, 0).state == OrderState::Filled; }));
+        fill_exit("part-1", 4, 4);
+        lower(6);
+        fill_exit("part-2", 1, 5);
+        CHECK(has(rig.issues(move(other_exit, 6)), "close.over", Issue::Refusal));
+    }
+    SECTION("the entry may still buy the rest: what it can still buy counts") {
+        rig.broker->fill(leg(rig, r, 0).broker_order_id, 6, 9.90);
+        REQUIRE(rig.spin_until([&] { return leg(rig, r, 0).filled() == Catch::Approx(6); }));
+        CHECK_FALSE(has(rig.issues(move(other_exit, 10)), "close.over", Issue::Refusal));  // no exit filled: as before
+        fill_exit("part-1", 4, 4);
+        CHECK(has(rig.issues(move(other_exit, 10)), "close.over", Issue::Refusal));
+        lower(6);  // 6 bought and 4 to come, less the 4 sold
+        CHECK_FALSE(has(rig.issues(move(other_exit, 6)), "close.over", Issue::Refusal));
+    }
+    SECTION("the entry ended part filled: only what it bought counts") {
+        rig.broker->fill(leg(rig, r, 0).broker_order_id, 6, 9.90);
+        REQUIRE(rig.spin_until([&] { return leg(rig, r, 0).filled() == Catch::Approx(6); }));
+        rig.broker->cancel_outside(leg(rig, r, 0).broker_order_id);
+        REQUIRE(rig.spin_until([&] { return leg(rig, r, 0).state == OrderState::Cancelled && leg(rig, r, other_exit).request.quantity == Catch::Approx(6); }));
+        CHECK_FALSE(has(rig.issues(move(other_exit, 6)), "close.over", Issue::Refusal));
+        fill_exit("part-1", 4, 4);
+        CHECK(has(rig.issues(move(other_exit, 6)), "close.over", Issue::Refusal));
+        lower(2);
+        CHECK_FALSE(has(rig.issues(move(other_exit, 2)), "close.over", Issue::Refusal));
+    }
+}
+
 // ---------------------------------------------------------------- B3: a bracket whose writes stopped part way
 
 TEST_CASE("an entry whose stop loss never reached the broker is cancelled after a complete reconcile", "[trading][bracket][crash][absent]") {

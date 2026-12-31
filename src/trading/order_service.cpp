@@ -624,7 +624,7 @@ void OrderService::cover_issues(QVector<Issue>& out, const QString& broker_id, c
     const auto option = option_facts(r.instrument);
     const bool stock = !option && !r.instrument.is_option();
     if (!option && !stock) return;
-    // Decided afresh, not from the order's pinned intent: an amend of a close whose position has gone would open.
+    // Decided afresh, not from the order's pinned intent (an amend of a close whose position has gone is refused, close.only).
     if (option) {
         const auto cc = close_check(broker_id, account, r, target);
         if (cc.against && cc.fits()) return;  // closes a long option: nothing to cover
@@ -964,6 +964,10 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
     const bool exit_held = exit && (!target || held(*target));
     // 0024: one exit alone, for a position held. It may only close, for its whole life.
     const bool closes_only = r.closes_only;
+    // An ordinary order placed to close must still close at every later change: with its position gone, the change would send
+    // an opening order. One from outside the app has no recorded intent and is decided afresh. A bracket's exit has its own
+    // rules. Between a new order's confirmation and its send, submit's own check decides (0013: options only).
+    const bool must_close = closes_only || (target && !exit && target->request.effect == market::PositionEffect::Close);
     const bool lone_trigger = closes_only && r.bracket_role == market::BracketRole::None && r.instrument.is_option() && r.side == Side::Sell &&
                               (!target || target->request.effect == market::PositionEffect::Close);
     if (target && !target->request.bracket_id.isEmpty()) {
@@ -978,6 +982,7 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
         // Exits with no entry (0024) have their own rule; a bracket that lost its entry doesn't, and stays refused below.
         const bool pair = is_exit_pair(target->request.bracket_id);
         if (pair) exit_pair_amend_issues(out, r, *target);
+        else bracket_exit_left_issues(out, r, *target);
         const auto* e = bracket_leg(target->request.bracket_id, market::BracketRole::Entry);
         const auto* tp = bracket_leg(target->request.bracket_id, market::BracketRole::TakeProfit);
         const auto* sl = bracket_leg(target->request.bracket_id, market::BracketRole::StopLoss);
@@ -1235,12 +1240,12 @@ QVector<Issue> OrderService::validate_order(const Draft& d, const QSet<QString>&
         } else {
             out.push_back(close_over_issue(broker_id, account, r, cc));
         }
-    } else if (closes_only) {
+    } else if (must_close) {
         held_position_issues(out, broker_id, account, r);  // no position to close: refused, never sent as an opening order (0024)
     } else if (!positions_complete(broker_id)) {
         add(Issue::Notice, "positions.loading", tr("The broker's positions aren't loaded for this connection: the order counts as opening."));
     }
-    if (!closing && !exit && !closes_only) {
+    if (!closing && !exit && !must_close) {
         const int max_qty = option ? limits_.max_contracts : limits_.max_shares;
         if (r.quantity > max_qty + kEps)
             add(Issue::Refusal, "limit.quantity", tr("Above the %1 %2 limit per order.").arg(max_qty).arg(option ? tr("contract") : tr("share")), "trading");
@@ -2753,6 +2758,25 @@ ExitsSubmitResult OrderService::submit_exits(const ExitsConfirmation& c) {
     res.sent = res.message.isEmpty();
     res.stop_alone = !res.sent && g.taken.size() == 2 && g.taken[1] && !g.taken[0];
     return res;
+}
+
+void OrderService::bracket_exit_left_issues(QVector<Issue>& out, const market::OrderRequest& r, const TrackedOrder& target) const {
+    using market::BracketRole;
+    const auto role = target.request.bracket_role;
+    const QString& id = target.request.bracket_id;
+    const auto* e = bracket_leg(id, BracketRole::Entry);
+    if (!market::is_exit(role) || !e) return;
+    if (role_filled(id, role == BracketRole::StopLoss ? BracketRole::TakeProfit : BracketRole::StopLoss) <= kEps) return;
+    // The bracket's own fills, not the positions: they lag, and other orders on the symbol aren't this bracket's.
+    double bought = role_filled(id, BracketRole::Entry) + (entry_may_fill(*e) ? open_qty(*e) : 0.0);
+    if (e->state == OrderState::Filled) bought = std::max(bought, e->request.quantity);  // its last executions may still be on their way
+    const double free = std::max(0.0, bought - role_filled(id, BracketRole::TakeProfit) - role_filled(id, BracketRole::StopLoss));
+    const double left = r.quantity - target.filled();
+    if (left > free + kEps)
+        out.push_back(Issue{Issue::Refusal, "close.over",
+                            tr("The other exit has filled in part: %1 are left to close, and this exit is still for %2, so changing it could "
+                               "sell or buy back too much. Wait for the broker to lower it, then try again; or cancel it.")
+                                .arg(qty_text(free), qty_text(left)), {}, false});
 }
 
 void OrderService::exit_pair_amend_issues(QVector<Issue>& out, const market::OrderRequest& r, const TrackedOrder& target) const {

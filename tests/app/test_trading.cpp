@@ -1584,7 +1584,7 @@ TEST_CASE("review fixes: outside option orders, an amended close, and the intent
         REQUIRE(rig.spin_until([&] { return rig.svc->order("ext:demo:p950") != nullptr; }));
         CHECK(has(rig.issues(rig.place(call_10(), Side::Sell, 1, 11.00)), "cover.call", Issue::Warning));
     }
-    SECTION("an amend of a close whose position has gone is checked for cover") {
+    SECTION("an amend of a close whose position has gone is refused, whatever is acknowledged") {
         TradeRig rig;
         hold_option(rig, call_10(), 2);
         const auto placed = rig.send(rig.place(call_10(), Side::Sell, 2, 11.00));
@@ -1594,7 +1594,8 @@ TEST_CASE("review fixes: outside option orders, an amended close, and the intent
         rig.wait_position(call_10().code, 0);
         const auto d = rig.svc->amend_draft(placed.order_ref, 2, 11.10);
         REQUIRE(d);
-        CHECK(has(rig.issues(*d), "cover.call", Issue::Warning));
+        CHECK(has(rig.issues(*d), "close.only", Issue::Refusal));
+        CHECK_FALSE(rig.send(*d, {"cover.call"}).sent);
     }
     SECTION("a broker that takes an intent gets no new option order while the positions aren't loaded") {
         demo::DemoBroker::Options o;

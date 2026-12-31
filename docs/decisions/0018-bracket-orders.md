@@ -129,6 +129,11 @@ Each phase's "As built" in the plan has the detail. The choices made while build
   - the placement messages say what was sent.
 
   Stock brackets are done, apart from the owner's paper session.
+- **Fixed 2026-12-31: an exit changed after the other has filled in part.** A change sends the quantity again, and the
+  broker's report that it lowered this exit may not have arrived, so the change could put it back to its full size. It is
+  now refused (`close.over`) while the exit has more left than the bracket still has to close: what the entry bought or may
+  still buy, less what both exits sold. That uses the bracket's own fills, not the positions, which lag and include other
+  orders. If the broker never lowers the exit, it can only be cancelled. Stock and option brackets.
 
 ## B8 paper session (owner, to fill in)
 
