@@ -121,7 +121,8 @@ checked against a live broker, unless the row says so.
 | Add exits X9 | Pairs on Alpaca options (X8, GTC, was dropped) | Not started | — | Waits on AB3 and AB4 |
 | Watchlist Analysis WA0 | Decisions and documents: the plan, decision 0025, the mockup (`docs/mockups/new-ui.html`, "Watchlist Analysis tab") | Accepted (owner, 2026-12-31) | #138 | — |
 | Watchlist Analysis WP1 | A live trade no longer copies a chart's whole history on the GUI thread (`HistoryService::on_live_bar`) | Built | #137 | A check on a busy symbol against a live feed |
-| Watchlist Analysis WP2 | `HistoryService` keeps the 24 series closed last, not all of them; a load has a priority, and on IB background requests use at most 40 of the 60 in 10 minutes | Built | — | Review, and a check on IB with WA5's |
+| Watchlist Analysis WP2 | `HistoryService` keeps the 24 series closed last, not all of them; a load has a priority, and on IB background requests use at most 40 of the 60 in 10 minutes | Built | #139 | A check on IB with WA5's |
+| Watchlist Analysis WA1 | The calculations: `swa_analysis`, pure functions for the Trend, Today and Key levels readings. Nothing in the app uses them yet | Built | — | The comparison with charts and TWS comes in WA5 |
 
 PR numbers are for `msywensky/share-watching-app`. Dates are the merge dates on `main`.
 
