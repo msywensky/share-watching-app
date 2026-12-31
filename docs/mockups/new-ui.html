@@ -223,6 +223,25 @@ table.grid tr.sel td { background:var(--sel) !important; }
 .wc-head { display:flex; align-items:center; gap:6px; height:24px; padding:0 6px; border-bottom:1px solid var(--line); background:var(--panel); white-space:nowrap; overflow:hidden; }
 .wc-head .combo { min-height:18px; padding:0 5px; gap:10px; }
 .wc-head .nm { overflow:hidden; text-overflow:ellipsis; }
+/* Watchlist Analysis tab (decision 0025, proposed) */
+.wa-tabs { flex:none; display:flex; align-items:stretch; height:24px; background:var(--hdr); border-bottom:1px solid var(--line); }
+.wa-tabs span { padding:3px 12px 0; color:var(--dim); border-bottom:2px solid transparent; cursor:default; }
+.wa-tabs span.on { color:var(--text); font-weight:600; background:var(--panel); border-bottom-color:var(--accent); }
+.wa-low { flex:none; display:flex; flex-direction:column; overflow:hidden; background:var(--panel); }
+.wa-an { flex:1; min-height:0; overflow-y:auto; overflow-x:hidden; padding:0 8px 8px; font-variant-numeric:tabular-nums; }
+.wa-head { display:flex; align-items:baseline; gap:6px; padding:5px 0 4px; white-space:nowrap; position:sticky; top:0; background:var(--panel); border-bottom:1px solid var(--line); }
+.wa-head .nm { overflow:hidden; text-overflow:ellipsis; min-width:0; } .wa-head .as { margin-left:auto; }
+.wa-h { margin:9px 0 3px; color:var(--dim); display:flex; justify-content:space-between; gap:8px; } .wa-h b { color:var(--text); font-weight:600; }
+.wa-tf { display:grid; grid-template-columns:repeat(6,1fr); gap:3px; }
+.wa-tf div { text-align:center; padding:2px 0 3px; border:1px solid var(--line); border-radius:3px; background:var(--hdr); line-height:1.3; }
+.wa-tf small { display:block; color:var(--dim); font-size:10px; }
+.wa-tf .u { background:var(--upBg); border-color:transparent; } .wa-tf .d { background:var(--downBg); border-color:transparent; }
+.wa-r { display:flex; gap:8px; padding:2px 0; } .wa-r > :first-child { color:var(--dim); flex:none; width:104px; }
+.wa-r > :last-child { flex:1; text-align:right; min-width:0; }
+.wa-bar { height:4px; border-radius:2px; background:var(--hdr2); position:relative; margin:1px 0 3px; } .wa-bar i { position:absolute; left:0; top:0; bottom:0; border-radius:2px; background:var(--accent); }
+table.wa-lv { width:100%; border-collapse:collapse; } .wa-lv td { padding:2px 0 2px 8px; text-align:right; white-space:nowrap; } .wa-lv td:first-child { text-align:left; padding-left:0; white-space:normal; }
+.wa-lv tr.now td { border-top:1px solid var(--accent); border-bottom:1px solid var(--accent); font-weight:600; }
+.wa-link { color:var(--accent); cursor:pointer; } .wa-none { padding:26px 10px; text-align:center; color:var(--dim); }
 </style>
 </head>
 <body>
@@ -628,6 +647,76 @@ table.grid tr.sel td { background:var(--sel) !important; }
   </div>
 </section>
 
+<!-- ================================================================= WATCHLIST ANALYSIS -->
+<section class="screen" id="s-watch-analysis" data-title="Watchlist Analysis tab" data-phase="WA0, decision 0025 (proposed)" data-grp="Docks">
+  <h2>Chart and Analysis tabs in the watchlist</h2>
+  <div class="sub">The area below the tickers gets two tabs. <b>Chart</b> is today's watchlist chart, unchanged. <b>Analysis</b> is new: readings for the selected row's symbol. It only reads; nothing can be traded from it.</div>
+  <div class="states">
+    <span class="lbl">State</span>
+    <button data-st="an">Analysis tab</button>
+    <button data-st="all">All levels</button>
+    <button data-st="chart">Chart tab</button>
+    <button data-st="opt">Option row selected</button>
+    <button data-st="closed">Market closed</button>
+    <button data-st="load">Loading</button>
+    <button data-st="short">New listing</button>
+    <button data-st="flat">No position or trades</button>
+    <button data-st="narrow">Narrow side column</button>
+    <button data-st="first">Default height</button>
+    <button data-st="none">No row selected</button>
+    <button data-st="off">Details off</button>
+  </div>
+  <div class="layout">
+    <div>
+      <div class="win" id="waWin" style="width:380px">
+        <div class="titlebar"><span class="tab">Watchlist <span class="x">✕</span></span><span class="sp"></span><span class="ctl">▾ ⧉ ✕</span></div>
+        <div class="toolbar" style="gap:2px; flex-wrap:nowrap">
+          <span class="tb-btn box" title="Symbol-link group: Red"><span class="dot" style="background:#e5484d"></span></span>
+          <span class="tb-btn box">Live</span>
+          <span class="tb-btn">Hide</span>
+          <span class="tb-btn" id="waBtn" title="Show the Chart and Analysis tabs of the selected symbol below the watchlist">Details</span>
+          <span style="flex:1"></span>
+          <span class="tb-btn">+ Add</span><span class="tb-btn">⚙</span>
+        </div>
+        <div id="waBody" class="wc-body">
+          <div class="scroll wc-table" id="waTable"></div>
+          <div class="wc-split" id="waSplit" title="Drag to resize"></div>
+          <div class="wa-low" id="waLow">
+            <div class="wa-tabs"><span id="waTabC">Chart</span><span id="waTabA">Analysis</span></div>
+            <div class="wa-an" id="waAn"></div>
+            <div id="waChart" style="flex:1; min-height:0; background:var(--chart)"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="notes">
+      <h3>Decided (owner, 2026-12-31)</h3>
+      <ul>
+        <li><b>E1.</b> The Chart button becomes <b>Details</b>, since it now shows or hides both tabs.</li>
+        <li><b>E2.</b> The Analysis tab shows your position, working orders and record as text. The Chart tab still never does (0022).</li>
+        <li><b>E3.</b> The opening range is the first <b>15 minutes</b>.</li>
+        <li><b>E4.</b> The list starts with the <b>three nearest levels</b> each way, with "Show all".</li>
+        <li><b>E5.</b> Your record covers the <b>last 12 months</b>. "Year to date" would be empty every January.</li>
+        <li><b>E6.</b> Trend arrows change only when a bar <b>closes</b>, so they don't flicker.</li>
+      </ul>
+      <h3>What the readings mean</h3>
+      <ul>
+        <li><b>Trend:</b> EMA 8 above (▲) or below (▼) EMA 21 on each timeframe. "5 of 6 up" always names the direction.</li>
+        <li><b>VWAP:</b> from today's open only. σ is the distance in standard deviations, and "moving away" or "coming back" compares it with 10 minutes ago.</li>
+        <li><b>Day's range:</b> today's true range as a share of the 14-day ATR.</li>
+        <li><b>Volume:</b> so far today, against the average by this time over the last 20 full sessions.</li>
+        <li><b>Whip zone:</b> yesterday's band, as in spy-scalp-sniper.</li>
+        <li>A reading with too little data says what it needs. An index has no volume, so its VWAP and Volume rows say so.</li>
+        <li>Readings are worked out once a minute, so the tab doesn't slow down trading. The price and the distances follow the live price.</li>
+      </ul>
+      <h3>Not shown</h3>
+      <ul><li>Buy or sell advice, a score, or a colour that suggests one. Colour only means up or down.</li></ul>
+      <h3>Mockup only</h3>
+      <ul><li>All numbers are made up.</li></ul>
+    </div>
+  </div>
+</section>
+
 <!-- ================================================================= PORTFOLIO -->
 <section class="screen" id="s-portfolio" data-title="Portfolio panel" data-phase="Phase 7" data-grp="Docks">
   <h2>Portfolio panel (broker positions)</h2>
@@ -1022,6 +1111,7 @@ function setState(s, st){
   s.querySelectorAll('.st').forEach(e => e.classList.toggle('hide', !e.dataset.st.split(' ').includes(st)));
   if (s.id === 's-chain') buildChain(st);
   if (s.id === 's-watch-chart') buildWatchChart(st);
+  if (s.id === 's-watch-analysis') buildWatchAnalysis(st);
 }
 function markNav(){
   nav.querySelectorAll('a').forEach(a => { const r = review[a.dataset.id]; const rv = a.querySelector('.rv');
@@ -1092,6 +1182,88 @@ function buildChain(st){
   document.getElementById('chainTbl').innerHTML = h;
 }
 
+// ---------- watchlist Analysis tab (decision 0025, proposed; every number is made up) ----------
+function buildWatchAnalysis(st){
+  const el = id => document.getElementById(id), sec = el('s-watch-analysis'); sec.dataset.st = st;
+  const narrow = st === 'narrow', W = narrow ? 260 : 380, bodyH = st === 'first' ? 520 : st === 'all' ? 860 : 700;
+  const on = st !== 'off', chartTab = st === 'chart', idx = st === 'short';
+  el('waWin').style.width = W + 'px'; el('waBody').style.height = bodyH + 'px';
+  el('waBtn').className = 'tb-btn' + (on ? ' on' : '');
+  el('waSplit').classList.toggle('hide', !on); el('waLow').classList.toggle('hide', !on);
+  el('waTabC').className = chartTab ? 'on' : ''; el('waTabA').className = chartTab ? '' : 'on';
+  el('waAn').classList.toggle('hide', chartTab); el('waChart').classList.toggle('hide', !chartTab);
+  const rows = [['AAPL','247.83','+0.87%'],['MSFT','512.40','-0.60%'],['NVDA','181.06','-0.66%'],['SPY','668.21','+0.31%'],
+    ['AAPL 18 Dec 26 250 C','3.45','+21.9%'],['NEWCO','31.20','+2.13%'],['TSLA','347.12','-1.82%'],['AMZN','228.40','+0.12%'],
+    ['META','702.55','-0.28%'],['GOOGL','251.30','+1.05%'],['AMD','164.20','+2.31%'],['IWM','243.18','+0.52%']];
+  const sel = st === 'opt' ? 4 : idx ? 5 : st === 'none' ? -1 : 0;
+  el('waTable').innerHTML = '<table class="grid"><tr><th class="l">Symbol</th><th>Last</th><th>Chg %</th></tr>' +
+    rows.map((r, i) => `<tr class="${i === sel ? 'sel' : ''}"><td class="l">⚡ ${r[0]}</td><td>${r[1]}</td><td class="${r[2][0] === '-' ? 'down' : 'up'}">${r[2]}</td></tr>`).join('') + '</table>';
+  if (!on) return;
+  const h = st === 'first' ? Math.round(520 * 0.4) : bodyH - 160;
+  el('waLow').style.height = h + 'px';
+  if (chartTab) {
+    el('waChart').innerHTML = `<div class="wc-head"><b>AAPL</b><span class="dim nm">Apple Inc.</span><span style="flex:1"></span><span class="combo" title="Interval">5m</span></div>` + watchChartSvg(W - 2, h - 49);
+    return;
+  }
+  el('waAn').scrollTop = 0;
+  if (st === 'none') { el('waAn').innerHTML = '<div class="wa-none">Select a symbol in the watchlist</div>'; return; }
+  const sect = (t, r) => `<div class="wa-h"><b>${t}</b><span>${r || ''}</span></div>`;
+  const row = (k, v, tip) => `<div class="wa-r"${tip ? ` title="${tip}"` : ''}><span>${k}</span><span>${v}</span></div>`;
+  const dim = t => `<span class="dim">${t}</span>`, up = t => `<span class="up">${t}</span>`, down = t => `<span class="down">${t}</span>`;
+  const tf = a => '<div class="wa-tf">' + a.map(([n, d]) => `<div class="${d === '▲' ? 'u' : d === '▼' ? 'd' : ''}"><small>${n}</small><span class="${d === '▲' ? 'up' : d === '▼' ? 'down' : 'dim'}">${d}</span></div>`).join('') + '</div>';
+  const bar = p => `<div class="wa-bar"><i style="width:${Math.min(100, p)}%"></i></div>`;
+  const closed = st === 'closed', load = st === 'load';
+  const head = (sym, nm, px, as) => `<div class="wa-head"><b>${sym}</b>${narrow ? '' : `<span class="dim nm">${nm}</span>`}<span>${px}</span><span class="dim as">${as}</span></div>`;
+  if (idx) {
+    el('waAn').innerHTML = head('NEWCO', 'Newco Holdings', '31.20', 'Live') +
+      sect('Trend', '4 of 4 up') + tf([['1m','▲'],['5m','▲'],['15m','▲'],['1H','▲'],['4H','—'],['1D','—']]) +
+      row('Hourly', dim('Needs 50 hourly bars, has 26')) + row('Daily', dim('Needs 200 daily bars, has 4')) +
+      sect('Today', dim('13:42')) + row('VWAP', '30.84 · +1.17% · +1.4σ') + row('Last 70 min', '+0.61%') + row('Pace', 'Normal') +
+      row("Day's range", dim('Needs 14 daily bars, has 4')) +
+      row('Volume', dim('Needs 20 sessions, has 3')) +
+      sect('Key levels') + '<table class="wa-lv">' + [["Today's high",31.64],null,['VWAP',30.84],['Opening range high',30.78],['Previous close',30.55]].map(l => !l ? `<tr class="now"><td>Price</td><td>31.20</td><td></td><td></td></tr>`
+        : `<tr><td>${l[0]}</td><td>${l[1].toFixed(2)}</td><td class="dim">${l[1] > 31.2 ? '+' : '-'}${Math.abs(l[1] - 31.2).toFixed(2)}</td><td class="dim">${l[1] > 31.2 ? '+' : '-'}${(Math.abs(l[1] - 31.2) / 31.2 * 100).toFixed(2)}%</td></tr>`).join('') + '</table>';
+    return;
+  }
+  const px = 247.83, f = v => v.toFixed(2);
+  let H = head('AAPL', st === 'opt' ? 'underlying of AAPL 18 Dec 26 250 C' : 'Apple Inc.', '247.83', closed ? 'Closed' : load ? 'Loading…' : 'Live');
+  // Trend
+  H += sect('Trend', load ? dim('Loading…') : '5 of 6 up') + (load ? tf([['1m','·'],['5m','·'],['15m','·'],['1H','·'],['4H','·'],['1D','▲']])
+     : tf([['1m','▲'],['5m','▲'],['15m','▲'],['1H','▲'],['4H','▼'],['1D','▲']]));
+  H += row('Hourly', load ? dim('·') : up('▲') + (narrow ? ' EMA 20 / 50' : ' EMA 20 246.30 over EMA 50 244.95'));
+  H += row('Daily', up('▲') + (narrow ? ' EMA 50 / 200' : ' EMA 50 240.12 over EMA 200 228.40'));
+  // Today
+  H += sect(closed ? 'Last session, Fri 4 Dec' : 'Today', closed ? '' : dim(load ? 'Loading…' : '13:42'));
+  if (load) H += row('VWAP', dim('·')) + row('Last 70 min', dim('·')) + row('Pace', dim('·')) + row("Day's range", dim('·')) + row('Volume', dim('·'));
+  else {
+    H += row('VWAP', `246.92 · +0.37% · +1.2σ${narrow || closed ? '' : dim(' moving away')}`, 'Price against the volume-weighted average since the open');
+    H += row('Last 70 min', '+0.42% · 0.25 ATR', 'The change over the last fourteen 5-minute bars, and as a share of the 14-day ATR');
+    H += row('Pace', 'Normal', 'The range of the last five 5-minute bars against the last twenty');
+    H += row("Day's range", `3.32 · 80% of ATR${narrow ? '' : ' 4.15'}`) + bar(80);
+    H += row('Volume', closed ? '1.1× a usual day' : '1.4× usual by now', '18.2 M so far; 13.0 M is the average by 13:42 over the last 20 full sessions');
+  }
+  // Key levels: distance = level against the price
+  let lv = [['52-week high',260.10],["Today's high",248.42],['Pre-market high',248.10],['Previous high',247.30],['VWAP',246.92],['Opening range high',246.85],
+    ['Whip zone top',246.40],["Today's open",245.90],['Previous close',245.69],["Today's low, opening range low",245.10],['Pre-market low',244.80],['Whip zone bottom',244.20],['Previous low',243.05],['52-week low',168.20]];
+  if (closed) lv = lv.map(l => [l[0].replace("Today's", 'Session'), l[1]]);
+  if (load) lv = lv.filter(l => /52-week|Previous/.test(l[0]));
+  const above = lv.filter(l => l[1] > px), below = lv.filter(l => l[1] <= px), all = st === 'all';
+  const show = all ? [...above, null, ...below] : [...above.slice(-3), null, ...below.slice(0, 3)];
+  const hidden = lv.length - show.length + 1;
+  H += sect('Key levels', hidden > 0 ? `<span class="wa-link">Show all ${lv.length}</span>` : all ? '<span class="wa-link">Show nearest</span>' : '');
+  H += '<table class="wa-lv">' + show.map(l => { if (!l) return `<tr class="now"><td>${closed ? 'Last price' : 'Price'}</td><td>${f(px)}</td>${narrow ? '' : '<td></td>'}<td></td></tr>`;
+    const d = l[1] - px, s = d > 0 ? '+' : d < 0 ? '-' : '';
+    return `<tr><td>${l[0]}</td><td>${f(l[1])}</td>${narrow ? '' : `<td class="dim">${s}${f(Math.abs(d))}</td>`}<td class="dim">${s}${f(Math.abs(d) / px * 100)}%</td></tr>`; }).join('') + '</table>';
+  // You
+  H += sect('You', `<span class="badge b-paper">PAPER</span> ${dim('DU•••123')}`);
+  if (st === 'flat') H += row('Position', dim('None')) + row('Working orders', dim('None')) + row('Last 12 months', dim('No closed trades'));
+  else {
+    H += row('Position', `200 @ 231.40 · ${up('+3,286.00')}`) + row(narrow ? '18 Dec 250 C' : '18 Dec 26 250 C', `3 @ 2.80 · ${up('+195.00')}`);
+    H += row('Working orders', narrow ? '1 sell' : 'Sell 200 limit 255.00');
+    H += row('Last 12 months', `24 trades · 63% won${narrow ? '' : ' · ' + up('+2,987.25')}`) + row('Average', `${up('+312.40')} won · ${down('-188.75')} lost`);
+  }
+  el('waAn').innerHTML = H;
+}
 // ---------- watchlist chart (decision 0022; synthetic 5-minute bars) ----------
 function buildWatchChart(st){
   const sec = document.getElementById('s-watch-chart'); sec.dataset.st = st;

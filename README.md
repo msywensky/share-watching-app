@@ -375,7 +375,9 @@ $env:SWA_IB_LIVE_PORT = "7497"; build\bin\swa_tests.exe "a real paper TWS report
   (Quick Trade, 0017), `docs/bracket-orders-plan.md` (brackets on the chart, 0018), `docs/alpaca-bracket-orders-plan.md`
   (Alpaca brackets, 0019, a draft), `docs/quick-trade-tpsl-plan.md` (TP / SL on Quick Trade, 0020),
   `docs/dry-efficiency-plan.md` (DRY and efficiency fixes, 0021), `docs/watchlist-chart-plan.md` (a chart in the
-  watchlist, 0022) and `docs/add-exits-plan.md` (exits on a held position, 0024, not built). Their mockups are in `docs/mockups/`.
+  watchlist, 0022), `docs/add-exits-plan.md` (exits on a held position, 0024, not built) and
+  `docs/watchlist-analysis-plan.md` (Chart and Analysis tabs in the watchlist, 0025, proposed). Their mockups are in
+  `docs/mockups/`.
 - `docs/data-model/orm.json` and `docs/RUNTIME_MODEL.md`: what the SQLite stores hold, and what the program holds in
   memory, who owns it and on which thread.
 - `docs/USER_JOURNEYS.md`: what a user does, step by step, and the tests behind each step. `docs/GLOSSARY.md`: the
