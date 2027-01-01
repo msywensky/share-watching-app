@@ -29,13 +29,11 @@ public:
     WatchlistAnalysis* analysis() const { return analysis_; }
     QTabBar* tab_bar() const { return tabs_; }
 
-    // Until WA3 the app shows neither the Analysis tab nor the tab bar: tests and --watchlist-analysis switch them on.
-    void set_analysis_available(bool on);
-    // The tab bar's height, which is added to the height kept for the page (E15); 0 while it isn't shown.
+    // The tab bar's height, which is added to the height kept for the page (E15).
     int bar_height() const;
 
     Tab tab() const { return tab_; }
-    void set_tab(Tab t);  // shows the current row in it; Chart while the Analysis tab isn't available
+    void set_tab(Tab t);  // shows the current row in it
     // A workspace's tab: shown without loading anything. The row the panel shows next is loaded, once.
     void restore_tab(Tab t);
 
@@ -59,7 +57,6 @@ private:
     WatchlistChart* chart_;
     WatchlistAnalysis* analysis_;
     Tab tab_{Tab::Chart};
-    bool available_{false};
     bool on_{false};
     Instrument row_;
     Instrument target_;

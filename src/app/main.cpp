@@ -89,7 +89,7 @@ int main(int argc, char** argv) {
     QCommandLineOption fresh_opt("fresh-workspace", "Ignore the saved workspace.");
     QCommandLineOption chain_opt("option-chain", "Open the Option Chain window (placed as Settings → Charts says).");
     QCommandLineOption watch_chart_opt("watchlist-chart", "Switch on the chart below the watchlist's table, as its Details button does (saved with the workspace).");
-    QCommandLineOption watch_analysis_opt("watchlist-analysis", "Open the area below the watchlist's table on its Analysis tab (in progress: only this option shows the tab).");
+    QCommandLineOption watch_analysis_opt("watchlist-analysis", "Open the area below the watchlist's table on its Analysis tab, as its Details button and that tab do.");
     QCommandLineOption prebuilt_opt("prebuilt-indicators",
                                     "Do not use a C++ toolchain: built-in indicators load the modules shipped with the app "
                                     "(as on a PC without a compiler); user scripts are not built.");
@@ -623,10 +623,7 @@ int main(int argc, char** argv) {
         }
     }
     if (cli.isSet(chain_opt)) win->open_option_chain();
-    if (cli.isSet(watch_analysis_opt)) {
-        win->watchlist()->details()->set_analysis_available(true);
-        win->watchlist()->details()->set_tab(ui::WatchlistDetails::Tab::Analysis);
-    }
+    if (cli.isSet(watch_analysis_opt)) win->watchlist()->details()->set_tab(ui::WatchlistDetails::Tab::Analysis);
     if (cli.isSet(watch_chart_opt) || cli.isSet(watch_analysis_opt)) {
         win->show_watchlist();
         win->watchlist()->set_chart_on(true);

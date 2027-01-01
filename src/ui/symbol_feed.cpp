@@ -18,7 +18,10 @@ SymbolFeed::SymbolFeed(AppContext& ctx, QObject* parent) : QObject(parent), ctx_
 
 void SymbolFeed::open(const Instrument& in) {
     // Another symbol starts without the last one's feed state ("Live", "Snapshots"), until its own status arrives.
-    if (in.id != in_.id) feed_state_.clear();
+    if (in.id != in_.id) {
+        feed_state_.clear();
+        streaming_ = false;
+    }
     in_ = in;
     if (ctx_.hub && ctx_.quotes) {
         quote_hold_ = ctx_.quotes->hold(in_);
@@ -29,6 +32,7 @@ void SymbolFeed::open(const Instrument& in) {
     }
     if (ctx_.hub)
         feed_sub_ = ctx_.hub->subscribe(hub::FeedStatusTopic{in_.id}, this, [this](const hub::FeedStatus& f) {
+            streaming_ = f.state == "live" || f.state == "demo";  // as HistoryService takes it
             feed_state_ = f.state == "live" ? QString("Live") : f.state == "snapshot" ? QString("Snapshots")
                           : f.state == "demo" ? QString("Demo feed") : f.state == "off" ? QString() : f.state;
             Q_EMIT feed_state_changed();
@@ -66,6 +70,15 @@ QStringList SymbolFeed::badges(const Instrument& in, SessionMode session, bool l
     else if (muted) b << "Live off (Live symbols)";
     else if (!feed_state_.isEmpty()) b << feed_state_;
     return b;
+}
+
+QString SymbolFeed::problem(const Instrument& in, const QString& error) const {
+    if (in.valid() && ctx_.demo && !in.synthetic)
+        return "Demo mode has data for the demo symbols only (DEMO1, DEMO2, DEMOETF). Real prices come from "
+               "Interactive Brokers or Alpaca, which later versions connect.";
+    if (in.valid() && !ctx_.demo && !(ctx_.history && ctx_.history->provider()))
+        return "No data provider is connected, so only prices already in the cache are shown.";
+    return error.isEmpty() ? QString() : "Prices could not be loaded: " + error;
 }
 
 }  // namespace swa::ui

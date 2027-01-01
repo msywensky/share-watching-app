@@ -445,6 +445,18 @@ BarSeriesPtr HistoryService::snapshot(const SeriesKey& key) const {
     return it == entries_.end() ? nullptr : it->snap;
 }
 
+bool HistoryService::loading(const SeriesKey& key) const {
+    std::lock_guard lock(m_);
+    const auto it = entries_.constFind(key.str());
+    return it != entries_.cend() && it->loading;
+}
+
+QString HistoryService::load_error(const SeriesKey& key) const {
+    std::lock_guard lock(m_);
+    const auto it = entries_.constFind(key.str());
+    return it == entries_.cend() ? QString() : it->error;
+}
+
 QSet<InstrumentId> HistoryService::open_instruments() const {
     std::lock_guard lock(m_);
     QSet<InstrumentId> s;
@@ -663,6 +675,7 @@ void HistoryService::reload_instrument(InstrumentId id) {
             if (e.refs > 0 && e.key.instrument == id) keys.push_back(e.key);
     }
     for (const auto& k : keys) schedule_load(k, 1);
+    Q_EMIT instrument_reloaded(id);
 }
 
 void HistoryService::reconcile(InstrumentId id, Millis from, Millis to) {
@@ -800,6 +813,10 @@ void HistoryService::publish_snapshot(const SeriesKey& key, BarSeriesPtr s, bool
 }
 
 void HistoryService::fail(const SeriesKey& key, const QString& message) {
+    {
+        std::lock_guard lock(m_);
+        if (const auto it = entries_.find(key.str()); it != entries_.end()) it->error = message;
+    }
     QPointer<HistoryService> self(this);
     QMetaObject::invokeMethod(this, [self, key, message] {
         if (self) Q_EMIT self->fetch_failed(key, message);
@@ -995,6 +1012,7 @@ void HistoryService::load(const SeriesKey& key) {
         rec_from = e.reconcile_from;
         rec_to = e.reconcile_to;
         e.reconcile_from = e.reconcile_to = 0;
+        e.error.clear();
     }
     auto inopt = master_.by_id(key.instrument);
     if (!inopt) {

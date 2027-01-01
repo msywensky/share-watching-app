@@ -20,7 +20,6 @@ WatchlistDetails::WatchlistDetails(AppContext& ctx, QWidget* parent) : QWidget(p
     tabs_->setExpanding(false);
     tabs_->addTab("Chart");
     tabs_->addTab("Analysis");
-    tabs_->hide();
     v->addWidget(tabs_);
     pages_ = new QStackedWidget(this);
     chart_ = new WatchlistChart(ctx, pages_);
@@ -31,17 +30,9 @@ WatchlistDetails::WatchlistDetails(AppContext& ctx, QWidget* parent) : QWidget(p
     connect(tabs_, &QTabBar::currentChanged, this, [this](int i) { set_tab(Tab(i)); });
 }
 
-void WatchlistDetails::set_analysis_available(bool on) {
-    if (on == available_) return;
-    available_ = on;
-    tabs_->setVisible(on);
-    if (!on) set_tab(Tab::Chart);
-}
-
-int WatchlistDetails::bar_height() const { return available_ ? tabs_->sizeHint().height() : 0; }
+int WatchlistDetails::bar_height() const { return tabs_->sizeHint().height(); }
 
 bool WatchlistDetails::switch_page(Tab t) {
-    if (!available_) t = Tab::Chart;
     if (t == tab_) return false;
     tab_ = t;
     const QSignalBlocker block(tabs_);
