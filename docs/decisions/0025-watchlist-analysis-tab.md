@@ -1,7 +1,7 @@
 # 0025: Chart and Analysis tabs in the watchlist
 
 Status: **accepted; E1 to E6 answered, and the plan and mockup approved (owner, 2026-12-31).** WP1 (#137) and
-WP2 (#139) are merged, and WA1 is built. The plan and its phases WP1, WP2 and WA0 to WA8 are in
+WP2 (#139), WA1 (#140) and WA2 (#141) are merged, and WA3 is built. The plan and its phases WP1, WP2 and WA0 to WA8 are in
 [`docs/watchlist-analysis-plan.md`](../watchlist-analysis-plan.md). The mockup is [`docs/mockups/new-ui.html`](../mockups/new-ui.html), "Watchlist Analysis tab". It amends [0022](0022-watchlist-chart.md).
 Reviewed twice on 2026-12-31: [by another model](../watchlist-analysis-plan-review.md), and
 [for performance and repeated code](../watchlist-analysis-perf-dry-review.md).

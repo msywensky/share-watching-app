@@ -124,7 +124,8 @@ checked against a live broker, unless the row says so.
 | Watchlist Analysis WP1 | A live trade no longer copies a chart's whole history on the GUI thread (`HistoryService::on_live_bar`) | Built | #137 | A check on a busy symbol against a live feed |
 | Watchlist Analysis WP2 | `HistoryService` keeps the 24 series closed last, not all of them; a load has a priority, and on IB background requests use at most 40 of the 60 in 10 minutes | Built | #139 | A check on IB with WA5's |
 | Watchlist Analysis WA1 | The calculations: `swa_analysis`, pure functions for the Trend, Today and Key levels readings. Nothing in the app uses them yet | Built | #140 | The comparison with charts and TWS comes in WA5 |
-| Watchlist Analysis WA2 | The two tabs below the watchlist, and the Chart button renamed Details. The Analysis page has only its heading, and the app shows neither it nor the tab bar until WA3 (`--watchlist-analysis` does) | Built, reviewed | #141 | — |
+| Watchlist Analysis WA2 | The two tabs below the watchlist, and the Chart button renamed Details. The Analysis page has only its heading | Merged | #141 | — |
+| Watchlist Analysis WA3 | Trend, Today and Key levels on the Analysis tab, which the app now offers | Built | — | A look at the tab on real data during a session (the full comparison with charts and TWS comes in WA5) |
 
 PR numbers are for `msywensky/share-watching-app`. Dates are the merge dates on `main`.
 

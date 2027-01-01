@@ -31,11 +31,13 @@
 #include "test_support.hpp"
 #include "trades_rig.hpp"
 #include "trading_rig.hpp"
+#include "watchlist_rig.hpp"
 
 #include "chart/chart_view.hpp"
 #include "demo/demo.hpp"
 #include "options/options.hpp"
 #include "trades/trade_history.hpp"
+#include "ui/analysis_feed.hpp"
 #include "ui/app_context.hpp"
 #include "ui/chart_window.hpp"
 #include "ui/main_window.hpp"
@@ -53,42 +55,6 @@ using View = ui::MainWindow::View;
 
 namespace {
 
-// 5-minute (or the asked resolution's) bars for every fetch, and a record of what was asked.
-struct CountingHistory final : market::IHistoryProvider {
-    std::mutex mu;
-    QStringList codes;
-    QVector<QPair<Millis, Millis>> ranges;
-    QString id() const override { return "test"; }
-    bool available() const override { return true; }
-    bool supports(SourceInterval) const override { return true; }
-    int max_range_days(SourceInterval) const override { return 100000; }
-    QString feed(const Instrument&) const override { return "test"; }
-    void fetch(const Instrument& in, SourceInterval iv, Millis from, Millis to, int, std::function<void(market::FetchResult)> done) override {
-        {
-            std::lock_guard l(mu);
-            codes << in.code;
-            ranges << qMakePair(from, to);
-        }
-        market::FetchResult r;
-        const Millis step = Millis(source_minutes(iv)) * 60000;
-        for (Millis t = std::max(from, to - 2 * 86400000LL) / step * step; t + step <= to; t += step) r.bars.push_back(bar(t, 10, 11, 9, 10.5, 100, step));
-        done(std::move(r));
-    }
-    QStringList asked() {
-        std::lock_guard l(mu);
-        return codes;
-    }
-    QVector<QPair<Millis, Millis>> asked_ranges() {
-        std::lock_guard l(mu);
-        return ranges;
-    }
-    void clear() {
-        std::lock_guard l(mu);
-        codes.clear();
-        ranges.clear();
-    }
-};
-
 struct RowsSource final : trades::FillSource {
     const QVector<FillRow>* rows;
     explicit RowsSource(const QVector<FillRow>* r) : rows(r) {}
@@ -99,17 +65,6 @@ struct RowsSource final : trades::FillSource {
         return out;
     }
 };
-
-Instrument make_stock(market::InstrumentMaster& m, const QString& code, bool synthetic = false) {
-    Instrument in;
-    in.code = code;
-    in.name = code + " Synthetic Inc";
-    in.exchange = "US";
-    in.currency = "USD";
-    in.synthetic = synthetic;
-    in.id = m.ensure(in);
-    return in;
-}
 
 // A default setup's layers, as Save ▸ Save as default writes them: Chart, Volume, and an indicator layer of `items`.
 QJsonObject item_json(const QString& id, const QString& script, int pane = 0, const QJsonObject& inputs = {}) {
@@ -149,12 +104,6 @@ QStringList render(chart::ChartView* v) {
     v->invalidate();
     (void)v->grab();
     return v->render_log();
-}
-
-QToolButton* button(QWidget& w, const QString& text) {
-    for (auto* b : w.findChildren<QToolButton*>())
-        if (b->text() == text) return b;
-    return nullptr;
 }
 
 // Drags the splitter's handle by `dy` (as the user does: the splitter reports splitterMoved).
@@ -198,84 +147,6 @@ bool pick_row_menu(ui::WatchlistPanel& p, int row, const QString& text) {
     spin(20);
     return picked;
 }
-
-// A watchlist panel on its own: AAPL, MSFT, SPY and QQQ (its first-run rows), real (not synthetic) stocks.
-struct WlRig {
-    TempStores s;
-    CountingHistory provider;  // before the history service: it may still be asked while that is torn down
-    hub::DataHub hub;
-    market::MarketCalendar cal{*s.market, SWA_TEST_TZDATA};
-    market::InstrumentMaster master{*s.market};
-    history::HistoryService hist{*s.market, cal, master, hub};
-    history::QuoteService quotes{hub, cal};
-    indicators::IndicatorHost host{hist, master, cal, SWA_TEST_TZDATA};
-    ui::AppContext ctx;
-    Instrument aapl, msft, spy, qqq;
-    std::unique_ptr<ui::WatchlistPanel> panel;
-
-    WlRig() {
-        ctx.hub = &hub;
-        ctx.market = s.market.get();
-        ctx.user = s.user.get();
-        ctx.calendar = &cal;
-        ctx.master = &master;
-        ctx.history = &hist;
-        ctx.quotes = &quotes;
-        ctx.indicators = &host;
-        ctx.demo = false;
-        aapl = make_stock(master, "AAPL");
-        msft = make_stock(master, "MSFT");
-        spy = make_stock(master, "SPY");
-        qqq = make_stock(master, "QQQ");
-    }
-    ~WlRig() {
-        panel.reset();
-        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
-    }
-    ui::WatchlistPanel& make(bool chart_on = false, QSize size = {360, 640}) {
-        panel = std::make_unique<ui::WatchlistPanel>(ctx);
-        panel->resize(size);
-        panel->show();
-        spin(30);
-        REQUIRE(panel->model()->rows().size() == 4);
-        if (chart_on) panel->set_chart_on(true);
-        spin(30);
-        return *panel;
-    }
-    ui::WatchlistChart& chart() { return *panel->chart(); }
-    void select(int row) { panel->view()->setCurrentIndex(panel->model()->index(row, 0)); }
-    // The row delay, then until the chart has the current row (or none): a fixed wait alone can be short under load.
-    void settle() {
-        spin(ui::WatchlistPanel::kChartRowDelayMs + 20);
-        (void)wait_until([&] {
-            const auto cur = panel->view()->currentIndex();
-            const auto& rows = panel->model()->rows();
-            if (!cur.isValid() || cur.row() >= int(rows.size())) return !chart().row_instrument().valid();
-            return chart().row_instrument().id == rows[cur.row()]->in.id;
-        }, 2000);
-        spin(20);
-    }
-    int row_of(const QString& symbol) const {
-        const auto& rows = panel->model()->rows();
-        for (int r = 0; r < int(rows.size()); ++r)
-            if (rows[r]->item.symbol == symbol) return r;
-        return -1;
-    }
-    QString key(const Instrument& in) const { return QString::number(in.id); }
-    // `n` daily bars in the cache for `in`, ending on 2026-03-27.
-    void daily_bars(const Instrument& in, int n) {
-        QVector<BarRec> bars;
-        QDate d(2026, 3, 27);
-        while (bars.size() < n) {
-            if (d.dayOfWeek() <= 5) {
-                const double c = 100 + (n - bars.size()) * 0.3 + (bars.size() % 4);
-                bars.prepend(bar(utc(d.year(), d.month(), d.day()), c, c + 1, c - 1, c + 0.5, 1000, 86400000LL));
-            }
-            d = d.addDays(-1);
-        }
-        s.market->write_bars(hist.series_id(in, SourceInterval::D1), bars);
-    }
-};
 
 // A main window, with a trade history (no fills) so the Trade history view exists.
 struct WinRig : TradesRig {
@@ -883,7 +754,7 @@ TEST_CASE("the watchlist's chart is kept across a workspace save and restore, an
     CHECK(wl.chart_height() == height);  // kept, whatever room the restored layout gives the panel
     // The restored dock layout can give the side column less room: the chart then has what is left above the table's
     // minimum (never under 120 px), and gets its height back once there is room.
-    const int room = wl.splitter()->height() - wl.splitter()->handleWidth() - wl.view()->minimumHeight();
+    const int room = wl.splitter()->height() - wl.splitter()->handleWidth() - wl.view()->minimumHeight() - wl.details()->bar_height();
     CHECK(r.chart().height() == std::max(120, std::min(height, room)));
     r.win->panel_docks()[1]->closeDockWidget();  // the Portfolio closed: the watchlist gets room
     r.win->panel_docks()[2]->closeDockWidget();
@@ -1633,30 +1504,25 @@ const QStringList kByChart{"Watchlist chart"}, kByAnalysis{"Watchlist analysis"}
 
 }  // namespace
 
-TEST_CASE("the Details button shows the chart alone until the Analysis tab is switched on", "[watchlist][details]") {
+TEST_CASE("the Details button shows the two tabs, on the chart first", "[watchlist][details]") {
     WlRig r;
     auto& p = r.make(true);
     CHECK(p.chart_button()->text() == "Details");
-    CHECK_FALSE(p.details()->tab_bar()->isVisible());
-    CHECK(p.details()->bar_height() == 0);
-    p.details()->set_tab(Tab::Analysis);  // not available: stays on the chart
-    CHECK(p.details()->tab() == Tab::Chart);
+    CHECK(p.chart_button()->toolTip().contains("Chart and Analysis"));
+    CHECK(p.details()->tab_bar()->isVisible());
+    CHECK(p.details()->tab_bar()->count() == 2);
+    CHECK(p.details()->tab() == Tab::Chart);  // E8
     CHECK(r.chart().isVisible());
     CHECK(p.state()["chart"].toObject()["tab"].toString() == "chart");
-    // A workspace saved on the Analysis tab opens on the chart.
+    // A workspace saved on the Analysis tab opens on it.
     auto saved = p.state();
     auto c = saved["chart"].toObject();
     c["tab"] = "analysis";
     saved["chart"] = c;
     p.restore(saved);
-    CHECK(p.details()->tab() == Tab::Chart);
-    CHECK(r.chart().isVisible());
-    CHECK_FALSE(p.details()->analysis()->isVisible());
-
-    p.details()->set_analysis_available(true);
-    CHECK(p.details()->tab_bar()->isVisible());
-    CHECK(p.details()->tab_bar()->count() == 2);
-    CHECK(p.details()->tab() == Tab::Chart);  // E8
+    CHECK(p.details()->tab() == Tab::Analysis);
+    CHECK_FALSE(r.chart().isVisible());
+    CHECK(p.details()->analysis()->isVisible());
 }
 
 TEST_CASE("only the tab on screen loads the row; the hidden chart lets go of the old symbol and keeps its setup",
@@ -1665,7 +1531,6 @@ TEST_CASE("only the tab on screen loads the row; the hidden chart lets go of the
     r.hist.set_provider(&r.provider);
     save_default(*r.s.user, setup_layers({item_json("ma", "swa.not-built")}));
     auto& p = r.make();
-    p.details()->set_analysis_available(true);
     p.set_chart_on(true);
     REQUIRE(wait_until([&] { return r.provider.asked().contains("AAPL"); }, 3000));
     spin(100);
@@ -1694,10 +1559,11 @@ TEST_CASE("only the tab on screen loads the row; the hidden chart lets go of the
     spin(ui::WatchlistPanel::kChartRowDelayMs + 80);
     r.select(2);
     REQUIRE(wait_until([&] { return an.instrument().id == r.spy.id; }, 2000));
-    spin(100);
-    CHECK(r.hist.open_instruments().isEmpty());
+    REQUIRE(wait_until([&] { return an.feed().loaded(); }, 5000));
+    CHECK(r.hist.open_instruments() == QSet<InstrumentId>{r.spy.id});  // the page's own
+    CHECK_FALSE(r.chart().instrument().valid());
     CHECK(r.host.study(r.chart().study_uid("ma")) == nullptr);
-    CHECK(r.provider.asked().isEmpty());
+    r.provider.clear();
     // Nothing brings the old symbol back behind the tab: a new default setup, a rebuilt script, an interval, Live.
     r.chart().default_setup_saved();
     r.chart().scripts_reloaded("swa.not-built");
@@ -1705,7 +1571,9 @@ TEST_CASE("only the tab on screen loads the row; the hidden chart lets go of the
     r.chart().set_live(false);
     r.chart().set_live(true);
     spin(50);
-    CHECK(r.hist.open_instruments().isEmpty());
+    CHECK(r.hist.open_instruments() == QSet<InstrumentId>{r.spy.id});
+    CHECK_FALSE(r.chart().instrument().valid());
+    CHECK(r.provider.asked().isEmpty());
     CHECK(r.host.study(r.chart().study_uid("ma")) == nullptr);
     CHECK(r.chart().study_attaches() == attaches);
     CHECK(r.chart().setup_reads() == reads + 1);  // the save's
@@ -1718,14 +1586,16 @@ TEST_CASE("only the tab on screen loads the row; the hidden chart lets go of the
     CHECK(r.chart().study_attaches() == attaches + 1);
     CHECK(r.chart().setup_reads() == reads + 1);
     REQUIRE(r.host.study(r.chart().study_uid("ma")));
-    REQUIRE(wait_until([&] { return !r.provider.asked().isEmpty(); }, 3000));
+    REQUIRE(wait_until([&] {
+        const auto b = r.hist.snapshot(SeriesKey{r.spy.id, Interval::H1, SessionMode::Regular});
+        return b && !b->empty();
+    }, 3000));
     for (const auto& code : r.provider.asked()) CHECK(code == "SPY");
 }
 
 TEST_CASE("switched on at the Analysis tab, the chart loads nothing until its tab is shown", "[watchlist][details]") {
     WlRig r;
     auto& p = r.make();
-    p.details()->set_analysis_available(true);
     p.details()->set_tab(Tab::Analysis);
     CHECK_FALSE(p.details()->analysis()->instrument().valid());  // off: nothing
     p.set_chart_on(true);
@@ -1733,7 +1603,7 @@ TEST_CASE("switched on at the Analysis tab, the chart loads nothing until its ta
     CHECK(p.details()->analysis()->instrument().id == r.aapl.id);
     CHECK_FALSE(r.chart().is_on());
     CHECK(r.chart().setup_reads() == 0);
-    CHECK(r.hist.open_instruments().isEmpty());
+    CHECK_FALSE(r.chart().instrument().valid());
     p.details()->set_tab(Tab::Chart);
     CHECK(r.chart().is_on());
     CHECK(r.chart().setup_reads() == 1);
@@ -1755,7 +1625,6 @@ TEST_CASE("the live demand moves with the tab, one at a time, and hiding the wat
           "[watchlist][details][live]") {
     WlRig r;
     auto& p = r.make();
-    p.details()->set_analysis_available(true);
     p.set_chart_on(true);
     const QString key = r.key(r.aapl);
     REQUIRE(below_the_table(r.hub, r.aapl) == kByChart);
@@ -1808,7 +1677,6 @@ TEST_CASE("changing tab keeps the symbol's live channels, so no stream restarts 
     WlRig r;
     auto& p = r.make();
     auto& d = *p.details();
-    d.set_analysis_available(true);
     p.set_chart_on(true);
     p.view()->setCurrentIndex({});
     const auto own = make_stock(r.master, "OWN"), other = make_stock(r.master, "OTHER");
@@ -1842,10 +1710,10 @@ TEST_CASE("changing tab right after choosing a row loads that row, not the one b
     WlRig r;
     r.hist.set_provider(&r.provider);
     auto& p = r.make();
-    p.details()->set_analysis_available(true);
     p.details()->set_tab(Tab::Analysis);
     p.set_chart_on(true);
     REQUIRE(p.details()->analysis()->instrument().id == r.aapl.id);
+    REQUIRE(wait_until([&] { return p.details()->analysis()->feed().loaded(); }, 5000));
     r.provider.clear();
     r.select(2);
     p.details()->set_tab(Tab::Chart);  // inside the row's delay
@@ -1861,7 +1729,6 @@ TEST_CASE("changing tab right after choosing a row loads that row, not the one b
 TEST_CASE("the Trade history view and a background dock release the Analysis tab's demand", "[watchlist][details][live][trades]") {
     WinRig r;
     auto& wl = r.start(false);
-    wl.details()->set_analysis_available(true);
     wl.view()->setCurrentIndex(wl.model()->index(3, 0));  // QQQ: a row no chart window shows
     wl.set_chart_on(true);
     wl.details()->set_tab(Tab::Analysis);
@@ -1887,7 +1754,6 @@ TEST_CASE("the page keeps its height and the tab bar is added to it, in a small 
     const int kept = p.chart_height();
     REQUIRE(r.chart().height() == kept);
     p.set_chart_on(false);
-    p.details()->set_analysis_available(true);
     p.set_chart_on(true);
     spin(30);
     const int bar = p.details()->bar_height();
@@ -1937,7 +1803,6 @@ TEST_CASE("the tab is kept across a workspace save and restore, and a restore lo
     WinRig r;
     r.hist.set_provider(&r.provider);
     auto& wl = r.start(false);
-    wl.details()->set_analysis_available(true);
     int saves = 0;
     QObject::connect(&wl, &ui::WatchlistPanel::state_changed, [&] { ++saves; });
     wl.view()->setCurrentIndex(wl.model()->index(2, 0));  // SPY
@@ -1984,7 +1849,6 @@ TEST_CASE("the tab is kept across a workspace save and restore, and a restore lo
 TEST_CASE("the Analysis tab's heading: the symbol, its price and the feed's state, or why it is empty", "[watchlist][details]") {
     WlRig r;
     auto& p = r.make();
-    p.details()->set_analysis_available(true);
     p.details()->set_tab(Tab::Analysis);
     const auto sym = make_stock(r.master, "LIVW", true);  // synthetic: its state doesn't depend on the clock
     p.add_symbol(sym);
@@ -2009,7 +1873,9 @@ TEST_CASE("the Analysis tab's heading: the symbol, its price and the feed's stat
     auto* live = button(p, "Live");
     REQUIRE(live);
     live->setChecked(false);
-    CHECK(an.state_text() == "DEMO DATA (synthetic) · Live off");
+    // Live off: the time of the price shown goes with it.
+    CHECK(an.state_text().startsWith("DEMO DATA (synthetic) · Live off · "));
+    CHECK(an.state_text().endsWith(QTimeZone("America/New_York").isValid() ? QDateTime::fromMSecsSinceEpoch(t.time, QTimeZone("America/New_York")).toString("HH:mm") : ""));
     // The page never makes the watchlist wider than the chart does: a long state is shortened.
     CHECK(an.minimumSizeHint().width() <= r.chart().minimumSizeHint().width());
 

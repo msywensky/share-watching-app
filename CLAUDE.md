@@ -81,7 +81,7 @@ build\bin\swa_tests.exe --list-tests
   `portfolio`, `scripting`, `ui`, `alpaca`, `alpaca_trading`, `options`, `ibproto`, `ib`, `ib_data`, `ib_options`, `ib_account`,
   `ib_orders`, `ib_measure`, `trading`, `trading_fixes`, `stop_orders`, `brackets`, `trading_ui`, `trading_bench`,
   `broker_conformance`, `order_state`, `trades`, `trades_engine`, `trades_service`, `trades_rebuild`, `trades_ui`, `chart_trades`,
-  `chart_orders`, `chart_bracket`, `chart_working`, `chart_feed`, `watchlist_chart`, `option_bracket`, `quick_trade_tpsl`, `analysis`, `add_exits`, `perf`), with `test_main.cpp` (entry point,
+  `chart_orders`, `chart_bracket`, `chart_working`, `chart_feed`, `watchlist_chart`, `watchlist_analysis`, `option_bracket`, `quick_trade_tpsl`, `analysis`, `add_exits`, `perf`), with `test_main.cpp` (entry point,
   offscreen `QApplication`; it pins the locale to US English, and `SWA_TEST_LOCALE=de_DE` runs the suite in another: only
   comparisons with US number text may then fail). The broker
   conformance suite is `tests/app/broker_conformance.hpp`: a new order router passes it over its own fake,
@@ -92,7 +92,7 @@ build\bin\swa_tests.exe --list-tests
   records diffs and snapshot calls), `FakeHttp` (a scripted `HttpTransport`) and `FakeAlpacaStream`
   (a local `QWebSocketServer` speaking Alpaca's MessagePack stream protocol). Area rigs: `test_ib_support.hpp` (`FakeIbServer`,
   a scripted TWS), `trading_rig.hpp` (`TradeRig`: an `OrderService` over the demo broker, and helpers that publish broker updates
-  and executions) and `trades_rig.hpp` (the trade engine's `Env`, a small instrument master, fee rates and a builder of
+  and executions), `watchlist_rig.hpp` (`WlRig`: a watchlist panel on its own) and `trades_rig.hpp` (the trade engine's `Env`, a small instrument master, fee rates and a builder of
   journal fill rows). New files go in `tests/app/CMakeLists.txt`. UI tests run widgets
   under the offscreen platform.
 - `ntf_tests` loads plugins built from `indicators/swa_*/plugin.cpp` into `build/test-plugins`.
@@ -110,7 +110,7 @@ build\bin\ShareWatchingApp.exe --build-indicators --demo   # build and load ever
 
 Trade history: `--trade-history` (start on the Trade history view), `--demo --demo-trade-history` (about three years of
 synthetic fills, never stored; refused without `--demo`). Other options: `--ib` / `--ib-port <port>` (use TWS or IB Gateway on this computer for stock history and live data, cache `market-ib.db`),
-`--option-chain` (open the Option Chain window), `--watchlist-chart` (switch on the chart below the watchlist, as its Details button does; saved with the workspace, as `--option-chain`'s chain is), `--watchlist-analysis` (the same area on its Analysis tab, which only this option shows until WA3), `--data-dir`, `--layout 2x2`, `--chart-type`, `--fresh-workspace`, `--prebuilt-indicators`
+`--option-chain` (open the Option Chain window), `--watchlist-chart` (switch on the chart below the watchlist, as its Details button does; saved with the workspace, as `--option-chain`'s chain is), `--watchlist-analysis` (the same area on its Analysis tab), `--data-dir`, `--layout 2x2`, `--chart-type`, `--fresh-workspace`, `--prebuilt-indicators`
 (no compiler), `--screenshot-delay`. `--screenshot` is the standard smoke test for UI changes. Log:
 `bin/logs/swa.log` (keys redacted by `base::redact()`). Trading is off until switched on per account in Settings →
 Trading; `--demo` trades against the synthetic demo broker. Live accounts stay unavailable unless `trading.ini` in the data

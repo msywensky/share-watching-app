@@ -115,6 +115,10 @@ public:
     // older one stay in the store, and opening it reads them again.
     void close(const SeriesKey& key);
     static constexpr int kClosedKept = 24;
+    // Whether a load of the series is running or due. A snapshot with nothing pending may still be the one before it.
+    bool loading(const SeriesKey& key) const;
+    // What fetch_failed said about the series' last load; empty when it went well, or none has ended.
+    QString load_error(const SeriesKey& key) const;
     int cached_series() const;  // open and closed ones held in memory (tests)
     void extend_back(const SeriesKey& key);
     void reload(const SeriesKey& key);
@@ -143,6 +147,9 @@ public:
 
 Q_SIGNALS:
     void series_updated(swa::SeriesKey key, bool revised);  // queued to the GUI thread
+    // A split: the instrument's stored bars were cleared and its open series are loading again. Bars kept from a series closed
+    // since have the old prices.
+    void instrument_reloaded(swa::InstrumentId id);
     void series_live(swa::SeriesKey key);
     void fetch_failed(swa::SeriesKey key, QString message);
 
@@ -171,6 +178,7 @@ private:
         Millis last_refresh{0};
         Millis reconcile_from{0}, reconcile_to{0};  // a range to fetch again regardless of coverage
         bool waiting_for_provider{false};           // the last load failed because the provider was not connected
+        QString error;                              // why the last load failed; empty when it didn't
         // Live merging state.
         Millis history_cutoff{0};
         QVector<BarRec> live_bars;  // chart-interval live bars (provisional), ascending

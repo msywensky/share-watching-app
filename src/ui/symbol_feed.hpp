@@ -34,6 +34,9 @@ public:
     // subscription, so showing and hiding a view doesn't drop and re-add it.
     void update_demand(const Instrument& in, bool wanted, int channels);
     bool holds_demand() const { return demand_.active(); }
+    // Live minutes of the open symbol are arriving for this owner: a demand, and a feed that streams (not one that only
+    // takes snapshots, is delayed or has lost its connection).
+    bool streaming() const { return holds_demand() && streaming_; }
     // How the Live symbols panel names this demand.
     void set_live_user(const QString& name);
 
@@ -44,6 +47,9 @@ public:
     // "Live off" when not `live`, else "Live off (Live symbols)" when `muted`, else the feed state ("Live", "Snapshots",
     // "Demo feed", ...).
     QStringList badges(const Instrument& in, SessionMode session, bool live, bool muted) const;
+    // Why prices of `in` are missing, in the order the causes are checked: demo mode, no provider, or `error`, what the last
+    // failed request said. Empty: no reason.
+    QString problem(const Instrument& in, const QString& error) const;
 
 Q_SIGNALS:
     void quote_changed(const swa::hub::QuoteSnapshot& q);  // the open symbol's, at most every 250 ms
@@ -57,6 +63,7 @@ private:
     hub::Subscription quote_sub_;
     hub::Subscription feed_sub_;
     QString feed_state_;
+    bool streaming_{false};  // the feed's side of streaming()
     hub::Subscription muted_sub_;
     QStringList muted_names_;
     hub::Subscription demand_;

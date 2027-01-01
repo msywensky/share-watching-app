@@ -6,6 +6,7 @@
 #include "ui/column_chooser.hpp"
 #include "ui/link_button.hpp"
 #include "ui/watchlist_chart.hpp"
+#include "ui/watchlist_analysis.hpp"
 #include "ui/watchlist_details.hpp"
 
 #include <QCheckBox>
@@ -434,7 +435,7 @@ WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
     live_ = tool("Live", "Live Update: on = stream where a line is free, else snapshots; off = no live updates", this, true);
     live_->setChecked(store::get_setting(*ctx_.user, store::keys::watchlist_live));
     display_ = tool("Hide", "Display/Hide the watchlist", this, true);
-    chart_btn_ = tool("Details", "Show a chart of the selected symbol below the watchlist", this, true);
+    chart_btn_ = tool("Details", "Show the Chart and Analysis tabs of the selected symbol below the watchlist", this, true);
     auto* add = tool("+ Add", "Add a symbol to the watchlist", this);
     auto* settings = tool("⚙", "Watchlist settings", this);
     link_btn_ = new LinkButton(this);
@@ -502,6 +503,7 @@ WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
     connect(chart_, &WatchlistChart::open_symbol, this, &WatchlistPanel::open_symbol);
     connect(chart_, &WatchlistChart::state_changed, this, &WatchlistPanel::state_changed);
     connect(details_, &WatchlistDetails::tab_changed, this, &WatchlistPanel::state_changed);
+    connect(details_->analysis(), &WatchlistAnalysis::state_changed, this, &WatchlistPanel::state_changed);
     connect(details_, &WatchlistDetails::row_needed, this, [this] {
         if (!row_timer_.isActive()) return;
         row_timer_.stop();
@@ -830,7 +832,8 @@ QJsonObject WatchlistPanel::state() const {
                             {"type", chart::chart_type_key(chart_->chart_type())},
                             {"volume", chart_->volume()},
                             {"symbol", chart_symbol_},
-                            {"tab", details_->tab() == WatchlistDetails::Tab::Analysis ? "analysis" : "chart"}};
+                            {"tab", details_->tab() == WatchlistDetails::Tab::Analysis ? "analysis" : "chart"},
+                            {"levels_all", details_->analysis()->levels_all()}};
     return QJsonObject{{"live", live_on_}, {"hidden", display_->isChecked()}, {"link", link_btn_->group()}, {"chart", chart}};
 }
 
@@ -845,6 +848,7 @@ void WatchlistPanel::restore(const QJsonObject& o) {
     chart_->restore(interval_from(c["interval"].toString()).value_or(chart_->interval()),
                     chart::chart_type_from(c["type"].toString()).value_or(chart_->chart_type()), c["volume"].toBool(true));
     details_->restore_tab(c["tab"].toString() == "analysis" ? WatchlistDetails::Tab::Analysis : WatchlistDetails::Tab::Chart);
+    details_->analysis()->set_levels_all(c["levels_all"].toBool(false));
     chart_height_ = std::max(0, c["height"].toInt(0));  // clamped to the panel when shown
     chart_symbol_ = c["symbol"].toString();
     const bool on = c["on"].toBool(false);

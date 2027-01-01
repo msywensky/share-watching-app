@@ -266,6 +266,7 @@ void MainWindow::set_theme(const QString& theme) {
         p.setColor(QPalette::ToolTipBase, QColor(42, 46, 57));
         p.setColor(QPalette::ToolTipText, QColor(209, 212, 220));
         p.setColor(QPalette::PlaceholderText, QColor(120, 123, 134));
+        p.setColor(QPalette::Link, QColor(91, 141, 255));  // else the light theme's dark blue, unreadable here
         p.setColor(QPalette::Disabled, QPalette::Text, QColor(100, 100, 110));
         p.setColor(QPalette::Disabled, QPalette::ButtonText, QColor(100, 100, 110));
     } else {

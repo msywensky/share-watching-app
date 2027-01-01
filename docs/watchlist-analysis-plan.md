@@ -1,6 +1,6 @@
 # Plan: Chart and Analysis tabs in the watchlist
 
-Status: **approved with its mockup (owner, 2026-12-31).** WP1 (#137) and WP2 (#139) are merged, and WA1 is built. The owner
+Status: **approved with its mockup (owner, 2026-12-31).** WP1 (#137), WP2 (#139), WA1 (#140) and WA2 (#141) are merged, and WA3 is built. The owner
 answered E1 to E6 on 2026-12-31. Checked against `main` at `7986efc`. Phases are **WP1 and WP2** (existing code made ready), **WA0 to WA5** for the
 first version and **WA6 to WA8** for later. Updated on 2026-12-31 from [another model's review](watchlist-analysis-plan-review.md) and from
 [a performance and DRY review](watchlist-analysis-perf-dry-review.md), which has the measurements. Decisions go in
@@ -291,8 +291,8 @@ One PR each. Each leaves `main` working and passes `ctest -LE perf`. `code-revie
 | WP1 | A live trade no longer copies a chart's whole history (**merged, #137**) | `swa_history` |
 | WP2 | Closed series are let go; charts' requests go first (**merged, #139**) | `swa_history`, `swa_market`, `swa_ib` |
 | WA1 | The calculations (**merged, #140**) | `swa_analysis`, tests |
-| WA2 | The two tabs, with an empty Analysis page (**built**) | `swa_ui` |
-| WA3 | Trend, Today and Key levels | `swa_ui` |
+| WA2 | The two tabs, with an empty Analysis page (**merged, #141**) | `swa_ui` |
+| WA3 | Trend, Today and Key levels (**built**) | `swa_ui` |
 | WA4 | You | `swa_ui` |
 | WA5 | Hardening, documents, the owner's check | tests, documents |
 | WA6 | Options: expected move, implied volatility | later |
@@ -428,6 +428,34 @@ rules above left open:
   row shows its underlying. "Show all" is saved. The text changes for each case in "When a reading can't be shown".
 - **Exit:** suite green; demo pictures match the mockup; the limits in "Trading comes first" are measured and written here;
   the tab is offered in the app.
+
+**As built (2026-12-31):**
+
+| Limit ("Trading comes first") | Measured |
+|---|---|
+| At most 10 µs more per trade than with the Chart tab, 400 minutes into the session | **5 to 6 µs** more: about 11 µs against 5 µs, painting included (3.7 µs with Details off) |
+| 2 ms to show a calculation | 0.06 ms for the texts, and 1.2 ms to paint the whole page (slowest 5%: 1.7 ms) |
+| 0.2 ms for a price change, at most four a second | 0.05 ms |
+
+On the owner's PC, with `swa_tests "[.analysis-measure]"`, which prints them again.
+
+- **Three small additions to `HistoryService`,** beyond WP1 and WP2. `loading(key)` and `load_error(key)` say whether a load is
+  still running and how it ended, because a reopened series first answers with its old bars. `instrument_reloaded(id)` says that a split cleared a symbol's bars, because
+  the daily bars the tab keeps would otherwise still have the old prices. Neither changes what it loads or when.
+- **The readings are for the time their bars reach, not the clock's** (found by the code review). With Live off, the symbol
+  switched off in Live symbols, delayed data or a lost stream, the time in the heading stands still, and nothing is worked out
+  again. After a failed request it is the end of the last stored bar. Otherwise volume up to 13:05 would be compared with the
+  usual volume up to 15:00. Readings left from another day say that day, never "Today".
+- **Failed requests are made again after 5 minutes.** Until then the rows that need them say "—", with the chart's message above
+  them. "·" always means that something is still on its way. The daily series is closed after a failure too.
+- **With the 5-minute and 1-minute series open, `HistoryService` asks twice for minutes it fetches again** (after a lost stream,
+  at the session's end), once for each. The Chart tab causes one such request. They wait behind the charts' requests.
+- **Levels that can't be shown** are named with the reason in a dimmed line under the list. Levels that are only waiting for
+  their time, and a pre-market without trades, are left out without a word.
+- **When the market is closed** VWAP has no direction ("moving away").
+- **A link colour for the dark theme:** "Show all" was dark blue on black. The palette now has a link colour,
+  which Quick Trade's link uses too.
+- The narrow forms start below about 48 average characters, near 290 px with the default font.
 
 ### WA4. You
 

@@ -109,18 +109,7 @@ void ChartFeed::apply_quote(const hub::QuoteSnapshot& q) {
     view_->set_extended_price(e);
 }
 
-void ChartFeed::update_empty_hint() {
-    // Why an empty chart is empty, in the order the causes are checked.
-    QString hint;
-    if (in_.valid() && ctx_.demo && !in_.synthetic)
-        hint = "Demo mode has data for the demo symbols only (DEMO1, DEMO2, DEMOETF). Real prices come from "
-               "Interactive Brokers or Alpaca, which later versions connect.";
-    else if (in_.valid() && !ctx_.demo && !(ctx_.history && ctx_.history->provider()))
-        hint = "No data provider is connected, so only prices already in the cache are shown.";
-    else if (!error_.isEmpty())
-        hint = "Prices could not be loaded: " + error_;
-    view_->set_empty_hint(hint);
-}
+void ChartFeed::update_empty_hint() { view_->set_empty_hint(symbol_->problem(in_, error_)); }
 
 void ChartFeed::on_series(const SeriesKey& k, bool revised) {
     if (!open_ || !(k == key_)) return;

@@ -246,7 +246,11 @@ set by a decision, the decision is named. The data model and runtime terms are d
   reaches it. The workspace saves it with its height, interval, chart type, Volume and symbol.
 - **Watchlist details.** The area below the watchlist's table (`ui::WatchlistDetails`, decision 0025), switched on by the
   Details button: the Chart tab (the watchlist chart) and the Analysis tab (`ui::WatchlistAnalysis`). Only the tab on screen
-  loads the current row or asks for live data. Until WA3 the app shows the chart alone.
+  loads the current row or asks for live data.
+- **Reading.** One value on the Analysis tab, such as the distance from VWAP, or the reason why it can't be shown
+  (`analysis::Reading`). Worked out on closed bars once a minute, never on a trade.
+- **Key levels.** Prices the Analysis tab lists around the current one: the session's, the day before's, pre-market, opening
+  range, VWAP, whip zone and 52 weeks.
 - **Workspace.** A saved set of chart windows and layers (File → Save as…).
 
 ## Project and process
